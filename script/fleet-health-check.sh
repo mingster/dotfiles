@@ -19,14 +19,16 @@
 # fleet-config.json or FLEET_HEALTH_CONFIG), a failed, missing or older than
 # 16 hours wrap-up-daily, a broken claude, agy, gh or codex login, a FAIL from check-fleet-host.sh (it covers
 # orca_daemon_mismatch), a dead GitHub runner, an unreachable database, a reading that is missing, or a LaunchAgent in
-# a crash loop. P2 high load, low free RAM, dead worktrees, dirty/detached/behind main checkouts or stale locks,
+# a crash loop. P2 high load, low free RAM, dead worktrees, dirty/detached/behind main checkouts or stale locks
+# (a main checkout that remains dirty after auto-heal repair escalates to P1, #3156),
 # orphan headless browsers, stale or corrupt host-telemetry.json (>15 min), unread secondary managed Claude accounts,
 # a LaunchAgent that is not running whose last exit is not zero, a plist program that is not on disk, a plist with no
 # Label, or a leftover disabled or bak file.
 #
 # --auto-heal runs script/fleet-health-heal.sh once on each host with a recoverable finding: a Claude account of another
 # organization, at 99 percent or with no reading, a Node that is missing or not the pinned one, dead worktrees, LOW_DISK,
-# a bad wrap-up-daily, orca_daemon_mismatch on an idle host, a dead runner. Each such host is then checked again, so the
+# a bad wrap-up-daily, orca_daemon_mismatch on an idle host, a dead runner, and repairs dirty main checkouts via
+# script/fleet-pull.sh (escalating to P1 if still dirty after repair). Each such host is then checked again, so the
 # reports show the state after it. The JSON gets heals [{host, check, action, status, detail}] with status healed, failed
 # or deferred, and the Markdown gets "## Auto-recovery".
 #
@@ -2340,6 +2342,21 @@ def claude_reason(got, agents, level):
     return "exhausted" if isinstance(used, (int, float)) and used >= CLAUDE_CEILING else None
 
 
+def is_dirty_main_issue(entry):
+    """True when a repo_hygiene entry flags a main checkout as dirty (not merely a lock or repo name)."""
+    if not isinstance(entry, str) or ": " not in entry:
+        return False
+    _, _, rest = entry.partition(": ")
+    return "dirty" in [p.strip() for p in rest.split(",")]
+
+
+def has_dirty_main(facts):
+    """True when host facts record at least one dirty main checkout in repo_hygiene."""
+    rh = facts.get("repo_hygiene") if isinstance(facts, dict) else None
+    issues = rh.get("issues") if isinstance(rh, dict) else None
+    return isinstance(issues, list) and any(is_dirty_main_issue(item) for item in issues)
+
+
 def recoverable(got, agents, facts, checks):
     """{check: arguments for fleet-health-heal.sh} for the findings it can work on."""
     row = {c["name"]: c for c in checks}
@@ -2355,6 +2372,8 @@ def recoverable(got, agents, facts, checks):
         found["disk"] = []
     if facts.get("dead_worktrees"):
         found["worktrees"] = []
+    if "repo_hygiene" in row and has_dirty_main(facts):
+        found["repo_hygiene"] = []
     if alert("wrap_up"):
         found["wrap_up"] = []
     if "orca_daemon" in row:
@@ -2384,6 +2403,8 @@ def heal_fingerprints_for(host, check, extra):
         return [(check, "low_disk", ha.fingerprint(host, "fleet", check, "low_disk"))]
     if check == "worktrees":
         return [(check, "dead_worktrees", ha.fingerprint(host, "fleet", check, "dead_worktrees"))]
+    if check == "repo_hygiene":
+        return [(check, "dirty_main", ha.fingerprint(host, "fleet", check, "dirty_main"))]
     if check == "wrap_up":
         return [(check, "wrap_up", ha.fingerprint(host, "fleet", check, "wrap_up"))]
     if check == "orca_daemon":
@@ -2410,6 +2431,31 @@ def share_reading(host, reason):
     gate = ENV.get("FLEET_HEALTH_USAGE_GATE") or os.path.join(HERE, "usage-gate.py")
     _, rc = run([gate, "publish", "--host", host], PUBLISH_TIMEOUT)
     return ", shared reading sent" if rc == 0 else ", the shared reading could not be sent"
+
+
+def heal_dirty_main(host):
+    """Attempt one bounded rescue-then-reset repair of dirty main checkouts on host via fleet-pull.sh (#3156)."""
+    action = "rescue and reset dirty main checkouts via fleet-pull.sh"
+    script = ENV.get("FLEET_HEALTH_FLEET_PULL") or os.path.join(HERE, "fleet-pull.sh")
+    if not os.path.isfile(script):
+        return {"host": host, "check": "repo_hygiene", "action": action,
+                "status": "failed", "detail": "fleet-pull.sh not found"}
+    target = "local" if is_local(host) else host
+    cmd = ["bash", script, "--host", target] if script.endswith(".sh") else [script, "--host", target]
+    env = dict(ENV)
+    if ENV.get("FLEET_HEALTH_CONFIG") and not env.get("FLEET_PULL_CONFIG"):
+        env["FLEET_PULL_CONFIG"] = ENV["FLEET_HEALTH_CONFIG"]
+    out, rc = run(cmd, HEAL_TIMEOUT, env=env)
+    if rc == 0:
+        return {"host": host, "check": "repo_hygiene", "action": action,
+                "status": "healed", "detail": "fleet-pull.sh completed"}
+    if rc is None:
+        return {"host": host, "check": "repo_hygiene", "action": action,
+                "status": "failed", "detail": f"fleet-pull.sh timed out after {HEAL_TIMEOUT}s"}
+    last = next((ln.strip() for ln in reversed(out.splitlines()) if ln.strip()), "")
+    detail = f"fleet-pull.sh exited {rc}" + (f" ({last[:120]})" if last else "")
+    return {"host": host, "check": "repo_hygiene", "action": action,
+            "status": "failed", "detail": clean(detail)}
 
 
 def heal(host):
@@ -2481,24 +2527,30 @@ def heal(host):
     if not to_heal:
         return escalated, claimed_fps
 
+    heals = list(escalated)
+    if "repo_hygiene" in to_heal:
+        heals.append(heal_dirty_main(host))
+    remote_to_heal = {k: v for k, v in to_heal.items() if k != "repo_hygiene"}
+    if not remote_to_heal:
+        return heals, claimed_fps
+
     args = ["--budget", str(HEAL_TIMEOUT), "--host", host, "--org", ORG]
     if is_local(host):
         args += ["--coordinator", "--state", STATE_PATH]
         args += [arg for fp in claimed_fps for arg in ("--claimed-fp", fp)]
-    if set(to_heal) & {"disk", "worktrees", "wrap_up"}:
+    if set(remote_to_heal) & {"disk", "worktrees", "wrap_up"}:
         args += [arg for repo in REPOS for arg in ("--repo", repo)]
-    out, _ = run_on(host, "fleet-health-heal.sh", args + [arg for extra in to_heal.values() for arg in extra] + list(to_heal),
+    out, _ = run_on(host, "fleet-health-heal.sh", args + [arg for extra in remote_to_heal.values() for arg in extra] + list(remote_to_heal),
                     HEAL_TIMEOUT + 15)
-    heals = list(escalated)
     for line in out.splitlines():
         part = line.split("\t")
-        if len(part) != 5 or part[0] != "heal" or part[1] not in to_heal or part[2] not in ("healed", "failed", "deferred", "escalate"):
+        if len(part) != 5 or part[0] != "heal" or part[1] not in remote_to_heal or part[2] not in ("healed", "failed", "deferred", "escalate"):
             continue
         _, check, status, action, detail = part
         if check == "claude" and status == "healed":
-            detail += share_reading(host, to_heal["claude"][1])
+            detail += share_reading(host, remote_to_heal["claude"][1])
         heals.append({"host": host, "check": check, "action": clean(action), "status": status, "detail": clean(detail)})
-    for check in to_heal:
+    for check in remote_to_heal:
         if not any(h["check"] == check for h in heals):
             heals.append({"host": host, "check": check, "action": "recovery pass", "status": "failed",
                           "detail": "the pass gave no result for this check"})
@@ -2662,8 +2714,25 @@ def confirm(heals, again):
             continue  # this runner is back, another one is still dead
         elif h["check"] in ("disk", "worktrees", "wrap_up"):
             h["status"], h["detail"] = "deferred", h["detail"] + ", the check still finds work, the next run goes on"
+        elif h["check"] == "repo_hygiene":
+            h["status"], h["detail"] = "failed", h["detail"] + ", but a main checkout is still dirty after repair"
         else:
             h["status"], h["detail"] = "failed", h["detail"] + ", but the check still fails"
+
+
+def escalate_dirty_main_after_repair(hosts, heals, pre_recoverable):
+    """Escalate repo_hygiene from P2 to P1 when a main checkout remains dirty after a repair attempt (#3156)."""
+    repaired_hosts = {h["host"] for h in heals if h.get("check") == "repo_hygiene"}
+    repaired_hosts |= {host for host, checks in pre_recoverable.items() if "repo_hygiene" in checks}
+    for h in hosts:
+        if h["host"] not in repaired_hosts or not has_dirty_main(h.get("facts")):
+            continue
+        for c in h["checks"]:
+            if c["name"] == "repo_hygiene":
+                c["level"] = "P1"
+                if "still dirty after repair" not in c["detail"]:
+                    c["detail"] = clean(f"{c['detail']}; main checkout still dirty after repair")
+        h["status"] = status_of(h["checks"])
 
 
 def status_of(items):
@@ -2929,6 +2998,7 @@ with ThreadPoolExecutor(max_workers=len(HOSTS)) as pool:
             again = dict(zip(ran_hosts, pool.map(check_all, ran_hosts)))
             hosts = [again.get(h["host"], h) for h in hosts]
             confirm(heals, again)
+        escalate_dirty_main_after_repair(hosts, heals, pre_recoverable)
 
 cur_ts = now_epoch()
 cur_iso = ha.now_iso(cur_ts)
@@ -2971,13 +3041,14 @@ if need_state:
                     if fp in active_heal_fps or not isinstance(entry, dict):
                         continue
                     ehost, ekind = entry.get("host"), entry.get("kind")
-                    if ehost and ekind in evaluated_checks.get(ehost, set()) and not is_local(ehost):
+                    if ehost and ekind in evaluated_checks.get(ehost, set()) and not is_local(ehost) and ekind != "repo_hygiene":
                         remote_cleared_by_host.setdefault(ehost, []).append(fp)
-                # Prune local fps immediately; remote fps wait until clear_remote_attempts succeeds.
+                # Prune local fps immediately (and coordinator-run repo_hygiene); remote fps wait until clear_remote_attempts succeeds.
                 pruned = ha.prune_cleared_attempts(
                     heal_attempts,
                     active_heal_fps,
-                    scope_filter=lambda e: is_local(e.get("host") or "") and e.get("kind") in evaluated_checks.get(e.get("host"), set()),
+                    scope_filter=lambda e: (is_local(e.get("host") or "") or e.get("kind") == "repo_hygiene")
+                    and e.get("kind") in evaluated_checks.get(e.get("host"), set()),
                 )
                 if pruned:
                     state_dirty = True

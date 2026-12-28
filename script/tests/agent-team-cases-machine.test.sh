@@ -163,4 +163,90 @@ else
   check "machine is idempotent and skips symlinked legacy muggle path" bad
 fi
 
+# 3156: machine installs a pre-commit guard in each configured fleet repo main clone (both default hooks
+# and core.hooksPath repos), skips agent-state, blocks direct main commits, and allows linked worktree commits.
+pc_home="$tmp/pc-home"
+pc_state="$pc_home/agent-state"
+pc_plain="$tmp/pc-plain"
+pc_githooks="$tmp/pc-githooks"
+pc_wt_plain="$tmp/pc-wt-plain"
+pc_wt_gh="$tmp/pc-wt-gh"
+mkdir -p "$pc_home" "$pc_state"
+git init -q -b main "$pc_state"
+git init -q -b main "$pc_plain"
+git -C "$pc_plain" config user.email test@example.invalid
+git -C "$pc_plain" config user.name Test
+echo 'v1' >"$pc_plain/a.txt"
+git -C "$pc_plain" add a.txt && git -C "$pc_plain" commit -qm init
+git -C "$pc_plain" worktree add -q -b feat-plain "$pc_wt_plain" main
+
+git init -q -b main "$pc_githooks"
+git -C "$pc_githooks" config user.email test@example.invalid
+git -C "$pc_githooks" config user.name Test
+mkdir -p "$pc_githooks/.githooks"
+printf '#!/usr/bin/env bash\necho commit-msg-ran >> %q\n' "$tmp/gh-hook.log" >"$pc_githooks/.githooks/commit-msg"
+chmod +x "$pc_githooks/.githooks/commit-msg"
+echo 'v1' >"$pc_githooks/b.txt"
+git -C "$pc_githooks" add .githooks/commit-msg b.txt && git -C "$pc_githooks" commit -qm init
+git -C "$pc_githooks" config core.hooksPath .githooks
+git -C "$pc_githooks" worktree add -q -b feat-gh "$pc_wt_gh" main
+
+printf '{"hosts":[],"repos":["%s","%s","%s"]}\n' "$pc_plain" "$pc_githooks" "$pc_state" >"$pc_state/fleet-pull.json"
+
+pc_dry=$(HOME="$pc_home" AGENT_STATE_DIR="$pc_state" bash "$SCRIPT" machine --dry-run 2>&1)
+pc_plain_real=$(cd -P "$pc_plain" && pwd -P)
+pc_githooks_real=$(cd -P "$pc_githooks" && pwd -P)
+pc_state_real=$(cd -P "$pc_state" && pwd -P)
+if grep -Fq "would install main-checkout pre-commit guard in $pc_plain_real" <<<"$pc_dry" \
+  && grep -Fq "would install main-checkout pre-commit guard in $pc_githooks_real" <<<"$pc_dry" \
+  && ! grep -Fq "pre-commit guard in $pc_state_real" <<<"$pc_dry" \
+  && [ ! -e "$pc_plain/.git/hooks/pre-commit" ] \
+  && [ ! -e "$pc_githooks/.git/main-hooks" ]; then
+  check "machine --dry-run plans main-checkout pre-commit guard without mutating" ok
+else
+  check "machine --dry-run plans main-checkout pre-commit guard without mutating" bad
+fi
+
+HOME="$pc_home" AGENT_STATE_DIR="$pc_state" bash "$SCRIPT" machine >/dev/null 2>&1
+if [ -x "$pc_plain/.git/hooks/pre-commit" ] \
+  && [ -x "$pc_githooks/.git/main-hooks/pre-commit" ] \
+  && [ ! -e "$pc_state/.git/hooks/pre-commit" ] \
+  && [ -z "$(git -C "$pc_plain" status --porcelain)" ] \
+  && [ -z "$(git -C "$pc_githooks" status --porcelain)" ]; then
+  check "machine installs pre-commit guard in plain and .githooks main clones, skips agent-state, keeps tree clean" ok
+else
+  check "machine installs pre-commit guard in plain and .githooks main clones, skips agent-state, keeps tree clean" bad
+fi
+
+# Direct commit in main clone is refused; linked worktree commit succeeds; ALLOW_MAIN_COMMIT=1 works and chains commit-msg.
+echo 'v2' >"$pc_plain/a.txt"
+git -C "$pc_plain" add a.txt
+echo 'v2' >"$pc_githooks/b.txt"
+git -C "$pc_githooks" add b.txt
+echo 'wt1' >"$pc_wt_plain/wt.txt"
+git -C "$pc_wt_plain" add wt.txt
+echo 'wt2' >"$pc_wt_gh/wt.txt"
+git -C "$pc_wt_gh" add wt.txt
+
+plain_main_ok=0; git -C "$pc_plain" commit -qm blocked 2>"$tmp/pc-plain.err" && plain_main_ok=1 || true
+gh_main_ok=0; git -C "$pc_githooks" commit -qm blocked 2>"$tmp/pc-gh.err" && gh_main_ok=1 || true
+if [ "$plain_main_ok" -eq 0 ] && grep -Fq 'main checkout' "$tmp/pc-plain.err" \
+  && [ "$gh_main_ok" -eq 0 ] && grep -Fq 'main checkout' "$tmp/pc-gh.err" \
+  && git -C "$pc_wt_plain" commit -qm ok-wt >/dev/null 2>&1 \
+  && git -C "$pc_wt_gh" commit -qm ok-wt >/dev/null 2>&1 \
+  && ALLOW_MAIN_COMMIT=1 git -C "$pc_githooks" commit -qm human-ok >/dev/null 2>&1 \
+  && grep -Fq 'commit-msg-ran' "$tmp/gh-hook.log"; then
+  check "installed pre-commit blocks main commits, allows linked worktree commits, and chains hooks on ALLOW_MAIN_COMMIT=1" ok
+else
+  check "installed pre-commit blocks main commits, allows linked worktree commits, and chains hooks on ALLOW_MAIN_COMMIT=1" bad
+fi
+
+# Re-running machine is idempotent.
+pc_rerun=$(HOME="$pc_home" AGENT_STATE_DIR="$pc_state" bash "$SCRIPT" machine 2>&1)
+if ! grep -Fq 'installed main-checkout pre-commit guard' <<<"$pc_rerun"; then
+  check "machine main-checkout pre-commit installation is idempotent" ok
+else
+  check "machine main-checkout pre-commit installation is idempotent" bad
+fi
+
 agent_team_cases_done

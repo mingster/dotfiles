@@ -699,13 +699,15 @@ grep -q 'orchestration worker-start' "$tmp/orca-bad.log" && bad "orca should not
 
 # Cursor: copy script next to stub start-cursor-worker so exec hits the stub
 setup_helper_dir
+cursor_wt="$tmp/cursor-wt"
+git -C "$clean" worktree add -q -b feat-cursor "$cursor_wt" main
 set +e
 unset -f python3 2>/dev/null || true
 env -u BASH_ENV \
   PATH="$helper_dir:$run_path" ORCA_CLI_COMMAND="$orca_stub" \
   FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
   bash --noprofile --norc "$helper_dir/worker-startup.sh" --run run_y --spec "$spec_file" --title "#1|release-manager" --agent cursor --model composer-2.5 \
-  --from term_coord --worktree-path "$clean" 2>"$tmp/cursor.err"
+  --from term_coord --worktree-path "$cursor_wt" 2>"$tmp/cursor.err"
 ec=$?
 set -e
 [ "$ec" = 0 ] && ok || bad "cursor run exits 0 ($ec) $(cat "$tmp/cursor.err")"
@@ -718,7 +720,7 @@ env -u BASH_ENV \
   PATH="$helper_dir:$run_path" ORCA_CLI_COMMAND="$orca_stub" \
   FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
   bash --noprofile --norc "$helper_dir/worker-startup.sh" --run run_cursor_fin --spec "$nofin_spec" --title "#1|release-manager" --agent cursor --model composer-2.5 \
-  --from term_coord --worktree-path "$clean" 2>"$tmp/cursor-fin.err"
+  --from term_coord --worktree-path "$cursor_wt" 2>"$tmp/cursor-fin.err"
 ec_cfin=$?
 set -e
 [ "$ec_cfin" = 0 ] && ok || bad "cursor no-Finish brief exits 0 ($ec_cfin) $(cat "$tmp/cursor-fin.err")"

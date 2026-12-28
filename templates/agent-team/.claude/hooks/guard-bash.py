@@ -1558,6 +1558,202 @@ def git_root_of(path):
         cur = parent
 
 
+MAIN_CHECKOUT_MUTATING_GIT = {
+    "commit", "checkout", "switch", "merge", "rebase", "reset", "apply", "am",
+}
+
+
+def stamped_worker_session():
+    """The worker role stamped in this session's first brief (line 1 or after Orca's preamble),
+    or empty string for unstamped or coordinator sessions (#3156)."""
+    brief = first_brief(HOOK_INPUT.get("transcript_path") if isinstance(HOOK_INPUT, dict) else "")
+    if not brief:
+        return ""
+    m = WORKER_STAMP_LINE.search(brief.lstrip("\ufeff"))
+    role = m.group(1) if m else ""
+    return "" if not role or role == "coordinator" else role
+
+
+def configured_fleet_repos():
+    """Resolved paths of configured fleet repo main checkouts from fleet config, ~/dotfiles, and agent-state."""
+    home = os.path.expanduser("~")
+    state_dir = os.path.expanduser(os.environ.get("AGENT_STATE_DIR") or os.path.join(home, "agent-state"))
+    named = os.environ.get("FLEET_PULL_CONFIG")
+    candidates = [os.path.expanduser(named)] if named else [
+        os.path.join(state_dir, "fleet-pull.json"),
+        os.path.join(state_dir, "fleet-config.json"),
+        os.path.join(home, ".claude", "state", "fleet-pull.config.json"),
+        os.path.join(home, "dotfiles", "script", "fleet-pull.config.json"),
+    ]
+    repos = set()
+    for cfg_path in candidates:
+        if not cfg_path or not os.path.isfile(cfg_path):
+            continue
+        try:
+            with open(cfg_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("repos"), list):
+            for item in data["repos"]:
+                if isinstance(item, str) and item.strip():
+                    repos.add(os.path.realpath(os.path.expanduser(item.strip())))
+            break
+    for fixed in (os.path.join(home, "dotfiles"), state_dir):
+        if os.path.isdir(os.path.join(fixed, ".git")):
+            repos.add(os.path.realpath(fixed))
+    return repos
+
+
+def _under_temp_dir(real_path):
+    """True when real_path sits under a system temp root."""
+    roots = {
+        os.path.realpath("/tmp"),
+        os.path.realpath("/var/tmp"),
+        os.path.realpath(tempfile.gettempdir()),
+    }
+    return any(real_path == r or real_path.startswith(r + os.sep) for r in roots)
+
+
+def git_root_for_dir(path):
+    """Git root containing directory `path` (or the parent directory when `path` is not a directory)."""
+    cur = os.path.abspath(path)
+    if not os.path.isdir(cur):
+        cur = os.path.dirname(cur)
+    while True:
+        if os.path.exists(os.path.join(cur, ".git")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def is_fleet_main_checkout(root):
+    """True when `root` is a fleet repo's main checkout (`.git` is a directory, not a linked worktree).
+    Linked worktrees have `.git` as a file and always return False (#3156)."""
+    if not root:
+        return False
+    real_root = os.path.realpath(root)
+    git_marker = os.path.join(real_root, ".git")
+    if not os.path.isdir(git_marker) or os.path.islink(git_marker):
+        return False
+    if is_linked_worktree(real_root):
+        return False
+    if real_root in configured_fleet_repos():
+        return True
+    if not os.path.isfile(os.path.join(git_marker, "HEAD")):
+        return False
+    if os.path.isdir(os.path.join(git_marker, "worktrees")):
+        return True
+    if _under_temp_dir(real_root):
+        return False
+    if is_adopted_project(real_root) or is_dotfiles_repo(real_root):
+        return True
+    return bool(git_out("config", "--get", "remote.origin.url", cwd=real_root))
+
+
+def is_gitignored_in_repo(root, full_path):
+    """True when `full_path` resolves inside `root` (outside `.git/`) and `git check-ignore` ignores it.
+    Tracked files return False because `git check-ignore` without `--no-index` exits 1 for tracked paths."""
+    real_root = os.path.realpath(root)
+    real_full = os.path.realpath(full_path)
+    try:
+        rel = os.path.relpath(real_full, real_root).replace("\\", "/")
+    except ValueError:
+        return False
+    if not rel or rel == "." or rel == ".." or rel.startswith("../"):
+        return False
+    if rel == ".git" or rel.startswith(".git/"):
+        return False
+    try:
+        res = subprocess.run(
+            ["git", "-C", real_root, "check-ignore", "-q", "--", rel],
+            capture_output=True,
+            timeout=5,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def check_worker_main_checkout_edit(tool, full):
+    """Block Write/Edit/MultiEdit/NotebookEdit by stamped workers inside any fleet repo's main checkout,
+    while allowing linked worktrees and gitignored paths such as `fileServer/sales/` (#3156)."""
+    role = stamped_worker_session()
+    if not role:
+        return
+    real_full = os.path.realpath(full)
+    root = git_root_for_dir(real_full)
+    if not root or not is_fleet_main_checkout(root):
+        return
+    if is_gitignored_in_repo(root, real_full):
+        return
+    deny(
+        f"{tool} on `{full}` is blocked: stamped worker ({role}) cannot modify files in main checkout "
+        f"`{os.path.realpath(root)}`. Work in a linked worktree instead; only gitignored paths "
+        "(such as `fileServer/sales/`) may be written inside a main checkout."
+    )
+
+
+def _git_target_dirs(segment, args, eff_cwd):
+    """Candidate repo directories a `git` command targets via -C, --work-tree, --git-dir, GIT_*, or cwd."""
+    targets = []
+    for t in words(segment):
+        if t.startswith("GIT_WORK_TREE="):
+            val = t.split("=", 1)[1]
+            if val:
+                targets.append(_abs_under(eff_cwd, val))
+        elif t.startswith("GIT_DIR="):
+            val = t.split("=", 1)[1]
+            if val:
+                gd = _abs_under(eff_cwd, val).rstrip("/")
+                if os.path.basename(gd) == ".git":
+                    targets.append(os.path.dirname(gd))
+    sub, _, cdir = git_subcommand(args)
+    if cdir:
+        targets.append(_abs_under(eff_cwd, cdir))
+    for wt_arg in git_option_values(args, "--work-tree"):
+        targets.append(_abs_under(eff_cwd, wt_arg))
+    for gd_arg in git_option_values(args, "--git-dir"):
+        gd = _abs_under(eff_cwd, gd_arg).rstrip("/")
+        if os.path.basename(gd) == ".git":
+            targets.append(os.path.dirname(gd))
+    if not targets:
+        targets.append(eff_cwd)
+    return sub, targets
+
+
+def check_worker_main_checkout_bash(segment, base, args, cwd=None):
+    """Block mutating git commands and shell write redirects by stamped workers inside any fleet repo's
+    main checkout, while allowing worktrees and gitignored paths (#3156)."""
+    role = stamped_worker_session()
+    if not role:
+        return
+    eff_cwd = cwd or GATE_CWD or os.getcwd()
+    if base == "git":
+        sub, targets = _git_target_dirs(segment, args, eff_cwd)
+        if sub in MAIN_CHECKOUT_MUTATING_GIT:
+            for d in targets:
+                root = git_root_for_dir(d)
+                if root and is_fleet_main_checkout(root):
+                    deny(
+                        f"`git {sub}` in main checkout `{os.path.realpath(root)}` is blocked for stamped "
+                        f"worker ({role}). Main checkouts stay permanently clean on main; run git mutations "
+                        "inside a linked worktree instead."
+                    )
+    for redir in extract_redirect_targets(segment):
+        full = os.path.normpath(os.path.join(eff_cwd, os.path.expanduser(redir)))
+        real_full = os.path.realpath(full)
+        root = git_root_for_dir(real_full)
+        if root and is_fleet_main_checkout(root) and not is_gitignored_in_repo(root, real_full):
+            deny(
+                f"Redirect to `{redir}` is blocked: stamped worker ({role}) cannot write files in main "
+                f"checkout `{os.path.realpath(root)}`. Work in a linked worktree instead; only gitignored "
+                "paths (such as `fileServer/sales/`) may be written inside a main checkout."
+            )
+
+
 def check_builder_owner_path(tool, full):
     """A builder is refused an Edit or Write on an owner gated path its brief does not allow (#1328)."""
     text = first_brief(HOOK_INPUT.get("transcript_path") if isinstance(HOOK_INPUT, dict) else "")
@@ -3283,6 +3479,7 @@ def check_segment(segment, depth=0, cwd=None):
                     break
             break
 
+    check_worker_main_checkout_bash(segment, base, args, transfer_cwd)
     check_worktree_env(segment, base, args, transfer_cwd)
     check_template_managed_bash(segment, base, args, transfer_cwd)
     check_pattern_kill(segment, base, args)
@@ -3459,6 +3656,7 @@ def check_edit(tool, path):
         if is_template_managed_rel(rel):
             deny_template_managed(rel)
 
+    check_worker_main_checkout_edit(tool, full)
     check_builder_owner_path(tool, full)
 
 

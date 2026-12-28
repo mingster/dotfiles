@@ -354,6 +354,7 @@ cmd_machine() {
   merge_machine_settings "$TEMPLATE_DIR/.claude/settings.json" "$HOME/.claude/settings.json" "$dry"
   seed_grok_hosts "$dry"
   migrate_legacy_muggle_walks "$dry"
+  install_main_checkout_pre_commit_guards "$dry"
 }
 
 # Create fixed muggle walk slots under ~/.cache/agent-team/walks/ and perform a one-time
@@ -401,6 +402,139 @@ migrate_legacy_muggle_walks() { # <dry>
       mv -- "$legacy" "$dest"
       echo "agent-team: moved legacy muggle scratch $legacy -> $dest"
     fi
+  done
+}
+
+# Install a pre-commit guard in each fleet repo's main checkout so accidental direct commits on main
+# clones are refused while linked worktrees remain unaffected (#3156). Idempotent; skips agent-state.
+write_main_pre_commit_hook() { # <dest> <chain_hook_or_empty>
+  local dest=$1 chain=${2:-} tmp_hook
+  tmp_hook=$(mktemp "${TMPDIR:-/tmp}/main-pre-commit.XXXXXX") || return 1
+  cat >"$tmp_hook" <<'HOOK'
+#!/usr/bin/env bash
+# agent-team main-checkout pre-commit guard
+set -euo pipefail
+git_dir=$(git rev-parse --path-format=absolute --git-dir 2>/dev/null || true)
+common_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+if [ -n "$git_dir" ] && [ -n "$common_dir" ] && [ "$git_dir" = "$common_dir" ] && [ "${ALLOW_MAIN_COMMIT:-0}" != 1 ]; then
+  top=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+  echo "pre-commit: refused: committing directly in main checkout ($top) is blocked." >&2
+  echo "Use a linked worktree instead, or set ALLOW_MAIN_COMMIT=1 for an intentional human commit." >&2
+  exit 1
+fi
+HOOK
+  if [ -n "$chain" ]; then
+    printf 'if [ -x %q ]; then exec %q "$@"; fi\n' "$chain" "$chain" >>"$tmp_hook"
+  fi
+  printf 'exit 0\n' >>"$tmp_hook"
+  if [ -f "$dest" ] && [ ! -L "$dest" ] && cmp -s "$tmp_hook" "$dest" && [ -x "$dest" ]; then
+    rm -f "$tmp_hook"
+    return 10 # unchanged
+  fi
+  cat "$tmp_hook" >"$dest"
+  chmod +x "$dest"
+  rm -f "$tmp_hook"
+  return 0
+}
+
+install_one_main_pre_commit() { # <repo_dir> <dry>
+  local repo=$1 dry=$2 hooks_dir="$1/.git/hooks" hook_path="$1/.git/hooks/pre-commit"
+  local local_chain="$1/.git/hooks/pre-commit.local" prior_hp prior_dir main_hooks_dir="$1/.git/main-hooks"
+  local chain_arg="" changed=0 rc=0 f base shim_tmp
+  [ -d "$repo/.git" ] && [ ! -L "$repo/.git" ] || return 0
+  if [ "$dry" -eq 1 ]; then
+    if [ ! -f "$hook_path" ] || ! grep -q '^# agent-team main-checkout pre-commit guard$' "$hook_path" 2>/dev/null; then
+      echo "would install main-checkout pre-commit guard in $repo"
+    fi
+    return 0
+  fi
+  mkdir -p "$hooks_dir"
+  if [ -e "$hook_path" ] || [ -L "$hook_path" ]; then
+    if [ ! -f "$hook_path" ] || [ -L "$hook_path" ] || ! grep -q '^# agent-team main-checkout pre-commit guard$' "$hook_path" 2>/dev/null; then
+      if [ -e "$local_chain" ] || [ -L "$local_chain" ]; then
+        backup_path "$local_chain"
+      fi
+      mv "$hook_path" "$local_chain"
+    fi
+  fi
+  [ ! -e "$local_chain" ] || chain_arg=$local_chain
+  write_main_pre_commit_hook "$hook_path" "$chain_arg" || rc=$?
+  [ "$rc" -ne 0 ] || changed=1
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 10 ]; then return "$rc"; fi
+
+  # When the repo sets core.hooksPath in .git/config (e.g. .githooks), git ignores .git/hooks/.
+  # Wire a per-main-checkout config.worktree hooksPath inside .git/main-hooks/ that enforces the
+  # pre-commit guard and chains every other executable hook from the repo's hooksPath without
+  # affecting linked worktrees or dirtying the working tree.
+  prior_hp=$(git -C "$repo" config --local --get core.hooksPath 2>/dev/null || true)
+  if [ -n "$prior_hp" ] && [ "$prior_hp" != "$main_hooks_dir" ]; then
+    case "$prior_hp" in
+      /*) prior_dir=$prior_hp ;;
+      *) prior_dir="$repo/$prior_hp" ;;
+    esac
+    mkdir -p "$main_hooks_dir"
+    rc=0
+    write_main_pre_commit_hook "$main_hooks_dir/pre-commit" "$prior_dir/pre-commit" || rc=$?
+    [ "$rc" -ne 0 ] || changed=1
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 10 ]; then return "$rc"; fi
+    if [ -d "$prior_dir" ]; then
+      for f in "$prior_dir"/*; do
+        [ -f "$f" ] && [ -x "$f" ] || continue
+        base=$(basename "$f")
+        [ "$base" != pre-commit ] || continue
+        shim_tmp=$(mktemp "${TMPDIR:-/tmp}/main-hook-shim.XXXXXX") || return 1
+        printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$f" >"$shim_tmp"
+        if [ ! -f "$main_hooks_dir/$base" ] || ! cmp -s "$shim_tmp" "$main_hooks_dir/$base" || [ ! -x "$main_hooks_dir/$base" ]; then
+          cat "$shim_tmp" >"$main_hooks_dir/$base"
+          chmod +x "$main_hooks_dir/$base"
+          changed=1
+        fi
+        rm -f "$shim_tmp"
+      done
+    fi
+    if [ "$(git -C "$repo" config --local --get extensions.worktreeConfig 2>/dev/null || true)" != true ]; then
+      git -C "$repo" config extensions.worktreeConfig true
+      changed=1
+    fi
+    if [ "$(git -C "$repo" config --worktree --get core.hooksPath 2>/dev/null || true)" != "$main_hooks_dir" ]; then
+      git -C "$repo" config --worktree core.hooksPath "$main_hooks_dir"
+      changed=1
+    fi
+  fi
+  [ "$changed" -eq 0 ] || echo "agent-team: installed main-checkout pre-commit guard in $repo"
+}
+
+install_main_checkout_pre_commit_guards() { # <dry>
+  local dry=$1 state=${AGENT_STATE_DIR:-$HOME/agent-state} state_real='' home_state_real=''
+  local cfg='' raw repo repo_real seen=':'
+  [ ! -d "$state" ] || state_real=$(cd -P "$state" 2>/dev/null && pwd -P || true)
+  [ ! -d "$HOME/agent-state" ] || home_state_real=$(cd -P "$HOME/agent-state" 2>/dev/null && pwd -P || true)
+  for cfg in "${FLEET_PULL_CONFIG:-}" "$state/fleet-pull.json" "$state/fleet-config.json" \
+    "$HOME/.claude/state/fleet-pull.config.json" "$DOTFILES/script/fleet-pull.config.json"; do
+    [ -n "$cfg" ] && [ -f "$cfg" ] || continue
+    if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if isinstance(d,dict) and isinstance(d.get("repos"),list) else 1)' "$cfg" 2>/dev/null; then
+      break
+    fi
+    cfg=''
+  done
+  local candidates=()
+  if [ -n "$cfg" ]; then
+    while IFS= read -r raw; do
+      [ -n "$raw" ] && candidates+=("$raw")
+    done < <(python3 -c 'import json,os,sys
+for r in (json.load(open(sys.argv[1])).get("repos") or []):
+    if isinstance(r, str) and r.strip():
+        print(os.path.expanduser(r.strip()))' "$cfg" 2>/dev/null || true)
+  fi
+  candidates+=("$DOTFILES")
+  for repo in "${candidates[@]}"; do
+    [ -d "$repo/.git" ] && [ ! -L "$repo/.git" ] || continue
+    repo_real=$(cd -P "$repo" 2>/dev/null && pwd -P) || continue
+    if [ -n "$state_real" ] && [ "$repo_real" = "$state_real" ]; then continue; fi
+    if [ -n "$home_state_real" ] && [ "$repo_real" = "$home_state_real" ]; then continue; fi
+    case "$seen" in *":$repo_real:"*) continue ;; esac
+    seen="${seen}${repo_real}:"
+    install_one_main_pre_commit "$repo_real" "$dry"
   done
 }
 

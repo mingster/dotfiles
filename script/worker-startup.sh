@@ -52,6 +52,7 @@
 # A muggle start needs --worktree-path <slot folder>, outside any git repo (default slots under ~/.cache/agent-team/walks/slot-{1,2});
 # before start it archives earlier walk folders, briefs, and reports into walks/archive/, writes <walk-id>/brief.md, and fails closed
 # if any stray file remains outside .claude/ and <walk-id>/ (#2953, #3154). With --on ENV (also its ssh name) it runs on ENV.
+# A non-muggle start whose --worktree-path (or --retry-of --worktree path:...) points to a main checkout is refused with exit 2 (#3156).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -1780,6 +1781,48 @@ muggle_claude_fallback() {
 # The scratch folder a muggle starts in: existing and outside every git repo, on this host or on the --on host (#2953).
 # A remote check sets muggle_home and muggle_scratch to that host's own paths.
 muggle_home='' muggle_scratch=''
+# Non-muggle workers must run in a linked worktree, never in a repo's main checkout (#3156).
+refuse_main_checkout_worktree() { # <worktree_path> [environment]
+  local raw=${1:-} env_name=${2:-} wt_exp wt_norm gd cd_dir cfg cfg_repo repo_norm
+  [ -n "$raw" ] || return 0
+  wt_exp=$(expand_tilde "$raw")
+  wt_norm=${wt_exp%/}
+  if [ -z "$env_name" ]; then
+    # A linked worktree has a regular .git file pointing into the common git dir.
+    [ ! -f "$wt_exp/.git" ] || return 0
+    if [ -d "$wt_exp/.git" ] && [ ! -L "$wt_exp/.git" ]; then
+      echo "worker-startup: refused: --worktree-path $raw is a main checkout; pass a linked worktree or use --name and --repo" >&2
+      exit 2
+    fi
+    if [ -d "$wt_exp" ] && git -C "$wt_exp" rev-parse --git-dir >/dev/null 2>&1; then
+      gd=$(git -C "$wt_exp" rev-parse --path-format=absolute --git-dir 2>/dev/null || true)
+      cd_dir=$(git -C "$wt_exp" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+      [ ! -d "$gd" ] || gd=$(cd "$gd" 2>/dev/null && pwd -P || printf '%s' "$gd")
+      [ ! -d "$cd_dir" ] || cd_dir=$(cd "$cd_dir" 2>/dev/null && pwd -P || printf '%s' "$cd_dir")
+      if [ -n "$gd" ] && [ -n "$cd_dir" ] && [ "$gd" = "$cd_dir" ]; then
+        echo "worker-startup: refused: --worktree-path $raw is inside a main checkout; pass a linked worktree or use --name and --repo" >&2
+        exit 2
+      fi
+    fi
+    return 0
+  fi
+  case "$wt_norm" in
+    */.claude/worktrees/*) return 0 ;;
+  esac
+  cfg=$(resolve_fleet_pull_config)
+  if [ -f "$cfg" ] && command -v jq >/dev/null 2>&1; then
+    while IFS= read -r cfg_repo; do
+      [ -n "$cfg_repo" ] || continue
+      repo_norm=$(expand_tilde "$cfg_repo")
+      repo_norm=${repo_norm%/}
+      if [ -n "$repo_norm" ] && { [ "$wt_norm" = "$repo_norm" ] || [[ "$wt_norm" == "$repo_norm/"* ]]; }; then
+        echo "worker-startup: refused: --worktree-path $raw is a fleet repo main checkout ($cfg_repo); pass a linked worktree or use --name and --repo" >&2
+        exit 2
+      fi
+    done < <(jq -r '(.repos // [])[]? | strings' "$cfg" 2>/dev/null || true)
+  fi
+}
+
 muggle_scratch_check() { # <scratch> <environment>
   local scratch=$1 role_file="$HOME/.claude/agents/muggle.md" guard="$HOME/.claude/hooks/guard-bash.py"
   [ -n "$scratch" ] || die "a muggle starts in a scratch folder outside any repo: pass --worktree-path <folder>"
@@ -2951,6 +2994,9 @@ run_mode() {
     case "$worktree_sel" in
       path:*) retry_wt=${worktree_sel#path:} ;;
     esac
+    if [ "$(role_from_title "$title" || true)" != muggle ] && [ -n "$retry_wt" ]; then
+      refuse_main_checkout_worktree "$retry_wt" "$environment"
+    fi
     retry_target=$(resolve_target_repo_dir "" "$retry_wt" "$(role_from_title "$title" || true)") || return $?
     [ -z "$retry_target" ] || retry_req+=("$retry_target")
     host_check "${retry_req[@]}" >&2
@@ -3033,6 +3079,9 @@ run_mode() {
     [ -n "$agent" ] && [ -n "$model" ] || usage_run
   elif { [ -n "$agent" ] && [ -z "$model" ]; } || { [ -z "$agent" ] && [ -n "$model" ]; }; then
     usage_run
+  fi
+  if [ "$start_role" != muggle ] && [ -n "$wt" ]; then
+    refuse_main_checkout_worktree "$wt" "$environment"
   fi
   local lint_out lint_dir dispatch_log orig_spec=$spec
   acquire_startup_lock "$title" "$repo" "${wt:-$name}"
