@@ -55,6 +55,16 @@ case "$*" in
     ;;
 esac
 FAKE
+cat > "$tmp/bin/lsof" <<'FAKE'
+#!/usr/bin/env bash
+if [ -n "${FAKE_LSOF_FAIL:-}" ]; then exit 1; fi
+printf 'p1\nn/\n'
+if [ -n "${FAKE_LSOF_OPEN:-}" ]; then
+  while IFS= read -r p; do
+    [ -z "$p" ] || printf 'p99\nn%s\n' "$p"
+  done <<< "$FAKE_LSOF_OPEN"
+fi
+FAKE
 for tool in brew bun; do
   printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/bin/$tool"
 done
@@ -346,6 +356,107 @@ if [ "$(id -u)" -ne 0 ]; then
   check 'failed rm is not logged as removed' bash -c '! grep -Fq "Remove stale state file $1/state/ro-dir/unremovable.log" "$2"' _ "$tmp" "$tmp/logs/daily-detail.log"
   check 'failed rm logs explicit failure' grep -Fq "Failed to remove stale state file $tmp/state/ro-dir/unremovable.log" "$tmp/logs/daily-detail.log"
 fi
+
+# --- Part 7: #3152 muggle walk-slot transcript TTL (default 3 days) under ~/.claude/projects/ ---
+home_slug=$(printf '%s' "${HOME%/}" | sed -E 's/[^A-Za-z0-9-]/-/g')
+proj_root="$HOME/.claude/projects"
+ts_four_days=$(hours_ago $((4 * 24 + 2)))
+ts_two_days=$(hours_ago $((2 * 24)))
+
+muggle_walk1="$proj_root/${home_slug}-muggle-walk-1"
+muggle_walk2="$proj_root/${home_slug}-muggle-walk-2"
+muggle_slot1="$proj_root/${home_slug}--cache-agent-team-walks-slot-1"
+muggle_legacy="$proj_root/${home_slug}--claude-state-muggle-scratch-web-abc"
+muggle_tmp="$proj_root/-private-tmp-muggle-walk-2c7412dc"
+builder_wt="$proj_root/${home_slug}-orca-workspaces-dotfiles-fix-df-3152"
+builder_tricky="$proj_root/${home_slug}-orca-workspaces-dotfiles-muggle-walk-1"
+builder_proj="$proj_root/${home_slug}-projects-muggle-web-app"
+
+mkdir -p \
+  "$muggle_walk1/old-session/subagents" \
+  "$muggle_walk1/active-sub/subagents" \
+  "$muggle_walk1/memory" \
+  "$muggle_walk2" \
+  "$muggle_slot1" \
+  "$muggle_legacy" \
+  "$muggle_tmp" \
+  "$builder_wt" \
+  "$builder_tricky" \
+  "$builder_proj"
+
+echo old1 > "$muggle_walk1/old-session.jsonl"
+echo sub1 > "$muggle_walk1/old-session/subagents/agent-1.jsonl"
+echo fresh1 > "$muggle_walk1/fresh-session.jsonl"
+echo open1 > "$muggle_walk1/open-session.jsonl"
+echo old-parent > "$muggle_walk1/active-sub.jsonl"
+echo fresh-child > "$muggle_walk1/active-sub/subagents/agent-2.jsonl"
+echo mem > "$muggle_walk1/memory/MEMORY.md"
+echo old2 > "$muggle_walk2/walk2.jsonl"
+echo slot1 > "$muggle_slot1/slot1.jsonl"
+echo leg > "$muggle_legacy/legacy.jsonl"
+echo tmps > "$muggle_tmp/tmpwalk.jsonl"
+echo build1 > "$builder_wt/builder.jsonl"
+echo build2 > "$builder_tricky/builder-branch.jsonl"
+echo build3 > "$builder_proj/builder-proj.jsonl"
+echo ext-target > "$tmp/transcript-outside.jsonl"
+ln -s "$tmp/transcript-outside.jsonl" "$muggle_walk1/link-session.jsonl"
+
+for f in \
+  "$muggle_walk1/old-session.jsonl" \
+  "$muggle_walk1/old-session/subagents/agent-1.jsonl" \
+  "$muggle_walk1/old-session/subagents" \
+  "$muggle_walk1/old-session" \
+  "$muggle_walk1/open-session.jsonl" \
+  "$muggle_walk1/active-sub.jsonl" \
+  "$muggle_walk1/memory/MEMORY.md" \
+  "$muggle_walk2/walk2.jsonl" \
+  "$muggle_slot1/slot1.jsonl" \
+  "$muggle_legacy/legacy.jsonl" \
+  "$muggle_tmp/tmpwalk.jsonl" \
+  "$builder_wt/builder.jsonl" \
+  "$builder_tricky/builder-branch.jsonl" \
+  "$builder_proj/builder-proj.jsonl" \
+  "$tmp/transcript-outside.jsonl"; do
+  touch -t "$ts_four_days" "$f"
+done
+touch -h -t "$ts_four_days" "$muggle_walk1/link-session.jsonl" 2>/dev/null || true
+touch -t "$ts_two_days" "$muggle_walk1/fresh-session.jsonl" "$muggle_walk1/active-sub/subagents/agent-2.jsonl"
+
+# Dry run lists expired muggle transcripts without deleting anything.
+FAKE_LSOF_OPEN="$muggle_walk1/open-session.jsonl" bash "$root/script/wrap-up.sh" --daily --dry-run > "$tmp/muggle-tx-dry.out" 2>&1
+check 'muggle transcript dry-run keeps 4-day walk-1 transcript' test -f "$muggle_walk1/old-session.jsonl"
+check 'muggle transcript dry-run reports walk-1 candidate' grep -Fq "scratch: would remove $muggle_walk1/old-session.jsonl" "$tmp/muggle-tx-dry.out"
+check 'muggle transcript dry-run does not mention builder transcript' bash -c '! grep -Fq "builder.jsonl" "$1"' _ "$tmp/muggle-tx-dry.out"
+
+# Failing lsof fails closed and keeps expired muggle transcripts.
+FAKE_LSOF_FAIL=1 bash "$root/script/wrap-up.sh" --daily > "$tmp/muggle-tx-nolsof.out" 2>&1
+check 'failing lsof keeps 4-day muggle transcript (fail closed)' test -f "$muggle_walk1/old-session.jsonl"
+
+# Apply prunes 4-day muggle walk-slot transcripts while keeping fresh, open, memory, symlink, and builder transcripts.
+FAKE_LSOF_OPEN="$muggle_walk1/open-session.jsonl" bash "$root/script/wrap-up.sh" --daily > "$tmp/muggle-tx-apply.out" 2>&1
+check '4-day muggle walk-1 transcript pruned' test ! -e "$muggle_walk1/old-session.jsonl"
+check '4-day muggle walk-1 companion session dir pruned' test ! -e "$muggle_walk1/old-session"
+check '4-day muggle walk-2 transcript pruned' test ! -e "$muggle_walk2/walk2.jsonl"
+check '4-day cache walks slot-1 transcript pruned' test ! -e "$muggle_slot1/slot1.jsonl"
+check '4-day legacy muggle-scratch transcript pruned' test ! -e "$muggle_legacy/legacy.jsonl"
+check '4-day private-tmp muggle walk transcript pruned' test ! -e "$muggle_tmp/tmpwalk.jsonl"
+check '2-day muggle walk-1 transcript kept' test -f "$muggle_walk1/fresh-session.jsonl"
+check '4-day open muggle walk-1 transcript kept' test -f "$muggle_walk1/open-session.jsonl"
+check '4-day muggle transcript with recent subagent file kept' test -f "$muggle_walk1/active-sub.jsonl"
+check 'muggle walk-1 memory folder kept' test -f "$muggle_walk1/memory/MEMORY.md"
+check 'muggle walk-1 symlink skipped and target kept' test -L "$muggle_walk1/link-session.jsonl" -a -f "$tmp/transcript-outside.jsonl"
+check '4-day builder worktree transcript kept' test -f "$builder_wt/builder.jsonl"
+check '4-day builder branch named muggle-walk-1 transcript kept' test -f "$builder_tricky/builder-branch.jsonl"
+check '4-day builder project named muggle-web-app transcript kept' test -f "$builder_proj/builder-proj.jsonl"
+
+# Symlinked ~/.claude/projects root is refused.
+mkdir -p "$tmp/real-projects/${home_slug}-muggle-walk-1"
+echo old > "$tmp/real-projects/${home_slug}-muggle-walk-1/sym.jsonl"
+touch -t "$ts_four_days" "$tmp/real-projects/${home_slug}-muggle-walk-1/sym.jsonl"
+rm -rf "$proj_root"
+ln -s "$tmp/real-projects" "$proj_root"
+bash "$root/script/wrap-up.sh" --daily > "$tmp/muggle-tx-sym.out" 2>&1
+check 'symlinked claude projects root refused' test -f "$tmp/real-projects/${home_slug}-muggle-walk-1/sym.jsonl"
 
 echo "wrap-up-state-ttl: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

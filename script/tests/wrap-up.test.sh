@@ -22,7 +22,11 @@ FAKE
 cat > "$tmp/bin/lsof" <<'FAKE'
 #!/usr/bin/env bash
 printf 'p1\nn/\n'
-[ -z "${FAKE_LSOF_OPEN:-}" ] || printf 'p99\nn%s\n' "$FAKE_LSOF_OPEN"
+if [ -n "${FAKE_LSOF_OPEN:-}" ]; then
+  while IFS= read -r p; do
+    [ -z "$p" ] || printf 'p99\nn%s\n' "$p"
+  done <<< "$FAKE_LSOF_OPEN"
+fi
 FAKE
 for tool in brew bun; do printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/bin/$tool"; done
 chmod +x "$tmp/bin/"*
@@ -83,6 +87,9 @@ rm -rf "$scratch" "$store" "$HOME/keep-outside.txt" "$HOME/.claude" "$tmp/outsid
     "$scratch/qa/pkg-lock-harness" \
     "$scratch/tmp" \
     "$HOME/.claude/state/screenshots/repo/1" \
+    "$HOME/.claude/state/screenshots/repo/recent" \
+    "$HOME/.claude/state/screenshots/repo/locked" \
+    "$HOME/.claude/state/screenshots/repo/in-use" \
     "$store/retired/old-retired/node_modules/pkg" \
     "$store/retired/old-retired/node_modules/lockfile" \
     "$store/retired/recent-retired"
@@ -103,8 +110,13 @@ rm -rf "$scratch" "$store" "$HOME/keep-outside.txt" "$HOME/.claude" "$tmp/outsid
   echo sha > "$scratch/approval-keychain.sha256"
   echo outside > "$HOME/keep-outside.txt"
   echo shot > "$HOME/.claude/state/screenshots/repo/1/phone.png"
+  echo recent-shot > "$HOME/.claude/state/screenshots/repo/recent/phone.png"
+  echo locked-shot > "$HOME/.claude/state/screenshots/repo/locked/phone.png"
+  echo "$$" > "$HOME/.claude/state/screenshots/repo/locked/run.lock"
+  echo open-shot > "$HOME/.claude/state/screenshots/repo/in-use/phone.png"
   echo target > "$tmp/outside-target.txt"
   ln -s "$tmp/outside-target.txt" "$scratch/tmp/old-link"
+  ln -s "$tmp/outside-target.txt" "$HOME/.claude/state/screenshots/repo/old-link.png"
 
   echo old-profile > "$scratch/profiles/old-chrome/data"
   echo new-profile > "$scratch/profiles/new-chrome/data"
@@ -144,6 +156,15 @@ rm -rf "$scratch" "$store" "$HOME/keep-outside.txt" "$HOME/.claude" "$tmp/outsid
   ago_days 15 "$scratch/approval-keychain.sha256"
   ago_days 15 "$HOME/keep-outside.txt"
   ago_days 15 "$HOME/.claude/state/screenshots/repo/1/phone.png"
+  ago_days 15 "$HOME/.claude/state/screenshots/repo/1"
+  ago_days 13 "$HOME/.claude/state/screenshots/repo/recent/phone.png"
+  ago_days 13 "$HOME/.claude/state/screenshots/repo/recent"
+  ago_days 15 "$HOME/.claude/state/screenshots/repo/locked/phone.png"
+  ago_days 15 "$HOME/.claude/state/screenshots/repo/locked/run.lock"
+  ago_days 15 "$HOME/.claude/state/screenshots/repo/locked"
+  ago_days 15 "$HOME/.claude/state/screenshots/repo/in-use/phone.png"
+  ago_days 15 "$HOME/.claude/state/screenshots/repo/in-use"
+  ago_days 15 "$HOME/.claude/state/screenshots/repo/old-link.png"
   ago_days 15 "$tmp/outside-target.txt"
   ago_days 15 "$scratch/profiles/old-chrome/data"
   ago_days 15 "$scratch/profiles/old-chrome"
@@ -184,12 +205,14 @@ fixture
 NODE_MODULES_STORE_RETIRED_MINUTES=20000 FAKE_LSOF_OPEN="$scratch/profiles/in-use-dir/data" daily --dry-run
 check 'dry-run keeps old brief' test -f "$scratch/briefs/old.md"
 check 'dry-run keeps old retired entry' test -d "$store/retired/old-retired"
+check 'dry-run keeps old legacy screenshot' test -f "$HOME/.claude/state/screenshots/repo/1/phone.png"
 check 'dry-run lists old brief as would remove' grep -Fq "scratch: would remove $scratch/briefs/old.md" "$tmp/output"
 check 'dry-run lists old retired entry as would remove' grep -Fq "scratch: would remove $store/retired/old-retired" "$tmp/output"
+check 'dry-run lists old legacy screenshot as would remove' grep -Fq "scratch: would remove $HOME/.claude/state/screenshots/repo/1" "$tmp/output"
 
-# 2. Apply prunes stale scratch (>14d) and stale retired (>7d), while skipping protected/recent/locked/open items.
+# 2. Apply prunes stale scratch (>14d), stale legacy screenshots (>14d), and stale retired (>7d), while skipping protected/recent/locked/open items.
 fixture
-NODE_MODULES_STORE_RETIRED_MINUTES=20000 FAKE_LSOF_OPEN="$scratch/profiles/in-use-dir/data" daily
+NODE_MODULES_STORE_RETIRED_MINUTES=20000 FAKE_LSOF_OPEN="$scratch/profiles/in-use-dir/data"$'\n'"$HOME/.claude/state/screenshots/repo/in-use/phone.png" daily
 check 'old brief pruned' test ! -e "$scratch/briefs/old.md"
 check 'old screenshot pruned' test ! -e "$scratch/screenshots/old.png"
 check 'old qa dir pruned' test ! -e "$scratch/qa/old-qa"
@@ -216,18 +239,27 @@ check 'symlink skipped and target kept' test -L "$scratch/tmp/old-link" -a -f "$
 check 'approval-keychain helper kept' test -f "$scratch/approval-keychain" -a -f "$scratch/approval-keychain.sha256"
 check 'retired entry younger than 7 days kept (with nm_store_prune window raised)' test -d "$store/retired/recent-retired"
 check 'file outside central root kept' test -f "$HOME/keep-outside.txt"
-check 'documented screenshot root kept' test -f "$HOME/.claude/state/screenshots/repo/1/phone.png"
+check 'legacy screenshot older than 14 days pruned' test ! -e "$HOME/.claude/state/screenshots/repo/1"
+check 'recent legacy screenshot (<14d) kept' test -f "$HOME/.claude/state/screenshots/repo/recent/phone.png"
+check 'active-lock legacy screenshot kept' test -f "$HOME/.claude/state/screenshots/repo/locked/phone.png"
+check 'open legacy screenshot kept' test -f "$HOME/.claude/state/screenshots/repo/in-use/phone.png"
+check 'symlink inside legacy screenshots skipped and target kept' test -L "$HOME/.claude/state/screenshots/repo/old-link.png" -a -f "$tmp/outside-target.txt"
 
-# 3. Symlinked scratch root is refused.
-rm -rf "$tmp/real-scratch"
-mkdir -p "$tmp/real-scratch/tmp"
+# 3. Symlinked scratch root and symlinked legacy screenshot root are refused.
+rm -rf "$tmp/real-scratch" "$tmp/real-legacy-shots"
+mkdir -p "$tmp/real-scratch/tmp" "$tmp/real-legacy-shots/repo/1"
 echo old > "$tmp/real-scratch/tmp/old.txt"
+echo old > "$tmp/real-legacy-shots/repo/1/phone.png"
 ago_days 20 "$tmp/real-scratch/tmp/old.txt"
+ago_days 20 "$tmp/real-legacy-shots/repo/1/phone.png"
+ago_days 20 "$tmp/real-legacy-shots/repo/1"
 chmod 755 "$scratch/profiles/unreadable-subdir/locked" 2>/dev/null || true
-rm -rf "$scratch"
+rm -rf "$scratch" "$HOME/.claude/state/screenshots"
 ln -s "$tmp/real-scratch" "$scratch"
+ln -s "$tmp/real-legacy-shots" "$HOME/.claude/state/screenshots"
 daily
 check 'symlinked scratch root refused' test -f "$tmp/real-scratch/tmp/old.txt"
+check 'symlinked legacy screenshots root refused' test -f "$tmp/real-legacy-shots/repo/1/phone.png"
 check 'detail log explains symlink refusal' grep -Fq "is a link" "$tmp/round-detail.log"
 
 echo "wrap-up scratch: $passed passed, $failed failed"
