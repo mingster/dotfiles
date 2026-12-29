@@ -537,8 +537,10 @@ load_newest_verdict() {
     | to_entries | reverse[] | .key, .value.f, .value.l, .value.tag' <<<"$info")
 }
 
-# R19: when a Verdict is PASS+NOTES and carries note lines, every note must be addressed in non-minimized,
+# R19: when a Verdict is PASS+NOTES and carries notes, every note must be addressed in non-minimized,
 # non-receipt PR comment(s) posted after that Verdict, each with "verified safe: <evidence>" or "#<issue>".
+# With a notes header, count only items in the notes section(s) up to the next markdown heading or end;
+# fall back to counting all non-empty non-metadata lines when no notes header exists or its section is empty (#3236).
 check_pass_notes_addressed() { # <comment_idx> <label>
   local idx=$1 label=$2 reason=""
   [ -n "$idx" ] || return 0
@@ -554,8 +556,122 @@ lines = body.split("\n")[1:]
 meta_re = re.compile(
     r"^(Command:|Correction:|Tag:|Does not hold:|>|Notes:\s*$|#{1,6}\s+|same-family-different-model\s*$)"
 )
-notes = [raw.strip() for raw in lines if raw.strip() and not meta_re.match(raw.strip())]
-if not notes:
+section_meta_re = re.compile(
+    r"^(Command:|Correction:|Tag:|Does not hold:|>|same-family-different-model\s*$)"
+)
+heading_re = re.compile(r"^#{1,6}\s+")
+_hdr = r"(?:notes(?:,\s*(?:none|not)\s+blocking)?|non-blocking\s+notes)"
+notes_header_re = re.compile(
+    rf"^(?:{_hdr}:|\*\*{_hdr}:\*\*|\*\*{_hdr}\*\*:|__{_hdr}:__|__{_hdr}__:)$",
+    re.I,
+)
+notes_heading_re = re.compile(
+    r"^#{1,6}\s+(?:\*\*|__)?(?:notes|non-blocking\s+notes)\b",
+    re.I,
+)
+item_re = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])\s+\S")
+hr_re = re.compile(r"^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$")
+fence_re = re.compile(r"^(`{3,}|~{3,})")
+
+
+def is_notes_header(stripped):
+    return bool(notes_header_re.match(stripped) or notes_heading_re.match(stripped))
+
+
+def has_closing_fence(seq, start, ch, width):
+    close_re = re.compile(rf"^{re.escape(ch)}{{{width},}}\s*$")
+    return any(close_re.match(raw.strip()) for raw in seq[start:])
+
+
+def iter_with_fences(seq):
+    fence = None
+    for i, raw in enumerate(seq):
+        s = raw.strip()
+        if fence is not None:
+            yield raw, "body"
+            if re.match(rf"^{re.escape(fence[0])}{{{fence[1]},}}\s*$", s):
+                fence = None
+            continue
+        mf = fence_re.match(s)
+        if mf and has_closing_fence(seq, i + 1, mf.group(1)[0], len(mf.group(1))):
+            fence = (mf.group(1)[0], len(mf.group(1)))
+            yield raw, "open"
+            continue
+        yield raw, "text"
+
+
+def count_section(sec_lines):
+    tagged = list(iter_with_fences(sec_lines))
+    has_bullet = any(
+        kind == "text" and raw.strip() and not hr_re.match(raw.strip()) and item_re.match(raw)
+        for raw, kind in tagged
+    )
+    if not has_bullet:
+        return sum(
+            1 for raw, kind in tagged
+            if kind == "open"
+            or (kind == "text" and raw.strip() and not section_meta_re.match(raw.strip()) and not hr_re.match(raw.strip()))
+        )
+    count = 0
+    top_indent = None
+    in_item = False
+    saw_blank = False
+    for raw, kind in tagged:
+        if kind == "body":
+            continue
+        s = raw.strip()
+        if kind == "text" and not s:
+            saw_blank = True
+            continue
+        if kind == "open":
+            if not in_item or saw_blank:
+                count += 1
+                in_item = True
+            saw_blank = False
+            continue
+        if section_meta_re.match(s) or hr_re.match(s):
+            continue
+        mi = item_re.match(raw)
+        if mi:
+            indent = len(mi.group(1).expandtabs(4))
+            if top_indent is None or indent <= top_indent:
+                top_indent = indent
+                count += 1
+            in_item = True
+            saw_blank = False
+            continue
+        if not in_item or saw_blank:
+            count += 1
+            in_item = True
+        saw_blank = False
+    return count
+
+
+sections = []
+cur = None
+for raw, kind in iter_with_fences(lines):
+    if kind != "text":
+        if cur is not None:
+            cur.append(raw)
+        continue
+    s = raw.strip()
+    if is_notes_header(s):
+        if cur is not None:
+            sections.append(cur)
+        cur = []
+    elif heading_re.match(s):
+        if cur is not None:
+            sections.append(cur)
+            cur = None
+    elif cur is not None:
+        cur.append(raw)
+if cur is not None:
+    sections.append(cur)
+
+note_count = sum(count_section(sec) for sec in sections)
+if note_count == 0:
+    note_count = sum(1 for raw in lines if raw.strip() and not meta_re.match(raw.strip()))
+if note_count == 0:
     sys.exit(0)
 receipt_re = re.compile(r"^(Checks:|Review:|Verdict:|Countersign:)")
 verified_re = re.compile(r"\bverified safe:\s*\S", re.I)
@@ -572,9 +688,9 @@ for c in comments[idx + 1:]:
         s = raw.strip()
         if s and (verified_re.search(s) or issue_re.search(s)):
             addressed += 1
-if addressed < len(notes):
+if addressed < note_count:
     print(
-        f"{label} PASS+NOTES has {len(notes)} note(s), only {addressed} addressed in later PR comments "
+        f"{label} PASS+NOTES has {note_count} note(s), only {addressed} addressed in later PR comments "
         "(address each note with verified safe: <evidence> or #<issue>)"
     )
     sys.exit(1)
