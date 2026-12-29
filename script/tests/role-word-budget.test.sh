@@ -227,6 +227,29 @@ for tok in 'make-pr-easy-to-review' 'what-did-i-get-done' 'thermo-nuclear-code-q
   has "$OA" "$tok" "ORCA-ADAPTER.md holds $tok"
 done
 
+# #3257: explicit deslop/unslop PR split and plain muggle-readable app release notes.
+check_unslop_rules() {
+  local dir=$1 op rm sm f
+  op="$dir/.agents/skills/orca-adapter/playbooks/opening-a-pr.md"
+  rm="$dir/.claude/agents/release-manager.md"
+  sm="$dir/.claude/agents/sales-marketing.md"
+  grep -F -- '`deslop`' "$op" | grep -qF -- 'code diff' || return 1
+  grep -F -- '`unslop`' "$op" | grep -qF -- 'PR description' || return 1
+  grep -F -- '`unslop`' "$op" | grep -qF -- 'changelog.d/' || return 1
+  for f in "$rm" "$sm"; do
+    grep -F -- "What's New" "$f" | grep -qF -- 'App Store' || return 1
+    grep -F -- "What's New" "$f" | grep -qF -- 'Google Play' || return 1
+    grep -F -- "What's New" "$f" | grep -qF -- 'plain everyday words' || return 1
+    grep -F -- "What's New" "$f" | grep -qF -- 'muggle' || return 1
+    grep -F -- "What's New" "$f" | grep -qF -- 'engineering jargon' || return 1
+    grep -F -- "What's New" "$f" | grep -qF -- 'ticket numbers' || return 1
+    grep -F -- "What's New" "$f" | grep -qF -- '`unslop`' || return 1
+  done
+}
+check_unslop_rules "$T" \
+  && ok "opening-a-pr, release-manager and sales-marketing wire deslop/unslop and muggle-readable release notes" \
+  || bad "opening-a-pr, release-manager or sales-marketing missing deslop/unslop or muggle-readable release notes"
+
 # Every principle-* name and poteto-mode/playbooks/<file> path in template roles and team docs must exist.
 check_pstack_refs() {
   local dir=$1 skills_dir=$2 bad_found=0 f name pb
@@ -265,5 +288,21 @@ printf 'Use `principle-not-a-real-skill` here.\n' > "$A/fail-pstack-p/.claude/ag
 ! check_pstack_refs "$A/fail-pstack-p" "$T/.agents/skills" && ok "failure path: made-up principle name rejected" || bad "failure path: made-up principle name passed"
 printf 'See `.agents/skills/poteto-mode/playbooks/not-a-real-playbook.md`.\n' > "$A/fail-pstack-pb/docs/agents/fake.md"
 ! check_pstack_refs "$A/fail-pstack-pb" "$T/.agents/skills" && ok "failure path: made-up playbook path rejected" || bad "failure path: made-up playbook path passed"
+
+# #3257 negative paths: removing unslop from opening-a-pr.md, release-manager.md or sales-marketing.md must fail.
+for rel in \
+  ".agents/skills/orca-adapter/playbooks/opening-a-pr.md" \
+  ".claude/agents/release-manager.md" \
+  ".claude/agents/sales-marketing.md"; do
+  U="$A/fail-unslop-$(basename "$rel" .md)"
+  mkdir -p "$U/.agents/skills/orca-adapter/playbooks" "$U/.claude/agents"
+  cp "$T/.agents/skills/orca-adapter/playbooks/opening-a-pr.md" "$U/.agents/skills/orca-adapter/playbooks/opening-a-pr.md"
+  cp "$T/.claude/agents/release-manager.md" "$U/.claude/agents/release-manager.md"
+  cp "$T/.claude/agents/sales-marketing.md" "$U/.claude/agents/sales-marketing.md"
+  sed 's/unslop//g' "$T/$rel" > "$U/$rel"
+  ! check_unslop_rules "$U" \
+    && ok "failure path: removing unslop from $(basename "$rel") fails" \
+    || bad "failure path: removing unslop from $(basename "$rel") passed"
+done
 
 echo "pass=$pass fail=$fail"; [ "$fail" -eq 0 ]
