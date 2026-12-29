@@ -79,7 +79,7 @@ Neon takes broad, multi step Worktree jobs. Claude (Fable for hard cases, else S
 ## Saving quota
 
 - Small mechanical units (copy, one-file fixes) take the Light chain.
-- Bounded docs take Claude, then Antigravity (Grok `grok-4.7` is omitted from automatic routing since 2026-12-26, #3055). Broad or ambiguous docs (also translation, deploys, Playground walkthroughs) start on `--agent antigravity --model gemini-4-neon-high`; before merge, audit its file list and new i18n keys (Gemini reformats files and copies English into tw and jp).
+- Bounded docs take Antigravity `gemini-helium-high`, then Claude (Grok `grok-4.7` is omitted from automatic routing since 2026-12-26, #3055; Antigravity Gemini first since 2026-12-27, #3106). Broad or ambiguous docs (also translation, deploys, Playground walkthroughs) start on `--agent antigravity --model gemini-4-neon-high`; before merge, audit its file list and new i18n keys (Gemini reformats files and copies English into tw and jp).
 - Sales copy, positioning, pricing, and analysis (`bot:sales-agent`), plus blind UX/mobile walks, UI mockups (`UI-MOCKUP: PASS`), and Playground 6-vertical demo-data audits (`ux-uat`), walk Antigravity `gemini-4-neon-high` first (fallback Claude Opus high). Neon high search grounding may supplement market research, competitor prices and Taiwan merchant lookups: a source URL per fact, spot checked by sales-marketing, else unused.
 - Antigravity's Claude models have their own quota and are strictly a last resort after non Claude Antigravity Gemini models and direct Claude CLI (`antigravity/claude-*` is never offered when either is available): on a startup quota message take the next provider, no retry.
 

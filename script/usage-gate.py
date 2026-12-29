@@ -17,14 +17,16 @@ show [--json] includes the exact source and reading age; pick --role ROLE retain
 its existing flags. Owner decision 2026-12-27 (#3106): builder and work roles (fullstack-dev, fullstack-dev-medium,
 fullstack-dev-strong, fullstack-dev-sensitive, light, fullstack-dev-small, sales-marketing, ux-uat,
 muggle, release-manager, support-csm) walk Antigravity Gemini FIRST (gemini-helium-high for
-standard/bounded/light builds; gemini-4-neon-high for strong/sensitive/sales/ux-uat/muggle), falling back to Claude only when Antigravity Gemini is blocked or unavailable, and never Grok.
+standard/bounded/light builds; gemini-4-neon-high for strong/sensitive/sales/ux-uat/muggle),
+falling back to Claude only when Antigravity Gemini is blocked or unavailable, and never Grok.
 Owner decision 2026-12-29 (#3216): routine architect-pm walks Antigravity gemini-4-neon-high first,
 then Claude opus high, never fable; architect-pm --tier strong walks Claude opus high first, then
 Antigravity gemini-4-neon-high, never fable. qa-sdet and reviewer_strong default to Claude opus high
 ahead of fable high for non-Claude authors (keeping Antigravity gemini-4-neon-high first for Claude
 authors); --sensitive escalates Claude fable high ahead of opus high. secops-finops keeps Claude
 fable high first. Verifier and reviewer roles keep cross-family Strong first (direct Claude or
-Antigravity claude-opus-5-5-high / claude-sonnet-5-5-high as last resort for --avoid-family gemini). Fleet-wide untracked pauses in ~/agent-state/usage-gate-pauses.json
+Antigravity claude-opus-5-5-high / claude-sonnet-5-5-high as last resort for --avoid-family gemini).
+Fleet-wide untracked pauses in ~/agent-state/usage-gate-pauses.json
 or entries with "scope": "fleet" in ~/.local/state/agent-team/usage-gate-runtime-pauses.json apply across
 all hosts including remote --host queries, while host-local runtime pauses remain scoped to the local host.
 Model-scoped Claude pauses ("provider": "claude/fable", "claude/opus", "claude/sonnet", "claude/haiku")
@@ -3082,7 +3084,7 @@ def _verifiers_blocked(chain, families, rows):
 
 
 def _mark_claude_fallback(candidates, chain, rows, avoid_model=None, skip_model=None, failed=(), eval_row=None):
-    """When no other family has quota, offer Fable, Opus and Sonnet and select the first allowed one."""
+    """When no other family has quota, offer Opus, Fable and Sonnet and select the first allowed one."""
     base = next((candidate for candidate in candidates
                  if candidate["provider"] == "claude" and candidate["verdict"] == "allowed"), None)
     if base is None:
