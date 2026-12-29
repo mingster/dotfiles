@@ -1379,6 +1379,7 @@ class UxUatRoute2794(unittest.TestCase):
             '## Verify\n- `bash script/checks-local.sh`\n'
             '- Screenshot at 390x844.\n'
             'UX reviewed: Yes (ux-uat 2026-12-21)\n'
+            'Mobile parity: web-only (test fixture)\n'
         )
         config = {
             'issue_scan': {'enabled': True, 'repos': [REPO], 'run': 'run_x', 'from_terminal': 'term_coord',

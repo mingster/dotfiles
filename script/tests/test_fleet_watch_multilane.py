@@ -210,7 +210,8 @@ class WaveConstantsAndFloorGuarantee(unittest.TestCase):
     def test_under_floor_starts_one_parallel_wave_near_start_finish_by(self):
         cfg = base_config(repos=[APP_A, APP_B], work_order={'min_active': 12, 'target_workers': 18, 'max_workers': 18})
         # Use role:qa routed to antigravity so start_cost == START_COST_AGY (105s):
-        # 140 + 105 + 25(tail) = 270 > PASS_HARD_END (250), while 140 + 105 = 245 <= 250 (fits floor wave safely < 280s).
+        # At 130s elapsed: 130 + 105 + 25(tail) = 260 > PASS_HARD_END (250) -> fails without floor branch;
+        # with floor branch: 260 <= PASS_KILL_LIMIT (280) -> starts one parallel wave.
         issues = {
             APP_A: [make_issue(11, labels=('P1', 'role:qa'), files=('r1.ts',)),
                     make_issue(12, labels=('P1', 'role:qa'), files=('r2.ts',))],
@@ -239,7 +240,7 @@ class WaveConstantsAndFloorGuarantee(unittest.TestCase):
             fw.begin_pass_counts()
             fw.begin_pass_clock(now=NOW)
             try:
-                with patch.object(fw.time, 'time', return_value=NOW + fw.START_FINISH_BY):
+                with patch.object(fw.time, 'time', return_value=NOW + 130.0):
                     _n, bits = fw.issue_scan_pass(
                         cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, live_workers(2),
                         list_issues=lambda repo: issues.get(repo, []),
@@ -257,60 +258,60 @@ class WaveConstantsAndFloorGuarantee(unittest.TestCase):
         self.assertEqual(len(started_nums), 4, bits)
         self.assertGreaterEqual(running['peak'], 2)
 
-    def test_floor_wave_never_runs_past_kill_limit_for_agy_or_other(self):
-        # Blocker 6: at 178s elapsed, an antigravity start (105s) would end at 283s (> 280s kill limit) -> must hold.
+    def test_floor_wave_uses_real_start_cost(self):
+        # Blocker 6: floor wave allows elapsed + cost + START_TAIL <= PASS_KILL_LIMIT (280s) using real cost;
+        # a command with no --agent counts as START_COST_AGY (105s) because worker-startup.sh may still pick Antigravity.
+        self.assertEqual(fw.PASS_KILL_LIMIT, 280.0)
+        self.assertEqual(fw.floor_wave_start_cost(['bash', 'worker-startup.sh']), fw.START_COST_AGY)
+        self.assertEqual(fw.floor_wave_start_cost(['bash', 'worker-startup.sh', '--agent', 'claude']), fw.START_COST_OTHER)
+        self.assertEqual(fw.floor_wave_start_cost(['bash', 'worker-startup.sh', '--agent', 'antigravity']), fw.START_COST_AGY)
+
         cfg = base_config(repos=[APP_A], work_order={'min_active': 12, 'target_workers': 18, 'max_workers': 18})
         agy_pick = lambda _role, **_kw: {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high'}}
-        agy_issues = {APP_A: [make_issue(11, labels=('P1', 'role:qa'), files=('r1.ts',))]}
-        other_issues = {APP_A: [make_issue(12, files=('r2.ts',))]}
-        fleet_watch_test_env.guard_gh_writes(self)
-        with patch.object(fw, 'run_gh', return_value=0), \
-                patch.object(fw, 'brief_lint_missing', return_value=[]), \
-                patch.object(fw, 'local_repo_selector', return_value='id:repo-1'):
-            # 178s + START_COST_AGY(105) = 283 > PASS_HARD_END(250) -> held
-            starts_agy = []
-            fw.begin_pass_counts()
-            fw.begin_pass_clock(now=NOW)
-            try:
-                with patch.object(fw.time, 'time', return_value=NOW + 178.0):
-                    self.assertFalse(fw.start_fits_pass(fw.START_COST_AGY, floor_wave=True))
-                    _n, bits_agy = fw.issue_scan_pass(
-                        cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, live_workers(2),
-                        list_issues=lambda repo: agy_issues.get(repo, []),
-                        pr_fetch=lambda _r: [],
-                        list_claimed=lambda _r: [],
-                        gate_check=lambda _c: True,
-                        admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 2, 'cap': 18},
-                        start_worker=lambda cmd: (starts_agy.append(cmd), 0)[1],
-                        pick_fn=agy_pick,
-                    )
-            finally:
-                fw.end_pass_clock()
-                fw._PASS = None
-            self.assertEqual(starts_agy, [])
-            self.assertIn('issue_start_budget=11', bits_agy)
+        claude_pick = lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'sonnet'}}
+        qa_issue = {APP_A: [make_issue(11, labels=('P1', 'role:qa'), files=('r1.ts',))]}
 
-            # 210s + START_COST_OTHER(45) = 255 > PASS_HARD_END(250) -> held
-            starts_other = []
-            fw.begin_pass_counts()
-            fw.begin_pass_clock(now=NOW)
-            try:
-                with patch.object(fw.time, 'time', return_value=NOW + 210.0):
-                    self.assertFalse(fw.start_fits_pass(fw.START_COST_OTHER, floor_wave=True))
-                    _n, bits_other = fw.issue_scan_pass(
-                        cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, live_workers(2),
-                        list_issues=lambda repo: other_issues.get(repo, []),
-                        pr_fetch=lambda _r: [],
-                        list_claimed=lambda _r: [],
-                        gate_check=lambda _c: True,
-                        admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 2, 'cap': 18},
-                        start_worker=lambda cmd: (starts_other.append(cmd), 0)[1],
-                    )
-            finally:
-                fw.end_pass_clock()
-                fw._PASS = None
-            self.assertEqual(starts_other, [])
-            self.assertIn('issue_start_budget=12', bits_other)
+        def run_case(elapsed, issue_map, pick):
+            starts = []
+            with patch.object(fw, 'run_gh', return_value=0), \
+                    patch.object(fw, 'brief_lint_missing', return_value=[]), \
+                    patch.object(fw, 'local_repo_selector', return_value='id:repo-1'):
+                fw.begin_pass_counts()
+                fw.begin_pass_clock(now=NOW)
+                try:
+                    with patch.object(fw.time, 'time', return_value=NOW + elapsed):
+                        _n, bits = fw.issue_scan_pass(
+                            cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, live_workers(2),
+                            list_issues=lambda repo: issue_map.get(repo, []),
+                            pr_fetch=lambda _r: [],
+                            list_claimed=lambda _r: [],
+                            gate_check=lambda _c: True,
+                            admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 2, 'cap': 18},
+                            start_worker=lambda cmd: (starts.append(cmd), 0)[1],
+                            pick_fn=pick,
+                        )
+                finally:
+                    fw.end_pass_clock()
+                    fw._PASS = None
+            return starts, bits
+
+        fleet_watch_test_env.guard_gh_writes(self)
+        # --agent antigravity (105s): 178 + 105 + 25 = 308 > 280 -> held; 140 + 105 + 25 = 270 <= 280 -> starts.
+        s178, b178 = run_case(178.0, qa_issue, agy_pick)
+        self.assertEqual(s178, [])
+        self.assertIn('issue_start_budget=11', b178)
+        s140, b140 = run_case(140.0, qa_issue, agy_pick)
+        self.assertEqual(len(s140), 1, b140)
+        self.assertIn('issue_start=11', b140)
+        # --agent claude (45s): 200 + 45 + 25 = 270 > 250 (normal holds) and <= 280 (floor wave starts).
+        s200, b200 = run_case(200.0, qa_issue, claude_pick)
+        self.assertEqual(len(s200), 1, b200)
+        self.assertIn('issue_start=11', b200)
+        # No --agent (defaults to 105s in floor branch): 178s is held.
+        no_agent_issue = {APP_A: [make_issue(12, files=('r2.ts',))]}
+        sno, bno = run_case(178.0, no_agent_issue, None)
+        self.assertEqual(sno, [])
+        self.assertIn('issue_start_budget=12', bno)
 
 
 class OverlapAndCapEnforcement(unittest.TestCase):
@@ -445,8 +446,9 @@ class HardwareDrivenConcurrency(unittest.TestCase):
         self.assertEqual(hw_press['reason'], 'memory_pressure')
         self.assertEqual(hw_press['addable'], 0)
 
-    def test_hardware_capacity_is_default_when_target_and_max_omitted(self):
-        # Blocker 2: omitted target_workers/max_workers default to hardware-derived capacity when loads exist.
+    def test_missing_keys_default_to_hardware_capacity(self):
+        # Blocker 2: omitted target_workers/max_workers default to hardware-derived capacity when a snapshot exists;
+        # no load data falls back to 18; explicit 18 stays 18; no snapshot never runs the real sensor.
         cfg = base_config(
             repos=[APP_A],
             work_order={'min_active': 6},
@@ -457,19 +459,73 @@ class HardwareDrivenConcurrency(unittest.TestCase):
             'host-a': (1.0, 14, 1.0, 32.0),  # 13
             'host-b': (2.0, 16, 2.0, 36.0),  # 14
         }
+        self.assertGreater(fw.work_order_limits(cfg, host_loads=loads, workers=[])[1], 18)
         self.assertEqual(fw.work_order_limits(cfg, host_loads=loads, workers=[]), (6, 27, 27))
-        # No work_order block at all also uses hardware capacity when loads exist, and falls back to 18 without loads.
         bare_cfg = {'host_load_ceilings': {'host-a': 14, 'host-b': 16}}
         self.assertEqual(fw.work_order_limits(bare_cfg, host_loads=loads, workers=[]), (12, 27, 27))
         self.assertEqual(fw.work_order_limits(bare_cfg, host_loads={}, workers=[]), (12, 18, 18))
-        # Manually pinned ceiling stays honored.
-        pinned = base_config(repos=[APP_A], work_order={'min_active': 6, 'max_workers': 10},
+        # Direct call with no snapshot uses fixed defaults and never invokes the real sensor.
+        sensor_calls = []
+        fake_placement = type('P', (), {
+            'load_sensor_path': staticmethod(lambda _c: Path('/nonexistent/fleet-load.sh')),
+            'read_loads': staticmethod(lambda _p, timeout=15.0: (sensor_calls.append(1), loads)[1]),
+        })()
+        with patch.dict(fw._SIBLINGS, {'worker_placement': fake_placement}):
+            fw._PASS = None
+            self.assertEqual(fw.work_order_limits(bare_cfg, workers=[]), (12, 18, 18))
+        self.assertEqual(sensor_calls, [])
+        # Explicit 18 stays 18 even under idle load.
+        pinned = base_config(repos=[APP_A], work_order={'min_active': 6, 'max_workers': 18},
                              host_caps={}, host_load_ceilings={'host-a': 14, 'host-b': 16})
-        self.assertEqual(fw.work_order_limits(pinned, host_loads=loads, workers=[]), (6, 10, 10))
+        self.assertEqual(fw.work_order_limits(pinned, host_loads=loads, workers=[]), (6, 18, 18))
 
-    def test_auto_subtracts_pass_starts_from_single_host_headroom(self):
+    def test_load_sensor_read_once_per_pass(self):
+        # Blocker 2: a full auto pass through _main() reads the load sensor exactly once and shares the snapshot.
+        loads = {'host-a': (1.0, 14, 1.0, 32.0)}
+        sensor_calls = []
+        seen_snapshots = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sensor = root / 'fleet-load.sh'
+            sensor.write_text('#!/bin/sh\n', encoding='utf-8')
+            config = root / 'config.json'
+            config.write_text(json.dumps({
+                'runs': [{'id': 'r', 'terminal': 't', 'waiter_pattern': 'absent-waiter'}],
+                'local_host': 'local',
+                'host_caps': {'local': 4, 'host-a': 14},
+                'host_load_ceilings': {'host-a': 14},
+                'worker_placement': {'load_sensor': str(sensor)},
+            }))
+            fake_placement = type('P', (), {
+                'load_sensor_path': staticmethod(lambda _c: sensor),
+                'read_loads': staticmethod(lambda _p, timeout=15.0: (sensor_calls.append(1), loads)[1]),
+            })()
+
+            def rpc(*args):
+                return {'messages': []} if len(args) > 1 and args[1] == 'inbox' else {'workers': [], 'terminals': [], 'tasks': []}
+
+            def fake_scan(*_a, **kw):
+                seen_snapshots.append(kw.get('host_loads'))
+                seen_snapshots.append(fw.pass_host_loads())
+                return [], []
+
+            with patch.dict(fw._SIBLINGS, {'worker_placement': fake_placement}), \
+                    patch('sys.argv', ['fleet-watch', '--config', str(config), '--state', str(root / 's.json')]), \
+                    patch.object(fw, 'rpc', side_effect=rpc), \
+                    patch.object(fw.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)), \
+                    patch.object(fw, 'environment_name_by_id', return_value={}), \
+                    patch.object(fw, 'fetch_prs', return_value=[]), \
+                    patch.object(fw, 'babysit_pass', return_value=([], [], [])), \
+                    patch.object(fw, 'issue_scan_pass', side_effect=fake_scan), \
+                    patch.object(fw, 'fleet_pull_after_ship_notices', return_value=[]), \
+                    patch.object(fw, 'deliver_notices', return_value=None):
+                self.assertEqual(fw.main(), 0)
+        self.assertEqual(len(sensor_calls), 1)
+        self.assertEqual(seen_snapshots, [loads, loads])
+
+    def test_host_headroom_shrinks_with_each_start(self):
         # Blocker 3: host-a has load 13 vs ceiling 14 (room for 1 more), 5 workers, cap 10; host-b is idle.
-        # host-a must receive at most 1 start and the remaining starts must spill to host-b.
+        # With 5 ready issues, host-a gets exactly 1 and host-b gets the remaining 4.
         cfg = base_config(
             repos=[APP_A],
             work_order={'min_active': 6, 'target_workers': 'auto', 'max_workers': 'auto'},
@@ -478,12 +534,12 @@ class HardwareDrivenConcurrency(unittest.TestCase):
         )
         cfg['worker_placement'] = {'order': ['host-a', 'host-b']}
         loads = {
-            'local': (4.0, 4, 4.0, 16.0),    # breached -> spills to remote hosts
-            'host-a': (13.0, 14, 12.0, 32.0),  # cpu headroom = 1 (14 - 13)
-            'host-b': (1.0, 14, 1.0, 32.0),    # cpu headroom = 13 (capped at 10)
+            'local': (4.0, 4, 4.0, 16.0),
+            'host-a': (13.0, 14, 12.0, 32.0),
+            'host-b': (1.0, 14, 1.0, 32.0),
         }
         workers = live_workers(5, host='host-a')
-        issues = {APP_A: [make_issue(i, files=('src/f%d.ts' % i,)) for i in range(1, 7)]}
+        issues = {APP_A: [make_issue(i, files=('src/f%d.ts' % i,)) for i in range(1, 6)]}
         starts = []
 
         def fake_admit(host, _cfg, _w):
@@ -498,6 +554,7 @@ class HardwareDrivenConcurrency(unittest.TestCase):
                 patch.object(fw, 'brief_lint_missing', return_value=[]), \
                 patch.object(fw, '_host_maps_repo', return_value=True):
             fw.begin_pass_counts()
+            fw.set_pass_host_loads(loads)
             _n, bits = fw.issue_scan_pass(
                 cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, workers,
                 list_issues=lambda repo: issues.get(repo, []),
@@ -511,12 +568,67 @@ class HardwareDrivenConcurrency(unittest.TestCase):
             )
             fw._PASS = None
         placed_hosts = [cmd[cmd.index('--on') + 1] for cmd in starts]
-        self.assertEqual(len(placed_hosts), 6, bits)
+        self.assertEqual(len(placed_hosts), 5, bits)
         self.assertEqual(placed_hosts.count('host-a'), 1, bits)
-        self.assertEqual(placed_hosts.count('host-b'), 5, bits)
+        self.assertEqual(placed_hosts.count('host-b'), 4, bits)
 
-    def test_auto_counts_live_workers_plus_headroom_outside_main_scan_and_caches_sensor(self):
-        # Blocker 4: 20 live workers + room for 8 more => target is 28 (not 8).
+        # A verifier/earlier pass start recorded via count_host_started consumes host-a's 1 spare slot too.
+        starts_after_verifier = []
+        with patch.object(fw, 'run_gh', return_value=0), \
+                patch.object(fw, 'brief_lint_missing', return_value=[]), \
+                patch.object(fw, '_host_maps_repo', return_value=True):
+            fw.begin_pass_counts()
+            fw.set_pass_host_loads(loads)
+            fw.count_host_started('host-a', cfg)
+            _n, bits2 = fw.issue_scan_pass(
+                cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, workers,
+                list_issues=lambda repo: issues.get(repo, []),
+                pr_fetch=lambda _r: [],
+                list_claimed=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=fake_admit,
+                repo_id_lookup=lambda _h, _r: 'repo-1',
+                start_worker=lambda cmd: (starts_after_verifier.append(cmd), 0)[1],
+                host_loads=loads,
+            )
+            fw._PASS = None
+        placed_after = [cmd[cmd.index('--on') + 1] for cmd in starts_after_verifier]
+        self.assertEqual(placed_after.count('host-a'), 0, bits2)
+        self.assertEqual(placed_after.count('host-b'), 5, bits2)
+
+    def test_local_headroom_shrinks_with_each_start(self):
+        # Blocker 3: same numbers on the local host only -> starts exactly 1 issue and holds the rest.
+        cfg = base_config(
+            repos=[APP_A],
+            work_order={'min_active': 6, 'target_workers': 'auto', 'max_workers': 'auto'},
+            host_caps={'local': 10},
+            host_load_ceilings={'local': 14},
+        )
+        loads = {'local': (13.0, 14, 12.0, 32.0)}  # room for 1 more on top of 5 live
+        workers = live_workers(5, host='local')
+        issues = {APP_A: [make_issue(i, files=('src/f%d.ts' % i,)) for i in range(1, 6)]}
+        starts = []
+        fleet_watch_test_env.guard_gh_writes(self)
+        with patch.object(fw, 'run_gh', return_value=0), \
+                patch.object(fw, 'brief_lint_missing', return_value=[]), \
+                patch.object(fw, 'local_repo_selector', return_value='id:repo-1'):
+            fw.begin_pass_counts()
+            fw.set_pass_host_loads(loads)
+            _n, bits = fw.issue_scan_pass(
+                cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, workers,
+                list_issues=lambda repo: issues.get(repo, []),
+                pr_fetch=lambda _r: [],
+                list_claimed=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 5, 'cap': 10},
+                start_worker=lambda cmd: (starts.append(cmd), 0)[1],
+                host_loads=loads,
+            )
+            fw._PASS = None
+        self.assertEqual(len(starts), 1, bits)
+
+    def test_auto_target_counts_live_workers_everywhere(self):
+        # Blocker 4: 20 live workers + room for 8 more => target is 28 everywhere using the pass snapshot.
         cfg = base_config(
             repos=[APP_A],
             work_order={'min_active': 12, 'target_workers': 'auto', 'max_workers': 'auto'},
@@ -526,51 +638,37 @@ class HardwareDrivenConcurrency(unittest.TestCase):
         loads = {'host-a': (10.0, 18, 9.0, 32.0)}  # room for 8 more on top of 20 live => total_cap = 28
         workers = live_workers(20, host='host-a')
 
-        # 1. backlog sweep must NOT stop with backlog_sweep_target_workers
+        # 1. Backlog sweep uses pass snapshot and does NOT return backlog_sweep_target_workers.
         sweep_starts = []
         fleet_watch_test_env.guard_gh_writes(self)
         with patch.object(fw, 'run_gh', return_value=0), \
                 patch.object(fw, 'local_repo_selector', return_value='id:repo-1'):
             fw.begin_pass_counts()
+            fw.set_pass_host_loads(loads)
             sweep_bits = fw.issue_scan_try_backlog_sweep(
                 cfg, {}, NOW, [APP_A], 0, 'host-a', {'admitted': True, 'occupied': 20, 'cap': 30}, 0, workers,
                 lambda cmd: (sweep_starts.append(cmd), 0)[1], None,
                 pick_fn=lambda _r, **_k: {'selected': {'provider': 'claude', 'model': 'sonnet'}},
-                host_loads=loads,
             )
             fw._PASS = None
         self.assertNotIn('backlog_sweep_target_workers', sweep_bits)
         self.assertEqual(len(sweep_starts), 1, sweep_bits)
 
-        # 2. fill_gap_notice and free_slots_line both see target 28 (not 8)
+        # 2. fill_gap_notice, free_slots_line, and work_order_settings all see target 28 via pass snapshot.
         fw.begin_pass_counts()
-        gap = fw.fill_gap_notice(cfg, NOW, workers, [], ['host_cap'], host_loads=loads)
-        with patch.object(fw, 'admit', return_value={'admitted': True, 'occupied': 20, 'cap': 30}):
-            slots = fw.free_slots_line(cfg, workers, [], host_loads=loads)
-        fw._PASS = None
+        fw.set_pass_host_loads(loads)
+        try:
+            self.assertEqual(fw.work_order_settings(cfg, workers=workers), (12, 28))
+            self.assertEqual(fw.work_order_limits(cfg, workers=workers), (12, 28, 28))
+            gap = fw.fill_gap_notice(cfg, NOW, workers, [], ['host_cap'])
+            with patch.object(fw, 'admit', return_value={'admitted': True, 'occupied': 20, 'cap': 30}):
+                slots = fw.free_slots_line(cfg, workers, [])
+        finally:
+            fw._PASS = None
         self.assertIsNotNone(gap)
         self.assertIn('20 of 28 live', gap)
         self.assertIsNotNone(slots)
         self.assertIn('8 under target 28', slots)
-
-        # 3. load sensor is read at most once per pass
-        sensor_calls = []
-        with tempfile.TemporaryDirectory() as tmp:
-            sensor = Path(tmp) / 'fleet-load.sh'
-            sensor.write_text('#!/bin/sh\n', encoding='utf-8')
-            fake_placement = type('P', (), {
-                'load_sensor_path': staticmethod(lambda _c: sensor),
-                'read_loads': staticmethod(lambda _p, timeout=15.0: (sensor_calls.append(1), loads)[1]),
-            })()
-            with patch.dict(fw._SIBLINGS, {'worker_placement': fake_placement}):
-                fw.begin_pass_counts()
-                try:
-                    fw.work_order_settings(cfg, workers=workers)
-                    fw.at_max_workers(cfg, workers)
-                    fw.work_order_max_workers(cfg, workers=workers)
-                finally:
-                    fw._PASS = None
-        self.assertEqual(len(sensor_calls), 1)
 
 
 class CrossPassOverlapAndTerminalTitle(unittest.TestCase):
@@ -643,30 +741,111 @@ class CrossPassOverlapAndTerminalTitle(unittest.TestCase):
         self.assertIn('issue_live=11', bits)
         self.assertEqual([b for b in bits if b.startswith('issue_start=')], ['issue_start=12'], bits)
 
-    def test_fleet_terminal_titles_checks_remote_hosts_with_environment_flag(self):
-        # Blocker 1: an active terminal on a remote host (with no coordinator worker row) must block duplicates.
-        cfg = base_config(repos=[APP_A], work_order={'min_active': 6, 'target_workers': 18, 'max_workers': 18})
+    def test_main_blocks_duplicate_for_remote_terminal_title(self):
+        # Blocker 1: drive _main() with fake rpc where only remote host lists #11|fullstack-dev and no worker row exists.
+        captured_titles = []
         rpc_calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / 'config.json'
+            config.write_text(json.dumps({
+                'runs': [{'id': 'r', 'terminal': 't', 'waiter_pattern': 'absent-waiter'}],
+                'local_host': 'local',
+                'host_caps': {'local': 18},
+            }))
 
-        def fake_rpc(*args):
-            rpc_calls.append(args)
-            if args == ('terminal', 'list', '--json'):
-                return {'terminals': [{'title': '#99|fullstack-dev'}]}
+            def rpc(*args):
+                rpc_calls.append(args)
+                if args[:2] == ('terminal', 'list'):
+                    if '--environment' in args and args[args.index('--environment') + 1] == 'host-b':
+                        return {'terminals': [{'title': '#11|fullstack-dev'}]}
+                    return {'terminals': []}
+                if len(args) > 1 and args[1] == 'inbox':
+                    return {'messages': []}
+                return {'workers': [], 'terminals': [], 'tasks': []}
+
+            cfg = base_config(repos=[APP_A], work_order={'min_active': 6, 'target_workers': 18, 'max_workers': 18})
+            issues = {
+                APP_A: [
+                    make_issue(11, labels=('P1',), files=('b.ts',)),
+                    make_issue(12, labels=('P1',), files=('c.ts',)),
+                ]
+            }
+            starts = []
+            real_scan = fw.issue_scan_pass
+
+            def fake_scan(*_a, **kw):
+                captured_titles.append(set(kw.get('terminal_titles') or ()))
+                with patch.object(fw, 'run_gh', return_value=0), \
+                        patch.object(fw, 'brief_lint_missing', return_value=[]), \
+                        patch.object(fw, 'local_repo_selector', return_value='id:repo-1'):
+                    return real_scan(
+                        cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, [],
+                        list_issues=lambda repo: issues.get(repo, []),
+                        pr_fetch=lambda _r: [],
+                        list_claimed=lambda _r: [],
+                        gate_check=lambda _c: True,
+                        admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0, 'cap': 18},
+                        start_worker=lambda cmd: (starts.append(cmd), 0)[1],
+                        terminal_titles=kw.get('terminal_titles'),
+                    )
+
+            fleet_watch_test_env.guard_gh_writes(self)
+            with patch('sys.argv', ['fleet-watch', '--config', str(config), '--state', str(root / 's.json')]), \
+                    patch.object(fw, 'rpc', side_effect=rpc), \
+                    patch.object(fw.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)), \
+                    patch.object(fw, 'environment_name_by_id', return_value={'env-b': 'host-b'}), \
+                    patch.object(fw, 'fetch_prs', return_value=[]), \
+                    patch.object(fw, 'babysit_pass', return_value=([], [], [])), \
+                    patch.object(fw, 'issue_scan_pass', side_effect=fake_scan), \
+                    patch.object(fw, 'fleet_pull_after_ship_notices', return_value=[]), \
+                    patch.object(fw, 'deliver_notices', return_value=None):
+                self.assertEqual(fw.main(), 0)
+        self.assertIn(('terminal', 'list', '--environment', 'host-b', '--json'), rpc_calls)
+        self.assertEqual(captured_titles, [{'#11|fullstack-dev'}])
+        self.assertEqual(len(starts), 1)
+        self.assertIn('#12|builder', starts[0])
+
+    def test_unreadable_host_uses_last_read_titles(self):
+        # Blocker 1: when remote host read fails after a good pass (within 60 min), keep #11 held, start #12, and log host.
+        cfg = base_config(repos=[APP_A], work_order={'min_active': 6, 'target_workers': 18, 'max_workers': 18})
+        state = {}
+        logs_good, logs_fail, logs_expired = [], [], []
+
+        def rpc_good(*args):
             if args == ('terminal', 'list', '--environment', 'host-b', '--json'):
                 return {'terminals': [{'title': '#11|fullstack-dev'}]}
-            if args == ('terminal', 'list', '--environment', 'host-down', '--json'):
-                raise OSError('offline')
             return {'terminals': []}
 
-        titles = fw.fleet_terminal_titles(cfg, fake_rpc, hosts=['', 'host-b', 'host-down'])
-        self.assertIn('#99|fullstack-dev', titles)
-        self.assertIn('#11|fullstack-dev', titles)
-        self.assertIn(('terminal', 'list', '--environment', 'host-b', '--json'), rpc_calls)
+        def rpc_fail(*args):
+            if args == ('terminal', 'list', '--environment', 'host-b', '--json'):
+                raise OSError('host unreachable')
+            return {'terminals': []}
+
+        with patch.object(fw, 'log_fleet_watch') as log_mock:
+            good_titles = fw.fleet_terminal_titles(
+                cfg, rpc_good, local_term_out={'terminals': []}, hosts=['', 'host-b'],
+                state=state, now=NOW, log_bits=logs_good,
+            )
+            self.assertIn('#11|fullstack-dev', good_titles)
+            self.assertEqual(logs_good, [])
+            cached_titles = fw.fleet_terminal_titles(
+                cfg, rpc_fail, local_term_out={'terminals': []}, hosts=['', 'host-b'],
+                state=state, now=NOW + 1800.0, log_bits=logs_fail,
+            )
+            expired_titles = fw.fleet_terminal_titles(
+                cfg, rpc_fail, local_term_out={'terminals': []}, hosts=['', 'host-b'],
+                state=state, now=NOW + fw.TERMINAL_TITLES_CACHE_SECONDS + 1.0, log_bits=logs_expired,
+            )
+        self.assertIn('#11|fullstack-dev', cached_titles)
+        self.assertIn('terminal_list_failed=host-b', logs_fail)
+        self.assertTrue(any('terminal_list_failed=host-b' in c.args[0] for c in log_mock.call_args_list))
+        self.assertNotIn('#11|fullstack-dev', expired_titles)
 
         issues = {
             APP_A: [
-                make_issue(11, labels=('P1',), files=('b.ts',)),  # active on remote host-b only
-                make_issue(12, labels=('P1',), files=('c.ts',)),  # free
+                make_issue(11, labels=('P1',), files=('b.ts',)),
+                make_issue(12, labels=('P1',), files=('c.ts',)),
             ]
         }
         starts = []
@@ -683,7 +862,7 @@ class CrossPassOverlapAndTerminalTitle(unittest.TestCase):
                 gate_check=lambda _c: True,
                 admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0, 'cap': 18},
                 start_worker=lambda cmd: (starts.append(cmd), 0)[1],
-                terminal_titles=titles,
+                terminal_titles=cached_titles,
             )
             fw._PASS = None
         self.assertIn('issue_live=11', bits)
@@ -740,9 +919,46 @@ class PreambleAndMissingKickoff(unittest.TestCase):
         self.assertIn('issue_start_kickoff_missing=1', bits)
         self.assertEqual([b for b in bits if b.startswith('issue_start=')], ['issue_start=2'], bits)
 
-    def test_missing_kickoff_does_not_crash_rework_refill_triage_or_fail_pm(self):
-        # Blocker 5: MissingKickoffFileError on rework, backlog refill, triage, or fail-pm must never crash the pass.
+    def test_missing_kickoff_never_escapes_a_start_builder(self):
+        # Blocker 5: one shared guard on every start builder catches MissingKickoffFileError, logs kickoff_missing=<title>, returns None.
         cfg = base_config(repos=[APP_A], work_order={'min_active': 6, 'target_workers': 18, 'max_workers': 18})
+        missing_err = fw._sibling('worker_preamble', 'worker-preamble.py').MissingKickoffFileError
+        head = 'a' * 40
+        pr_row = {
+            'number': 50, 'state': 'OPEN', 'isDraft': False, 'headRefOid': head, 'headRefName': 'b',
+            'body': 'Closes #50', 'statusCheckRollup': [], 'labels': [],
+            'comments': [], 'files': [{'path': 'src/rework.ts'}],
+        }
+        babysit_settings = ('/bin/worker-startup.sh', 'run_ml', 'term_coord', {APP_A: '/work/project-a'})
+        builders = [
+            ('rework', '#50|fullstack-dev', lambda: fw.build_rework_start_command(cfg, APP_A, pr_row)),
+            ('backlog_sweep', '#0|architect-pm', lambda: fw.build_backlog_sweep_command(cfg, APP_A, 'claude', 'sonnet')),
+            ('triage', '#0|architect-pm', lambda: fw.build_triage_command(cfg, APP_A, 'claude', 'sonnet')),
+            ('fail_pm', '#50|architect-pm', lambda: fw.build_fail_pm_command(cfg, APP_A, pr_row, 50, 'claude', 'sonnet')),
+            ('babysit_verifier', '#50|qa-sdet', lambda: fw.build_babysit_command(cfg, APP_A, pr_row, 'verifier', 'claude', 'sonnet', ('grok', 'grok-4.7-high'))),
+            ('babysit_fixer', '#50|fullstack-dev', lambda: fw.build_babysit_command(cfg, APP_A, pr_row, 'fixer', 'claude', 'sonnet', ('grok', 'grok-4.7-high'))),
+            ('babysit_secops', '#50|%s' % fw.SECOPS_ROLE, lambda: fw.build_babysit_command(cfg, APP_A, pr_row, 'secops', 'claude', 'sonnet', ('grok', 'grok-4.7-high'))),
+        ]
+        with patch.object(fw, '_with_preamble', side_effect=missing_err('missing worker.md')), \
+                patch.object(fw, 'babysit_settings', return_value=babysit_settings), \
+                patch.object(fw, 'local_repo_selector', return_value='id:repo-1'), \
+                patch.object(fw, 'pr_base_ref', return_value='main'), \
+                patch.object(fw, 'log_fleet_watch') as log_mock:
+            for name, expected_title, call in builders:
+                with self.subTest(builder=name):
+                    log_mock.reset_mock()
+                    self.assertIsNone(call())
+                    logged = [c.args[0] for c in log_mock.call_args_list]
+                    self.assertTrue(
+                        any(line.startswith('kickoff_missing=%s' % expected_title) for line in logged),
+                        '%s logged %r' % (name, logged),
+                    )
+
+    def test_missing_kickoff_on_rework_and_refill_keeps_the_pass(self):
+        # Blocker 5: a PR needs rework and a refill is due while worker.md is missing ->
+        # issue_scan_pass returns, logs both kickoff_missing entries, starts neither, leaves no pending entry.
+        cfg = base_config(repos=[APP_A], work_order={'min_active': 6, 'target_workers': 18, 'max_workers': 18})
+        cfg['issue_scan']['backlog_sweep_interval_seconds'] = 0
         missing_err = fw._sibling('worker_preamble', 'worker-preamble.py').MissingKickoffFileError
         head = 'a' * 40
         rework_pr = {
@@ -751,58 +967,35 @@ class PreambleAndMissingKickoff(unittest.TestCase):
             'comments': [{'body': 'Checks: FAIL head=%s' % head}],
             'files': [{'path': 'src/rework.ts'}],
         }
+        state = {}
         starts = []
         fleet_watch_test_env.guard_gh_writes(self)
         with patch.object(fw, 'run_gh', return_value=0), \
                 patch.object(fw, 'brief_lint_missing', return_value=[]), \
                 patch.object(fw, 'local_repo_selector', return_value='id:repo-1'), \
-                patch.object(fw, 'build_rework_start_command', side_effect=missing_err('missing worker.md')):
+                patch.object(fw, 'pr_base_ref', return_value='main'), \
+                patch.object(fw, '_with_preamble', side_effect=missing_err('missing worker.md')), \
+                patch.object(fw, 'log_fleet_watch') as log_mock:
             fw.begin_pass_counts()
             _n, bits = fw.issue_scan_pass(
-                cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, [],
-                list_issues=lambda repo: [make_issue(2, files=('b.ts',))] if repo == APP_A else [],
+                cfg, state, NOW, [],
+                list_issues=lambda _r: [],
                 pr_fetch=lambda _r: [rework_pr],
                 list_claimed=lambda _r: [],
                 gate_check=lambda _c: True,
                 admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0, 'cap': 18},
                 start_worker=lambda cmd: (starts.append(cmd), 0)[1],
+                pick_fn=lambda _r, **_k: {'selected': {'provider': 'claude', 'model': 'sonnet'}},
             )
             fw._PASS = None
-        self.assertIn('rework_kickoff_missing=50', bits)
-        self.assertIn('issue_start=2', bits)
-
-        # Backlog refill
-        with patch.object(fw, 'build_backlog_sweep_command', side_effect=missing_err('missing worker.md')):
-            sweep_bits = fw.issue_scan_try_backlog_sweep(
-                cfg, {}, NOW, [APP_A], 0, 'local', {'admitted': True, 'occupied': 0, 'cap': 18}, 0, [],
-                lambda _cmd: 0, None,
-                pick_fn=lambda _r, **_k: {'selected': {'provider': 'claude', 'model': 'sonnet'}},
-            )
-        self.assertEqual(sweep_bits, ['backlog_sweep_kickoff_missing=%s' % APP_A])
-
-        # Triage
-        with patch.object(fw, 'build_triage_command', side_effect=missing_err('missing worker.md')):
-            triage_bits, used = fw.issue_scan_try_triage(
-                cfg, {}, NOW, [APP_A], 'local', {'admitted': True, 'occupied': 0, 'cap': 18}, 0, [],
-                lambda _cmd: 0, list_backlog=lambda _r: {1: '2026-01-01T00:00:00Z'},
-                pick_fn=lambda _r, **_k: {'selected': {'provider': 'claude', 'model': 'sonnet'}},
-            )
-        self.assertEqual(used, 0)
-        self.assertIn('triage_kickoff_missing=%s' % APP_A, triage_bits)
-
-        # Fail-PM
-        fail_pr = {
-            'number': 51, 'state': 'OPEN', 'isDraft': False, 'headRefOid': head, 'headRefName': 'b',
-            'body': 'Closes #51', 'labels': [],
-            'comments': [{'body': 'Review: FAIL head=%s\ndesign issue' % head}],
-        }
-        with patch.object(fw, 'build_fail_pm_command', side_effect=missing_err('missing worker.md')):
-            line, started = fw.start_fail_pm(
-                cfg, APP_A, fail_pr, [], lambda _cmd: 0,
-                pick_fn=lambda _r, **_k: {'selected': {'provider': 'claude', 'model': 'sonnet'}},
-            )
-        self.assertFalse(started)
-        self.assertIn('missing kickoff', line)
+        logged = [c.args[0] for c in log_mock.call_args_list]
+        self.assertEqual(starts, [])
+        self.assertIn('rework_skip=50', bits)
+        self.assertIn('backlog_sweep_kickoff_missing=%s' % APP_A, bits)
+        self.assertTrue(any('kickoff_missing=#50|fullstack-dev' in line for line in logged), logged)
+        self.assertTrue(any('kickoff_missing=#0|architect-pm' in line for line in logged), logged)
+        self.assertFalse(state.get('issue_scan_backlog_sweep_pending'))
+        self.assertFalse(any(state.get('issue_scan_rework_pending', {}).values()))
 
 
 class IssueLabelGateOverlap(unittest.TestCase):

@@ -24,6 +24,7 @@ import contextlib
 import copy
 import datetime
 import fnmatch
+import functools
 import hashlib
 import importlib.util
 import json
@@ -82,6 +83,21 @@ def _with_preamble(text, role, repo=None):
 
 def _missing_kickoff_error():
     return _sibling('worker_preamble', 'worker-preamble.py').MissingKickoffFileError
+
+
+def _guard_missing_kickoff(title_of):
+    """Catch MissingKickoffFileError on a start builder, log kickoff_missing=<title>, and return None (#3184)."""
+    def decorate(fn):
+        @functools.wraps(fn)
+        def wrapped(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except _missing_kickoff_error() as error:
+                title = title_of(*args, **kwargs)
+                log_fleet_watch('kickoff_missing=%s: %s' % (title, one_line_reason(str(error))))
+                return None
+        return wrapped
+    return decorate
 
 
 class Urgent(str):
@@ -2796,6 +2812,7 @@ class PassCounts:
         self._phase_started = None
         self.starts = []
         self.worker_starts = 0
+        self.host_starts = {}
 
     def phase(self, name, now=None):
         """Close the running phase and open `name` (None closes only)."""
@@ -2828,19 +2845,59 @@ class PassCounts:
 _PASS = None
 _ENV_PASS_ID = None
 _ENV_NAMES_CACHE = None
+_LOADS_UNSET = object()
 _LOADS_PASS_ID = None
-_LOADS_CACHE = {}
+_LOADS_SNAPSHOT = _LOADS_UNSET
 
 
 def begin_pass_counts():
     """Start a new pass. Counts from the previous pass are dropped."""
-    global _PASS, _ENV_PASS_ID, _ENV_NAMES_CACHE, _LOADS_PASS_ID, _LOADS_CACHE
+    global _PASS, _ENV_PASS_ID, _ENV_NAMES_CACHE, _LOADS_PASS_ID, _LOADS_SNAPSHOT
     _PASS = PassCounts()
     _ENV_PASS_ID = id(_PASS)
     _ENV_NAMES_CACHE = None
     _LOADS_PASS_ID = id(_PASS)
-    _LOADS_CACHE = {}
+    _LOADS_SNAPSHOT = _LOADS_UNSET
     return _PASS
+
+
+def set_pass_host_loads(loads):
+    """Store the pass's single load-sensor snapshot for every caller in this pass (#3184)."""
+    global _LOADS_PASS_ID, _LOADS_SNAPSHOT
+    _LOADS_PASS_ID = id(_PASS) if _PASS is not None else None
+    _LOADS_SNAPSHOT = loads
+
+
+def pass_host_loads(host_loads=None):
+    """Explicit ``host_loads``, else the current pass snapshot, else None (never reads the real sensor)."""
+    if host_loads is not None:
+        return host_loads
+    if _PASS is not None and _LOADS_PASS_ID == id(_PASS) and _LOADS_SNAPSHOT is not _LOADS_UNSET:
+        return _LOADS_SNAPSHOT
+    return None
+
+
+def _host_start_key(host, config=None):
+    local = ((config or {}).get('local_host') or '').strip() if isinstance(config, dict) else ''
+    name = (host or '').strip()
+    if not name or name == 'local':
+        return local or 'local'
+    return name
+
+
+def count_host_started(host, config=None):
+    """Record one completed start on ``host`` in the current pass so hardware headroom shrinks per start (#3184)."""
+    if _PASS is None:
+        return
+    key = _host_start_key(host, config)
+    _PASS.host_starts[key] = _PASS.host_starts.get(key, 0) + 1
+
+
+def pass_host_started(host, config=None):
+    """Completed starts recorded on ``host`` so far in the current pass (#3184)."""
+    if _PASS is None:
+        return 0
+    return _PASS.host_starts.get(_host_start_key(host, config), 0)
 
 
 def pass_phase(name):
@@ -3585,23 +3642,54 @@ def terminal_title_set(result):
     return out
 
 
-def fleet_terminal_titles(config, rpc_call, local_term_out=None, hosts=None):
-    """Set of live terminal titles across this host and every remote Orca environment (#3184)."""
+TERMINAL_TITLES_CACHE_SECONDS = 3600
+
+
+def fleet_terminal_titles(config, rpc_call, local_term_out=None, hosts=None,
+                          state=None, now=None, local_read_ok=None, log_bits=None):
+    """Set of live terminal titles across this host and every remote Orca environment (#3184).
+
+    Caches each host's last good read in ``state['terminal_titles_cache']`` for up to 60 minutes so a
+    temporarily unreadable host still holds known duplicates and logs ``terminal_list_failed=<host>``."""
     out = set()
+    ts = time.time() if now is None else float(now)
+    cache = state.setdefault('terminal_titles_cache', {}) if isinstance(state, dict) else None
+    recorded = log_bits if log_bits is not None else []
+
+    def _record_good(host_key, titles):
+        out.update(titles)
+        if cache is not None:
+            cache[host_key] = {'titles': sorted(titles), 'at': ts}
+
+    def _record_fail(host_key, label):
+        bit = 'terminal_list_failed=%s' % label
+        recorded.append(bit)
+        log_fleet_watch(bit)
+        if cache is not None:
+            entry = cache.get(host_key)
+            if isinstance(entry, dict) and ts - float(entry.get('at') or 0) <= TERMINAL_TITLES_CACHE_SECONDS:
+                out.update(t for t in (entry.get('titles') or ()) if isinstance(t, str) and t)
+
+    target_hosts = sweep_hosts(config) if hosts is None else hosts
+    handled_local = False
     if local_term_out is not None:
-        out |= terminal_title_set(local_term_out)
-    else:
-        try:
-            out |= terminal_title_set(rpc_call('terminal', 'list', '--json'))
-        except SEND_ERRORS:
-            pass
-    for host in (sweep_hosts(config) if hosts is None else hosts):
+        _record_good('', terminal_title_set(local_term_out))
+        handled_local = True
+    elif local_read_ok is False:
+        _record_fail('', 'local')
+        handled_local = True
+
+    for host in target_hosts:
         if not host:
-            continue
+            if handled_local:
+                continue
+            handled_local = True
+        host_key = host or ''
+        label = host or 'local'
         try:
-            out |= terminal_title_set(rpc_call('terminal', 'list', '--environment', host, '--json'))
+            _record_good(host_key, terminal_title_set(rpc_call('terminal', 'list', *_env_args(host_key), '--json')))
         except SEND_ERRORS:
-            continue
+            _record_fail(host_key, label)
     return out
 
 
@@ -8382,6 +8470,7 @@ def _allowed_file_lines(pr_row):
     return '\n'.join('- %s' % path for path in pr_file_paths(pr_row))
 
 
+@_guard_missing_kickoff(lambda _config, _repo, pr_row, *_a, **_kw: '#%d|fullstack-dev' % pr_row['number'])
 def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=None, strong=False):
     """route or sensitive_pick is an explicit (agent, model, tag) pair; when omitted, worker-startup.sh picks once
     after placement using --tier strong (when strong=True) and --sensitive (#2374)."""
@@ -8548,6 +8637,7 @@ def backlog_sweep_brief(config, supply):
     return _BACKLOG_SWEEP_BRIEF.format(supply=supply, target=target, room=max(target - supply, 0))
 
 
+@_guard_missing_kickoff(lambda *_a, **_kw: _BACKLOG_SWEEP_TITLE)
 def build_backlog_sweep_command(config, repo, agent, model, supply=0, placement=None):
     """placement is (host, repo_id) to start on a remote host, as in build_issue_start_command."""
     scan = config['issue_scan']
@@ -8624,9 +8714,8 @@ def issue_scan_try_backlog_sweep(
         if not placed:
             return ['backlog_sweep_skip_load']
         repo, placement = placed
-    try:
-        command = build_backlog_sweep_command(config, repo, chosen[0], chosen[1], supply, placement)
-    except _missing_kickoff_error():
+    command = build_backlog_sweep_command(config, repo, chosen[0], chosen[1], supply, placement)
+    if command is None:
         return ['backlog_sweep_kickoff_missing=%s' % repo]
     state['issue_scan_backlog_sweep_pending'] = True
     if persist_state:
@@ -8634,6 +8723,7 @@ def issue_scan_try_backlog_sweep(
     if start_worker(command) == 0:
         state['issue_scan_backlog_sweep_at'] = now
         count_worker_started()
+        count_host_started(placement[0] if placement else host, config)
         log_bits = ['backlog_sweep_start=architect-pm']
     else:
         count_failed()
@@ -8697,6 +8787,7 @@ def triage_backlog_has_new(backlog, last):
         return True
 
 
+@_guard_missing_kickoff(lambda *_a, **_kw: '#0|architect-pm')
 def build_triage_command(config, repo, agent, model):
     scan = config['issue_scan']
     root = _issue_scan_repo_root(config, repo)
@@ -8756,6 +8847,7 @@ def fail_pm_skip_reason(pr_row):
     return None
 
 
+@_guard_missing_kickoff(lambda _config, _repo, _pr_row, issue, *_a, **_kw: '#%d|architect-pm' % issue)
 def build_fail_pm_command(config, repo, pr_row, issue, agent, model):
     """worker-startup argv for one architect-pm on the PR's issue, brief from fail-to-pm-brief.md, or None without a repo root."""
     scan = config['issue_scan']
@@ -8809,10 +8901,7 @@ def start_fail_pm(config, repo, pr_row, workers, start_worker, pick_fn=None, can
     chosen = choose_pick((pick_fn or pick_role)('architect-pm', avoid_family=_avoid_family(builder)), builder)
     if not chosen:
         return refused('no architect-pm model free')
-    try:
-        command = build_fail_pm_command(config, repo, pr_row, issues[0], chosen[0], chosen[1])
-    except _missing_kickoff_error() as error:
-        return refused('missing kickoff: %s' % one_line_reason(str(error)))
+    command = build_fail_pm_command(config, repo, pr_row, issues[0], chosen[0], chosen[1])
     if command is None:
         return refused('no repo root')
     # Only a live architect-pm on the issue blocks this start: the PR's own builder carries `#<issue>|<role>` too.
@@ -8952,21 +9041,18 @@ def _host_occupied_count(host, config, workers):
     return count
 
 
-def read_fleet_host_loads(config, host_loads=None):
-    """Return explicit ``host_loads``, else read once per pass via worker-placement's load sensor (failing soft to None)."""
-    if host_loads is not None:
-        return host_loads
+def read_fleet_host_loads(config, host_loads=None, read_sensor=False):
+    """Return explicit ``host_loads`` or the current pass snapshot.
+
+    Reads worker-placement's load sensor only when ``read_sensor=True`` (once per pass in ``_main``), so tests
+    and direct callers with no snapshot use fixed defaults and never run the real sensor (#3184)."""
+    snap = pass_host_loads(host_loads)
+    if snap is not None or not read_sensor:
+        return snap
     try:
         placement = _sibling('worker_placement', 'worker-placement.py')
         sensor = placement.load_sensor_path(config or {})
-        cache_key = str(sensor)
-        use_cache = _PASS is not None and _LOADS_PASS_ID == id(_PASS)
-        if use_cache and cache_key in _LOADS_CACHE:
-            return _LOADS_CACHE[cache_key]
-        result = placement.read_loads(sensor, timeout=15.0) if sensor.is_file() else None
-        if use_cache:
-            _LOADS_CACHE[cache_key] = result
-        return result
+        return placement.read_loads(sensor, timeout=15.0) if sensor.is_file() else None
     except Exception:
         return None
 
@@ -9335,11 +9421,7 @@ def issue_scan_try_triage(
         if not chosen:
             log_bits.append('triage_pick_blocked')
             continue
-        try:
-            command = build_triage_command(config, repo, chosen[0], chosen[1])
-        except _missing_kickoff_error():
-            log_bits.append('triage_kickoff_missing=%s' % repo)
-            continue
+        command = build_triage_command(config, repo, chosen[0], chosen[1])
         if command is None:
             log_bits.append('triage_skip_root')
             continue
@@ -9358,6 +9440,7 @@ def issue_scan_try_triage(
             if urgent and not keeping and notices is not None:
                 notices.append('work order: %d active, grill backlog' % active)
             count_worker_started()
+            count_host_started(host, config)
         else:
             log_bits.append('triage_fail')
             count_failed()
@@ -10272,7 +10355,17 @@ def start_cost(command):
     return START_COST_OTHER
 
 
+def floor_wave_start_cost(command):
+    """Cost for a floor-wave start: a command with no --agent may still pick Antigravity in worker-startup.sh (#3184)."""
+    if isinstance(command, (list, tuple)) and '--agent' in command:
+        index = command.index('--agent') + 1
+        if index < len(command):
+            return agent_start_cost(command[index])
+    return START_COST_AGY
+
+
 PASS_HARD_END = 250.0  # the pass stops new work here, ahead of the automation's 280 s precheck timeout (#1838)
+PASS_KILL_LIMIT = 280.0  # automation precheck timeout that kills a running pass (#3184)
 _DEADLINE_SKIPPED = []
 
 
@@ -10315,14 +10408,14 @@ def start_fits_pass(cost, floor_wave=False):
     """True while elapsed + cost + START_TAIL fits PASS_HARD_END, so a start and the work after it end by the hard
     end (#1820). Without the tail, two starts of about 100 s ended passes at 252 and 258 s. Verifier and fixer
     starts skip START_FINISH_BY (#1838) but not this. When ``floor_wave`` is True (under ``min_active`` and no wave
-    started yet this pass), allow the first parallel wave while elapsed + cost fits PASS_HARD_END so the wave still
-    finishes with its tail ahead of the 280 s precheck timeout (#3184). With no clock (tests, direct use) True."""
+    started yet this pass), allow the first parallel wave while elapsed + cost + START_TAIL fits PASS_KILL_LIMIT
+    (280 s) using its real start cost (#3184). With no clock (tests, direct use) True."""
     if _PASS_BEGAN is None:
         return True
     elapsed = time.time() - _PASS_BEGAN
     if elapsed + cost + START_TAIL <= PASS_HARD_END:
         return True
-    return bool(floor_wave and elapsed + cost <= PASS_HARD_END)
+    return bool(floor_wave and elapsed + cost + START_TAIL <= PASS_KILL_LIMIT)
 
 
 def start_allowed(cost):
@@ -12106,6 +12199,17 @@ def default_babysit_start(command, run=subprocess.run):
     )
 
 
+def _babysit_command_title(_config, _repo, pr_row, kind, *_a, standing_host=None, **_kw):
+    if kind == 'secops':
+        return '#%s|%s' % (pr_row['number'], SECOPS_ROLE)
+    if kind == 'verifier' and standing_host:
+        return '#%s|qa-sdet|standing' % pr_row['number']
+    if kind == 'verifier':
+        return '#%s|qa-sdet' % pr_row['number']
+    return '#%s|fullstack-dev' % pr_row['number']
+
+
+@_guard_missing_kickoff(_babysit_command_title)
 def build_babysit_command(config, repo, pr_row, kind, agent, model, builder, verdict_tag='', standing_host=None, on_host=None):
     startup, run_id, from_terminal, roots = babysit_settings(config)
     root = roots.get(repo)
@@ -12580,11 +12684,7 @@ def standing_route(
                 trial_event('wake', 'standing', host, now, dispatch_id=rec['dispatch_id'], repo=repo, pr=number, head=head,
                             prs_done=len(rec['prs_assigned']), headroom_pct=headroom if headroom is not None else '')
                 return 'assigned'
-        try:
-            command = build_babysit_command(config, repo, pr_row, 'verifier', cfg['agent'], cfg['model'], builder, tag, standing_host=host)
-        except _missing_kickoff_error():
-            log_bits.append('standing_kickoff_missing=%s' % number)
-            return 'fallback'
+        command = build_babysit_command(config, repo, pr_row, 'verifier', cfg['agent'], cfg['model'], builder, tag, standing_host=host)
         if command is None:
             return 'fallback'
         result = start_worker(command)
@@ -12604,6 +12704,7 @@ def standing_route(
                     prs_done=1, headroom_pct=headroom if headroom is not None else '')
         remember_started_dispatch(state, result, 'verifier', repo)
         _standing_own_head(state, did, repo, number, head)
+        count_host_started(host, config)
         return 'started'
     return 'fallback'
 
@@ -13390,12 +13491,7 @@ def babysit_pass(
         if not start_fits_pass(agent_start_cost(agent)):
             lines.append(_babysit_line(repo, number, head, 'skip', 'secops-deadline'))
             return
-        try:
-            command = build_babysit_command(config, repo, pr_row, 'secops', agent, model, builder, tag)
-        except _missing_kickoff_error():
-            lines.append(_babysit_line(repo, number, head, 'skip', 'secops-kickoff-missing'))
-            log_bits.append('secops_kickoff_missing=%s' % number)
-            return
+        command = build_babysit_command(config, repo, pr_row, 'secops', agent, model, builder, tag)
         if command is None:
             lines.append(_babysit_line(repo, number, head, 'skip', 'no-root'))
             return
@@ -13421,6 +13517,7 @@ def babysit_pass(
         state.setdefault('secops_started', {})[mark_key] = {'head': head, 'at': now}
         started += 1
         count_worker_started()
+        count_host_started('', config)
         lines.append(_babysit_line(repo, number, head, 'secops', detail))
         log_bits.append('secops=%s' % number)
         if persist_state:
@@ -13758,17 +13855,12 @@ def babysit_pass(
                     persist_state()
                 continue
         # A verifier for a Review PASS head may take one seat over work_order.max_workers, so merges are not blocked (#1957).
-        if kind == 'verifier' and at_max_workers(config, workers, slack=1 if review_passed_at_head(pr_row) else 0):
+        if kind == 'verifier' and at_max_workers(config, workers, slack=1 if review_passed_at_head(pr_row) else 0, host_loads=pass_host_loads()):
             lines.append(_babysit_line(repo, number, head, 'skip', 'max-workers'))
             log_bits.append('max_workers=%s' % number)
             count_refused(MAX_WORKERS_REASON)
             continue
-        try:
-            command = build_babysit_command(config, repo, pr_row, kind, agent, model, builder, tag, on_host=remote_host)
-        except _missing_kickoff_error():
-            lines.append(_babysit_line(repo, number, head, 'skip', 'kickoff-missing'))
-            log_bits.append('babysit_kickoff_missing=%s' % number)
-            continue
+        command = build_babysit_command(config, repo, pr_row, kind, agent, model, builder, tag, on_host=remote_host)
         if command is None:
             lines.append(_babysit_line(repo, number, head, 'skip', 'no-root'))
             continue
@@ -13824,6 +13916,7 @@ def babysit_pass(
                             headroom_pct='' if headroom is None else headroom)
         started += step
         count_worker_started()
+        count_host_started(remote_host or '', config)
         gap = review_to_verifier_s(pr_row, head, now) if action == 'verifier' else None
         lines.append(_babysit_line(repo, number, head, action, detail if gap is None else '%s review_to_verifier_s=%d' % (detail, gap)))
         log_bits.append('%s=%s' % (action, number))
@@ -14413,7 +14506,8 @@ def free_slots_line(config, workers, log_bits, host_loads=None):
 
     Per host counts come from the inventory at pass start, so the workers this pass started come off the total.
     A host that admits nothing has no free slot, and a scan that could start nothing prints no line."""
-    order = work_order_settings(config, host_loads=host_loads, workers=workers)
+    loads = pass_host_loads(host_loads)
+    order = work_order_settings(config, host_loads=loads, workers=workers)
     if order is None or any(bit.startswith(('issue_scan_off', 'issue_scan_inventory_failed', 'issue_scan_gate='))
                             for bit in log_bits):
         return None
@@ -14423,8 +14517,8 @@ def free_slots_line(config, workers, log_bits, host_loads=None):
         cap = receipt.get('cap')
         occupied = receipt.get('occupied') or 0
         room = (config['host_caps'][host] if cap is None else cap) - occupied
-        if isinstance(host_loads, dict) and host in host_loads:
-            hw = hardware_host_headroom(host, config, host_loads, occupied=occupied)
+        if isinstance(loads, dict) and host in loads:
+            hw = hardware_host_headroom(host, config, loads, occupied=occupied, pending=pass_host_started(host, config))
             if hw['breached']:
                 room = 0
             elif hw['addable'] is not None:
@@ -14442,10 +14536,7 @@ def free_slots_line(config, workers, log_bits, host_loads=None):
 def issue_scan_pass(config, state, now, workers, *args, **kwargs):
     """The pass of `_issue_scan_pass`, plus fill-gap, under-floor and free-slot lines when starts fell short (#1778, #2454, #2920)."""
     deferred = []
-    auto_target, auto_max = work_order_is_auto(config)
-    effective_loads = kwargs.get('host_loads')
-    if effective_loads is None and (auto_target or auto_max):
-        effective_loads = read_fleet_host_loads(config)
+    effective_loads = pass_host_loads(kwargs.get('host_loads'))
     if effective_loads is not None:
         kwargs = dict(kwargs, host_loads=effective_loads)
     notices, log_bits = _issue_scan_pass(config, state, now, workers, *args, deferred=deferred, **kwargs)
@@ -14600,8 +14691,7 @@ def _issue_scan_pass(
         start_detached = default_detached_start
 
     host = scan.get('host') or 'local'
-    auto_target, auto_max = work_order_is_auto(config)
-    effective_loads = read_fleet_host_loads(config, host_loads) if (host_loads is not None or auto_target or auto_max) else None
+    effective_loads = pass_host_loads(host_loads)
     seen_refusals = len(USAGE_GATE_REFUSALS)
     if not gate_check(config):
         fresh = USAGE_GATE_REFUSALS[seen_refusals:]
@@ -14875,6 +14965,7 @@ def _issue_scan_pass(
                             persist_state()
                     if started:
                         extra_starts += 1
+                        count_host_started(host, config)
                         log_bits.append('fail_pm_start=%d' % pr_num)
                 if not mailed:
                     log_bits.append('rework_fail_digest=%d' % pr_num)
@@ -14941,11 +15032,7 @@ def _issue_scan_pass(
             strong_rework = rework_needs_strong(repo, pr_row, int(rounds.get(pr_key, 0)))
             if strong_rework:
                 log_bits.append('rework_strong=%d' % pr_num)
-            try:
-                command = build_rework_start_command(config, repo, pr_row, strong=strong_rework)
-            except _missing_kickoff_error():
-                log_bits.append('rework_kickoff_missing=%d' % pr_num)
-                continue
+            command = build_rework_start_command(config, repo, pr_row, strong=strong_rework)
             if command is None:
                 log_bits.append('rework_skip=%d' % pr_num)
                 continue
@@ -14982,6 +15069,7 @@ def _issue_scan_pass(
                 if not conflict_only:
                     rounds[pr_key] = rounds.get(pr_key, 0) + 1
                 extra_starts += 1
+                count_host_started(host, config)
                 notices.append('rework %s #%d %s' % (repo, pr_num, head[:8]))
                 log_bits.append('rework_start=%s' % head[:8])
                 count_worker_started()
@@ -15292,7 +15380,7 @@ def _issue_scan_pass(
             count_refused(refusal_token(why))
             return False
         base_occupied = receipt.get('occupied') or 0
-        pending_here = pass_starts.get(candidate, 0) + waiting_there
+        pending_here = max(pass_starts.get(candidate, 0), pass_host_started(candidate, config)) + waiting_there
         occupied_now = base_occupied + pending_here
         if isinstance(effective_loads, dict) and candidate in effective_loads:
             hw = hardware_host_headroom(candidate, config, effective_loads, occupied=base_occupied, pending=pending_here)
@@ -15373,7 +15461,7 @@ def _issue_scan_pass(
     if not spill_hosts and isinstance(effective_loads, dict) and host in effective_loads:
         local_hw = hardware_host_headroom(
             host, config, effective_loads,
-            occupied=(admission.get('occupied') or 0), pending=extra_starts,
+            occupied=(admission.get('occupied') or 0), pending=max(extra_starts, pass_host_started(host, config)),
         )
         if local_hw['breached'] or (local_hw['addable'] is not None and local_hw['addable'] <= 0):
             why = local_hw['reason'] or 'load_ceiling'
@@ -15407,14 +15495,15 @@ def _issue_scan_pass(
 
     def local_is_full():
         local_waiting = sum(1 for item in waiting if not item.placement)
+        pending_local = max(extra_starts, pass_host_started(host, config)) + local_waiting
         if not remote_hosts and isinstance(effective_loads, dict) and host in effective_loads:
             local_hw = hardware_host_headroom(
                 host, config, effective_loads,
-                occupied=(admission.get('occupied') or 0), pending=extra_starts + local_waiting,
+                occupied=(admission.get('occupied') or 0), pending=pending_local,
             )
             if local_hw['breached'] or (local_hw['addable'] is not None and local_hw['addable'] <= 0):
                 return True
-        return not remote_hosts and not _issue_scan_has_slot(host, config, admission, extra_starts + local_waiting)
+        return not remote_hosts and not _issue_scan_has_slot(host, config, admission, pending_local)
 
     def must_run_first(repo, row):
         """True when the waiting starts have to finish before this issue is looked at."""
@@ -15478,8 +15567,10 @@ def _issue_scan_pass(
             remember_started_dispatch(state, started_worker, 'issue', repo)
             if placement:
                 pass_starts[placement[0]] = pass_starts.get(placement[0], 0) + 1
+                count_host_started(placement[0], config)
             else:
                 extra_starts += 1
+                count_host_started(host, config)
             started.setdefault(repo, []).append(row['number'])
             started_at.setdefault(repo, {})[str(row['number'])] = now
             act(['gh', 'issue', 'edit', str(row['number']), '--repo', repo, '--remove-label', 'ready-for-agent'])
@@ -15509,7 +15600,7 @@ def _issue_scan_pass(
         floor_wave = under_floor_first_wave()
         for item in wave:
             # Preparing the later starts of the wave took time, so check again.
-            check_cost = start_cost(item.command) if floor_wave else item.cost
+            check_cost = floor_wave_start_cost(item.command) if floor_wave else item.cost
             if start_fits_pass(check_cost, floor_wave=floor_wave):
                 ready.append(item)
             else:
@@ -15690,8 +15781,7 @@ def _issue_scan_pass(
         # PASS_HARD_END, not START_FINISH_BY: the notice, PR and scan steps before this use about 110 s, so no start
         # fit 140 s and the fleet filled at 0 or 1 per pass (#2009). Supply made the same change (#1889).
         floor_wave = under_floor_first_wave()
-        base_cost = start_cost(command)
-        cost = base_cost if floor_wave else base_cost + (START_COST_SHARED if waiting else 0.0)
+        cost = floor_wave_start_cost(command) if floor_wave else start_cost(command) + (START_COST_SHARED if waiting else 0.0)
         if not start_fits_pass(cost, floor_wave=floor_wave):
             hold_for_budget(repo, row)
             continue
@@ -17519,6 +17609,7 @@ def _main():
     term_times = {}
     term_branches = {}
     term_out = None
+    term_title_logs = []
     terminal_list_ok = True
     pass_phase('terminals')
     try:
@@ -17527,7 +17618,13 @@ def _main():
         term_branches = terminal_branch_map(term_out)
     except SEND_ERRORS:
         terminal_list_ok = False
-    term_titles = fleet_terminal_titles(config, rpc, local_term_out=term_out)
+    term_titles = fleet_terminal_titles(
+        config, rpc, local_term_out=term_out, local_read_ok=terminal_list_ok,
+        state=state, now=now, log_bits=term_title_logs,
+    )
+    auto_target, auto_max = work_order_is_auto(config)
+    pass_loads = read_fleet_host_loads(config, read_sensor=True) if (auto_target or auto_max) else None
+    set_pass_host_loads(pass_loads)
     pass_prs = {}
 
     def fetch_once(repo):
@@ -17708,6 +17805,7 @@ def _main():
             workflow_watch_prior=workflow_watch_prior,
             babysit_repos=babysit_dispatch_repos(config),
             terminal_titles=term_titles,
+            host_loads=pass_loads,
         ), ([], []))
         notices += scan_extra
     if inventory_ok and not gh_read_only:
@@ -17764,7 +17862,7 @@ def _main():
             return out
 
         notices += run_phase('stage_budget', stage_budgets, [])
-    status = work_order_status_notice(config, state, now, workers, _PASS.started if _PASS is not None else 0)
+    status = work_order_status_notice(config, state, now, workers, _PASS.started if _PASS is not None else 0, host_loads=pass_loads)
     if status:
         notices.append(status)
     notices += usage_gate_notices(state, now)
@@ -17855,6 +17953,7 @@ def _main():
         parts.append(pass_deadline_line())
     if not terminal_list_ok:
         parts.append('terminal_list_failed')
+    parts.extend(bit for bit in term_title_logs if bit != 'terminal_list_failed=local' or terminal_list_ok)
     if inventory_ok:
         parts.extend(pass_waste_parts(workers))  # read by the hourly metrics line (#1957)
     if backup_age is not None:

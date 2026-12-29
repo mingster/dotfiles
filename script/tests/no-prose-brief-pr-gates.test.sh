@@ -13,6 +13,7 @@ check_pr="$root/script/check-pr-body.sh"
 
 tmp=$(cd -P "$(mktemp -d)" && pwd)
 trap 'rm -rf "$tmp"' EXIT
+export FLEET_WATCH_LOG_PATH="$tmp/fleet-watch.log"
 
 pass=0
 fail=0
