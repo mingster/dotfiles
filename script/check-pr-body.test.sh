@@ -234,6 +234,28 @@ run "$TMP/nosc.md"
 if [ "$rc" -eq 1 ] && grep -qF "Readers:" <<<"$out" && grep -qF "Perf:" <<<"$out" && grep -qF "Decisions:" <<<"$out"; then
   ok "refusal hint names Readers:, Perf:, and Decisions:"; else bad "refusal hint (rc=$rc, $out)"; fi
 
+# #3269: top-level Python edits ignore def hunk headers; inline Readers: stops at sibling metadata labels.
+cat >"$TMP/py-top-level.diff" <<'D'
+diff --git a/lib/guard.py b/lib/guard.py
+--- a/lib/guard.py
++++ b/lib/guard.py
+@@ -40,4 +40,4 @@ def check_command(command):
+ OTHER = 1
+-MUGGLE_SKILLS = {"a"}
++MUGGLE_SKILLS = {"a", "unslop"}
+D
+run --diff "$TMP/py-top-level.diff" "$TMP/good.md"
+[ "$rc" -eq 0 ] && ok "top-level Python edit under def hunk header requires no Readers:" || bad "py top-level (rc=$rc, $out)"
+{ cat "$TMP/good.md"; printf '\nReaders: shared is covered by script/tests/test_shared.py\nPerf: n/a: no data reads changed\nMobile parity: n/a (dotfiles)\nDecisions: none\n'; } >"$TMP/readers-sibling.md"
+run --diff "$TMP/shared.diff" "$TMP/readers-sibling.md"
+[ "$rc" -eq 0 ] && ok "inline Readers: followed directly by sibling metadata labels passes" || bad "readers sibling (rc=$rc, $out)"
+{ cat "$TMP/good.md"; printf '\nReaders:\nshared: caller only\nPerf: n/a: no data reads changed\nMobile parity: n/a (dotfiles)\n'; } >"$TMP/readers-bare-sibling.md"
+run --diff "$TMP/shared.diff" "$TMP/readers-bare-sibling.md"
+refusal_line=$(head -1 <<<"$out")
+if [ "$rc" -eq 1 ] && grep -qF "shared: caller only" <<<"$refusal_line" && ! grep -qF "Perf:" <<<"$refusal_line" && ! grep -qF "Mobile parity:" <<<"$refusal_line"; then
+  ok "bare Readers: item before sibling metadata labels still fails without flagging sibling labels"; else bad "readers bare sibling (rc=$rc, $out)"; fi
+rm -f "$TMP/py-top-level.diff" "$TMP/readers-sibling.md" "$TMP/readers-bare-sibling.md"
+
 run "$TMP/missing.md"
 [ "$rc" -eq 2 ] && ok "a missing file is a usage error" || bad "missing file (rc=$rc)"
 run

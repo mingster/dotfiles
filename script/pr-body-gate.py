@@ -247,33 +247,48 @@ def changed_definitions(diff):
     names = []
     path = ''
     hunk_name = None
+    hunk_needs_indent = False
     hunk_counted = True
     for line in (diff or '').splitlines():
         if line.startswith('+++ '):
             path = line[4:].strip()
             path = path[2:] if path.startswith('b/') else path
+            hunk_name = None
+            hunk_needs_indent = False
+            hunk_counted = True
             continue
         if line.startswith('--- ') or line.startswith('diff --git'):
+            hunk_name = None
+            hunk_needs_indent = False
+            hunk_counted = True
             continue
         if _TEST_PATH.search(path):
             continue
         if line.startswith('@@'):
             context = line.split('@@', 2)[2] if line.count('@@') >= 2 else ''
             hunk_name = _definition_name(context, path)
+            hunk_needs_indent = bool(hunk_name and (not path or path.endswith('.py')) and _DEF_PATTERNS[0].match(context))
             hunk_counted = False
             continue
         if line[:1] not in ('+', '-'):
             continue
-        name = _definition_name(line[1:], path) if line.startswith('-') else None
-        for found in (name, None if hunk_counted else hunk_name):
-            if found and found not in names:
-                names.append(found)
-        hunk_counted = True
+        content = line[1:]
+        name = _definition_name(content, path) if line.startswith('-') else None
+        if name and name not in names:
+            names.append(name)
+        if not hunk_counted and hunk_name:
+            if not hunk_needs_indent or (content[:1] in (' ', '\t') and bool(content.strip())):
+                if hunk_name not in names:
+                    names.append(hunk_name)
+                hunk_counted = True
     return names
 
 
 _LIST_ITEM = re.compile(r'^\s*(?:[-*]|[0-9]+[.)])\s+\S')
-_OTHER_LABEL = re.compile(r'^(?:\*\*)?(?:Decisions|Builder|Perf|Tests|Checks):(?:\*\*)?', re.I)
+_OTHER_LABEL = re.compile(
+    r'^(?:\*\*)?(?:Perf|Mobile parity|Decisions|Builder|Tests|Checks|Readers)(?:\*\*)?:(?:\*\*)?',
+    re.I,
+)
 
 
 def _labeled_section(body, label):
@@ -288,7 +303,8 @@ def _labeled_section(body, label):
             continue
         chunk = [match.group(1)]
         for rest in lines[index + 1:]:
-            if not rest.strip() or _ANY_HEAD.match(rest.strip()):
+            stripped = rest.strip()
+            if not stripped or _ANY_HEAD.match(stripped) or _OTHER_LABEL.match(stripped):
                 break
             chunk.append(rest)
         return '\n'.join(chunk)
