@@ -40,6 +40,8 @@ SETTLED = {'succeeded', 'failed', 'cancelled', 'completed'}  # the only states a
 BUSY_ACTIVITY = {'working', 'waiting', 'blocked'}
 WORKSPACE_LIMIT = 1000
 QA_ROLE_RE = re.compile(r'^\s*(?:Worker role|Role):\s*qa-sdet\b', re.I | re.M)
+GITHUB_RATE_LIMIT_FLOOR = 500
+GITHUB_BUDGET_LOG = '[budget] GitHub core rate_limit < 500: pausing non-essential gh scans.'
 
 
 class Unreadable(Exception):
@@ -75,9 +77,62 @@ def gh_list(kind, repo, fields, limit):
     return rows
 
 
+def fetch_github_rate_limit(run=subprocess.run):
+    """GitHub REST core rate_limit remaining count, or None when gh fails or is unparseable (R13, #3180)."""
+    try:
+        proc = run(['gh', 'api', 'rate_limit'], capture_output=True, text=True, timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if getattr(proc, 'returncode', 1) != 0:
+        return None
+    raw = (getattr(proc, 'stdout', None) or '').strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        return int(raw)
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if isinstance(data, int) and not isinstance(data, bool):
+        return data
+    if not isinstance(data, dict):
+        return None
+    core = (data.get('resources') or {}).get('core') if isinstance(data.get('resources'), dict) else None
+    remaining = core.get('remaining') if isinstance(core, dict) else None
+    if remaining is None and isinstance(data.get('rate'), dict):
+        remaining = data['rate'].get('remaining')
+    return remaining if isinstance(remaining, int) and not isinstance(remaining, bool) else None
+
+
+def is_github_budget_low(remaining):
+    """True when core GitHub rate_limit remaining is strictly below GITHUB_RATE_LIMIT_FLOOR (R13, #3180)."""
+    return isinstance(remaining, int) and not isinstance(remaining, bool) and remaining < GITHUB_RATE_LIMIT_FLOOR
+
+
+def github_budget_remaining(state, now, rate_limit_fn=None):
+    """Core GitHub rate_limit remaining from callback, env, or fresh fleet-watch state (R13, #3180)."""
+    if rate_limit_fn is not None:
+        return rate_limit_fn()
+    if os.environ.get('ELON_TICK_CHECK_RATE_LIMIT') == '1':
+        return fetch_github_rate_limit()
+    env_val = (os.environ.get('GITHUB_RATE_LIMIT_REMAINING') or '').strip()
+    if env_val.isdigit():
+        return int(env_val)
+    if isinstance(state, dict):
+        entry = state.get('github_rate_limit')
+        if isinstance(entry, dict):
+            at = entry.get('at')
+            if at is None or now - float(at) <= HEAVY_STATE_SECONDS:
+                rem = entry.get('remaining')
+                if isinstance(rem, int) and not isinstance(rem, bool):
+                    return rem
+    return None
+
+
 # ---- gather ---------------------------------------------------------------------------------------------------
 
-def gather(args, config):
+def gather(args, config, rate_limit_fn=None):
     """Every outside read in one place. Each key holds data, or an Unreadable for a source that failed."""
     snap = {'run': args.run, 'now': time.time(), 'config': config, 'repos': {}}
 
@@ -87,22 +142,31 @@ def gather(args, config):
         except Unreadable as e:
             snap[key] = e
 
+    attempt('state', lambda: read_json(args.state))
+    remaining = github_budget_remaining(snap['state'], snap['now'], rate_limit_fn=rate_limit_fn)
+    snap['github_rate_limit_remaining'] = remaining
+    snap['github_budget_paused'] = is_github_budget_low(remaining)
     repos = (config.get('pr_watch') or {}).get('repos') or (config.get('issue_scan') or {}).get('repos') or []
-    for repo in repos:
-        entry = {}
-        try:
-            entry['prs'] = gh_list('pr', repo, 'number,title,body,headRefName,headRefOid,labels,comments', PR_LIMIT)
-        except Unreadable as e:
-            entry['prs'] = e
-        try:
-            entry['issues'] = gh_list('issue', repo, 'number,title,body,labels,createdAt,blockedBy', ISSUE_LIMIT)
-        except Unreadable as e:
-            entry['issues'] = e
-        snap['repos'][repo] = entry
+    if snap['github_budget_paused']:
+        print(GITHUB_BUDGET_LOG, file=sys.stderr)
+        for repo in repos:
+            reason = '%s: GitHub core rate_limit < %d (budget paused)' % (repo, GITHUB_RATE_LIMIT_FLOOR)
+            snap['repos'][repo] = {'prs': Unreadable(reason), 'issues': Unreadable(reason)}
+    else:
+        for repo in repos:
+            entry = {}
+            try:
+                entry['prs'] = gh_list('pr', repo, 'number,title,body,headRefName,headRefOid,labels,comments', PR_LIMIT)
+            except Unreadable as e:
+                entry['prs'] = e
+            try:
+                entry['issues'] = gh_list('issue', repo, 'number,title,body,labels,createdAt,blockedBy', ISSUE_LIMIT)
+            except Unreadable as e:
+                entry['issues'] = e
+            snap['repos'][repo] = entry
     attempt('tasks', lambda: tasks(args.run))
     attempt('workers', lambda: workers(args.run))
     attempt('cleanup', lambda: cleanup_plan(args.run, snap['workers']))
-    attempt('state', lambda: read_json(args.state))
     snap['fleet_watch'] = fleet_watch_status()
     snap['waiter'] = waiter_alive(args.run)
     snap['real_live'] = real_live_count()
@@ -827,7 +891,7 @@ def check_watch(snap):
         elif v.startswith('UNKNOWN_COVERAGE'):
             out += not_checked('W2', 'worker %s screen unreadable' % d)
         elif not v.startswith('OK'):
-            out.append('[W2] worker %s is %s; act on it per pstack Orchestrate' % (d, v[:160]))
+            out.append('[W2] worker %s is %s; act on it per pstack poteto-mode/playbooks/autopilot-full.md (or babysit.md)' % (d, v[:160]))
     return out
 
 
@@ -1115,7 +1179,12 @@ def check_cleanup(snap):
     return out
 
 
-CHECKS = (check_fleet_watch, check_m6, check_watch, check_asks, check_m1, check_m2, check_cleanup, check_m7, check_m5,
+def check_github_budget(snap):
+    """R13 (#3180): report when core GitHub API rate_limit < 500 paused non-essential gh scans."""
+    return [GITHUB_BUDGET_LOG] if snap.get('github_budget_paused') else []
+
+
+CHECKS = (check_github_budget, check_fleet_watch, check_m6, check_watch, check_asks, check_m1, check_m2, check_cleanup, check_m7, check_m5,
           check_m4, check_m8, check_m3, check_heavy, check_supply, check_backlog_floor, check_queues, check_tracking,
           check_hand_dispatch)
 

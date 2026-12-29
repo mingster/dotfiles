@@ -127,7 +127,21 @@ esac
 F
 cat > "$tmp/claude" <<'F'
 #!/usr/bin/env bash
+if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
+  echo "auth-status" >> "$FAKE/claude-auth-calls"
+  if [ -n "${FAKE_CLAUDE_AUTH_FAIL:-}" ]; then
+    echo '{"loggedIn":false}'
+    exit 1
+  fi
+  echo '{"loggedIn":true}'
+  exit 0
+fi
 echo "$*" > "$FAKE/claude-args"
+printf '%s' "${CLAUDE_CODE_OAUTH_TOKEN:-}" > "$FAKE/claude-seen-token"
+if [ -n "${FAKE_CHECK_STDIN_DEVNULL:-}" ]; then
+  python3 -c 'import os; s=os.fstat(0); n=os.stat("/dev/null"); raise SystemExit(0 if (s.st_dev, s.st_ino) == (n.st_dev, n.st_ino) else 1)' \
+    && echo "devnull" > "$FAKE/claude-stdin" || echo "not-devnull" > "$FAKE/claude-stdin"
+fi
 model=""
 prev=""
 for arg in "$@"; do [ "$prev" != --model ] || model=$arg; prev=$arg; done
@@ -136,6 +150,14 @@ echo "$model" >> "$FAKE/claude-models"
 case " ${FAKE_CLAUDE_SLOW:-} " in *" $model "*) sleep 300 & wait; exit 0 ;; esac
 # #2499: the models named in FAKE_CLAUDE_FAILS are refused: no verdict line, non-zero exit.
 case " ${FAKE_CLAUDE_FAILS:-} " in *" $model "*) echo "refused: $model" >&2; exit 1 ;; esac
+if [ -n "${FAKE_CLAUDE_NOT_LOGGED_IN:-}" ]; then
+  printf 'Not logged in · Please run /login\n'
+  exit "${FAKE_CLAUDE_NOT_LOGGED_IN_RC:-1}"
+fi
+if [ -n "${FAKE_CLAUDE_KEYCHAIN_ERR:-}" ]; then
+  printf 'SecKeychainCopySettings: User interaction is not allowed.\n' >&2
+  exit 1
+fi
 # #1841: another run posts its Review on this head while this one is still reviewing.
 [ -z "${FAKE_RACE_COMMENTS:-}" ] || cp "$FAKE_RACE_COMMENTS" "$FAKE/issue-comments.json"
 cat issues.json > "$FAKE/seen-issues"
@@ -2005,7 +2027,227 @@ err_has 'failed antigravity auth over SSH' && fail "verdict quoting authenticati
 rm -f "$tmp/remote-gate" "$tmp/remote-ssh"
 }
 
-parts="gate strong backend fallback rounds carry agents remote_auth"
+part_headless_auth() {
+short_prompt
+echo web/src/a.ts > "$tmp/files"
+issue_comments_set
+
+# 1. Happy path: local headless-oauth.env supports export KEY=VAL, KEY=VAL, and bare single-line token,
+# passes < /dev/null to claude, skips macOS auth preflight, never prints the token, and never executes shell syntax.
+printf 'Review: PASS\nLooks good.\n' > "$tmp/answer"
+run_local_oauth() {
+  local rc=0
+  rm -f "$tmp/posted" "$tmp/run-err" "$tmp/run-out" "$tmp/claude-seen-token" "$tmp/claude-stdin" "$tmp/claude-auth-calls" "$tmp/claude-models" "$tmp/claude-invocations"
+  env -u CLAUDE_CODE_OAUTH_TOKEN \
+    FAKE="$tmp" FAKE_HEAD="$sha" PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o \
+    REVIEW_USAGE_GATE="$tmp/review-usage-gate" AUTHOR_FAMILY=gemini \
+    PR_REVIEW_LOCAL_OS=Darwin \
+    FAKE_CHECK_STDIN_DEVNULL=1 \
+    "$@" \
+    bash "$root/script/pr-review.sh" 7 "$sha" >"$tmp/run-out" 2>"$tmp/run-err" || rc=$?
+  return "$rc"
+}
+
+# (a) export CLAUDE_CODE_OAUTH_TOKEN="..." (mode 0600)
+tok_a="sk-ant-oat01-local-secret-alpha-111"
+printf '# comment line\n\nexport CLAUDE_CODE_OAUTH_TOKEN="%s"\n' "$tok_a" > "$tmp/oauth-a.env"
+chmod 600 "$tmp/oauth-a.env"
+run_local_oauth CLAUDE_HEADLESS_OAUTH_ENV="$tmp/oauth-a.env" || { cat "$tmp/run-err" >&2; fail "export CLAUDE_CODE_OAUTH_TOKEN format must succeed"; }
+[ "$(cat "$tmp/claude-seen-token")" = "$tok_a" ] || fail "claude must receive export token (got: $(cat "$tmp/claude-seen-token" 2>/dev/null || true))"
+[ "$(cat "$tmp/claude-stdin")" = "devnull" ] || fail "claude -p must receive /dev/null on stdin"
+[ ! -e "$tmp/claude-auth-calls" ] || fail "loaded headless-oauth.env must skip macOS auth preflight"
+! grep -qF "$tok_a" "$tmp/run-out" "$tmp/run-err" "$tmp/posted" || fail "token must never be printed to stdout, stderr, or posted comment"
+
+# (b) CLAUDE_CODE_OAUTH_TOKEN='...' (single-quoted)
+tok_b="sk-ant-oat01-local-secret-beta-222"
+printf "OTHER_VAR=ignored\nCLAUDE_CODE_OAUTH_TOKEN='%s'\n" "$tok_b" > "$tmp/oauth-b.env"
+chmod 600 "$tmp/oauth-b.env"
+run_local_oauth CLAUDE_HEADLESS_OAUTH_ENV="$tmp/oauth-b.env" || { cat "$tmp/run-err" >&2; fail "KEY=VAL format must succeed"; }
+[ "$(cat "$tmp/claude-seen-token")" = "$tok_b" ] || fail "claude must receive KEY=VAL token"
+! grep -qF "$tok_b" "$tmp/run-out" "$tmp/run-err" "$tmp/posted" || fail "KEY=VAL token must never leak"
+
+# (c) bare single-line token with base64 padding (user-owned 0644)
+tok_c="sk-ant-oat01-local-secret-gamma-333=="
+printf '\n# bare token\n%s\n' "$tok_c" > "$tmp/oauth-c.env"
+chmod 644 "$tmp/oauth-c.env"
+run_local_oauth CLAUDE_HEADLESS_OAUTH_ENV="$tmp/oauth-c.env" || { cat "$tmp/run-err" >&2; fail "bare token format must succeed"; }
+[ "$(cat "$tmp/claude-seen-token")" = "$tok_c" ] || fail "claude must receive bare single-line token"
+! grep -qF "$tok_c" "$tmp/run-out" "$tmp/run-err" "$tmp/posted" || fail "bare token must never leak"
+
+# (d) no shell execution (must never source/eval the env file)
+rm -f "$tmp/pwned1" "$tmp/pwned2"
+cat > "$tmp/oauth-inject.env" <<EOF
+\$(touch "$tmp/pwned1")
+export CLAUDE_CODE_OAUTH_TOKEN=\$(touch "$tmp/pwned2")
+EOF
+chmod 600 "$tmp/oauth-inject.env"
+run_local_oauth CLAUDE_HEADLESS_OAUTH_ENV="$tmp/oauth-inject.env" || { cat "$tmp/run-err" >&2; fail "env file with shell syntax must not crash parser"; }
+[ ! -e "$tmp/pwned1" ] && [ ! -e "$tmp/pwned2" ] || fail "headless-oauth.env parser must NEVER execute shell syntax"
+
+# (e) token must never leak even when claude fails
+tok_err="sk-ant-oat01-never-leak-on-error-444"
+printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$tok_err" > "$tmp/oauth-err.env"
+chmod 600 "$tmp/oauth-err.env"
+if run_local_oauth CLAUDE_HEADLESS_OAUTH_ENV="$tmp/oauth-err.env" FAKE_CLAUDE_FAILS=sonnet; then
+  fail "failed claude must exit non-zero"
+fi
+! grep -qF "$tok_err" "$tmp/run-out" "$tmp/run-err" || fail "token must never leak to stdout/stderr on claude failure"
+
+# 2. Remote SSH per-host headless-oauth.env loading + Linux-first (miniu) priority + multi-subscription preservation.
+cat > "$tmp/fleet-multi.json" <<'JSON'
+{
+  "local_host": "coord-host",
+  "host_caps": {"mac-a": 8, "mac-b": 5, "mac-c": 9, "coord-host": 2, "miniu": 0},
+  "ios_hosts": ["mac-c", "mac-a", "mac-b"],
+  "worker_placement": {"order": ["mac-a", "mac-b", "mac-c", "coord-host"]},
+  "issue_scan": {
+    "host_repo_roots": {
+      "mac-a": {"fake/o": "/Users/dev/dotfiles"},
+      "mac-b": {"fake/o": "/Users/dev/dotfiles"},
+      "mac-c": {"fake/o": "/Users/dev/dotfiles"},
+      "miniu": {"fake/o": "/home/dev/dotfiles"}
+    }
+  }
+}
+JSON
+cat > "$tmp/multi-gate" <<'F'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE/gate-log"
+host="" prev=""
+for a in "$@"; do
+  [ "$prev" != --host ] || host=$a
+  prev=$a
+done
+if [ -n "$host" ]; then
+  hr=""
+  case "$host" in
+    mac-a) hr="${FAKE_HR_MAC_A:-95.0}" ;;
+    mac-b) hr="${FAKE_HR_MAC_B:-90.0}" ;;
+    mac-c) hr="${FAKE_HR_MAC_C:-85.0}" ;;
+    miniu) hr="${FAKE_HR_MINIU:-40.0}" ;;
+  esac
+  if [ -n "$hr" ] && [ "$hr" != "none" ]; then
+    jq -nc --argjson hr "$hr" '{selected:{provider:"claude",model:"sonnet",verdict:"allowed",headroom:$hr,cli_args:["--model","sonnet"]}}'
+    exit 0
+  fi
+  echo '{"selected":null}'; exit 3
+fi
+if [ -n "${FAKE_LOCAL_CLAUDE_ALLOW:-}" ]; then
+  case "$*" in
+    *"--avoid-provider claude"*|*"--failed claude:sonnet"*)
+      echo '{"selected":null}'; exit 3 ;;
+  esac
+  echo '{"selected":{"provider":"claude","model":"sonnet","verdict":"allowed","headroom":80.0,"cli_args":["--model","sonnet"]}}'
+  exit 0
+fi
+echo '{"selected":null}'; exit 3
+F
+cat > "$tmp/multi-ssh" <<'F'
+#!/usr/bin/env bash
+host=$5
+cmd=$6
+case "$cmd" in
+  *PR_REVIEW_HEADLESS_OAUTH*)
+    case " ${FAKE_REMOTE_HAS_OAUTH:-} " in
+      *" $host "*) echo "PR_REVIEW_HEADLESS_OAUTH=1" ;;
+      *) echo "PR_REVIEW_HEADLESS_OAUTH=0" ;;
+    esac
+    exit 0
+    ;;
+esac
+echo "$host" >> "$FAKE/ssh-hosts"
+if [ -n "${FAKE_SSH_EXEC_REAL:-}" ]; then
+  remote_home="$FAKE/remote-home-$host"
+  shift 5
+  env -u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_HEADLESS_OAUTH_ENV HOME="$remote_home" PATH="$FAKE:$PATH" bash -c "$1"
+  exit $?
+fi
+cat >/dev/null
+printf 'Review: PASS\nRemote review on %s.\n' "$host"
+F
+chmod +x "$tmp/multi-gate" "$tmp/multi-ssh"
+
+run_multi() {
+  local rc=0
+  rm -f "$tmp/posted" "$tmp/gate-log" "$tmp/ssh-hosts" "$tmp/run-err" "$tmp/run-out" "$tmp/claude-seen-token" "$tmp/claude-stdin" "$tmp/claude-models" "$tmp/claude-invocations"
+  env -u CLAUDE_CODE_OAUTH_TOKEN \
+    FAKE="$tmp" FAKE_HEAD="$sha" PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o \
+    REVIEW_USAGE_GATE="$tmp/multi-gate" AUTHOR_FAMILY=gemini \
+    PR_REVIEW_LOCAL_OS=Darwin \
+    PR_REVIEW_THIS_HOST=coord-host \
+    PR_REVIEW_SSH="$tmp/multi-ssh" \
+    FLEET_WATCH_CONFIG="$tmp/fleet-multi.json" \
+    "$@" \
+    bash "$root/script/pr-review.sh" 7 "$sha" >"$tmp/run-out" 2>"$tmp/run-err" || rc=$?
+  return "$rc"
+}
+
+# (2a) When macOS hosts have no headless-oauth.env, Linux miniu beats mac-a/mac-b/mac-c despite lower headroom and later config order.
+run_multi FAKE_REMOTE_HAS_OAUTH="" || { cat "$tmp/run-err" >&2; fail "miniu-first routing must succeed"; }
+[ "$(tr '\n' ' ' < "$tmp/ssh-hosts")" = "miniu " ] || fail "miniu must be ranked ahead of macOS hosts without headless-oauth.env (got $(cat "$tmp/ssh-hosts" 2>/dev/null || true))"
+grep -qE "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "miniu review posts PASS"
+
+# (2b) Multi-subscription preservation: when mac-c (Org A) HAS headless-oauth.env and higher headroom (90) than miniu (Org B, 50),
+# mac-c keeps usage-gate headroom ranking and wins over miniu AND over mac-a (headroom 95, no headless-oauth.env).
+run_multi FAKE_REMOTE_HAS_OAUTH="mac-c" FAKE_HR_MAC_A=95.0 FAKE_HR_MAC_C=90.0 FAKE_HR_MINIU=50.0 \
+  || { cat "$tmp/run-err" >&2; fail "mac-c with headless-oauth.env must succeed"; }
+[ "$(tr '\n' ' ' < "$tmp/ssh-hosts")" = "mac-c " ] || fail "mac-c with headless-oauth.env and higher headroom must beat miniu and locked mac-a (got $(cat "$tmp/ssh-hosts" 2>/dev/null || true))"
+
+# (2c) Multi-subscription balance in the other direction: when miniu (Org B, 90) has higher headroom than mac-c (Org A, 50, WITH headless-oauth.env), miniu wins.
+run_multi FAKE_REMOTE_HAS_OAUTH="mac-c" FAKE_HR_MAC_A=95.0 FAKE_HR_MAC_C=50.0 FAKE_HR_MINIU=90.0 \
+  || { cat "$tmp/run-err" >&2; fail "miniu with higher headroom must succeed"; }
+[ "$(tr '\n' ' ' < "$tmp/ssh-hosts")" = "miniu " ] || fail "miniu with higher headroom must beat mac-c (got $(cat "$tmp/ssh-hosts" 2>/dev/null || true))"
+
+# (2d) Remote SSH loads remote host's OWN per-host ~/.claude/headless-oauth.env (never local host's token) and passes < /dev/null.
+mkdir -p "$tmp/remote-home-mac-c/.claude" "$tmp/local-home/.claude"
+tok_local="sk-ant-oat01-local-org-A-secret"
+tok_remote="sk-ant-oat01-remote-org-B-secret"
+printf 'export CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$tok_local" > "$tmp/local-home/.claude/headless-oauth.env"
+printf 'export CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$tok_remote" > "$tmp/remote-home-mac-c/.claude/headless-oauth.env"
+chmod 600 "$tmp/local-home/.claude/headless-oauth.env" "$tmp/remote-home-mac-c/.claude/headless-oauth.env"
+run_multi FAKE_REMOTE_HAS_OAUTH="mac-c" FAKE_HR_MAC_C=90.0 FAKE_HR_MINIU=40.0 \
+  FAKE_SSH_EXEC_REAL=1 FAKE_CHECK_STDIN_DEVNULL=1 \
+  CLAUDE_HEADLESS_OAUTH_ENV="$tmp/local-home/.claude/headless-oauth.env" \
+  || { cat "$tmp/run-err" >&2; fail "remote SSH per-host oauth loading must succeed"; }
+[ "$(cat "$tmp/claude-seen-token")" = "$tok_remote" ] || fail "remote host must load its OWN per-host token, not local token (got $(cat "$tmp/claude-seen-token" 2>/dev/null || true))"
+[ "$(cat "$tmp/claude-stdin")" = "devnull" ] || fail "remote claude -p must receive /dev/null on stdin"
+! grep -qF "$tok_remote" "$tmp/run-out" "$tmp/run-err" "$tmp/posted" || fail "remote token must never leak"
+! grep -qF "$tok_local" "$tmp/run-out" "$tmp/run-err" "$tmp/posted" || fail "local token must never leak"
+
+# 3. Failure path: local macOS claude returns 'Not logged in' (both rc=1 and rc=0) or Keychain error -> fails fast and falls back to miniu.
+for rc_mode in 1 0; do
+  run_multi FAKE_LOCAL_CLAUDE_ALLOW=1 FAKE_CLAUDE_NOT_LOGGED_IN=1 FAKE_CLAUDE_NOT_LOGGED_IN_RC="$rc_mode" \
+    CLAUDE_HEADLESS_OAUTH_ENV="$tmp/nonexistent-oauth.env" FAKE_REMOTE_HAS_OAUTH="" \
+    || { cat "$tmp/run-err" >&2; fail "local Not logged in (rc=$rc_mode) must fall back to miniu"; }
+  [ "$(tr '\n' ' ' < "$tmp/ssh-hosts")" = "miniu " ] || fail "local Not logged in (rc=$rc_mode) must route fallback to miniu (got $(cat "$tmp/ssh-hosts" 2>/dev/null || true))"
+  [ "$(wc -l < "$tmp/claude-models" | tr -d ' ')" = "1" ] || fail "local Not logged in (rc=$rc_mode) must not retry local claude as malformed"
+  grep -qE "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "miniu fallback after Not logged in (rc=$rc_mode) posts PASS"
+done
+
+run_multi FAKE_LOCAL_CLAUDE_ALLOW=1 FAKE_CLAUDE_KEYCHAIN_ERR=1 \
+  CLAUDE_HEADLESS_OAUTH_ENV="$tmp/nonexistent-oauth.env" FAKE_REMOTE_HAS_OAUTH="" \
+  || { cat "$tmp/run-err" >&2; fail "local Keychain error must fall back to miniu"; }
+[ "$(tr '\n' ' ' < "$tmp/ssh-hosts")" = "miniu " ] || fail "local Keychain error must route fallback to miniu"
+grep -qE "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "miniu fallback after Keychain error posts PASS"
+
+# Also when claude auth status preflight fails (loggedIn: false) -> fails fast without running claude -p and falls back to miniu.
+run_multi FAKE_LOCAL_CLAUDE_ALLOW=1 FAKE_CLAUDE_AUTH_FAIL=1 \
+  CLAUDE_HEADLESS_OAUTH_ENV="$tmp/nonexistent-oauth.env" FAKE_REMOTE_HAS_OAUTH="" \
+  || { cat "$tmp/run-err" >&2; fail "local auth preflight failure must fall back to miniu"; }
+[ ! -e "$tmp/claude-models" ] || fail "failed auth preflight must not invoke claude -p locally"
+[ "$(tr '\n' ' ' < "$tmp/ssh-hosts")" = "miniu " ] || fail "failed auth preflight must route fallback to miniu"
+grep -qE "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "miniu fallback after auth preflight failure posts PASS"
+
+# Negative guard: a real Review: PASS that quotes 'Not logged in' in prose still posts PASS without triggering auth fallback.
+printf 'Review: PASS\nVerified Not logged in error path.\n' > "$tmp/answer"
+run_local_oauth CLAUDE_HEADLESS_OAUTH_ENV="$tmp/nonexistent-oauth.env" \
+  || { cat "$tmp/run-err" >&2; fail "verdict quoting Not logged in must still post PASS"; }
+grep -qE "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "verdict quoting Not logged in posts PASS"
+
+rm -f "$tmp/fleet-multi.json" "$tmp/multi-gate" "$tmp/multi-ssh"
+}
+
+parts="gate strong backend fallback rounds carry agents remote_auth headless_auth"
 base=$tmp
 pids=()
 for part in $parts; do

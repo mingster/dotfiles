@@ -1,6 +1,6 @@
 # Pstack attribution
 
-Vendored from [cursor/plugins](https://github.com/cursor/plugins/tree/6b0300214a09fd6029cfb7077043125758cd1fd2), pinned at `6b0300214a09fd6029cfb7077043125758cd1fd2`. `script/sync-pstack-template-skills.sh` copies these trees unchanged every week and records the sha in `script/.pstack-template-upstream`. No plugin install.
+Vendored from [cursor/plugins](https://github.com/cursor/plugins/tree/3f7f415a493a0d5d42c8a178469f0146e8e7f6a1), pinned at `3f7f415a493a0d5d42c8a178469f0146e8e7f6a1`. `script/sync-pstack-template-skills.sh` copies these trees unchanged every week and records the sha in `script/.pstack-template-upstream`. No plugin install.
 
 | Upstream | Author | In `templates/agent-team/` |
 |----------|--------|----------------------------|

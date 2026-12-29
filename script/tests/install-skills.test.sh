@@ -34,14 +34,18 @@ for pass in 1 2; do
   done
   [ "$(readlink "$HOME/.agents/skills/grilling")" = "$ROOT/.agents/skills/grilling" ]
   [ "$(readlink "$HOME/.claude/skills/grilling")" = "$ROOT/.agents/skills/grilling" ]
+  [ "$(readlink "$HOME/.agents/skills/tdd")" = "$ROOT/templates/agent-team/.agents/skills/tdd" ]
+  [ "$(readlink "$HOME/.claude/skills/tdd")" = "$ROOT/templates/agent-team/.agents/skills/tdd" ]
+  [ ! -e "$HOME/.agents/skills/code-review" ]
+  [ ! -e "$HOME/.claude/skills/code-review" ]
 done
 echo 'PASS: installer twice in temp HOME'
 
 # Legacy tree aliases contain both shipped skills and ignored tool data.
 export HOME="$TEST_ROOT/legacy-home"
 legacy="$TEST_ROOT/legacy-tree/.agents"
-mkdir -p "$HOME/.claude" "$legacy/skills/grilling" "$legacy/skills/code-review" "$legacy/skills/orchestration" "$legacy/skills/synced/plugin"
-printf 'untracked tool skill\n' > "$legacy/skills/code-review/SKILL.md"
+mkdir -p "$HOME/.claude" "$legacy/skills/grilling" "$legacy/skills/wizard" "$legacy/skills/orchestration" "$legacy/skills/synced/plugin"
+printf 'untracked tool skill\n' > "$legacy/skills/wizard/SKILL.md"
 printf 'shipped\n' > "$legacy/skills/grilling/SKILL.md"
 printf 'official sentinel\n' > "$legacy/skills/orchestration/SKILL.md"
 printf 'plugin sentinel\n' > "$legacy/skills/synced/plugin/SKILL.md"
@@ -56,8 +60,8 @@ for pass in 1 2; do
   for dst in "$HOME/.agents/skills" "$HOME/.claude/skills"; do
     [ ! -L "$dst" ]
     [ ! -L "$dst/orchestration" ]
-    [ ! -L "$dst/code-review" ]
-    [ "$(cat "$dst/code-review/SKILL.md")" = 'untracked tool skill' ]
+    [ ! -L "$dst/wizard" ]
+    [ "$(cat "$dst/wizard/SKILL.md")" = 'untracked tool skill' ]
     [ "$(cat "$dst/orchestration/SKILL.md")" = 'official sentinel' ]
     [ "$(cat "$dst/synced/plugin/SKILL.md")" = 'plugin sentinel' ]
     [ "$(readlink "$dst/grilling")" = "$ROOT/.agents/skills/grilling" ]

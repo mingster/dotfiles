@@ -4,6 +4,10 @@
 # The runner dir defaults to ~/actions-runner-<repo name>; pass the old dir to repair an existing runner.
 # A runner service gets SessionCreate, which starts a new security session where the login keychain is
 # locked: claude then says "Not logged in" although it works in a terminal. This script removes it.
+# macOS Claude Code binary auto-updates also invalidate Keychain Always Allow ACLs. To bypass Keychain
+# permanently, save a per-host CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token` for that host's own
+# Claude subscription / org_uuid, never shared across orgs) to ~/.claude/headless-oauth.env (chmod 600);
+# script/pr-review.sh loads it automatically without shell execution.
 set -euo pipefail
 usage='Usage: setup-review-runner.sh <owner/repo> <runner name> [runner dir]'
 case "${1:-}" in -h | --help) echo "$usage"; exit 0 ;; esac
@@ -30,3 +34,14 @@ printf '%s' "$PATH" > .path
 launchctl bootout "$domain/$label" 2>/dev/null || true
 launchctl bootstrap "$domain" "$plist"
 echo "setup-review-runner: $name running in $domain"
+
+oauth_env=${CLAUDE_HEADLESS_OAUTH_ENV:-$HOME/.claude/headless-oauth.env}
+if [ -f "$oauth_env" ] && [ -r "$oauth_env" ] && [ -s "$oauth_env" ]; then
+  oauth_perm=$(stat -f '%Lp' "$oauth_env" 2>/dev/null || stat -c '%a' "$oauth_env" 2>/dev/null || true)
+  echo "setup-review-runner: headless OAuth env detected at $oauth_env (macOS Keychain bypassed for claude -p)"
+  if [ -n "$oauth_perm" ] && [ "$oauth_perm" != "600" ] && [ "$oauth_perm" != "0600" ]; then
+    echo "setup-review-runner: warning: $oauth_env has mode $oauth_perm; run 'chmod 600 $oauth_env' to restrict permissions"
+  fi
+elif [ "${SETUP_REVIEW_RUNNER_OS:-$(uname -s)}" = "Darwin" ]; then
+  echo "setup-review-runner: hint: $oauth_env missing; run 'claude setup-token' on this host and save CLAUDE_CODE_OAUTH_TOKEN to $oauth_env (chmod 600, per-host for this org) so claude -p bypasses macOS Keychain"
+fi

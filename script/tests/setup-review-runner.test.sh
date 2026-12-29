@@ -95,5 +95,36 @@ check "fresh runner: config.sh gets repo, name and review label" "$(has "config.
 check "fresh runner: svc.sh install runs when no plist" "$(has 'svc.sh install')"
 check "fresh runner: SessionCreate removed after install" "$([ "$(plist_has SessionCreate)" = 1 ] && echo 0 || echo 1)"
 
+# 6. missing ~/.claude/headless-oauth.env on macOS prints a one-line actionable hint without failing
+dir=$tmp/runner-oauth; mkdir -p "$dir"; echo cfg >"$dir/.runner"
+rm -f "$HOME/.claude/headless-oauth.env"
+reset_plist
+run "$repo" "$name" "$dir"; rc=$?
+check "missing headless-oauth.env: exits 0" "$rc"
+hint_lines=$(grep -c 'claude setup-token' "$tmp/out" || true)
+check "missing headless-oauth.env: prints one-line claude setup-token hint" "$([ "$hint_lines" -eq 1 ] && echo 0 || echo 1)"
+check "missing headless-oauth.env: hint names headless-oauth.env" "$(grep -q 'headless-oauth.env' "$tmp/out" && echo 0 || echo 1)"
+
+# 7. present ~/.claude/headless-oauth.env (0600) reports configured, skips hint, never leaks token
+mkdir -p "$HOME/.claude"
+secret_tok="sk-ant-oat01-never-print-runner-secret-999"
+printf 'export CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$secret_tok" >"$HOME/.claude/headless-oauth.env"
+chmod 600 "$HOME/.claude/headless-oauth.env"
+reset_plist
+run "$repo" "$name" "$dir"; rc=$?
+check "present headless-oauth.env (0600): exits 0" "$rc"
+check "present headless-oauth.env (0600): reports detected" "$(grep -qi 'headless oauth' "$tmp/out" && echo 0 || echo 1)"
+check "present headless-oauth.env (0600): skips missing hint" "$(grep -q 'claude setup-token' "$tmp/out" && echo 1 || echo 0)"
+check "present headless-oauth.env (0600): no chmod warning" "$(grep -q 'chmod 600' "$tmp/out" && echo 1 || echo 0)"
+check "present headless-oauth.env (0600): never prints token" "$(grep -qF "$secret_tok" "$tmp/out" && echo 1 || echo 0)"
+
+# 8. present ~/.claude/headless-oauth.env with loose permissions (0644) warns to chmod 600, exits 0, never leaks token
+chmod 644 "$HOME/.claude/headless-oauth.env"
+reset_plist
+run "$repo" "$name" "$dir"; rc=$?
+check "loose headless-oauth.env (0644): exits 0" "$rc"
+check "loose headless-oauth.env (0644): warns to chmod 600" "$(grep -q 'chmod 600' "$tmp/out" && echo 0 || echo 1)"
+check "loose headless-oauth.env (0644): never prints token" "$(grep -qF "$secret_tok" "$tmp/out" && echo 1 || echo 0)"
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

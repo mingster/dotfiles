@@ -42,6 +42,28 @@ check; out=$(cat "$TMP/check.log")
 for n in crew wrap-up team-grill-backlog; do
   printf '%s' "$out" | grep -q "/$n" && ok "retired /$n is reported" || bad "retired /$n not reported"
 done
+printf '%s' "$out" | grep -q 'autopilot-full.md' && printf '%s' "$out" | grep -q 'worker.md' && ! printf '%s' "$out" | grep -q 'pstack Orchestrate' \
+  && ok "retired /crew points at current pstack playbooks instead of dead Orchestrate" \
+  || bad "retired /crew still names Orchestrate or misses current playbooks: $out"
+
+# #3176: dead poteto-mode/playbooks/orchestrate.md references fail closed; current playbooks and diff-stat lines pass.
+printf 'Read `poteto-mode/playbooks/orchestrate.md` first.\n' >"$P/docs/notes.md"
+if check; then bad "dead poteto-mode/playbooks/orchestrate.md passes"; else
+  out=$(cat "$TMP/check.log")
+  grep -q 'poteto-mode/playbooks/orchestrate.md is retired' <<<"$out" \
+    && grep -q 'autopilot-full.md' <<<"$out" \
+    && grep -q 'autopilot-stack.md' <<<"$out" \
+    && grep -q 'babysit.md' <<<"$out" \
+    && grep -q 'shipping.md' <<<"$out" \
+    && grep -q 'worker.md' <<<"$out" \
+    && ok "dead poteto-mode/playbooks/orchestrate.md fails and names current playbooks" \
+    || bad "dead orchestrate.md message incomplete: $out"
+fi
+cat >"$P/docs/notes.md" <<'DOC'
+Read `poteto-mode/playbooks/autopilot-full.md`, `autopilot-stack.md`, `babysit.md`, `shipping.md`, and `poteto-mode/worker.md`.
+ .../skills/poteto-mode/playbooks/orchestrate.md    |  25 ---
+DOC
+check && ok "current pstack playbooks and historical diff-stat deletion lines pass" || bad "current pstack playbooks failed: $(cat "$TMP/check.log")"
 
 # #2878, #3113: the walk names folded into ux-ui-walk, and the unused smoke skill is gone.
 printf 'Run /ui-walk-by-agent, /ui-walk-mobile before the store release, then /run-smoke-tests.\n' >"$P/docs/notes.md"
@@ -107,7 +129,7 @@ printf '%s\n' 'Keep it in `/shop`, and use the page at `/contact` or /liff on th
 check && ok "a route in a skill or run sentence, not named as the command, passes (#1546)" || bad "route flagged: $(cat "$TMP/check.log")"
 printf 'Run /nonesuch now, or run `/other`, or use /third, or the /fourth skill.\n' >"$P/docs/notes.md"
 check; n=$(grep -c 'names no skill' "$TMP/check.log"); [ "$n" -eq 4 ] && ok "an unknown name right after run/use, or before skill, is still reported" || bad "expected 4 unknown names, got $n"
-printf '%s\n' 'Use `/unv` and the existing Playground demo.' 'Use `/shop/[storeId]` on the `/shop` page.' 'Run `/code-review` on the `/code` page.' 'See `https://x/unv` skill docs and `/unv`.' >"$P/docs/notes.md"
+printf '%s\n' 'Use `/unv` and the existing Playground demo.' 'Use `/shop/[storeId]` on the `/shop` page.' 'Run `/domain-modeling` on the `/domain` page.' 'See `https://x/unv` skill docs and `/unv`.' >"$P/docs/notes.md"
 check && ok "a route in a code span after Use, or next to a longer path, URL or hyphenated name, passes" || bad "false positive: $(cat "$TMP/check.log")"
 printf 'Use /nonesuch now.\n' >"$P/docs/notes.md"
 check || ok "a bare unknown name after Use still fails"

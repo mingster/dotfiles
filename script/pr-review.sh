@@ -471,6 +471,107 @@ review_run_invoke() {
   : "${REVIEW_RUN_MODEL:?}"
   : "${REVIEW_RUN_PROMPT:?}"
   : "${REVIEW_RUN_WORKDIR:?}"
+  # Safely parse CLAUDE_CODE_OAUTH_TOKEN from an optional headless-oauth.env file without shell execution
+  # (never source/eval, never print the token). Accepts export CLAUDE_CODE_OAUTH_TOKEN=...,
+  # CLAUDE_CODE_OAUTH_TOKEN=..., or a bare single-line token.
+  _pr_review_load_oauth_token() {
+    _pr_review_oauth_tok=""
+    local env_file=${1:-}
+    [ -n "$env_file" ] && [ -f "$env_file" ] && [ -r "$env_file" ] || return 1
+    if [ ! -O "$env_file" ]; then
+      local perm=""
+      perm=$(stat -f '%Lp' "$env_file" 2>/dev/null || stat -c '%a' "$env_file" 2>/dev/null || true)
+      [ "$perm" = "600" ] || [ "$perm" = "0600" ] || return 1
+    fi
+    local line trimmed val="" bare="" non_comment=0
+    while IFS= read -r line || [ -n "$line" ]; do
+      line=${line%$'\r'}
+      trimmed=$line
+      trimmed=${trimmed#"${trimmed%%[![:space:]]*}"}
+      trimmed=${trimmed%"${trimmed##*[![:space:]]}"}
+      [ -n "$trimmed" ] || continue
+      case "$trimmed" in '#'*) continue ;; esac
+      non_comment=$((non_comment + 1))
+      case "$trimmed" in
+        export[[:space:]]*)
+          trimmed=${trimmed#export}
+          trimmed=${trimmed#"${trimmed%%[![:space:]]*}"}
+          ;;
+      esac
+      case "$trimmed" in
+        CLAUDE_CODE_OAUTH_TOKEN=*)
+          val=${trimmed#CLAUDE_CODE_OAUTH_TOKEN=}
+          ;;
+        *)
+          if [ "$non_comment" -eq 1 ] && [[ ! "$trimmed" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+            bare=$trimmed
+          fi
+          continue
+          ;;
+      esac
+      if [[ "$val" == \'*\' ]] && [ "${#val}" -ge 2 ]; then
+        val=${val#\'}
+        val=${val%\'}
+      elif [[ "$val" == \"*\" ]] && [ "${#val}" -ge 2 ]; then
+        val=${val#\"}
+        val=${val%\"}
+      fi
+      if [ -n "$val" ]; then
+        _pr_review_oauth_tok=$val
+        return 0
+      fi
+    done <"$env_file"
+    if [ "$non_comment" -eq 1 ] && [ -n "$bare" ]; then
+      if [[ "$bare" == \'*\' ]] && [ "${#bare}" -ge 2 ]; then
+        bare=${bare#\'}
+        bare=${bare%\'}
+      elif [[ "$bare" == \"*\" ]] && [ "${#bare}" -ge 2 ]; then
+        bare=${bare#\"}
+        bare=${bare%\"}
+      fi
+      if [ -n "$bare" ] && [[ "$bare" != *[[:space:]]* ]]; then
+        _pr_review_oauth_tok=$bare
+        return 0
+      fi
+    fi
+    return 1
+  }
+  _pr_review_kill_tree() {
+    local child
+    for child in $(pgrep -P "$1" 2>/dev/null); do _pr_review_kill_tree "$child" "$2"; done
+    kill "-$2" "$1" 2>/dev/null || true
+  }
+  _pr_review_claude_preflight() {
+    local limit=${PR_REVIEW_CLAUDE_PREFLIGHT_SEC:-15} pf_out pf_err pf_pid pf_start pf_text
+    if [[ ! "$limit" =~ ^[0-9]+$ ]] || [ "$limit" -le 0 ] || [ "$limit" -gt 15 ]; then
+      limit=15
+    fi
+    pf_out=$(mktemp)
+    pf_err=$(mktemp)
+    pf_start=$(date +%s)
+    (cd "$REVIEW_RUN_WORKDIR" && claude auth status --json </dev/null >"$pf_out" 2>"$pf_err") &
+    pf_pid=$!
+    while kill -0 "$pf_pid" 2>/dev/null; do
+      if [ $(($(date +%s) - pf_start)) -ge "$limit" ]; then
+        _pr_review_kill_tree "$pf_pid" TERM
+        sleep 0.2
+        _pr_review_kill_tree "$pf_pid" KILL
+        wait "$pf_pid" 2>/dev/null || true
+        rm -f "$pf_out" "$pf_err"
+        echo "pr-review: macOS claude auth preflight timed out after ${limit}s without CLAUDE_CODE_OAUTH_TOKEN (likely hidden Keychain prompt); skipping local claude" >&2
+        return 76
+      fi
+      sleep 0.1
+    done
+    wait "$pf_pid" 2>/dev/null || true
+    pf_text=$(cat "$pf_out" "$pf_err" 2>/dev/null || true)
+    rm -f "$pf_out" "$pf_err"
+    if grep -qiE '"loggedIn"[[:space:]]*:[[:space:]]*false|not logged in|please run /login|user interaction is not allowed|seckeychain' <<<"$pf_text"; then
+      echo "pr-review: macOS claude auth preflight failed (Not logged in or Keychain unavailable without headless-oauth.env); skipping local claude" >&2
+      return 76
+    fi
+    return 0
+  }
   # #2534: REVIEW_RUN_ARGS is the pick's cli_args, the model and effort flags this provider's CLI takes, passed as is.
   local args=("${REVIEW_RUN_ARGS[@]}")
   if [ -n "${REVIEW_RUN_HOST:-}" ]; then
@@ -478,17 +579,19 @@ review_run_invoke() {
       echo "pr-review: invalid remote host name: $REVIEW_RUN_HOST" >&2
       return 1
     fi
-    local q_agent q_args="" a prompt_f remote_cmd out errf err_text="" status=0
+    local q_agent q_args="" a prompt_f remote_cmd remote_claude_cmd out errf err_text="" status=0
     q_agent=$(printf '%q' "$REVIEW_RUN_AGENT")
     for a in "${args[@]}"; do q_args+=" $(printf '%q' "$a")"; done
     prompt_f="$REVIEW_RUN_WORKDIR/.pr-review-prompt.txt"
     errf=$(mktemp)
     printf '%s' "$REVIEW_RUN_PROMPT" >"$prompt_f"
-    remote_cmd="set -euo pipefail; export PATH=\"\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH\"; rdir=\$(mktemp -d); trap 'rm -rf \"\$rdir\"' EXIT; tar -xzf - -C \"\$rdir\"; p=\$(cat \"\$rdir/.pr-review-prompt.txt\"); cd \"\$rdir\"; case ${q_agent} in antigravity) \"\$HOME/dotfiles/bin/agy\"${q_args} --dangerously-skip-permissions -p \"\$p\" ;; claude) claude -p \"\$p\"${q_args} --allowedTools Read,Grep,Glob --disallowedTools Bash,Edit,Write,WebFetch,WebSearch ;; *) exit 1 ;; esac"
+    # Per-host remote token loading (never forward local token, never source/eval, never print token) + explicit < /dev/null.
+    remote_claude_cmd='_tok=""; _has=0; _ef="${CLAUDE_HEADLESS_OAUTH_ENV:-$HOME/.claude/headless-oauth.env}"; if [ -n "$_ef" ] && [ -f "$_ef" ] && [ -r "$_ef" ]; then _ok=0; if [ -O "$_ef" ]; then _ok=1; else _pm=$(stat -f "%Lp" "$_ef" 2>/dev/null || stat -c "%a" "$_ef" 2>/dev/null || true); [ "$_pm" = "600" ] || [ "$_pm" = "0600" ] && _ok=1; fi; if [ "$_ok" -eq 1 ]; then _nc=0; _bare=""; while IFS= read -r _l || [ -n "$_l" ]; do _l=${_l%$'\''\r'\''}; _t=$_l; _t=${_t#"${_t%%[![:space:]]*}"}; _t=${_t%"${_t##*[![:space:]]}"}; [ -n "$_t" ] || continue; case "$_t" in "#"*) continue ;; esac; _nc=$((_nc+1)); case "$_t" in export[[:space:]]*) _t=${_t#export}; _t=${_t#"${_t%%[![:space:]]*}"} ;; esac; case "$_t" in CLAUDE_CODE_OAUTH_TOKEN=*) _v=${_t#CLAUDE_CODE_OAUTH_TOKEN=}; if [[ "$_v" == \'\''*\'\'' ]] && [ "${#_v}" -ge 2 ]; then _v=${_v#\'\''}; _v=${_v%\'\''}; elif [[ "$_v" == \"*\" ]] && [ "${#_v}" -ge 2 ]; then _v=${_v#\"}; _v=${_v%\"}; fi; if [ -n "$_v" ]; then _tok=$_v; _has=1; break; fi ;; *) if [ "$_nc" -eq 1 ] && [[ ! "$_t" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then _bare=$_t; fi ;; esac; done <"$_ef"; if [ "$_has" -eq 0 ] && [ "$_nc" -eq 1 ] && [ -n "$_bare" ]; then if [[ "$_bare" == \'\''*\'\'' ]] && [ "${#_bare}" -ge 2 ]; then _bare=${_bare#\'\''}; _bare=${_bare%\'\''}; elif [[ "$_bare" == \"*\" ]] && [ "${#_bare}" -ge 2 ]; then _bare=${_bare#\"}; _bare=${_bare%\"}; fi; if [ -n "$_bare" ] && [[ "$_bare" != *[[:space:]]* ]]; then _tok=$_bare; _has=1; fi; fi; fi; fi; if [ "$_has" -eq 0 ] && [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then _tok=$CLAUDE_CODE_OAUTH_TOKEN; _has=1; fi; if [ "$_has" -eq 1 ]; then CLAUDE_CODE_OAUTH_TOKEN="$_tok" claude -p "$p"'"${q_args}"' --allowedTools Read,Grep,Glob --disallowedTools Bash,Edit,Write,WebFetch,WebSearch </dev/null; else if [ "${PR_REVIEW_REMOTE_OS:-$(uname -s)}" = Darwin ]; then _pf=$(mktemp); _ps=$(date +%s); claude auth status --json </dev/null >"$_pf" 2>&1 & _pp=$!; while kill -0 "$_pp" 2>/dev/null; do if [ $(($(date +%s) - _ps)) -ge 15 ]; then kill "$_pp" 2>/dev/null || true; sleep 0.2; kill -9 "$_pp" 2>/dev/null || true; wait "$_pp" 2>/dev/null || true; rm -f "$_pf"; echo "Not logged in (remote macOS Keychain preflight timed out)" >&2; exit 76; fi; sleep 0.1; done; wait "$_pp" 2>/dev/null || true; if grep -qiE "\"loggedIn\"[[:space:]]*:[[:space:]]*false|not logged in|please run /login|user interaction is not allowed|seckeychain" "$_pf" 2>/dev/null; then rm -f "$_pf"; echo "Not logged in (remote macOS Keychain unavailable)" >&2; exit 76; fi; rm -f "$_pf"; fi; claude -p "$p"'"${q_args}"' --allowedTools Read,Grep,Glob --disallowedTools Bash,Edit,Write,WebFetch,WebSearch </dev/null; fi'
+    remote_cmd="set -euo pipefail; export PATH=\"\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH\"; rdir=\$(mktemp -d); trap 'rm -rf \"\$rdir\"' EXIT; tar -xzf - -C \"\$rdir\"; p=\$(cat \"\$rdir/.pr-review-prompt.txt\"); cd \"\$rdir\"; case ${q_agent} in antigravity) \"\$HOME/dotfiles/bin/agy\"${q_args} --dangerously-skip-permissions -p \"\$p\" ;; claude) ${remote_claude_cmd} ;; *) exit 1 ;; esac"
     out=$(tar -czf - -C "$REVIEW_RUN_WORKDIR" . | "${PR_REVIEW_SSH:-ssh}" -o BatchMode=yes -o ConnectTimeout=8 "$REVIEW_RUN_HOST" "bash -c $(printf '%q' "$remote_cmd")" 2>"$errf") || status=$?
     err_text=$(<"$errf")
     rm -f "$prompt_f" "$errf"
-    printf '%s\n' "$out"
+    [ -z "$out" ] || printf '%s\n' "$out"
     [ -z "$err_text" ] || printf '%s\n' "$err_text" >&2
     # Remote macOS raw SSH sessions cannot access login.keychain-db after bin/agy unsets SSH_*.
     # Treat auth failure without a verdict as a host failure (never 75, never marking agy-unavailable).
@@ -499,15 +602,56 @@ review_run_invoke() {
       [ "$status" -ne 0 ] && [ "$status" -ne 75 ] || status=1
       return "$status"
     fi
-    if [ "$status" -eq 75 ]; then
+    if [ "$REVIEW_RUN_AGENT" = "claude" ] \
+      && ! grep -qE '^[[:space:]]*(>|#+)?[[:space:]]*[*_`]*Review:[*_`]*[[:space:]]*[*_`]*(PASS|FAIL)[*_`]*[[:space:]]*$' <<<"$out" \
+      && grep -qiE 'not logged in|please run /login|user interaction is not allowed|seckeychain' <<<"$out"$'\n'"$err_text"; then
+      echo "pr-review: remote host $REVIEW_RUN_HOST failed claude auth over SSH (macOS Keychain unavailable or not logged in); skipping host" >&2
+      [ "$status" -ne 0 ] && [ "$status" -ne 75 ] && [ "$status" -ne 76 ] || status=1
+      return "$status"
+    fi
+    if [ "$status" -eq 75 ] || [ "$status" -eq 76 ]; then
       status=1
     fi
     return "$status"
   fi
   case "$REVIEW_RUN_AGENT" in
     claude)
-      (cd "$REVIEW_RUN_WORKDIR" && claude -p "$REVIEW_RUN_PROMPT" "${args[@]}" \
-        --allowedTools "Read,Grep,Glob" --disallowedTools "Bash,Edit,Write,WebFetch,WebSearch")
+      local _pr_review_oauth_tok="" _has_tok=0 _local_os cout cerrf cstatus=0 cerr_text=""
+      if [ -n "${CLAUDE_HEADLESS_OAUTH_ENV:-}" ]; then
+        if _pr_review_load_oauth_token "$CLAUDE_HEADLESS_OAUTH_ENV"; then
+          _has_tok=1
+        fi
+      elif [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+        _pr_review_oauth_tok=$CLAUDE_CODE_OAUTH_TOKEN
+        _has_tok=1
+      elif _pr_review_load_oauth_token "$HOME/.claude/headless-oauth.env"; then
+        _has_tok=1
+      fi
+      _local_os=${PR_REVIEW_LOCAL_OS:-$(uname -s)}
+      if [ "$_has_tok" -eq 0 ] && [ "$_local_os" = "Darwin" ]; then
+        _pr_review_claude_preflight || return $?
+      fi
+      cerrf=$(mktemp)
+      if [ "$_has_tok" -eq 1 ]; then
+        cout=$(cd "$REVIEW_RUN_WORKDIR" && CLAUDE_CODE_OAUTH_TOKEN="$_pr_review_oauth_tok" claude -p "$REVIEW_RUN_PROMPT" "${args[@]}" \
+          --allowedTools "Read,Grep,Glob" --disallowedTools "Bash,Edit,Write,WebFetch,WebSearch" </dev/null 2>"$cerrf") || cstatus=$?
+      else
+        cout=$(cd "$REVIEW_RUN_WORKDIR" && claude -p "$REVIEW_RUN_PROMPT" "${args[@]}" \
+          --allowedTools "Read,Grep,Glob" --disallowedTools "Bash,Edit,Write,WebFetch,WebSearch" </dev/null 2>"$cerrf") || cstatus=$?
+      fi
+      cerr_text=$(<"$cerrf")
+      rm -f "$cerrf"
+      [ -z "$cout" ] || printf '%s\n' "$cout"
+      [ -z "$cerr_text" ] || printf '%s\n' "$cerr_text" >&2
+      if ! grep -qE '^[[:space:]]*(>|#+)?[[:space:]]*[*_`]*Review:[*_`]*[[:space:]]*[*_`]*(PASS|FAIL)[*_`]*[[:space:]]*$' <<<"$cout" \
+        && grep -qiE 'not logged in|please run /login|user interaction is not allowed|seckeychain' <<<"$cout"$'\n'"$cerr_text"; then
+        echo "pr-review: local claude failed auth (Not logged in or macOS Keychain unavailable); falling back to next healthy host" >&2
+        return 76
+      fi
+      if [ "$cstatus" -eq 75 ] || [ "$cstatus" -eq 76 ]; then
+        cstatus=1
+      fi
+      return "$cstatus"
       ;;
     antigravity)
       local out errf status=0 gate_rc=0 gate_err
@@ -1119,6 +1263,7 @@ builder_agent=$(jq -r '.body // ""' "$work/pr.json" | tr -d '\r' | sed -n 's/^Bu
 builder_model=$(jq -r '.body // ""' "$work/pr.json" | tr -d '\r' | sed -n 's/^Builder: agent=[^ ]* model=\([^ ]*\).*$/\1/p' | head -1)
 review_failed=() # #2534: --failed <provider:model> for each reviewer that failed or timed out with no verdict
 review_failed_hosts=() # remote hosts that already failed during this review
+review_local_claude_auth_failed=0 # #3170: local macOS claude auth/Keychain failed; skip local claude and probe remote hosts first
 review_host=""
 # One gate pick; prints the selected candidate as JSON, or nothing. Extra arguments go to the gate.
 gate_pick() {
@@ -1129,12 +1274,13 @@ gate_pick() {
 # Probe remote fleet hosts for a cross-family reviewer with headroom before degrading to same-family fallback.
 pick_remote_reviewer() {
   python3 - "$gate" "$REVIEW_ROLE" "$PR_REVIEW_DIR" "${no_ui_flag:-}" "${review_failed_hosts[*]-}" "$@" <<'PY'
-import importlib.util, json, math, os, re, socket, subprocess, sys
+import importlib.util, json, math, os, re, shlex, socket, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
 
 gate, role, review_dir, no_ui_flag, failed_hosts_raw, *extra = sys.argv[1:]
 failed_hosts = {h.lower() for h in failed_hosts_raw.split() if h}
 host_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-this_host = socket.gethostname().split(".")[0].lower()
+this_host = (os.environ.get("PR_REVIEW_THIS_HOST") or socket.gethostname()).split(".")[0].lower()
 
 cfg = {}
 cfg_path = os.path.expanduser(os.environ.get("FLEET_WATCH_CONFIG") or "~/.config/fleet-watch/config.json")
@@ -1154,8 +1300,10 @@ else:
     host_caps = cfg.get("host_caps") if isinstance(cfg.get("host_caps"), dict) else {}
     placement = cfg.get("worker_placement") if isinstance(cfg.get("worker_placement"), dict) else {}
     order = placement.get("order") if isinstance(placement.get("order"), list) else []
+    usage_hosts = cfg.get("usage_hosts") if isinstance(cfg.get("usage_hosts"), list) else []
     candidates = [h for h in order if isinstance(h, str) and h in host_caps]
     candidates += [h for h in host_caps if isinstance(h, str) and h not in candidates]
+    candidates += [h for h in usage_hosts if isinstance(h, str) and h not in candidates]
 
 local_host = str(cfg.get("local_host") or "").strip().lower()
 remotes = []
@@ -1184,7 +1332,56 @@ if os.path.isfile(agy_path):
     except Exception:
         pass
 
-best = None
+env_linux = {h.lower() for h in re.split(r"[\s,]+", os.environ.get("PR_REVIEW_LINUX_HOSTS", "").strip()) if h}
+env_headless = {h.lower() for h in re.split(r"[\s,]+", os.environ.get("PR_REVIEW_CLAUDE_HEADLESS_HOSTS", "").strip()) if h}
+cfg_headless = {h.lower() for h in (cfg.get("claude_headless_hosts") or []) if isinstance(h, str) and h}
+
+def is_linux_host(host: str) -> bool:
+    low = host.lower()
+    if low in env_linux:
+        return True
+    vals = cfg.get("linux_hosts")
+    if isinstance(vals, list) and any(isinstance(h, str) and h.lower() == low for h in vals):
+        return True
+    host_os = cfg.get("host_os")
+    if isinstance(host_os, dict):
+        for k, v in host_os.items():
+            if isinstance(k, str) and k.lower() == low and isinstance(v, str):
+                return v.strip().lower() == "linux"
+    for mac_key in ("ios_hosts", "ios_release_hosts", "macos_hosts"):
+        mvals = cfg.get(mac_key)
+        if isinstance(mvals, list) and any(isinstance(h, str) and h.lower() == low for h in mvals):
+            return False
+    scan = cfg.get("issue_scan")
+    hrr = scan.get("host_repo_roots") if isinstance(scan, dict) else None
+    if isinstance(hrr, dict):
+        for k, roots in hrr.items():
+            if isinstance(k, str) and k.lower() == low and isinstance(roots, dict):
+                paths = [p for p in roots.values() if isinstance(p, str)]
+                if paths and all(p.startswith("/home/") for p in paths):
+                    return True
+                if paths and all(p.startswith("/Users/") for p in paths):
+                    return False
+    return low == "miniu"
+
+def probe_remote_headless_oauth(rhost: str) -> bool:
+    ssh_bin = os.environ.get("PR_REVIEW_SSH") or "ssh"
+    probe_cmd = (
+        'if [ "$(uname -s)" = Linux ]; then echo PR_REVIEW_HEADLESS_OAUTH=1; '
+        'else f="${CLAUDE_HEADLESS_OAUTH_ENV:-$HOME/.claude/headless-oauth.env}"; '
+        'if [ -f "$f" ] && [ -r "$f" ] && [ -s "$f" ]; then echo PR_REVIEW_HEADLESS_OAUTH=1; '
+        'else echo PR_REVIEW_HEADLESS_OAUTH=0; fi; fi'
+    )
+    try:
+        proc = subprocess.run(
+            [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", rhost, f"bash -c {shlex.quote(probe_cmd)}"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and "PR_REVIEW_HEADLESS_OAUTH=1" in (proc.stdout or "").splitlines()
+
+eligible = []
 for idx, rhost in enumerate(remotes):
     cmd = [gate, "pick", "--role", role, "--json", "--host", rhost]
     if no_ui_flag:
@@ -1215,7 +1412,42 @@ for idx, rhost in enumerate(remotes):
     hr_val = float(hr) if not isinstance(hr, bool) and isinstance(hr, (int, float)) and math.isfinite(float(hr)) else None
     if hr_val is not None and hr_val <= 0:
         continue
-    rank = (0 if prov == "claude" else 1, 0 if hr_val is not None else 1, -(hr_val if hr_val is not None else 0.0), idx)
+    headless_ok = None
+    if prov == "claude":
+        if is_linux_host(rhost):
+            headless_ok = True
+        elif isinstance(sel.get("headless_oauth"), bool):
+            headless_ok = sel["headless_oauth"]
+        elif isinstance(sel.get("has_headless_oauth"), bool):
+            headless_ok = sel["has_headless_oauth"]
+        elif rhost.lower() in env_headless or rhost.lower() in cfg_headless:
+            headless_ok = True
+    eligible.append([idx, rhost, sel, prov, hr_val, headless_ok])
+
+if not eligible:
+    raise SystemExit(1)
+
+# #3170: when >=2 remote claude hosts compete, probe unknown macOS hosts in parallel for per-host
+# ~/.claude/headless-oauth.env. Hosts WITH headless-oauth.env keep usage-gate multi-subscription headroom
+# ranking alongside Linux miniu; macOS hosts WITHOUT it (locked Keychain) are deprioritized behind Linux miniu.
+claude_entries = [entry for entry in eligible if entry[3] == "claude"]
+to_probe = [entry for entry in claude_entries if entry[5] is None]
+if len(claude_entries) >= 2 and to_probe and os.environ.get("PR_REVIEW_SKIP_REMOTE_OAUTH_PROBE") != "1":
+    with ThreadPoolExecutor(max_workers=min(4, len(to_probe))) as pool:
+        results = list(pool.map(lambda e: probe_remote_headless_oauth(e[1]), to_probe))
+    for entry, has_oauth in zip(to_probe, results):
+        entry[5] = has_oauth
+
+best = None
+for idx, rhost, sel, prov, hr_val, headless_ok in eligible:
+    keychain_penalty = 0 if (prov != "claude" or headless_ok is True) else 1
+    rank = (
+        0 if prov == "claude" else 1,
+        keychain_penalty,
+        0 if hr_val is not None else 1,
+        -(hr_val if hr_val is not None else 0.0),
+        idx,
+    )
     if best is None or rank < best[0]:
         best = (rank, rhost, sel)
 
@@ -1237,11 +1469,30 @@ adopt_pick() { # <selected json>
 # pick_soft=1 an empty pick returns 1 instead of ending the run.
 pick_reviewer() {
   local pick="" fallback_pick="" remote_pick="" orig_role=$REVIEW_ROLE cross=(--avoid-family "$author_family" ${builder_model:+--avoid-model "$builder_model"})
+  local local_avoid=()
+  if [ "${review_local_claude_auth_failed:-0}" -eq 1 ]; then
+    local_avoid=(--avoid-provider claude)
+  fi
   review_host=""
   if [ -x "$gate" ] || [ -f "$gate" ]; then
-    # #2525: Grok is not a Strong reviewer, so the size:M backend lane skips it while another provider has room.
-    [ "$size_m_backend" -eq 0 ] || pick=$(gate_pick "${cross[@]}" --avoid-provider grok "$@")
-    [ -n "$pick" ] || pick=$(gate_pick "${cross[@]}" "$@")
+    # #3170: when local claude auth/Keychain failed, immediately probe healthy remote hosts (miniu / oauth-ready hosts)
+    # before falling back to local non-claude or same-family candidates.
+    if [ "${review_local_claude_auth_failed:-0}" -eq 1 ]; then
+      remote_pick=$(pick_remote_reviewer "${cross[@]}" "$@" || true)
+      if [ -n "$remote_pick" ]; then
+        review_host=${remote_pick%%$'\t'*}
+        pick=${remote_pick#*$'\t'}
+        echo "pr-review: routing review to remote host $review_host (local claude auth unavailable)" >&2
+      fi
+    fi
+    if [ -z "$pick" ]; then
+      # #2525: Grok is not a Strong reviewer, so the size:M backend lane skips it while another provider has room.
+      [ "$size_m_backend" -eq 0 ] || pick=$(gate_pick "${cross[@]}" ${local_avoid[@]+"${local_avoid[@]}"} --avoid-provider grok "$@")
+      [ -n "$pick" ] || pick=$(gate_pick "${cross[@]}" ${local_avoid[@]+"${local_avoid[@]}"} "$@")
+      if [ "${review_local_claude_auth_failed:-0}" -eq 1 ] && [ -n "$pick" ] && [ "$(jq -r '.provider // empty' <<<"$pick")" = "claude" ]; then
+        pick=""
+      fi
+    fi
     # If the local gate degraded to a same-family-different-model pick, hold it aside so we probe
     # remote fleet hosts for a cross-family reviewer first (#3082).
     if [ -n "$pick" ] && [ "$(jq -r '.same_family_fallback // false' <<<"$pick")" = "true" ]; then
@@ -1271,7 +1522,10 @@ pick_reviewer() {
             builder_pair="$builder_agent:$builder_model"
             builder_failed=(--failed "$builder_pair")
           fi
-          pick=$(gate_pick ${builder_failed[@]+"${builder_failed[@]}"} "$@")
+          pick=$(gate_pick ${builder_failed[@]+"${builder_failed[@]}"} ${local_avoid[@]+"${local_avoid[@]}"} "$@")
+          if [ "${review_local_claude_auth_failed:-0}" -eq 1 ] && [ -n "$pick" ] && [ "$(jq -r '.provider // empty' <<<"$pick")" = "claude" ]; then
+            pick=""
+          fi
           if [ -n "$pick" ] && [ -n "$builder_pair" ] && [ "$(jq -r '"\(.provider):\(.model)"' <<<"$pick")" = "$builder_pair" ]; then
             pick=""
           fi
@@ -1291,7 +1545,10 @@ pick_reviewer() {
             if [ -n "$pick" ]; then
               echo "reviewer_light unavailable: escalating to reviewer on remote host $review_host ($(jq -r '"\(.provider) \(.model)"' <<<"$pick"))" >&2
             else
-              pick=$(gate_pick ${builder_failed[@]+"${builder_failed[@]}"} "$@")
+              pick=$(gate_pick ${builder_failed[@]+"${builder_failed[@]}"} ${local_avoid[@]+"${local_avoid[@]}"} "$@")
+              if [ "${review_local_claude_auth_failed:-0}" -eq 1 ] && [ -n "$pick" ] && [ "$(jq -r '.provider // empty' <<<"$pick")" = "claude" ]; then
+                pick=""
+              fi
               if [ -n "$pick" ] && [ -n "$builder_pair" ] && [ "$(jq -r '"\(.provider):\(.model)"' <<<"$pick")" = "$builder_pair" ]; then
                 pick=""
               fi
@@ -1467,6 +1724,9 @@ cold_review() {
     if [ -n "${review_host:-}" ]; then
       review_failed_hosts+=("$review_host")
     else
+      if [ "$rc" -eq 76 ] && [ "$review_agent" = "claude" ]; then
+        review_local_claude_auth_failed=1
+      fi
       review_failed+=(--failed "$review_agent:$review_model")
     fi
     timing_result=no_reviewer
@@ -1476,6 +1736,8 @@ cold_review() {
       echo "reviewer $review_agent $review_model${review_host:+ on $review_host} timed out; falling back to the next reviewer" >&2
     elif [ "$rc" -eq 75 ]; then
       echo "reviewer pool exhausted ($review_agent $review_model${review_host:+ on $review_host}); re-picking once without it" >&2
+    elif [ "$rc" -eq 76 ]; then
+      echo "reviewer $review_agent $review_model${review_host:+ on $review_host} failed auth/Keychain check; falling back to the next healthy host" >&2
     else
       echo "reviewer $review_agent $review_model${review_host:+ on $review_host} failed (exit $rc); falling back to the next reviewer" >&2
     fi
