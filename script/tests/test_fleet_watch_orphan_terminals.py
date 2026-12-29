@@ -110,6 +110,43 @@ class OrphanSweep(Base):
             row = fw.fleet_rows(CONFIG, [copy.deepcopy(stub)], ['', 'host-b'], fleet)[0]
         self.assertEqual(row['_host_workspace'], FIXTURE['worker_list_host_row_start_unknown']['workspace'])
 
+    def test_closes_idle_traditional_chinese_setup_terminal_and_preserves_protected_or_active(self):
+        cfg = dict(CONFIG, repo_roots={'o/r': '/srv/main'})
+        fw.protect_pass_terminals(cfg, [])
+        worktrees = [
+            {'path': '/srv/main', 'branch': 'refs/heads/main', 'isMainWorktree': True, 'isBare': False, 'isPinned': False, 'isArchived': False, 'projectId': 'github:o/r'},
+            {'path': '/w/issue-settled', 'branch': 'refs/heads/u/settled', 'isMainWorktree': False, 'isBare': False, 'isPinned': False, 'isArchived': False, 'projectId': 'github:o/r'},
+            {'path': '/w/issue-setup-en', 'branch': 'refs/heads/u/en', 'isMainWorktree': False, 'isBare': False, 'isPinned': False, 'isArchived': False, 'projectId': 'github:o/r'},
+            {'path': '/w/_checks-1', 'branch': 'refs/heads/u/checks', 'isMainWorktree': False, 'isBare': False, 'isPinned': False, 'isArchived': False, 'projectId': 'github:o/r'},
+            {'path': '/w/issue-live', 'branch': 'refs/heads/u/live', 'isMainWorktree': False, 'isBare': False, 'isPinned': False, 'isArchived': False, 'projectId': 'github:o/r'},
+            {'path': '/w/issue-recent', 'branch': 'refs/heads/u/recent', 'isMainWorktree': False, 'isBare': False, 'isPinned': False, 'isArchived': False, 'projectId': 'github:o/r'},
+        ]
+        terms = [
+            term(COORD, '#0|elon', path='/srv/main'),
+            term('term_zh_settled', '初始設定', last=IDLE, path='/w/issue-settled'),
+            term('term_en_settled', 'Setup', last=IDLE, path='/w/issue-setup-en'),
+            term('term_zh_main', '初始設定', last=IDLE, path='/srv/main'),
+            term('term_zh_protected', '初始設定', last=IDLE, path='/w/_checks-1'),
+            term('term_zh_live', '初始設定', last=IDLE, path='/w/issue-live'),
+            term('term_zh_recent', '初始設定', last=BUSY, path='/w/issue-recent'),
+        ]
+        rows = [local_row('ctx_live', 'term_live_worker', path='/w/issue-live')]
+        rows[0]['workspace'] = 'ws::/w/issue-live'
+
+        def rpc(*args):
+            if args[:2] == ('terminal', 'list'):
+                return {'terminals': list(terms)}
+            if args[:2] == ('worktree', 'list'):
+                return {'worktrees': list(worktrees)}
+            if args[:2] == ('terminal', 'close'):
+                closed_calls.append(args)
+                return {'ok': True}
+            return {}
+
+        closed_calls = []
+        closed = fw.orphan_terminal_sweep(cfg, NOW, rpc, [''], rows)
+        self.assertEqual(sorted(closed), ['term_en_settled', 'term_zh_settled'])
+
     def test_main_runs_sweep_after_reap_and_before_babysit(self):
         source = (Path(__file__).parent.parent / 'fleet-watch.py').read_text()
         body = source[source.index('\ndef _main('):]
