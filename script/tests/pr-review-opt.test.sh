@@ -256,6 +256,9 @@ run_real_gate() {
     USAGE_GATE_CONFIG="$cfg" \
     USAGE_GATE_BANNER_FILE="$tmp/nonexistent-banner.json" \
     USAGE_GATE_GROK_FILE="$tmp/nonexistent-grok.json" \
+    USAGE_GATE_FLEET_PAUSES=/nonexistent \
+    USAGE_GATE_RUNTIME_PAUSES=/nonexistent \
+    HOST_TELEMETRY_FILE=/nonexistent \
     FLEET_PULL_CONFIG=/nonexistent \
     PATH="$tmp/nops:$tmp/bin:$PATH" \
     python3 "$real/script/usage-gate.py" "$@"
@@ -320,6 +323,9 @@ env \
   USAGE_GATE_CONFIG="$real/config-claude-paused.json" \
   USAGE_GATE_BANNER_FILE="$tmp/nonexistent-banner.json" \
   USAGE_GATE_GROK_FILE="$tmp/nonexistent-grok.json" \
+  USAGE_GATE_FLEET_PAUSES=/nonexistent \
+  USAGE_GATE_RUNTIME_PAUSES=/nonexistent \
+  HOST_TELEMETRY_FILE=/nonexistent \
   FLEET_PULL_CONFIG=/nonexistent \
   FAKE_GATE_DELEGATE="$real/script/usage-gate.py" \
   FAKE="$tmp" FAKE_HEAD="$sha" GITHUB_REPOSITORY="fake/o" REVIEW_USAGE_GATE="$tmp/bin/fake-gate" \
@@ -331,11 +337,26 @@ grep -q 'same-family-different-model' "$tmp/run-err" && fail "1b: must not fall 
 grep -q 'keeps its qa verifier' "$tmp/run-err" && fail "1b: claude-opus-5-5-high is Strong cross-family, must not keep qa verifier"
 ok "1b: pr-review infers gemini builder and picks Strong cross-family claude-opus-5-5-high directly"
 
-# 1c. With direct Claude open, reviewer_strong --avoid-family gemini still prefers direct claude fable.
+# 1c. With direct Claude open, reviewer_strong --avoid-family gemini prefers direct claude opus ahead of fable (#3216).
 picked_open=$(run_real_gate "$real/config-open.json" pick --role reviewer_strong --avoid-family gemini --json)
 picked_open_pair=$(jq -r '.selected | "\(.provider):\(.model)"' <<<"$picked_open")
-[ "$picked_open_pair" = "claude:fable" ] || fail "1c: expected claude:fable when direct Claude is open, got $picked_open_pair"
-ok "1c: direct Claude fable still preferred when open"
+[ "$picked_open_pair" = "claude:opus" ] || fail "1c: expected claude:opus when direct Claude is open, got $picked_open_pair"
+ok "1c: direct Claude opus preferred ahead of fable when open (#3216)"
+
+# 1c-fail-closed. When Opus and fallback providers are blocked (paused fable, antigravity, grok), fail closed with exit 3.
+jq '.pauses = [{"provider":"claude/opus","until":"2099-01-01","reason":"test opus pause"},{"provider":"claude/fable","until":"2099-01-01","reason":"test fable pause"},{"provider":"antigravity","until":"2099-01-01","reason":"test agy pause"},{"provider":"grok","until":"2099-01-01","reason":"test grok pause"}]' \
+  "$root/script/usage-gate.config.json" > "$tmp/config-blocked.json"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/bin/grok"
+chmod +x "$tmp/bin/grok"
+blocked_rc=0
+blocked_json=$(run_real_gate "$tmp/config-blocked.json" pick --role reviewer_strong --avoid-family gemini --json) || blocked_rc=$?
+rm -f "$tmp/bin/grok"
+[ "$blocked_rc" -eq 3 ] || fail "1c-fail-closed: expected exit 3 when Opus and fallbacks are blocked, got $blocked_rc"
+[ "$(jq -r '.selected // "NONE"' <<<"$blocked_json")" = "NONE" ] || fail "1c-fail-closed: expected selected=null, got $(jq -r '.selected' <<<"$blocked_json")"
+[ "$(jq -r '.queue' <<<"$blocked_json")" = "true" ] || fail "1c-fail-closed: expected queue=true"
+[ "$(jq -r '[.candidates[] | select(.provider=="grok")] | length' <<<"$blocked_json")" = "0" ] || fail "1c-fail-closed: grok must never be offered"
+[ "$(jq -r '[.candidates[] | select(.provider=="claude" and .model=="fable") | .verdict] | .[0]' <<<"$blocked_json")" = "blocked" ] || fail "1c-fail-closed: paused fable must remain blocked"
+ok "1c-fail-closed: reviewer_strong fails closed (exit 3) when Opus and fallbacks are blocked, never picking paused fable or grok (#3216)"
 
 # 1d. Blocker 2 regression: CRLF PR body (GitHub web UI) extracts gemini builder family and picks Strong cross-family cleanly.
 reset_fake
@@ -352,6 +373,9 @@ env \
   USAGE_GATE_CONFIG="$real/config-claude-paused.json" \
   USAGE_GATE_BANNER_FILE="$tmp/nonexistent-banner.json" \
   USAGE_GATE_GROK_FILE="$tmp/nonexistent-grok.json" \
+  USAGE_GATE_FLEET_PAUSES=/nonexistent \
+  USAGE_GATE_RUNTIME_PAUSES=/nonexistent \
+  HOST_TELEMETRY_FILE=/nonexistent \
   FLEET_PULL_CONFIG=/nonexistent \
   FAKE_GATE_DELEGATE="$real/script/usage-gate.py" \
   FAKE="$tmp" FAKE_HEAD="$sha" GITHUB_REPOSITORY="fake/o" REVIEW_USAGE_GATE="$tmp/bin/fake-gate" \

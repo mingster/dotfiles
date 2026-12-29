@@ -1034,29 +1034,43 @@ for gate_model in claude-opus-5-5 claude-fable-5-2; do
   grep -q "model=$gate_model" "$tmp/posted" || fail "a Strong review keeps the gate's $gate_model"
 done
 
-# The real gate with fake readings: --failed claude:fable steps reviewer_strong to Opus
+# The real gate with fake readings: --failed claude:opus steps reviewer_strong to Fable (#3216)
 mkdir -p "$tmp/real-state" "$tmp/real-bin"
 for cli in agy grok orca security curl; do printf '#!/bin/sh\nexit 1\n' > "$tmp/real-bin/$cli"; chmod +x "$tmp/real-bin/$cli"; done
 now=$(date +%s)
 printf '{"seven_day":{"used_percentage":10,"resets_at":%s},"_written_at":%s}' "$((now + 86400))" "$now" > "$tmp/real-state/claude-rate-limits.json"
 py=$(python3 -c 'import sys; print(sys.executable)')
 jq 'del(.pauses)' "$root/script/usage-gate.config.json" > "$tmp/real-state/usage-gate.config.json"
+jq '.pauses = [{"provider":"claude/fable","until":"2099-01-01","reason":"test fable pause"},{"provider":"antigravity","until":"2099-01-01","reason":"test agy pause"},{"provider":"grok","until":"2099-01-01","reason":"test grok pause"}]' \
+  "$root/script/usage-gate.config.json" > "$tmp/real-state/usage-gate.fable-paused.json"
 cp "$tmp/review-usage-gate" "$tmp/review-usage-gate.fake"
 cat > "$tmp/review-usage-gate" <<F
 #!/usr/bin/env bash
+set -o pipefail
 echo "\$*" >> "$tmp/gate-log"
 HOME="$tmp" PATH="$tmp/real-bin:\$PATH" USAGE_GATE_STATE="$tmp/real-state" USAGE_GATE_ORCA=false \\
-  USAGE_GATE_CONFIG="$tmp/real-state/usage-gate.config.json" \\
+  USAGE_GATE_CONFIG="\${REAL_GATE_CONFIG:-$tmp/real-state/usage-gate.config.json}" \\
+  USAGE_GATE_FLEET_PAUSES=/nonexistent USAGE_GATE_RUNTIME_PAUSES=/nonexistent \\
+  HOST_TELEMETRY_FILE=/nonexistent \\
   USAGE_GATE_PRESETS="$root/.orca/presets.json" FLEET_PULL_CONFIG=/nonexistent \\
   "$py" "$root/script/usage-gate.py" "\$@" | tee -a "$tmp/real-picks"
 F
 issue_comments_set
 rm -f "$tmp/real-picks"
-if ! AUTHOR_FAMILY=gemini FAKE_LABEL_STRONG=1 FAKE_CLAUDE_FAILS=fable run; then fail "the real gate's second pick reaches Opus"; fi
-grep -q "model=opus" "$tmp/posted" || fail "the real gate fallback posts model=opus"
-sed -n 2p "$tmp/gate-log" | grep -q -- '--role reviewer_strong .*--failed claude:fable' || fail "the real gate is told claude:fable failed"
-[ "$(jq -r '.selected.model' "$tmp/real-picks" | tr '\n' ' ')" = "fable opus " ] || fail "the real gate picks fable, then opus"
-grep -q -- '--model opus --effort high --allowedTools' "$tmp/claude-args" || fail "the real gate's cli_args reach claude as is"
+if ! AUTHOR_FAMILY=gemini FAKE_LABEL_STRONG=1 FAKE_CLAUDE_FAILS=opus run; then fail "the real gate's second pick reaches Fable"; fi
+grep -q "model=fable" "$tmp/posted" || fail "the real gate fallback posts model=fable"
+sed -n 2p "$tmp/gate-log" | grep -q -- '--role reviewer_strong .*--failed claude:opus' || fail "the real gate is told claude:opus failed"
+[ "$(jq -r '.selected.model' "$tmp/real-picks" | tr '\n' ' ')" = "opus fable " ] || fail "the real gate picks opus, then fable"
+grep -q -- '--model fable --effort high --allowedTools' "$tmp/claude-args" || fail "the real gate's cli_args reach claude as is"
+
+# Negative path (#3216): when Opus fails and fallback providers are blocked, fail closed without picking paused fable or grok
+issue_comments_set
+rm -f "$tmp/real-picks" "$tmp/posted"
+if AUTHOR_FAMILY=gemini FAKE_LABEL_STRONG=1 FAKE_CLAUDE_FAILS=opus REAL_GATE_CONFIG="$tmp/real-state/usage-gate.fable-paused.json" run 2>/dev/null; then
+  fail "the real gate fails closed when Opus fails and fallback providers are blocked"
+fi
+[ ! -e "$tmp/posted" ] || fail "fail-closed real gate posts no Review"
+[ "$(jq -r '.selected // empty | "\(.provider):\(.model)"' "$tmp/real-picks" | tr '\n' ' ')" = "claude:opus " ] || fail "fail-closed real gate never selects paused fable or grok"
 mv "$tmp/review-usage-gate.fake" "$tmp/review-usage-gate"
 
 # #1396: size:L on the PR or on its closing issue raises the Review like review-strong
