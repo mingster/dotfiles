@@ -1,0 +1,1 @@
+Default the muggle persona in `muggle.md`, `ux-ui-walk/SKILL.md`, and `muggle-audit/SKILL.md` to a first-time `<country>` shop owner matched to the tested locale (`tw`, `en`, `jp`, `id`, `vi`, `th`, or any other tested locale) rather than hard-coding a Taiwan shop owner (#3220).

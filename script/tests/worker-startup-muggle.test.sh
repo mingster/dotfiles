@@ -454,4 +454,51 @@ refused "slot with symlinked .DS_Store" 'stray symlink in muggle slot'
 check "symlinked .DS_Store is left untouched on refusal" "$([ -L "$slot_ds3/.DS_Store" ] && echo kept || echo gone)" kept
 check "symlinked .DS_Store target is untouched" "$([ -f "$tmp/brief.md" ] && echo kept || echo gone)" kept
 
+# #3220: muggle role and walk skills default to locale-matched first-time <country> shop owner, not hardcoded Taiwan.
+muggle_tpl="$here/../templates/agent-team/.claude/agents/muggle.md"
+walk_skill="$here/../.agents/skills/ux-ui-walk/SKILL.md"
+audit_skill="$here/../templates/agent-team/.agents/skills/muggle-audit/SKILL.md"
+check "muggle.md defines first-time <country> shop owner default" \
+  "$(grep -cF 'first-time `<country>` shop owner' "$muggle_tpl")" 1
+check "muggle.md requires reading only the locale under test" \
+  "$(grep -cF 'reads only the locale under test' "$muggle_tpl")" 1
+for mapping in \
+  '`tw` -> Taiwan / Traditional Chinese' \
+  '`en` -> United States / English' \
+  '`jp` -> Japan / Japanese' \
+  '`id` -> Indonesia / Indonesian' \
+  '`vi` -> Vietnam / Vietnamese' \
+  '`th` -> Thailand / Thai'; do
+  check "muggle.md maps $mapping" "$(grep -cF -- "$mapping" "$muggle_tpl")" 1
+done
+check "muggle.md removes hardcoded first-time Taiwan shop owner" \
+  "$(grep -cF 'first-time Taiwan shop owner' "$muggle_tpl")" 0
+check "muggle.md removes hardcoded Traditional Chinese only" \
+  "$(grep -cF 'Traditional Chinese only' "$muggle_tpl")" 0
+check "muggle.md does not assume Taiwan for non-tw locales when persona is omitted" \
+  "$(grep -cF 'instead of assuming Taiwan for non-`tw` locales' "$muggle_tpl")" 1
+check "ux-ui-walk removes hardcoded Taiwan shop owner" \
+  "$(grep -cF 'Taiwan shop owner' "$walk_skill")" 0
+check "ux-ui-walk uses first-time <country> shop owner wording" \
+  "$(grep -cF 'first-time `<country>` shop owner' "$walk_skill")" 3
+check "muggle-audit uses first-time <country> shop owner fallback" \
+  "$(grep -cF 'first-time `<country>` shop owner' "$audit_skill")" 2
+check "muggle-audit has no hardcoded Taiwan shop owner" \
+  "$(grep -cF 'Taiwan shop owner' "$audit_skill")" 0
+
+# Negative path: a persona-less non-tw brief starts cleanly and falls back via muggle.md without injecting Taiwan.
+cat >"$tmp/brief.md" <<'EOF'
+Locale: jp.
+Build sha: abc1234. Device: iPhone 16 simulator, signed out.
+
+Jobs:
+1. Book a table for two on Friday evening.
+EOF
+slot_locale="$walks_root/slot-locale"
+mkdir -p "$slot_locale"
+start --agent claude --worktree-path "$slot_locale" --walk-id 2026-12-29-jp
+check "persona-less non-tw brief starts cleanly ($(tail -3 "$tmp/out.log" | tr '\n' ' '))" "$(started)" 1
+check "persona-less non-tw brief points to muggle.md" "$(grep -c "$HOME/.claude/agents/muggle.md" "$tmp/sent.md")" 1
+check "persona-less non-tw brief does not inject Taiwan" "$(grep -ci 'Taiwan' "$tmp/sent.md")" 0
+
 exit "$fail"
