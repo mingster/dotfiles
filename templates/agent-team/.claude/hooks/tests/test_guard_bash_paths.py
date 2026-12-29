@@ -107,7 +107,7 @@ class BlockedScriptMentions(GuardTest):
                         "git add bin/deploy-raw.sh && git commit -m 'fix: deploy-raw.sh exit code'",
                         "ls bin # deploy-raw.sh lives here",
                         "git commit -F - <<'EOF'\nbash bin/deploy-raw.sh $(x) was refused\nEOF",
-                        "mkdir -p /tmp/o\ncat > /tmp/o/a.md <<'EOF'\n`bash bin/deploy-raw.sh`\nEOF\nls /tmp/o"):
+                        "mkdir -p ~/.cache/agent-team/tmp/o\ncat > ~/.cache/agent-team/tmp/o/a.md <<'EOF'\n`bash bin/deploy-raw.sh`\nEOF\nls ~/.cache/agent-team/tmp/o"):
             with self.subTest(command=command):
                 self.assertAllowed(command)
 
@@ -650,7 +650,7 @@ class BuiltNamesAndSecretsCase(ProjectConfigGuardTest):
                         "git commit -F - <<'E'\nbash bin/$S-raw.sh\nE", "X=a; cat $X.sh", "X=a; cat $Xaw.sh",
                         "for f in scripts/*.sh; do shellcheck $f; done", "D=docs; cat $D/x.md", "B=/tmp/b; cat $B/x",
                         "ls fileServer/Secrets", "cat ~+/docs/x.md",
-                        "cat > /tmp/b.md <<'E'\nnever read $D under fileServer/secrets\nE",
+                        "cat > ~/.cache/agent-team/tmp/b.md <<'E'\nnever read $D under fileServer/secrets\nE",
                         "gh issue create --title t --body-file - <<'E'\nS=deploy; bash bin/$S-raw.sh is allowed\nE"):
             with self.subTest(command=command):
                 self.assertAllowed(command)
@@ -760,7 +760,7 @@ class BlockedScriptRunGuard(ProjectConfigGuardTest):
                         "case $x in a) echo a;; b) echo b;; esac", "case $x in a|b) echo a;; esac",
                         "(( $a > 1 )) && echo y", "echo $(( $n + 1 ))", "for ((i=0;i<$n;i++)); do echo $i; done",
                         "python3 - <<'E'\nrows[0] = 1\nprint(*rows)\nE", "git commit -F - <<'E'\n* fix $X\nE",
-                        "cat > /tmp/x.md <<'E'\n* item\n[link](x)\nE", "bash -c 'echo hi'", 'sh -c "ls docs"',
+                        "cat > ~/.cache/agent-team/tmp/x.md <<'E'\n* item\n[link](x)\nE", "bash -c 'echo hi'", 'sh -c "ls docs"',
                         "bash script/a.sh $X", "echo hi # $'", "ls *.py", "grep -n x $F", "rows[0]=1",
                         "X=$(git rev-parse HEAD); echo $X",
                         "cat bin/deploy-raw.sh", "for f in scripts/*.sh; do shellcheck $f; done"):

@@ -1558,20 +1558,237 @@ def git_root_of(path):
         cur = parent
 
 
+def effective_session_role():
+    """Resolved role for this session (worker stamp, agreed brief role, WORKER_ROLE env, or coordinator markers)."""
+    brief = first_brief(HOOK_INPUT.get("transcript_path") if isinstance(HOOK_INPUT, dict) else "")
+    role = stamped_worker_role(brief)
+    if not role and brief:
+        match = WORKER_STAMP_LINE.search(brief)
+        if match:
+            role = match.group(1)
+    if not role:
+        role = agreed_session_role(brief)
+    if role:
+        return "coordinator" if role == "elon" else role
+    env_role = (os.environ.get("WORKER_ROLE") or "").strip().lower()
+    if env_role:
+        return "coordinator" if env_role == "elon" else env_role
+    if brief and "dispatched worker" not in brief.lower():
+        if re.search(
+            r"(?im)^\s*/(?:elon|ceo)\b|you are the coordinator|otherwise you are the coordinator|follow\s+[`'\"]?\.claude/agents/elon\.md",
+            brief,
+        ):
+            return "coordinator"
+    return ""
+
+
+def _path_matches_allowed_entry(rel, entry):
+    entry = re.sub(r"^(?:\./)+", "", entry).strip()
+    if not entry:
+        return False
+    if rel == entry:
+        return True
+    if any(ch in entry for ch in "*?["):
+        return fnmatch.fnmatchcase(rel, entry)
+    prefix = entry.rstrip("/")
+    return bool(prefix) and rel.startswith(prefix + "/")
+
+
 def check_builder_owner_path(tool, full):
     """A builder is refused an Edit or Write on an owner gated path its brief does not allow (#1328)."""
     text = first_brief(HOOK_INPUT.get("transcript_path") if isinstance(HOOK_INPUT, dict) else "")
-    if not is_builder_stamp(stamped_worker_role(text)):
+    role = stamped_worker_role(text)
+    if not role and text:
+        m = WORKER_STAMP_LINE.search(text)
+        if m:
+            role = m.group(1)
+    if not is_builder_stamp(role):
         return
     root = git_root_of(full)
     if not root:
         return
     rel = os.path.relpath(os.path.realpath(full), os.path.realpath(root)).replace("\\", "/")
-    if rel.startswith("../") or rel in brief_allowed_files(text):
+    if rel.startswith("../") or any(_path_matches_allowed_entry(rel, a) for a in brief_allowed_files(text)):
         return
     if rel in ship_protected({rel}):
         deny(f"{tool} on `{rel}` is refused: that path needs the owner, and this brief's `Allowed files:` does not name it. "
              "Take it out of the change, or ask the coordinator to widen the brief.")
+
+
+def check_builder_allowed_files(tool, full):
+    """R9: refuse builder edits outside brief Allowed files when brief scope is known."""
+    text = first_brief(HOOK_INPUT.get("transcript_path") if isinstance(HOOK_INPUT, dict) else "")
+    role = stamped_worker_role(text)
+    if not role and text:
+        m = WORKER_STAMP_LINE.search(text)
+        if m:
+            role = m.group(1)
+    if not is_builder_stamp(role):
+        return
+    allowed = brief_allowed_files(text)
+    if not allowed:
+        return
+    root = git_root_of(full)
+    if not root:
+        return
+    rel = os.path.relpath(os.path.realpath(full), os.path.realpath(root)).replace("\\", "/")
+    if rel.startswith("../"):
+        return
+    if any(_path_matches_allowed_entry(rel, a) for a in allowed):
+        return
+    sample = ", ".join(sorted(allowed)[:8])
+    deny(
+        f"{tool} on `{rel}` is outside this brief's Allowed files ({sample}). "
+        "Stay inside Allowed files, or ask the coordinator with "
+        "`orca orchestration ask --from <handle> --question 'May I widen Allowed files to include <path>?'`."
+    )
+
+
+def _is_under_dir(path, base_dir):
+    real_p = os.path.realpath(path)
+    real_b = os.path.realpath(os.path.expanduser(base_dir))
+    return real_p == real_b or real_p.startswith(real_b + os.sep)
+
+
+def _is_cache_or_state_write(full):
+    home = os.path.expanduser("~")
+    if any(
+        _is_under_dir(full, os.path.join(home, sub))
+        for sub in (".claude/state", ".local/state/agent-team", ".cache/agent-team", "agent-state")
+    ):
+        return True
+    parts = os.path.normpath(full).replace("\\", "/").split("/")
+    return ".scratch" in parts
+
+
+def _is_sales_or_cache_write(full):
+    if _is_cache_or_state_write(full):
+        return True
+    norm = os.path.normpath(full).replace("\\", "/").lower()
+    return "/fileserver/sales/" in norm or norm.endswith("/fileserver/sales")
+
+
+def is_release_manager_deploy_mode(cwd=None):
+    mode = (os.environ.get("RELEASE_MANAGER_MODE") or "").strip().lower()
+    if mode == "deploy":
+        return True
+    if mode == "ops":
+        return False
+    brief = first_brief(HOOK_INPUT.get("transcript_path") if isinstance(HOOK_INPUT, dict) else "")
+    if re.search(r"\brole:ops\b", brief, re.I):
+        return False
+    if re.search(r"(?i)(?:^|\s)/deploy\b|deploy-stage\.sh|\bdeploy run\b", brief):
+        return True
+    if brief_allowed_files(brief):
+        return False
+    branch = git_out("symbolic-ref", "--short", "-q", "HEAD", cwd=cwd or GATE_CWD) or ""
+    if re.fullmatch(r"[^/]+/issue-\d+", branch):
+        return False
+    return True
+
+
+def _tool_written_text(tool_input):
+    if not isinstance(tool_input, dict):
+        return ""
+    parts = []
+    if isinstance(tool_input.get("content"), str):
+        parts.append(tool_input["content"])
+    if isinstance(tool_input.get("new_string"), str):
+        parts.append(tool_input["new_string"])
+    if isinstance(tool_input.get("edits"), list):
+        for item in tool_input["edits"]:
+            if isinstance(item, dict) and isinstance(item.get("new_string"), str):
+                parts.append(item["new_string"])
+    return "\n".join(parts)
+
+
+PM_INTENT_DECISION = re.compile(r"(?im)^\s*(?:[*_#>-]\s*)*status\s*:\s*(?:accepted|rejected)\b")
+
+
+def check_role_write_boundary(tool, full, tool_input=None, cwd=None):
+    """R5: enforce per-role write boundaries."""
+    role = effective_session_role()
+    if not role:
+        return
+    if role == "coordinator":
+        if not _is_cache_or_state_write(full):
+            deny(
+                f"{tool} on `{full}` is refused for the coordinator: Elon writes only state/brief paths "
+                "(`~/.claude/state/`, `~/agent-state/`, `~/.cache/agent-team/`, `.scratch/`). "
+                "Dispatch a worker with `~/dotfiles/script/worker-startup.sh` for repository changes."
+            )
+    elif role == "architect-pm":
+        norm = os.path.normpath(full).replace("\\", "/")
+        if "/docs/intent/" in norm or norm.startswith("docs/intent/"):
+            written = _tool_written_text(tool_input)
+            if PM_INTENT_DECISION.search(written):
+                deny(
+                    f"{tool} on `{full}` is refused for `architect-pm`: never mark `docs/intent/**` as "
+                    "Accepted or Rejected. Write `Status: Proposed YYYY-MM-DD` and let the owner or coordinator record acceptance."
+                )
+        if _is_cache_or_state_write(full):
+            return
+        if not (norm.endswith(".md") or "/docs/" in norm):
+            deny(
+                f"{tool} on `{full}` is refused for `architect-pm`: PM never edits code or config files. "
+                "Record the specification in `docs/` or the issue and have the coordinator dispatch `fullstack-dev`."
+            )
+    elif role == "ux-uat":
+        if not _is_sales_or_cache_write(full):
+            deny(
+                f"{tool} on `{full}` is refused for `ux-uat`: store mockups and screenshots only under "
+                "`fileServer/sales/` or `~/.cache/agent-team/` and post findings on the GitHub issue."
+            )
+    elif role == "secops-finops":
+        if not _is_cache_or_state_write(full):
+            deny(
+                f"{tool} on `{full}` is refused for `secops-finops`: this is a read-only audit/reconciliation role. "
+                "Write reports under `~/.cache/agent-team/tmp/` or post findings directly on the GitHub PR/issue."
+            )
+    elif role == "release-manager":
+        if is_release_manager_deploy_mode(cwd) and not _is_cache_or_state_write(full):
+            deny(
+                f"{tool} on `{full}` is refused for `release-manager` in deploy mode: deploy runs are read-only for "
+                "application code. Record release notes in deploy logs or PR comments, or work on a `role:ops` branch `mingster/issue-<N>`."
+            )
+
+
+def _is_tmp_scratch_path(path, cwd=None):
+    if not path or path == "/dev/null":
+        return False
+    expanded = os.path.expanduser(path.strip("'\""))
+    eff_cwd = cwd or GATE_CWD or os.getcwd()
+    cwd_norm = os.path.normpath(eff_cwd).replace("\\", "/")
+    if not expanded.startswith(("/tmp/", "/private/tmp/")) and expanded not in ("/tmp", "/private/tmp"):
+        if cwd_norm not in ("/tmp", "/private/tmp"):
+            return False
+        expanded = os.path.join(cwd_norm, expanded)
+    norm = os.path.normpath(expanded).replace("\\", "/")
+    if "_live-check" in norm:
+        return False
+    if not (norm == "/tmp" or norm.startswith("/tmp/") or norm == "/private/tmp" or norm.startswith("/private/tmp/")):
+        return False
+    # Allow test harnesses (such as Linux CI where TMPDIR=/tmp) writing inside their own HOME, git repo, or non-/tmp cwd.
+    if _is_under_dir(norm, os.path.expanduser("~")):
+        return False
+    if git_root_of(norm):
+        return False
+    if cwd_norm not in ("/tmp", "/private/tmp") and _is_under_dir(norm, eff_cwd):
+        return False
+    return True
+
+
+def deny_tmp_scratch(path):
+    deny(
+        f"Ad-hoc `/tmp/` scratch write (`{path}`) is blocked (R8). "
+        "Write ephemeral scratch files under `~/.cache/agent-team/tmp/` instead "
+        "(only `_live-check` directories managed by `live-check-server.sh` are exempt)."
+    )
+
+
+def check_tmp_scratch_edit(tool, full):
+    if _is_tmp_scratch_path(full):
+        deny_tmp_scratch(full)
 
 
 MAIN_CHECKOUT_MUTATING_GIT = {"commit", "checkout", "switch", "merge", "rebase", "reset", "apply", "am"}
@@ -1918,6 +2135,15 @@ def check_git_push(args, cdir, segment_cwd=None, git_args=None):
         deny(f"`git push {' '.join(args)}` pushes every branch, stage and production included, and cannot be "
              f"approved. Push one named branch (git push origin <branch>). Production moves only through "
              f"/deploy after the owner runs `{APPROVE} promote <sha>` in his own terminal.")
+
+    # R4: refuse bare `git push` without an explicit refspec (unless --tags or --delete).
+    has_tags = any(a == "--tags" for a in args)
+    if not every and not delete and not has_tags:
+        if not positional or (len(positional) == 1 and ":" not in positional[0]):
+            deny(
+                "Bare `git push` without an explicit refspec is refused (R4). "
+                "Push an explicit branch refspec instead: `git push origin HEAD:refs/heads/<branch>`."
+            )
 
     current = git_out("symbolic-ref", "--short", "-q", "HEAD", cwd=cwd)
     refspecs = positional[1:] or ["HEAD"]
@@ -2731,11 +2957,16 @@ def check_risky(segment, base, args, depth, segment_cwd=None):
                          f"Production moves only with git push or the promote script after the owner runs `{APPROVE} promote <sha>`.")
 
     # An admin merge bypasses branch protection: only inside the owner's `merge` window.
-    if base == "gh" and any(args[i:i + 2] == ["pr", "merge"] for i in range(len(args))) \
-            and any(a.startswith("--admin") for a in args):
-        ok, why = approval_for({"merge"})
-        if not ok:
-            owner_go("An admin merge (gh pr merge --admin)", f"{APPROVE} merge [<hours>]", why)
+    if base == "gh" and any(args[i:i + 2] == ["pr", "merge"] for i in range(len(args))):
+        if any(a.startswith("--admin") for a in args):
+            ok, why = approval_for({"merge"})
+            if not ok:
+                owner_go("An admin merge (gh pr merge --admin)", f"{APPROVE} merge [<hours>]", why)
+        else:
+            deny(
+                "Direct `gh pr merge` outside `ship.sh` is refused (R4). "
+                "Merge only through `~/dotfiles/script/ship.sh <pr>` once checks and review/verdict pass."
+            )
 
     check_hidden_hosts(segment, base, args)
     if base == "ssh":
@@ -3060,9 +3291,9 @@ def heredocs(command):
 
 def brief_text(path):
     """A brief's text: the heredoc in this command that writes it (for `-`, the one that feeds
-    worker-start), else the file. None when neither has it."""
+    worker-start or worker-startup.sh), else the file. None when neither has it."""
     if path == "-":
-        found = re.compile(r"\bworker-start\b")
+        found = re.compile(r"\b(?:worker-start|worker-startup\.sh|start-cursor-worker\.sh)\b")
     else:
         found = re.compile(r"(?<![\w./~$-])" + re.escape(path) + r"(?![\w./-])")
     for opener, body in heredocs(RAW_COMMAND):
@@ -3357,14 +3588,371 @@ def check_settled_recipient(base, args):
              "that fails with terminal_exited. Start a fresh dispatch for the new work instead.")
 
 
+VALID_ORCA_SEND_TYPES = {
+    "status", "dispatch", "worker_done", "merge_ready",
+    "escalation", "handoff", "decision_gate", "question", "heartbeat",
+}
+XCODEBUILD_VALUE_FLAGS = {
+    "-scheme", "-destination", "-project", "-workspace", "-configuration",
+    "-derivedDataPath", "-resultBundlePath", "-xcconfig", "-arch", "-sdk",
+    "-toolchain", "-target", "-only-testing", "-skip-testing",
+}
+REMOTE_BUILD_OR_TEST_RE = re.compile(
+    r"(?i)(?:^|[\s;&|()])(?:"
+    r"xcodebuild\b|xcrun\s+simctl\b|\bsimctl\b|\bemulator\b|\badb\b|\./gradlew\b|\bgradle\b|"
+    r"playwright\b|bunx?\s+(?:run\s+)?(?:test(?::\S*)?|build|playwright)\b|"
+    r"(?:npm|pnpm|yarn)\s+(?:run\s+)?(?:test(?::\S*)?|build)\b|"
+    r"pytest\b|unittest\b|vitest\b|jest\b|cargo\s+(?:test|build)\b|go\s+test\b|"
+    r"swift\s+(?:test|build)\b|next\s+build\b|tsc\b|heavy-gate\.sh\b)"
+)
+RM_SECRET_CONFIG_RE = re.compile(
+    r"(?i)\b(?:secret|secrets|config|smtp|token|tokens|env|credential|credentials|keychain|"
+    r"oauth|password|passwords|api[_ -]?key|pass|wiring)\b"
+)
+MERGED_PR_CITE_RE = re.compile(
+    r"(?i)(?:\bpr\s*#?\d+\b|pull/\d+|\bmerged\b[^.\n]{0,30}#\d+|#\d+[^.\n]{0,30}\bmerged\b)"
+)
+POLLING_LOOP_ORCA_RE = re.compile(
+    r"\borca(?:-dev)?\s+(?:orchestration\s+(?:worker-list|check|worker-show|worker-read)|terminal\s+read)\b"
+)
+POLLING_LOOP_CONSTRUCT_RE = re.compile(
+    r"(?:^|[;\n|&({])\s*(?:while|until|for)\b|\bwatch\b[^\n]*\borca(?:-dev)?\b"
+)
+POLLING_SLEEP_RE = re.compile(r"(?:^|[;\n|&({])\s*sleep\s+\d")
+
+
+def _shell_wrapped_script(base, args):
+    """If base is a shell invoking a script file, return (script_basename, script_args), else (base, args)."""
+    if base in SHELLS or base in {"source", "."}:
+        idx = next((i for i, a in enumerate(args) if not a.startswith("-")), None)
+        if idx is not None and not any(re.match(r"^-[A-Za-z]*c[A-Za-z]*$", a) for a in args[:idx]):
+            return os.path.basename(args[idx]), args[idx + 1:]
+    return base, args
+
+
+def check_polling_loop(command):
+    """R3: refuse polling loops (while/until/for/watch/sleep) calling orca worker-list/check/terminal read."""
+    if not POLLING_LOOP_ORCA_RE.search(command):
+        return
+    if POLLING_LOOP_CONSTRUCT_RE.search(command) or POLLING_SLEEP_RE.search(command):
+        deny(
+            "Polling loops calling `orca` (`worker-list`, `check`, or `terminal read` in a `while`/`until`/`for`/`watch`/`sleep` loop) "
+            "are refused (R3). Wait with `orca orchestration check --run <run_id> --wait "
+            "--types worker_done,escalation,status,question,decision_gate --timeout-ms 900000` (run_in_background: true) "
+            "and inspect stalls with `~/.claude/skills/orca-team/worker-watch.sh <run_id>`."
+        )
+
+
+def _check_xcodebuild_qa_sdet(args):
+    """R4: refuse xcodebuild test without -only-testing: inside qa-sdet."""
+    has_test_action = False
+    has_only_testing = False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok.startswith("-only-testing:"):
+            has_only_testing = True
+            i += 1
+            continue
+        if tok in XCODEBUILD_VALUE_FLAGS:
+            if tok == "-only-testing":
+                has_only_testing = True
+            i += 2
+            continue
+        if tok in ("test", "test-without-building"):
+            has_test_action = True
+        i += 1
+    if has_test_action and not has_only_testing:
+        deny(
+            "`xcodebuild test` without `-only-testing:` is refused inside `qa-sdet` (R4). "
+            "Scope the run with `-only-testing:<Target>/<Suite>`, for example "
+            "`~/dotfiles/script/heavy-gate.sh --weight 2 -- xcodebuild test -scheme <Scheme> -only-testing:<Target>/<Suite>`."
+        )
+
+
+def _active_worker_holding_issue(issue_num):
+    out = gate_run(["orca", "orchestration", "worker-list", "--json", "--limit", "100"], None)
+    if not out:
+        return None
+    try:
+        workers = json.loads(out).get("result", {}).get("workers", [])
+    except Exception:
+        return None
+    pat = re.compile(rf"(?:^|[^0-9])(?:#|issue[-:/]?){re.escape(str(issue_num))}(?:[^0-9]|$)", re.I)
+    for w in workers:
+        if not isinstance(w, dict):
+            continue
+        if w.get("terminalState") == "released" or w.get("state") in SETTLED_STATES:
+            continue
+        fields = " ".join(
+            str(w.get(k) or "")
+            for k in ("title", "taskTitle", "branch", "worktree", "name", "issue", "spec")
+        )
+        if str(w.get("issue") or "") == str(issue_num) or pat.search(fields):
+            return w.get("dispatchId") or w.get("terminal") or w.get("title") or "active-worker"
+    return None
+
+
+def _gh_flag_values(args, names):
+    vals, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a in names and i + 1 < len(args):
+            vals.append(args[i + 1])
+            i += 2
+            continue
+        matched = False
+        for n in names:
+            if a.startswith(n + "="):
+                vals.append(a.split("=", 1)[1])
+                matched = True
+                break
+        i += 1 if matched else 1
+    return vals
+
+
+def check_no_prose_bash(segment, base, args, cwd=None):
+    """R2, R4, R5, R6, R7, R8 bash-side rules (runs before secrets/risky only where non-conflicting)."""
+    role = effective_session_role()
+    worker_role = stamped_worker_session()
+    script_base, script_args = _shell_wrapped_script(base, args)
+
+    # R2: orca orchestration reply / send --on / invalid --type; R5: workers no run-use; R7: RM escalations
+    if base in ("orca", "orca-dev") and len(args) >= 2 and args[0] == "orchestration":
+        sub = args[1]
+        if sub == "reply":
+            deny(
+                "Bare `orca orchestration reply` is refused because it leaves idle workers asleep (R2). "
+                "Use `~/dotfiles/script/orca-reply.sh --to <terminal-handle> --id <message-id> --body \"<text>\"` instead."
+            )
+        if sub == "run-use" and worker_role:
+            deny(
+                "`orca orchestration run-use` is coordinator-only and refused for worker sessions (R5). "
+                "Only the coordinator runs it on takeover via `~/dotfiles/script/elon-startup.sh`."
+            )
+        if sub == "send":
+            msg_type = option_value(args, "--type")
+            if msg_type is not None and msg_type not in VALID_ORCA_SEND_TYPES:
+                valid = ", ".join(sorted(VALID_ORCA_SEND_TYPES))
+                deny(
+                    f"`orca orchestration send --type {msg_type}` is invalid and refused (R2). "
+                    f"Use a valid Orca --type ({valid}), for example `--type status` or `--type handoff`."
+                )
+            on_host = option_value(args, "--on")
+            if on_host is not None or "--on" in args:
+                to_target = option_value(args, "--to") or ""
+                if not to_target.startswith("bot:"):
+                    deny(
+                        "`orca orchestration send --on` to a regular worker is refused (R2). "
+                        "Reach a remote worker with `orca terminal send --environment <host> --terminal <handle> --text \"<msg>\" --enter` "
+                        "or `~/dotfiles/script/orca-reply.sh --to <handle> --subject \"<s>\" --body \"<text>\"`."
+                    )
+        if role == "release-manager" and sub in ("send", "ask"):
+            msg_type = option_value(args, "--type") or ""
+            if sub == "ask" or msg_type in ("escalation", "question"):
+                parts = [
+                    option_value(args, "--subject") or "",
+                    option_value(args, "--body") or "",
+                    option_value(args, "--question") or "",
+                ]
+                bf = option_value(args, "--body-file")
+                if bf and bf != "-":
+                    try:
+                        with open(os.path.join(cwd or GATE_CWD or os.getcwd(), os.path.expanduser(bf)), errors="replace") as fh:
+                            parts.append(fh.read(65536))
+                    except OSError:
+                        pass
+                msg_text = "\n".join(parts)
+                if RM_SECRET_CONFIG_RE.search(msg_text) and "checked stores:" not in msg_text.lower():
+                    deny(
+                        "Release-manager secret/config escalations without a `Checked stores:` proof line are refused (R7). "
+                        "Inspect all fleet stores first (hosts, ~/.config, /opt/secrets-gate, `pass ls`, Keychain without -w, sibling configs) "
+                        "and include `Checked stores: hosts=...; ~/.config=...; /opt/secrets-gate=...; pass=...; keychain=...; sibling=...; reason=...`."
+                    )
+
+    # R4 & R5: git subcommand checks
+    if base == "git":
+        sub, rest, _cdir = git_subcommand(args)
+        if sub == "rebase" and worker_role:
+            deny(
+                "Worker `git rebase` is refused (R4). "
+                "Update your branch with `git fetch origin main && git merge origin/main` instead."
+            )
+        if sub == "commit" and any(a == "--allow-empty" for a in rest):
+            deny(
+                "`git commit --allow-empty` is refused (R4). "
+                "Make a real change or rerun CI with `gh run rerun <run_id> --failed`."
+            )
+        if sub == "push" and role == "qa-sdet":
+            deny(
+                "`git push` is refused for `qa-sdet` (R5). "
+                "Post your Verdict with `~/dotfiles/script/post-verdict.sh` or report findings to the builder/coordinator."
+            )
+        if role == "secops-finops" and sub in (MAIN_CHECKOUT_MUTATING_GIT | {"push", "rm", "mv"}):
+            deny(
+                f"`git {sub}` is refused for `secops-finops`: this is a read-only role (R5). "
+                "Post audit/reconciliation findings on the GitHub issue or PR instead."
+            )
+        if role == "release-manager" and sub == "commit" and is_release_manager_deploy_mode(cwd):
+            deny(
+                "`git commit` is refused for `release-manager` in deploy mode (R5). "
+                "Record deploy state in deploy logs and PR comments, or work on a `role:ops` branch `mingster/issue-<N>`."
+            )
+
+    # R5: release-manager deploy mode no PR create, never ship.sh
+    if role == "release-manager":
+        if script_base == "ship.sh":
+            deny(
+                "`release-manager` never runs `ship.sh` (R5). "
+                "Push your branch, open the PR, and hand it to `fleet-watch` or the PR owner to merge."
+            )
+        if base == "gh" and args[:2] == ["pr", "create"] and is_release_manager_deploy_mode(cwd):
+            deny(
+                "`gh pr create` is refused for `release-manager` in deploy mode (R5). "
+                "Deploy runs never open PRs; switch to a `role:ops` ticket branch `mingster/issue-<N>` for ops PRs."
+            )
+
+    # R4: qa-sdet xcodebuild test without -only-testing:
+    if role == "qa-sdet":
+        if base == "xcodebuild":
+            _check_xcodebuild_qa_sdet(args)
+        elif script_base == "heavy-gate.sh" and "--" in script_args:
+            after = script_args[script_args.index("--") + 1:]
+            if after and os.path.basename(after[0]) == "xcodebuild":
+                _check_xcodebuild_qa_sdet(after[1:])
+
+    # R6: fullstack-dev and qa-sdet running builds/simulators/tests over ssh
+    if base == "ssh" and (is_builder_stamp(role) or role == "qa-sdet"):
+        _opts, dest, cmd_idx = ssh_argv(args)
+        if dest is not None and cmd_idx < len(args):
+            remote_cmd = " ".join(args[cmd_idx:])
+            if REMOTE_BUILD_OR_TEST_RE.search(remote_cmd):
+                deny(
+                    f"Running builds, simulators, or tests over `ssh` is refused for `{role}` (R6). "
+                    "Ask the coordinator with `orca orchestration ask --from <handle> --question '...'` "
+                    "to dispatch the job on a host that supports it via `~/dotfiles/script/worker-startup.sh --on <host>`."
+                )
+
+    # R7: block pass show and security find-*-password -w
+    if base == "pass":
+        pos = [a for a in args if not a.startswith("-")]
+        if pos and pos[0] == "show":
+            deny(
+                "`pass show` prints raw secret values into the session log and is refused (R7). "
+                "List entry names with `pass ls` instead."
+            )
+    if base == "security" and args:
+        sub = next((a for a in args if not a.startswith("-")), "")
+        if re.fullmatch(r"find-[a-z-]+-password", sub):
+            has_w = any(
+                a == "-w" or (a.startswith("-") and not a.startswith("--") and "w" in a[1:])
+                for a in args
+            )
+            if has_w:
+                deny(
+                    f"`security {sub} -w` prints raw Keychain secret values and is refused (R7). "
+                    f"Omit `-w` (`security {sub} -s <service>`) or use `security dump-keychain` to inspect item names only."
+                )
+
+    # R8: gh issue close as completed without merged PR; gh issue edit --remove-label status:進行中 with live worker
+    if base == "gh" and len(args) >= 2 and args[0] == "issue":
+        if args[1] == "close":
+            reasons = [r.strip().lower() for r in _gh_flag_values(args[2:], ("--reason", "-r"))]
+            non_completed = any(r in ("not planned", "not_planned", "duplicate") for r in reasons)
+            if not non_completed:
+                comments = _gh_flag_values(args[2:], ("--comment", "-c"))
+                joined = "\n".join(comments)
+                if not MERGED_PR_CITE_RE.search(joined):
+                    deny(
+                        "Closing an issue as completed requires citing the merged PR in `--comment` (R8). "
+                        'Run `gh issue close <n> --comment "Closed by merged PR #<pr>"` or pass `--reason "not planned"`.'
+                    )
+        elif args[1] == "edit":
+            removed = []
+            for val in _gh_flag_values(args[2:], ("--remove-label",)):
+                removed.extend(item.strip() for item in val.split(",") if item.strip())
+            if "status:進行中" in removed:
+                pos = [a for a in args[2:] if not a.startswith("-") and a.isdigit()]
+                if pos:
+                    holder = _active_worker_holding_issue(pos[0])
+                    if holder:
+                        deny(
+                            f"Removing `status:進行中` from #{pos[0]} is refused while an active worker (`{holder}`) holds it (R8). "
+                            "Wait for the worker to settle or release it with `~/.claude/skills/orca-team/worker-pane-close.sh --release <dispatch_id>` first."
+                        )
+
+
+def check_tmp_and_role_bash_writes(segment, base, args, cwd=None):
+    """R5 bash write redirects and R8 ad-hoc /tmp/ scratch writes & mv node_modules to /tmp.
+    Runs after check_secrets_dir so secrets-dir denials keep their higher-priority message."""
+    eff_cwd = cwd or GATE_CWD or os.getcwd()
+    # R8: moving node_modules to /tmp
+    if base == "mv":
+        operands = [a for a in args if not a.startswith("-")]
+        if len(operands) >= 2:
+            sources, dest = operands[:-1], operands[-1]
+            if any("node_modules" in s for s in sources) and _is_tmp_scratch_path(dest, eff_cwd):
+                deny(
+                    "Moving `node_modules` into `/tmp` is blocked (R8). "
+                    "Use `~/.node-modules-store/` or remove/reinstall inside the worktree instead (`~/.cache/agent-team/`)."
+                )
+
+    write_targets = list(extract_redirect_targets(segment))
+    if base in {"mkdir", "touch", "tee", "truncate"}:
+        write_targets.extend(a for a in args if not a.startswith("-"))
+    elif base in {"cp", "mv", "ln", "install"}:
+        operands, target_dir, i, opts_done = [], None, 0, False
+        while i < len(args):
+            a = args[i]
+            if not opts_done and a == "--":
+                opts_done = True
+            elif not opts_done and a in {"-t", "--target-directory"} and i + 1 < len(args):
+                target_dir = args[i + 1]
+                i += 1
+            elif not opts_done and a.startswith("--target-directory="):
+                target_dir = a.split("=", 1)[1]
+            elif not opts_done and a.startswith("-"):
+                pass
+            else:
+                operands.append(a)
+            i += 1
+        if target_dir:
+            write_targets.append(target_dir)
+        elif len(operands) >= 2:
+            write_targets.append(operands[-1])
+
+    for target in write_targets:
+        if _is_tmp_scratch_path(target, eff_cwd):
+            deny_tmp_scratch(target)
+        full = os.path.normpath(os.path.join(eff_cwd, os.path.expanduser(target.strip("'\""))))
+        check_role_write_boundary("Bash", full, cwd=eff_cwd)
+        check_builder_allowed_files("Bash", full)
+
+
 def check_team_gates(base, args):
     check_test_identity(base, args)
     check_role_file_gate(base, args)
     check_settled_recipient(base, args)
-    if base == "orca" and args[:2] == ["orchestration", "worker-start"]:
-        check_worker_start(args)
-    elif base == "start-cursor-worker.sh":
-        check_worker_start(args, script=True)
+    script_base, script_args = _shell_wrapped_script(base, args)
+    if base in ("orca", "orca-dev") and args[:2] == ["orchestration", "worker-start"]:
+        extra = " (`--no-parent` is forbidden; worktrees must attach to a repo parent)" if "--no-parent" in args else ""
+        deny(
+            f"Direct `orca orchestration worker-start` is refused (R1){extra}. "
+            "Start every worker through `~/dotfiles/script/worker-startup.sh --run <run_id> --spec <brief-file> "
+            "--title '#<issue>|<role>' --from <handle> --name <name>`."
+        )
+    elif script_base == "worker-startup.sh":
+        if "--no-parent" in script_args:
+            deny(
+                "`--no-parent` is refused on `worker-startup.sh` (R1). "
+                "Start workers with `~/dotfiles/script/worker-startup.sh` using `--worktree new-child --base-branch origin/main`."
+            )
+        if any(a in ("--spec", "--spec-file") or a.startswith(("--spec=", "--spec-file=")) for a in script_args) and not any(
+            a in ("--pick-host-only", "--close-after-fails", "--host-check") for a in script_args
+        ):
+            check_worker_start(script_args, script=True)
+    elif script_base == "start-cursor-worker.sh":
+        check_worker_start(script_args, script=True)
 
 
 INTERPRETERS = re.compile(r"^(python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|node|nodejs|php[0-9.]*)$")
@@ -3492,6 +4080,7 @@ def check_segment(segment, depth=0, cwd=None):
         check_team_gates(base, args)
     except Exception:
         pass  # a bug in a team gate must not skip the production guards below
+    check_no_prose_bash(segment, base, args, transfer_cwd)
     check_approval_secret(segment, base, args)
     check_risky(segment, base, args, depth, transfer_cwd)
     lead = 0
@@ -3637,8 +4226,10 @@ def check_segment(segment, depth=0, cwd=None):
             if SECRET_VAR.search(name) and not hashed and op not in (":+", "+"):
                 deny(f"{base} would print ${name}. Use ${{{name}:+set}} to show it is set, or ${{#{name}}} for its length.")
 
+    check_tmp_and_role_bash_writes(segment, base, args, transfer_cwd)
 
-def check_edit(tool, path):
+
+def check_edit(tool, path, tool_input=None):
     if not path:
         return
     expanded = os.path.expanduser(path)
@@ -3661,7 +4252,10 @@ def check_edit(tool, path):
         if is_template_managed_rel(rel):
             deny_template_managed(rel)
 
+    check_tmp_scratch_edit(tool, full)
+    check_role_write_boundary(tool, full, tool_input=tool_input)
     check_builder_owner_path(tool, full)
+    check_builder_allowed_files(tool, full)
     check_worker_main_checkout_edit(tool, full)
 
 
@@ -5722,6 +6316,7 @@ def check_command(command):
     global CODE_COMMAND
     CODE_COMMAND = command
     check_exact_only_scripts(command, GATE_CWD)
+    check_polling_loop(command)
     texts = [command, *substitutions(command)]
     for text in texts:
         cur_cwd = GATE_CWD
@@ -5959,7 +6554,7 @@ def main():
     load_guard_config(GATE_CWD)
     if tool in EDIT_TOOLS:
         path = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
-        check_edit(tool, path if isinstance(path, str) else "")
+        check_edit(tool, path if isinstance(path, str) else "", tool_input=tool_input)
         return
     if tool == "Read":
         path = tool_input.get("file_path") or ""

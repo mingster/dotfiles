@@ -183,7 +183,7 @@ class LiteralDataHeavyGuard(GuardTest):
 
     def test_standalone_quoted_cat_report_heredoc(self):
         self.assertAllowed(
-            "cat > /tmp/report.md <<'EOF'\n"
+            "cat > ~/.cache/agent-team/tmp/report.md <<'EOF'\n"
             "bun test x\n"
             "`bun test y`\n"
             "$(bun test z)\n"
@@ -192,14 +192,14 @@ class LiteralDataHeavyGuard(GuardTest):
 
     def test_standalone_double_quoted_heredoc_delimiter(self):
         self.assertAllowed(
-            "cat > /tmp/report.md <<\"EOF\"\n"
+            "cat > ~/.cache/agent-team/tmp/report.md <<\"EOF\"\n"
             "bun test x\n"
             "EOF"
         )
 
     def test_tab_stripped_heredoc_delimiter(self):
         self.assertAllowed(
-            "cat > /tmp/report.md <<-'EOF'\n"
+            "cat > ~/.cache/agent-team/tmp/report.md <<-'EOF'\n"
             "\tbun test x\n"
             "\tEOF"
         )
@@ -230,7 +230,7 @@ class LiteralDataHeavyGuard(GuardTest):
 
     def test_command_after_report_terminator_denied(self):
         self.assertDenied(
-            "cat > /tmp/r.md <<'EOF'\n"
+            "cat > ~/.cache/agent-team/tmp/r.md <<'EOF'\n"
             "literal line\n"
             "EOF\n"
             "bunx playwright test",
@@ -239,7 +239,7 @@ class LiteralDataHeavyGuard(GuardTest):
 
     def test_missing_terminator_conservative_denied(self):
         self.assertDenied(
-            "cat > /tmp/r.md <<'EOF'\n"
+            "cat > ~/.cache/agent-team/tmp/r.md <<'EOF'\n"
             "line\n"
             "bunx playwright test",
             self.HEAVY,
@@ -255,7 +255,7 @@ class LiteralDataHeavyGuard(GuardTest):
 
     def test_unquoted_heredoc_expansion_conservative_denied(self):
         self.assertDenied(
-            "cat > /tmp/r.md <<EOF\n"
+            "cat > ~/.cache/agent-team/tmp/r.md <<EOF\n"
             "bunx playwright test\n"
             "EOF",
             self.HEAVY,
@@ -269,53 +269,53 @@ class ShellScriptBoundary(GuardTest):
     """Command strings are JSON data only; the hook never executes them."""
 
     def test_outer_double_quoted_multiline_report_does_not_hide_expansion(self):
-        self.assertDenied("bash -c \"\ncat > /tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF\n\"", "heavy-gate")
+        self.assertDenied("bash -c \"\ncat > ~/.cache/agent-team/tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF\n\"", "heavy-gate")
 
     def test_outer_double_quoted_report_backticks_denied(self):
-        self.assertDenied("bash -c \"\ncat > /tmp/r.md <<'EOF'\n`bunx playwright test`\nEOF\n\"", "heavy-gate")
+        self.assertDenied("bash -c \"\ncat > ~/.cache/agent-team/tmp/r.md <<'EOF'\n`bunx playwright test`\nEOF\n\"", "heavy-gate")
 
     def test_report_header_inside_substitution_does_not_hide_heavy_job(self):
-        self.assertDenied("echo $(\ncat > /tmp/r.md <<'EOF'\nbunx playwright test\nEOF\n)", "heavy-gate")
+        self.assertDenied("echo $(\ncat > ~/.cache/agent-team/tmp/r.md <<'EOF'\nbunx playwright test\nEOF\n)", "heavy-gate")
 
     def test_report_header_after_line_continuation_is_not_standalone(self):
-        self.assertDenied("echo \\\ncat > /tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF", "heavy-gate")
+        self.assertDenied("echo \\\ncat > ~/.cache/agent-team/tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF", "heavy-gate")
 
     def test_leading_blank_lines_keep_standalone_report_literal(self):
-        self.assertAllowed("\n  \ncat > /tmp/r.md <<'EOF'\n$(bun test x)\nEOF")
+        self.assertAllowed("\n  \ncat > ~/.cache/agent-team/tmp/r.md <<'EOF'\n$(bun test x)\nEOF")
 
     def test_consecutive_leading_reports_keep_literal_bodies(self):
-        self.assertAllowed("cat > /tmp/a.md <<'ONE'\n$(bun test x)\nONE\ncat > /tmp/b.md <<'TWO'\n`bun test x`\nTWO")
+        self.assertAllowed("cat > ~/.cache/agent-team/tmp/a.md <<'ONE'\n$(bun test x)\nONE\ncat > ~/.cache/agent-team/tmp/b.md <<'TWO'\n`bun test x`\nTWO")
 
     def test_report_after_plain_command_keeps_literal_body(self):
-        self.assertAllowed("echo ready\ncat > /tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF")
+        self.assertAllowed("echo ready\ncat > ~/.cache/agent-team/tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF")
 
     def test_unclosed_text_sink_heredoc_after_another_command_is_checked(self):
-        self.assertDenied("mkdir -p /tmp/out\ncat > /tmp/out/r.md <<'EOF'\n$(bunx playwright test)", "heavy-gate")
+        self.assertDenied("mkdir -p ~/.cache/agent-team/tmp/out\ncat > ~/.cache/agent-team/tmp/out/r.md <<'EOF'\n$(bunx playwright test)", "heavy-gate")
 
     def test_apostrophe_in_earlier_comment_or_heredoc_body_keeps_brief_literal(self):
-        self.assertAllowed("# owner's note\ncat > /tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF")
-        self.assertAllowed("python3 - <<'PY'\n# it's (\nprint(1)\nPY\ncat > /tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF")
+        self.assertAllowed("# owner's note\ncat > ~/.cache/agent-team/tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF")
+        self.assertAllowed("python3 - <<'PY'\n# it's (\nprint(1)\nPY\ncat > ~/.cache/agent-team/tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF")
 
     def test_comment_paren_or_case_label_in_substitution_does_not_close_it(self):
-        self.assertDenied("echo $(\n# )\ncat > /tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF\n)", "heavy-gate")
-        self.assertDenied("echo $(case x in a) ;; esac\ncat > /tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF\n)",
+        self.assertDenied("echo $(\n# )\ncat > ~/.cache/agent-team/tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF\n)", "heavy-gate")
+        self.assertDenied("echo $(case x in a) ;; esac\ncat > ~/.cache/agent-team/tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF\n)",
                           "heavy-gate")
 
     def test_quoted_paren_inside_substitution_does_not_close_it(self):
-        self.assertDenied("echo \"$(echo \"${x:-\")\" #}\")\ncat > /tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF\n\"",
+        self.assertDenied("echo \"$(echo \"${x:-\")\" #}\")\ncat > ~/.cache/agent-team/tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF\n\"",
                           "heavy-gate")
-        self.assertDenied("echo $(echo $'\\')' # '\ncat > /tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF\n)",
+        self.assertDenied("echo $(echo $'\\')' # '\ncat > ~/.cache/agent-team/tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF\n)",
                           "heavy-gate")
 
     def test_non_ascii_text_on_a_shell_line(self):
         self.assertDenied("echo 測試 && bunx playwright test", "heavy-gate")
-        self.assertAllowed("echo 測試\ncat > /tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF")
+        self.assertAllowed("echo 測試\ncat > ~/.cache/agent-team/tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF")
 
     def test_exception_in_the_strip_path_returns_the_unstripped_command(self):
         spec = importlib.util.spec_from_file_location("guard_bash_strip_inject", HOOK)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        command = "cat > /tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF"
+        command = "cat > ~/.cache/agent-team/tmp/r.md <<'EOF'\n$(bunx playwright test)\nEOF"
         for name in ("_strip_report_heredocs", "text_sink_heredoc"):
             with self.subTest(patched=name), mock.patch.object(mod, name, side_effect=RuntimeError("boom")):
                 self.assertEqual(mod.report_command_text(command), command)
@@ -352,7 +352,7 @@ class ShellScriptBoundary(GuardTest):
 
     def test_real_newline_shell_fed_heredoc_conservative_denied(self):
         self.assertDenied(
-            'bash -c \'cat > /tmp/r.md <<\'"\'"\'EOF\'"\'"\'\nbunx playwright test\nEOF\'',
+            'bash -c \'cat > ~/.cache/agent-team/tmp/r.md <<\'"\'"\'EOF\'"\'"\'\nbunx playwright test\nEOF\'',
             "heavy-gate")
 
     def test_deeply_nested_shell_script_cannot_skip_guard(self):
@@ -661,10 +661,10 @@ class TextSinkStepsAndHashViewers(GuardTest):
     use_config = ProjectConfigRules.use_config
 
     def test_heredoc_after_semicolon_or_literal_assignment_is_data(self):
-        for command in (f"cd /tmp; cat > /tmp/m.md <<'E'\n{self.APPROVE_BODY}\nE",
-                        f"X=1; cat > /tmp/m.md <<'E'\n{self.APPROVE_BODY}\nE",
-                        f"cd /tmp; cat > brief.md <<'EOF'\n{self.PROMOTE_BODY}\nEOF",
-                        "X=1; cat > /tmp/b.md <<'E'\nnever read $D under fileServer/secrets\nE"):
+        for command in (f"cd ~/.cache/agent-team/tmp; cat > ~/.cache/agent-team/tmp/m.md <<'E'\n{self.APPROVE_BODY}\nE",
+                        f"X=1; cat > ~/.cache/agent-team/tmp/m.md <<'E'\n{self.APPROVE_BODY}\nE",
+                        f"cd ~/.cache/agent-team/tmp; cat > brief.md <<'EOF'\n{self.PROMOTE_BODY}\nEOF",
+                        "X=1; cat > ~/.cache/agent-team/tmp/b.md <<'E'\nnever read $D under fileServer/secrets\nE"):
             with self.subTest(command=command):
                 self.assertAllowed(command)
 
@@ -1217,10 +1217,15 @@ class BuilderOwnerPathGate(GuardTest):
                 self.assertIsNone(self.write(rel))
 
     def test_other_roles_and_unstamped_briefs_are_not_refused(self):
-        for title in ("#7|qa-sdet", "#7|architect-pm", "#7|release-manager", "free text title"):
+        for title in ("#7|qa-sdet", "free text title"):
             with self.subTest(title=title):
                 self.session(self.brief(title))
                 self.assertIsNone(self.write(".claude/settings.json"))
+        # R5: architect-pm cannot edit code/config files; release-manager in role:ops mode can edit Allowed files.
+        self.session(self.brief("#7|architect-pm"))
+        self.assertIn("architect-pm", self.write(".claude/settings.json") or "")
+        self.session(self.brief("#7|release-manager", allowed=[".claude/settings.json"]))
+        self.assertIsNone(self.write(".claude/settings.json"))
 
     def test_builder_on_a_normal_path_is_not_refused(self):
         self.session(self.brief("#7|fullstack-dev"))

@@ -162,7 +162,7 @@ class MainCheckoutGuardTest(unittest.TestCase):
                 self.assertIsNone(dec, reason)
 
     def test_mutating_git_commands_in_linked_worktree_allowed(self):
-        for cmd in ("git commit -m ok", "git switch -c feat/ok", "git rebase origin/main", f"git -C {self.wt} reset --soft HEAD"):
+        for cmd in ("git commit -m ok", "git switch -c feat/ok", "git merge origin/main", f"git -C {self.wt} reset --soft HEAD"):
             with self.subTest(cmd=cmd):
                 dec, reason = self.run_hook({
                     "tool_name": "Bash",

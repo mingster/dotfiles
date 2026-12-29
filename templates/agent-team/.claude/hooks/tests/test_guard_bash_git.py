@@ -66,9 +66,10 @@ class AdminMerge(GuardTest):
         self.assertDenied("gh pr merge 1 --admin", "longer window")
 
     def test_plain_merge_needs_no_record(self):
-        for command in ("gh pr merge 12 --merge", "gh pr view 12 --json state", "gh pr merge 12 --auto --merge"):
+        self.assertAllowed("gh pr view 12 --json state")
+        for command in ("gh pr merge 12 --merge", "gh pr merge 12 --auto --merge"):
             with self.subTest(command=command):
-                self.assertAllowed(command)
+                self.assertDenied(command, "ship.sh")
 
 
 

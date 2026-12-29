@@ -64,7 +64,7 @@ class FalsePositivesAllowed(GuardCase):
             "orca orchestration send --from t --type status --subject s --body b",
             "orca orchestration check --terminal term_x",
             'orca orchestration ask --from t --question "q"',
-            "orca orchestration reply --from t --id m1 --body ok",
+            "~/dotfiles/script/orca-reply.sh --to term_1 --id m1 --body ok",
             'orca orchestration send --from t --body "exit $? after the secrets guard fix"',
             'orca orchestration send --from t --body "left vault/keys alone"',
             'orca orchestration send --from t --body "$(tail -5 SCR/a.log)"',
