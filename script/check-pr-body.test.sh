@@ -155,7 +155,7 @@ if [ "$rc" -eq 1 ] && grep -qF 'acceptance lines of #5' <<<"$out" && grep -qF --
 printf -- '- script/check-pr-body.sh refuses a missing box: ok\n$ x\ny\n' | self
 run "$TMP/sc.md"
 if [ "$rc" -eq 1 ] && grep -qF 'The changelog fragment' <<<"$out" && ! grep -qF 'refuses a missing box' <<<"$out"; then ok "one missing box is refused alone"; else bad "one missing (rc=$rc, $out)"; fi
-printf -- '- [x] **`script/check-pr-body.sh`** refuses a missing box! (tested)\n1. The changelog\n   fragment is added: changelog.d/x.md\n\n$ x\ny\n' | self
+printf -- '- [x] **`script/check-pr-body.sh`** refuses a missing box! (`bash script/check-pr-body.test.sh` -> passed)\n1. The changelog\n   fragment is added: n/a: static file in changelog.d/x.md\n\n$ x\ny\n' | self
 run "$TMP/sc.md"
 [ "$rc" -eq 0 ] && ok "all boxes matched through markup, punctuation and a wrapped continuation line" || bad "all matched (rc=$rc, $out)"
 printf -- '- script/check-pr-body.sh refuses a missing box and the changelog fragment is added\n$ x\ny\n' | self
@@ -169,17 +169,17 @@ printf '## Acceptance\n- [ ] the gate refuses bad bodies\n- [ ] the gate refuses
 printf -- '- the gate refuses bad bodies and titles\n$ x\ny\n' | self
 run "$TMP/sc.md"
 [ "$rc" -eq 1 ] && grep -qF 'acceptance lines of #5' <<<"$out" && [ "$(grep -c '^  - ' <<<"$out")" -eq 1 ] && ok "two boxes with the same 4-word prefix need two entries" || bad "dup one entry (rc=$rc, $out)"
-printf -- '- the gate refuses bad: bodies\n- the gate refuses bad: titles\n$ x\ny\n' | self
+printf -- '- the gate refuses bad: bodies (`bash script/check-pr-body.test.sh` -> ok)\n- the gate refuses bad: titles (`bash script/check-pr-body.test.sh` -> ok)\n$ x\ny\n' | self
 run "$TMP/sc.md"
 [ "$rc" -eq 0 ] && ok "two boxes with the same 4-word prefix pass with two entries" || bad "dup two entries (rc=$rc, $out)"
-printf -- '- the gate refuses bad: bodies\n\t- the gate refuses bad: titles\n$ x\ny\n' | self
+printf -- '- the gate refuses bad: bodies (`bash script/check-pr-body.test.sh` -> ok)\n\t- the gate refuses bad: titles (`bash script/check-pr-body.test.sh` -> ok)\n$ x\ny\n' | self
 run "$TMP/sc.md"
 [ "$rc" -eq 0 ] && ok "a tab-indented list item starts its own entry" || bad "tab item (rc=$rc, $out)"
 : >"$TMP/gh.args"
 run "$TMP/good.md"
 grep -qF 'repos/{owner}/{repo}/issues/5' "$TMP/gh.args" && ok "a plain Closes #5 reads the current repo's issue" || bad "default repo ($(cat "$TMP/gh.args"))"
 printf '## Acceptance\n- [ ] alpha beta\n- [ ] alpha beta gamma delta\n' >"$TMP/issue-5.md"
-printf -- '- alpha beta gamma delta\n- alpha beta\n$ x\ny\n' | self
+printf -- '- alpha beta gamma delta: n/a: verified by fixture\n- alpha beta: n/a: verified by fixture\n$ x\ny\n' | self
 run "$TMP/sc.md"
 [ "$rc" -eq 0 ] && ok "a shorter key does not starve a longer one" || bad "starve (rc=$rc, $out)"
 run --issue 5 "$TMP/good.md"
@@ -199,7 +199,7 @@ rm -f "$TMP/gh-fail" "$TMP/issue-5.md"
 
 # #2353: /bin/bash (3.2 on macOS) runs check-pr-body.sh with zero syntax error and enforces acceptance.
 printf '## Acceptance\n- [ ] alpha beta gamma delta\n' >"$TMP/issue-5.md"
-printf -- '- alpha beta gamma delta: ok\n$ x\ny\n' | self
+printf -- '- alpha beta gamma delta: `bash script/check-pr-body.test.sh` -> ok\n$ x\ny\n' | self
 out=$(/bin/bash "$SCRIPT" "$TMP/sc.md" 2>&1); rc=$?
 if [ "$rc" -eq 0 ] && [ -z "$out" ]; then ok "/bin/bash runs check-pr-body.sh cleanly with zero syntax error"; else bad "/bin/bash pass (rc=$rc, $out)"; fi
 out=$(/bin/bash "$SCRIPT" "$TMP/good.md" 2>&1); rc=$?
