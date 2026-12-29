@@ -18,6 +18,7 @@ once per head (babysit.per_pass_cap, default 2). Fix workers and shipping runs s
 Counts every active Dispatch, including descendants. Restarts a stalled worker only when this pass started it.
 """
 import argparse
+import base64
 import calendar
 import collections
 import contextlib
@@ -5176,6 +5177,7 @@ def host_workers(rpc_call, on):
 
 ORPHAN_IDLE_SECONDS = 15 * 60
 WORKTREE_SWEEP_GRACE_SECONDS = 5 * 60
+REMOTE_HEAVY_GRACE_SECONDS = 24 * 60 * 60
 _PR_OPEN_TRUNCATION_LIMIT = 50
 _WORKER_TITLE_RE = re.compile(r'^#\d+\|[\w-]+')
 _RUN_TITLE_RE = re.compile(r'^([\w.-]+) run \d+\b')
@@ -5185,8 +5187,37 @@ _PROTECTED_WORKTREE_NAMES = frozenset({
     'spookfish', 'sailfish', 'muggle-scratch', 'muggle-live',
     '_live-check', 'evidence', 'shots', 'wt',
 })
-_PROTECTED_WORKTREE_PREFIXES = ('_checks', 'walk-', 'slot-', 'muggle-', '_live-check')
-_PROTECTED_WORKTREE_BRANCHES = frozenset({'main', 'master', 'staging', 'production'})
+_PROTECTED_WORKTREE_PREFIXES = ('_checks', 'walk-', 'slot-', 'muggle-', '_live-check', 'lead-')
+_PROTECTED_WORKTREE_BRANCHES = frozenset({'main', 'master', 'staging', 'production', 'head'})
+_WTCHK_RE = re.compile(r'WTCHK\|(\d+)\|([01])\|([01u])\|([01u])\|([0-9a-f]{40,64}|u)\|EOR')
+_COMMIT_SHA_RE = re.compile(r'^[0-9a-f]{40,64}$')
+_REMOTE_WT_SAFETY_PY = '\n'.join((
+    'import base64, json, os, subprocess, sys',
+    'paths = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))',
+    'def g(p, *a):',
+    '    try:',
+    '        return subprocess.run(["git", "-C", p, "--no-optional-locks", *a], capture_output=True, text=True, timeout=10)',
+    '    except Exception:',
+    '        return None',
+    'for i, p in enumerate(paths):',
+    '    lk = 1 if (os.path.exists(p + ".lock") or os.path.exists(os.path.join(p, ".lock"))) else 0',
+    '    d, m, h = "u", "u", "u"',
+    '    if os.path.isdir(p):',
+    '        r = g(p, "status", "--porcelain", "--untracked-files=all")',
+    '        if r is not None and r.returncode == 0:',
+    '            d = "1" if r.stdout.strip() else "0"',
+    '        rh = g(p, "rev-parse", "HEAD")',
+    '        if rh is not None and rh.returncode == 0:',
+    '            h = rh.stdout.strip()',
+    '        m = "0"',
+    '        for ref in ("refs/remotes/origin/main", "refs/remotes/origin/master"):',
+    '            rv = g(p, "rev-parse", "--verify", "-q", ref)',
+    '            if rv is not None and rv.returncode == 0:',
+    '                rm = g(p, "merge-base", "--is-ancestor", "HEAD", ref)',
+    '                m = "1" if (rm is not None and rm.returncode == 0) else ("0" if (rm is not None and rm.returncode == 1) else "u")',
+    '                break',
+    '    print("WTCHK|%d|%d|%s|%s|%s|EOR" % (i, lk, d, m, h))',
+))
 
 
 def _norm_worktree_path(path):
@@ -5212,6 +5243,11 @@ def _is_idle_ms(last, now, threshold):
             and now - last / 1000.0 >= threshold)
 
 
+def _is_remote_heavy_path(path):
+    norm = _norm_worktree_path(path)
+    return 'orca-rh' in [p for p in norm.split('/') if p][:-1]
+
+
 def _is_protected_worktree_path(path):
     """True when `path` is empty, root, or matches a protected workspace name or prefix (#3230)."""
     norm = _norm_worktree_path(path)
@@ -5224,9 +5260,17 @@ def _is_protected_worktree_path(path):
     if base in _PROTECTED_WORKTREE_NAMES or any(base.startswith(p) for p in _PROTECTED_WORKTREE_PREFIXES):
         return True
     for seg in parts[:-1]:
-        if seg in ('spookfish', 'sailfish', 'muggle-scratch', 'muggle-live') or seg.startswith(('muggle-', 'walk-', 'slot-', '_checks')):
+        if (seg in ('spookfish', 'sailfish', 'muggle-scratch', 'muggle-live')
+                or seg.startswith(('muggle-', 'walk-', 'slot-', '_checks', 'lead-'))):
             return True
     return False
+
+
+def _is_protected_worktree_branch(branch):
+    low = (branch or '').strip().lower()
+    if not low:
+        return False
+    return low in _PROTECTED_WORKTREE_BRANCHES or low.startswith('archive/')
 
 
 def _host_worktrees(rpc_call, env):
@@ -5283,9 +5327,116 @@ def _is_linked_worker_worktree(wt, main_paths):
     if not path or _is_protected_worktree_path(path) or _path_overlaps(path, main_paths):
         return False
     branch = _git_branch_short_from_ref(wt.get('branch') or git_info.get('branch') or '')
-    if branch and branch.lower() in _PROTECTED_WORKTREE_BRANCHES:
+    if _is_protected_worktree_branch(branch):
         return False
     return True
+
+
+def _local_worktree_git_safety(path, run=subprocess.run):
+    """Inspect a local worktree for lock files, dirty state, HEAD SHA, and origin/main ancestry (#3230).
+
+    Returns {'locked': bool, 'dirty': bool, 'in_main': bool, 'head': sha} or None when unreadable (fail closed)."""
+    norm = _norm_worktree_path(path)
+    if not norm or not os.path.isdir(norm):
+        return None
+    locked = os.path.exists(norm + '.lock') or os.path.exists(os.path.join(norm, '.lock'))
+
+    def git_call(*args):
+        try:
+            return run(['git', '-C', norm, '--no-optional-locks', *args], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    st = git_call('status', '--porcelain', '--untracked-files=all')
+    if st is None or getattr(st, 'returncode', 1) != 0:
+        return None
+    dirty = bool((getattr(st, 'stdout', '') or '').strip())
+    hd = git_call('rev-parse', 'HEAD')
+    if hd is None or getattr(hd, 'returncode', 1) != 0:
+        return None
+    head = (getattr(hd, 'stdout', '') or '').strip()
+    if not _COMMIT_SHA_RE.match(head):
+        return None
+    in_main = False
+    for ref in ('refs/remotes/origin/main', 'refs/remotes/origin/master'):
+        rv = git_call('rev-parse', '--verify', '-q', ref)
+        if rv is not None and getattr(rv, 'returncode', 1) == 0:
+            rm = git_call('merge-base', '--is-ancestor', 'HEAD', ref)
+            if rm is None:
+                return None
+            rc = getattr(rm, 'returncode', 2)
+            if rc == 0:
+                in_main = True
+            elif rc == 1:
+                in_main = False
+            else:
+                return None
+            break
+    return {'locked': locked, 'dirty': dirty, 'in_main': in_main, 'head': head}
+
+
+def _parse_remote_worktree_safety(lines, paths):
+    """Parse batched WTCHK lines from a remote probe terminal into {path: safety_dict_or_None} (#3230)."""
+    if not any(str(line).strip() == PROBE_END_LINE for line in lines or ()):
+        return {}
+    out = {}
+    for line in lines or ():
+        match = _WTCHK_RE.search(str(line))
+        if not match:
+            continue
+        idx = int(match.group(1))
+        if idx < 0 or idx >= len(paths):
+            continue
+        locked = match.group(2) == '1'
+        d_tok, m_tok, h_tok = match.group(3), match.group(4), match.group(5)
+        if d_tok == 'u' or m_tok == 'u' or h_tok == 'u':
+            out[paths[idx]] = None
+        else:
+            out[paths[idx]] = {
+                'locked': locked,
+                'dirty': d_tok == '1',
+                'in_main': m_tok == '1',
+                'head': h_tok,
+            }
+    return out
+
+
+def _remote_worktrees_git_safety(rpc_call, env, paths, worktrees):
+    """Probe candidate worktrees on remote host `env` in one temporary probe terminal (#3230). Fail closed on error."""
+    if not paths:
+        return {}
+    rows = [r for r in worktrees or () if isinstance(r, dict) and r.get('path') and not r.get('isArchived')]
+    rows.sort(key=lambda r: not r.get('isMainWorktree'))
+    if not rows:
+        return {}
+    script_b64 = base64.b64encode(_REMOTE_WT_SAFETY_PY.encode('utf-8')).decode('ascii')
+    paths_b64 = base64.b64encode(json.dumps(list(paths)).encode('utf-8')).decode('ascii')
+    cmd = 'python3 -c "import base64,sys;exec(base64.b64decode(sys.argv[1]))" %s %s; echo %s' % (
+        script_b64, paths_b64, PROBE_END_LINE,
+    )
+    try:
+        created = rpc_call('terminal', 'create', '--environment', env,
+                           '--worktree', 'path:%s' % rows[0]['path'], '--command', cmd)
+    except SEND_ERRORS:
+        return {}
+    handle = ((created or {}).get('terminal') or {}).get('handle')
+    if not handle:
+        return {}
+    try:
+        read = _probe_output_until_end(rpc_call, env, handle, PROBE_DEADLINE_SECONDS)
+    except SEND_ERRORS:
+        return {}
+    finally:
+        close_worker_terminal(rpc_call, handle, env)
+    tail = ((read or {}).get('terminal') or {}).get('tail') or []
+    return _parse_remote_worktree_safety(tail, paths)
+
+
+def _worktrees_git_safety(rpc_call, env, paths, worktrees):
+    """Map each candidate worktree path on `env` to its git+lock safety dict, or None when unreadable."""
+    if not env:
+        return {p: _local_worktree_git_safety(p) for p in paths}
+    return _remote_worktrees_git_safety(rpc_call, env, paths, worktrees)
 
 
 def _worktree_github_repo(wt, config):
@@ -5470,17 +5621,20 @@ def orphan_terminal_sweep(config, now, rpc_call, hosts, rows, dry_run=None):
 
 
 def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
-                            pr_fetch=None, open_pr_fetch=None, dry_run=None):
-    """Remove settled linked worker worktrees across fleet hosts via `orca worktree rm --force --delete-branch` (#3230).
+                            pr_fetch=None, open_pr_fetch=None, git_safety=None, dry_run=None):
+    """Remove settled linked worker worktrees across fleet hosts via `orca worktree rm --delete-branch` (#3230).
 
-    Removes a worktree only when all hold: it is a linked non-main worker worktree (not protected, not pinned,
-    not on a protected branch), no live dispatch or live agent/guarded terminal holds it, GitHub open PRs for its
-    repo were read cleanly and none matches its branch or head, it is detached HEAD or has a MERGED/CLOSED PR (or
-    workspaceStatus `completed` with no open PR), and it is past WORKTREE_SWEEP_GRACE_SECONDS (5 min). Fails closed
-    with zero deletions on any host or repo whose worker list, terminal list, worktree list, or GitHub PR list
-    cannot be read. Returns `[(env, path), ...]` removed (empty under `dry_run`)."""
+    Removes a worktree only when all hold: it is a linked non-main worker worktree (not protected, not `lead-*`,
+    not pinned, not on a protected or `archive/*` branch), no live dispatch or live agent/guarded terminal holds
+    it, GitHub open PRs for its repo were read cleanly and none matches its branch or head, it is past grace
+    (5 min, or 24 hours under `orca-rh`), and the host git+lock check confirms no `.lock` file, a clean working
+    tree (including untracked files), and no unmerged local commits (on-disk HEAD is an ancestor of `origin/main`
+    or `origin/master`, OR matches a `MERGED` PR's `headRefOid`). Runs without `--force` so Orca also fails safe.
+    Fails closed with zero deletions when any worker, terminal, worktree, git probe, or GitHub PR list cannot be
+    read. Returns `[(env, path), ...]` removed (empty under `dry_run`)."""
     pr_fetch = pr_fetch or fetch_prs
     open_pr_fetch = open_pr_fetch or fetch_open_prs
+    git_safety = git_safety or _worktrees_git_safety
     hosts = sweep_hosts(config) if hosts is None else hosts
     unread, live_handles, live_paths = _sweep_live_state(rows, hosts, state)
     seen = state.setdefault('worktree_sweep_seen', {}) if isinstance(state, dict) else None
@@ -5492,7 +5646,11 @@ def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
                 res = open_pr_fetch(repo)
             except (*SEND_ERRORS, OSError, subprocess.SubprocessError, ValueError):
                 res = None
-            open_prs_by_repo[repo] = res if isinstance(res, list) and len(res) < _PR_OPEN_TRUNCATION_LIMIT else None
+            if isinstance(res, list) and len(res) >= _PR_OPEN_TRUNCATION_LIMIT:
+                log_fleet_watch('worktree sweep: skipping %s (open PR list hit %d row cap)' % (
+                    repo, _PR_OPEN_TRUNCATION_LIMIT))
+                res = None
+            open_prs_by_repo[repo] = res if isinstance(res, list) else None
         return open_prs_by_repo[repo]
 
     def get_all_prs(repo):
@@ -5527,6 +5685,7 @@ def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
             for key in list(seen):
                 if key.startswith(prefix) and key[len(prefix):] not in listed_paths:
                     seen.pop(key, None)
+        candidates = []
         for wt in worktrees:
             if pass_deadline_reached():
                 break
@@ -5535,6 +5694,7 @@ def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
             path = _norm_worktree_path(wt.get('path') or '')
             if _path_overlaps(path, live_paths):
                 continue
+            grace = REMOTE_HEAVY_GRACE_SECONDS if _is_remote_heavy_path(path) else WORKTREE_SWEEP_GRACE_SECONDS
             held = False
             for t in terms:
                 if not isinstance(t, dict):
@@ -5545,7 +5705,7 @@ def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
                 if _terminal_holds_worktree(t, live_handles):
                     held = True
                     break
-                if not _is_idle_ms(t.get('lastOutputAt'), now, WORKTREE_SWEEP_GRACE_SECONDS):
+                if not _is_idle_ms(t.get('lastOutputAt'), now, grace):
                     held = True
                     break
             if held:
@@ -5580,11 +5740,11 @@ def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
                 if not settled_prs and str(wt.get('workspaceStatus') or '').strip() != 'completed':
                     continue
             pr_timestamps = [ts for p in settled_prs for ts in (_parse_iso_ts(p.get('updatedAt')),) if ts is not None]
-            if pr_timestamps and now - max(pr_timestamps) < WORKTREE_SWEEP_GRACE_SECONDS:
+            if pr_timestamps and now - max(pr_timestamps) < grace:
                 continue
             last_act = wt.get('lastActivityAt')
             if not isinstance(last_act, bool) and isinstance(last_act, (int, float)) and last_act > 0:
-                if now - last_act / 1000.0 < WORKTREE_SWEEP_GRACE_SECONDS:
+                if now - last_act / 1000.0 < grace:
                     continue
             else:
                 if seen is None:
@@ -5595,22 +5755,53 @@ def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
                     if dry_run is None:
                         seen[skey] = now
                     continue
-                if now - first_seen < WORKTREE_SWEEP_GRACE_SECONDS:
+                if now - first_seen < grace:
                     continue
+            candidates.append((path, branch, repo, open_prs))
+        if not candidates or pass_deadline_reached():
+            continue
+        safety_map = git_safety(rpc_call, env, [c[0] for c in candidates], worktrees)
+        if not isinstance(safety_map, dict):
+            continue
+        for path, branch, repo, open_prs in candidates:
+            if pass_deadline_reached():
+                break
+            safety = safety_map.get(path)
+            if not isinstance(safety, dict):
+                continue
+            if safety.get('locked') is not False or safety.get('dirty') is not False:
+                continue
+            disk_head = str(safety.get('head') or '').strip()
+            if not _COMMIT_SHA_RE.match(disk_head):
+                continue
+            if any(isinstance(p, dict) and p.get('headRefOid') == disk_head for p in open_prs):
+                continue
+            reason = ''
+            if safety.get('in_main') is True:
+                reason = 'in_main'
+            else:
+                all_prs = get_all_prs(repo)
+                if all_prs is None:
+                    continue
+                merged_match = next(
+                    (p for p in all_prs
+                     if isinstance(p, dict) and p.get('state') == 'MERGED' and p.get('headRefOid') == disk_head),
+                    None,
+                )
+                if merged_match is None:
+                    continue
+                reason = 'PR #%s MERGED' % merged_match.get('number')
             if dry_run is not None:
-                why = 'detached' if not branch else (
-                    'PR #%s %s' % (settled_prs[0].get('number'), settled_prs[0].get('state'))
-                    if settled_prs else 'completed')
-                dry_run('worktree sweep: would remove %s (%s) on %s' % (path, why, env or 'this host'))
+                dry_run('worktree sweep: would remove %s (%s) on %s' % (path, reason, env or 'this host'))
             else:
                 try:
-                    rpc_call('worktree', 'rm', *_env_args(env), '--worktree', 'path:' + path,
-                             '--force', '--delete-branch')
+                    rpc_call('worktree', 'rm', *_env_args(env), '--worktree', 'path:' + path, '--delete-branch')
                 except SEND_ERRORS as error:
                     log_fleet_watch('worktree sweep: failed to remove %s on %s: %r' % (
                         path, env or 'this host', error))
                     continue
-                log_fleet_watch('worktree sweep: removed %s on %s' % (path, env or 'this host'))
+                log_fleet_watch('worktree sweep: removed %s (%s, head=%s) on %s' % (
+                    path, reason, disk_head[:12], env or 'this host'))
                 if seen is not None:
                     seen.pop('%s::%s' % (env, path), None)
                 removed.append((env, path))
