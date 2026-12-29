@@ -1,0 +1,1 @@
+Fix `allowed_files()` in `script/worker-startup.sh` to keep parentheses inside Next.js route group paths instead of splitting on `(` and `)`, while still stripping outer wrapping parentheses and unmatched trailing `)` (#3237).

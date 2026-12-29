@@ -2922,6 +2922,51 @@ def load(fd, key):
     except Exception:
         return []
 
+def strip_token(tok):
+    while True:
+        prev = tok
+        tok = re.sub(r'[.;:]+$', '', tok)
+        while tok.startswith('(') and tok.endswith(')'):
+            depth, wraps = 0, True
+            for i, ch in enumerate(tok):
+                if ch == '(':
+                    depth += 1
+                elif ch == ')':
+                    depth -= 1
+                    if depth == 0 and i < len(tok) - 1:
+                        wraps = False
+                        break
+            if wraps and depth == 0:
+                tok = tok[1:-1]
+            else:
+                break
+        while tok.endswith(')'):
+            opens = 0
+            for ch in tok[:-1]:
+                if ch == '(':
+                    opens += 1
+                elif ch == ')' and opens > 0:
+                    opens -= 1
+            if opens == 0:
+                tok = tok[:-1]
+            else:
+                break
+        while tok.startswith('('):
+            opens = 0
+            for ch in tok:
+                if ch == '(':
+                    opens += 1
+                elif ch == ')':
+                    opens -= 1
+                    if opens == 0:
+                        break
+            if opens > 0:
+                tok = tok[1:]
+            else:
+                break
+        if tok == prev:
+            return tok
+
 def allowed_files(text):
     lines = []
     sec = False
@@ -2942,8 +2987,8 @@ def allowed_files(text):
     out, seen = [], set()
     for l in lines:
         l = re.sub(r'locales/\{[^}]*\}/translation\.json', 'locales/*/translation.json', l)
-        for tok in re.split(r'\s+', re.sub(r'[`",\'()]', ' ', l)):
-            tok = re.sub(r'[.;:)]+$', '', tok)
+        for tok in re.split(r'\s+', re.sub(r'[`",\']', ' ', l)):
+            tok = strip_token(tok)
             if tok.startswith('./'):
                 tok = tok[2:]
             if not tok or '<issue>' in tok:
