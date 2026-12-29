@@ -795,14 +795,11 @@ sed 's|^- \[ \] New script|1) New script|' "$tmp/refs-base.md" >"$tmp/numbered2.
 out=$(bash "$lint" "$tmp/numbered2.md" 2>&1); ec=$?
 if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "1) Acceptance should pass (ec=$ec, out=$out)"; fi
 
-# 1324, 3182. The dotfiles coordinator brief template fails raw on <issue> (R16) and passes once <issue> is replaced.
+# 1324. The dotfiles coordinator brief template passes the lint as written (command placeholders live inside backticks).
 tpl_doc="$(cd "$(dirname "$0")/../.." && pwd)/docs/agents/dotfiles-brief-template.md"
-sed -n '/^```markdown$/,/^```$/p' "$tpl_doc" | sed '1d;$d' >"$tmp/dotfiles-template-raw.md"
-out=$(bash "$lint" "$tmp/dotfiles-template-raw.md" 2>&1); ec=$?
-if [ "$ec" -eq 1 ] && [[ "$out" == *"unresolved template placeholder (<issue>)"* ]]; then ok; else bad "raw dotfiles brief template should fail on <issue> (ec=$ec, out=$out)"; fi
-sed 's/<issue>/123/g' "$tmp/dotfiles-template-raw.md" >"$tmp/dotfiles-template.md"
+sed -n '/^```markdown$/,/^```$/p' "$tpl_doc" | sed '1d;$d' >"$tmp/dotfiles-template.md"
 out=$(bash "$lint" "$tmp/dotfiles-template.md" 2>&1); ec=$?
-if [ -s "$tmp/dotfiles-template.md" ] && [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "filled dotfiles brief template should pass brief-lint (ec=$ec, out=$out)"; fi
+if [ -s "$tmp/dotfiles-template.md" ] && [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "dotfiles brief template should pass brief-lint (ec=$ec, out=$out)"; fi
 
 # 1328. Allowed files naming an owner gated path warns (exit code unchanged); a normal path does not.
 allowed_brief() { # <out> <allowed-block>

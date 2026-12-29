@@ -101,6 +101,83 @@ else
   bad "R15(1): secops-finops with Threat model: (ec=$ec, out=$out, err=$err)"
 fi
 
+# R15(1) rework: real build_secops_spec (Type: verify) from fleet-watch.py passes with exit 0;
+# Role: secops-finops with Type: build and no Threat model: still fails.
+secops_spec_file="$tmp/r15-fleet-secops.md"
+python3 - "$root/script/fleet-watch.py" "$secops_spec_file" <<'PY'
+import importlib.util, os, pathlib, sys
+fw_path, out_path = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location('fleet_watch_ro', fw_path)
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+sp = fw.build_secops_spec('mingster/dotfiles', {'number': 42, 'headRefOid': 'a' * 40}, ('claude', 'claude-opus-5-5'), '.', '')
+try:
+    pathlib.Path(out_path).write_text(pathlib.Path(sp).read_text(encoding='utf-8'), encoding='utf-8')
+finally:
+    os.unlink(sp)
+PY
+run_lint "$secops_spec_file"
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then
+  ok "R15(1): real build_secops_spec (Type: verify) from fleet-watch.py passes"
+else
+  bad "R15(1): real build_secops_spec from fleet-watch.py (ec=$ec, out=$out, err=$err)"
+fi
+
+cat >"$tmp/r15-secops-build-missing.md" <<'EOF'
+Refs #101
+Type: build
+Role: secops-finops
+Tests: web/src/lib/auth/check.test.ts
+
+## Acceptance
+- [ ] Reject cross-store reads in auth check.
+
+## Out of scope
+Unrelated files.
+
+## Allowed files
+- web/src/lib/auth/check.ts
+
+Grill approved: owner 2026-12-29
+
+## Verify
+bash script/checks-local.sh
+EOF
+run_lint "$tmp/r15-secops-build-missing.md"
+if [ "$ec" -eq 1 ] && [[ "$out" == *"secops-finops brief requires a Threat model: line"* ]]; then
+  ok "R15(1): secops-finops Type: build without Threat model: fails with secops message"
+else
+  bad "R15(1): secops-finops Type: build without Threat model: (ec=$ec, out=$out)"
+fi
+
+cat >"$tmp/r15-secops-build-green.md" <<'EOF'
+Refs #101
+Type: build
+Role: secops-finops
+Tests: web/src/lib/auth/check.test.ts
+Threat model: authenticated staff probing another storeId
+
+## Acceptance
+- [ ] Reject cross-store reads in auth check.
+
+## Out of scope
+Unrelated files.
+
+## Allowed files
+- web/src/lib/auth/check.ts
+
+Grill approved: owner 2026-12-29
+
+## Verify
+GitHub Checks are green at head.
+EOF
+run_lint "$tmp/r15-secops-build-green.md"
+if [ "$ec" -eq 1 ] && [[ "$out" == *"Verify must run script/checks-local.sh"* ]]; then
+  ok "R15(1): secops-finops Type: build still requires checks-local.sh even with GitHub Checks are green"
+else
+  bad "R15(1): secops-finops Type: build green check bypass (ec=$ec, out=$out)"
+fi
+
 # R15(2): All UI briefs (not only storeAdmin) require Mobile parity:
 cat >"$tmp/r15-ui-noparity.md" <<'EOF'
 Refs #102
@@ -462,12 +539,139 @@ Grill approved: owner 2026-12-29
 bash script/checks-local.sh
 EOF
   run_lint "$tmp/r16-bad-ph.md"
-  if [ "$ec" -eq 1 ]; then
+  if [ "$ec" -eq 1 ] && { [[ "$out" == *"unresolved template placeholder"* ]] || [[ "$out" == *"/tmp/ scratch directive"* ]]; }; then
     ok "R16(4): refuses '$ph'"
   else
     bad "R16(4): should refuse '$ph' (ec=$ec, out=$out)"
   fi
 done
+
+# R16(4) rework: plain-text Refs owner/repo#<issue> and PR #<pr> at head <sha> still fail with exact messages.
+cat >"$tmp/r16-plain-ph.md" <<'EOF'
+Refs #113
+
+## Acceptance
+- [ ] Refs owner/repo#<issue>
+- [ ] PR #<pr> at head <sha>
+
+## Out of scope
+Other files.
+
+## Allowed files
+- docs/a.md
+
+Grill approved: owner 2026-12-29
+
+## Verify
+bash script/checks-local.sh
+EOF
+run_lint "$tmp/r16-plain-ph.md"
+if [ "$ec" -eq 1 ] \
+  && [[ "$out" == *"unresolved template placeholder (<issue>)"* ]] \
+  && [[ "$out" == *"unresolved template placeholder (<pr>)"* ]] \
+  && [[ "$out" == *"unresolved template placeholder (<sha>)"* ]]; then
+  ok "R16(4): refuses plain-text <issue>, <pr>, and <sha> with exact messages"
+else
+  bad "R16(4): plain-text <issue>/<pr>/<sha> (ec=$ec, out=$out)"
+fi
+
+cat >"$tmp/r16-mixed-span-plain.md" <<'EOF'
+Refs #113
+
+## Acceptance
+- [ ] Run `pr-review.sh <pr>` then update PR #<pr>.
+
+## Out of scope
+Other files.
+
+## Allowed files
+- docs/a.md
+
+Grill approved: owner 2026-12-29
+
+## Verify
+bash script/checks-local.sh
+EOF
+run_lint "$tmp/r16-mixed-span-plain.md"
+if [ "$ec" -eq 1 ] && [[ "$out" == *"unresolved template placeholder (<pr>)"* ]]; then
+  ok "R16(4): refuses plain-text <pr> even when another <pr> is inside backticks on the same line"
+else
+  bad "R16(4): mixed span and plain <pr> (ec=$ec, out=$out)"
+fi
+
+# R16(4) rework: real _BACKLOG_SWEEP_BRIEF from fleet-watch.py with placeholders filled passes.
+sweep_brief_file="$tmp/r16-fleet-sweep.md"
+python3 - "$root/script/fleet-watch.py" "$sweep_brief_file" <<'PY'
+import importlib.util, pathlib, sys
+fw_path, out_path = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location('fleet_watch_ro', fw_path)
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+pathlib.Path(out_path).write_text(
+    fw._BACKLOG_SWEEP_BRIEF.format(supply=5, target=24, room=19),
+    encoding='utf-8',
+)
+PY
+run_lint "$sweep_brief_file"
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then
+  ok "R16(4): real _BACKLOG_SWEEP_BRIEF from fleet-watch.py passes"
+else
+  bad "R16(4): real _BACKLOG_SWEEP_BRIEF from fleet-watch.py (ec=$ec, out=$out, err=$err)"
+fi
+
+# R16(4) rework: issue #3182 Acceptance text (placeholders inside inline code spans) has no unresolved placeholder error.
+cat >"$tmp/r16-issue-3182.md" <<'EOF'
+Owner-approved `/no-prose` Batch 3 brief and PR body gate rules `R15`, `R16`, `R17`, and `R18`.
+
+Grill approved: owner approved 2026-12-29
+
+## Allowed files
+- `script/brief-lint.sh`
+
+## Out of scope
+- Do not edit decision scripts.
+
+## Acceptance
+- [ ] Encode `R16` in `script/brief-lint.sh`: (1) UI form-submit briefs require payload fields, inline error, and focus behavior in `## Acceptance`; (2) `## Fix round` briefs require fail-first tests and `Allowed files`; (3) briefs invoking `agent-browser` require `--session`; (4) refuse unresolved template placeholders (`<issue>`, `<pr>`, `<sha>`) and `/tmp/` scratch directives outside Context/Out of scope; (5) warn/guard DELTA walk briefs exceeding scope cap.
+
+## Verify
+- `bash script/checks-local.sh`
+EOF
+run_lint "$tmp/r16-issue-3182.md" --issue-body
+if [[ "$out" != *"unresolved template placeholder"* ]]; then
+  ok "R16(4): issue #3182 style body with backticked placeholders emits no unresolved placeholder error"
+else
+  bad "R16(4): issue #3182 style body (ec=$ec, out=$out)"
+fi
+
+cat >"$tmp/r16-fenced-ph.md" <<'EOF'
+Refs #114
+
+## Acceptance
+- [ ] Follow the command pattern:
+
+```bash
+gh issue edit <issue> --body-file body.md
+pr-review.sh <pr> <sha>
+```
+
+## Out of scope
+Other files.
+
+## Allowed files
+- docs/a.md
+
+Grill approved: owner 2026-12-29
+
+## Verify
+bash script/checks-local.sh
+EOF
+run_lint "$tmp/r16-fenced-ph.md"
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then
+  ok "R16(4): command placeholders inside fenced block pass"
+else
+  bad "R16(4): fenced command placeholders (ec=$ec, out=$out, err=$err)"
+fi
 
 cat >"$tmp/r16-ph-ctx-oos.md" <<'EOF'
 Refs #114
@@ -772,6 +976,49 @@ if [ "$ec" -eq 0 ] && [ -z "$out" ]; then
   ok "R18(1)&(3): UI diff with Mobile parity: and Playwright/390x844 check passes"
 else
   bad "R18(1)&(3): UI diff complete (ec=$ec, out=$out, err=$err)"
+fi
+
+# R18(1) rework: non-UI Swift/Kotlin files containing lowercase "view" inside words pass without Mobile parity:;
+# genuine UI Swift files (ios/Views/LoginView.swift) still fail without Mobile parity:.
+cat >"$tmp/r18-nonui-body.md" <<'EOF'
+Closes #51
+
+Builder: agent=claude model=claude-sonnet-5-5
+
+## Self-check
+$ bash script/checks-local.sh
+all checks passed
+EOF
+for nonui_file in 'ios/Services/ReviewService.swift' 'OverviewRepository.kt'; do
+  cat >"$tmp/r18-nonui.diff" <<EOF
+diff --git a/$nonui_file b/$nonui_file
+--- a/$nonui_file
++++ b/$nonui_file
+@@ -1,2 +1,2 @@
+-let a = 1
++let a = 2
+EOF
+  run_gate "$tmp/r18-nonui-body.md" --diff "$tmp/r18-nonui.diff"
+  if [ "$ec" -eq 0 ] && [ -z "$out" ]; then
+    ok "R18(1): non-UI file $nonui_file passes without Mobile parity:"
+  else
+    bad "R18(1): non-UI file $nonui_file without Mobile parity: (ec=$ec, out=$out, err=$err)"
+  fi
+done
+
+cat >"$tmp/r18-ui-swift.diff" <<'EOF'
+diff --git a/ios/Views/LoginView.swift b/ios/Views/LoginView.swift
+--- a/ios/Views/LoginView.swift
++++ b/ios/Views/LoginView.swift
+@@ -1,2 +1,2 @@
+-let title = "Sign in"
++let title = "Log in"
+EOF
+run_gate "$tmp/r18-nonui-body.md" --diff "$tmp/r18-ui-swift.diff"
+if [ "$ec" -eq 1 ] && [[ "$out" == *"Mobile parity:"* ]]; then
+  ok "R18(1): UI Swift file ios/Views/LoginView.swift without Mobile parity: fails"
+else
+  bad "R18(1): ios/Views/LoginView.swift without Mobile parity: (ec=$ec, out=$out)"
 fi
 
 # R18(2): Shared design token diff (Theme.swift, OpsStatus, globals.css) requires ## Affected baselines

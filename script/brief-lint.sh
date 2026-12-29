@@ -597,18 +597,19 @@ function harvest_r16_hygiene(line,    rest, clean, tok, rstart, rlen) {
   if (line ~ /^\*\*(Out of scope|Non-goals|Allowed files \/ scope boundaries):\*\*/ ||
       line ~ /^[[:space:]]*-[[:space:]]+\*\*(Out of scope|Non-goals|Allowed files \/ scope boundaries):\*\*/ ||
       line ~ /^Leave alone:/) return
-  # Unresolved placeholders (<issue>, <pr>, <sha>). Allow documented multi-item/generic CLI patterns
-  # in triage-worker-brief.md and worker-startup.sh Finish lines.
-  clean = line
-  gsub(/owner-decisions\.sh[[:space:]]+<owner\/repo>[[:space:]]+<issue>/, "", clean)
-  gsub(/pr-review\.sh[[:space:]]+<pr>/, "", clean)
-  rest = tolower(clean)
-  while (match(rest, /<(issue|pr|sha)>/)) {
-    tok = substr(rest, RSTART, RLENGTH)
-    rest = substr(rest, RSTART + RLENGTH)
-    if (!(tok in unresolved_ph)) {
-      unresolved_ph[tok] = 1
-      unresolved_ph_order[++n_unresolved_ph] = tok
+  # Unresolved placeholders (<issue>, <pr>, <sha>) in plain text. Skip fenced blocks and inline code spans
+  # (command patterns such as `gh issue edit <issue>` or `pr-review.sh <pr>`).
+  if (!in_fence) {
+    clean = line
+    gsub(/`[^`]*`/, " ", clean)
+    rest = tolower(clean)
+    while (match(rest, /<(issue|pr|sha)>/)) {
+      tok = substr(rest, RSTART, RLENGTH)
+      rest = substr(rest, RSTART + RLENGTH)
+      if (!(tok in unresolved_ph)) {
+        unresolved_ph[tok] = 1
+        unresolved_ph_order[++n_unresolved_ph] = tok
+      }
     }
   }
   # /tmp/ scratch directives (skip Allowed files section).
@@ -896,14 +897,15 @@ END {
   if (!has_acceptance) { print "brief-lint: missing Acceptance"; rc = 1 }
   if (!has_out_of_scope) { print "brief-lint: missing Out of scope"; rc = 1 }
   if (!has_verify) { print "brief-lint: missing Verify"; rc = 1 }
-  if (verify_cmd != "") {
-    if (has_verify && !has_verify_cmd && !(qa_sdet && github_green)) { print "brief-lint: Verify must run " verify_cmd (dotfiles_ok == 1 ? " (or bash ~/dotfiles/script/checks-local.sh)" : ""); rc = 1 }
-  } else if (need_checks_local == 1 && has_verify && !has_checks_local && !(qa_sdet && github_green)) {
-    print "brief-lint: Verify must run script/checks-local.sh (in a repo without it: bash ~/dotfiles/script/checks-local.sh)"; rc = 1
-  }
   kind = brief_type
   if (type_count != 1 || kind == "") kind = "build"
   if (kind == "rule/guide change") kind = "rule/guide"
+  verifier_green_ok = ((qa_sdet || (role_word == "secops-finops" && kind == "verify")) && github_green)
+  if (verify_cmd != "") {
+    if (has_verify && !has_verify_cmd && !verifier_green_ok) { print "brief-lint: Verify must run " verify_cmd (dotfiles_ok == 1 ? " (or bash ~/dotfiles/script/checks-local.sh)" : ""); rc = 1 }
+  } else if (need_checks_local == 1 && has_verify && !has_checks_local && !verifier_green_ok) {
+    print "brief-lint: Verify must run script/checks-local.sh (in a repo without it: bash ~/dotfiles/script/checks-local.sh)"; rc = 1
+  }
   exempt = (role_word == "qa-sdet" || role_word == "release-manager" || role_word == "architect-pm")
   verdict = has_allowed ? allowed_verdict(allow_value) : "empty"
   none_ok = (kind == "verify" || (kind == "build" && exempt))
@@ -931,8 +933,8 @@ END {
     if (nplatforms > 1 || nrepos > 1) { print "brief-lint: a Sweep: brief covers one platform in one repo; file one brief per platform"; rc = 1 }
     if (nsweep > 1 || !sweep_sentence(sweep_value)) { print "brief-lint: the Sweep: line must name its one pattern in a single sentence"; rc = 1 }
   }
-  # R15(1): Role: secops-finops briefs require Threat model:
-  if (role_word == "secops-finops" && !has_threat_model) {
+  # R15(1): Role: secops-finops briefs require Threat model: (verify briefs review one rather than writing one).
+  if (role_word == "secops-finops" && kind != "verify" && !has_threat_model) {
     print "brief-lint: secops-finops brief requires a Threat model: line"; rc = 1
   }
   # R15(3): App UI files require UI-MOCKUP: PASS or UX reviewed: exempt (Sales reviewed: cannot bypass UI review).

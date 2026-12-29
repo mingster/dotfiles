@@ -70,7 +70,7 @@ _HOST_LOCAL_SCREENSHOT_DIR = re.compile(
     r'(?:^|[\s(\["\'`:=])(' + _HOST_LOCAL_PREFIX + r'[^\s)\]`"\'<>]*screenshot[^\s)\]`"\'<>]*)',
     re.I,
 )
-_UI_SWIFT_KT = re.compile(r'(?:Screen|Component|View)|(?:^|/)(?:ui|views?|screens?|components?)(?:/|$)', re.I)
+_UI_SWIFT_KT = re.compile(r'(?:Screen|Component|View)|(?:^|[^A-Za-z])(?:screen|component|view|ui)s?(?:[^a-z]|$)')
 _REAL_UI_CHECK = re.compile(
     r'(?:playwright|e2e/|\.spec\.tsx?|agent-browser|orca\s+(?:snapshot|browser|click|viewport|emulator)|'
     r'live-check-server|390x844|1280x800|820x1180|\bviewport\b|xcuitest|ui-regression|simctl|'
