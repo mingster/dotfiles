@@ -1,0 +1,1 @@
+fix(fleet-watch): keep fail_noted unset on transient start_fail_pm refusals (host refused, host_cap, max_workers, pass budget, usage_gate, issue scan drained, no free architect-pm model, or non-zero start exit) so the next pass retries, and let remote fleet seats bypass local host admission refusal or local host_cap (#3229)

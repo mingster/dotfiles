@@ -8980,22 +8980,52 @@ def build_fail_pm_command(config, repo, pr_row, issue, agent, model):
     return [part for part in command if part]
 
 
+def _fail_pm_remote_seat(spill_hosts, repo, config, workers, admit_fn, effective_loads):
+    """True when at least one remote host can take a fail-pm start (#3229)."""
+    for candidate in spill_hosts or ():
+        if not _host_maps_repo(config, candidate, repo):
+            continue
+        receipt = admit_fn(candidate, config, workers)
+        if not isinstance(receipt, dict) or not receipt.get('admitted'):
+            continue
+        base_occupied = receipt.get('occupied') or 0
+        pending_here = pass_host_started(candidate, config)
+        candidate_key = _host_start_key(candidate, config)
+        if isinstance(effective_loads, dict) and candidate_key in effective_loads:
+            hw = hardware_host_headroom(
+                candidate_key, config, effective_loads, occupied=base_occupied, pending=pending_here,
+            )
+            if hw['breached'] or (hw['addable'] is not None and hw['addable'] <= 0):
+                continue
+        host_cap = receipt.get('cap')
+        if host_cap is None:
+            host_cap = (config.get('host_caps') or {}).get(candidate, 4)
+        if base_occupied + pending_here < host_cap:
+            return True
+    return False
+
+
 def start_fail_pm(config, repo, pr_row, workers, start_worker, pick_fn=None, can_start=True):
-    """Start one architect-pm for a FAIL (#2506). Returns (digest line, started)."""
+    """Start one architect-pm for a FAIL (#2506, #3229). Returns (digest line, started, terminal)."""
     head = pr_row.get('headRefOid') or ''
     number = pr_row['number']
     digest = 'FAIL: send to architect-pm: %s #%d %s' % (repo, number, head[:8])
 
-    def refused(reason):
-        return '%s (not started: %s)' % (digest, reason), False
+    def refused(reason, terminal=False):
+        return '%s (not started: %s)' % (digest, reason), False, terminal
     skip = fail_pm_skip_reason(pr_row)
     if skip and skip.endswith('back to the builder'):
-        return 'FAIL: %s: %s #%d %s' % (skip, repo, number, head[:8]), False
+        return 'FAIL: %s: %s #%d %s' % (skip, repo, number, head[:8]), False, True
     if skip:
-        return refused(skip)
+        return refused(skip, terminal=True)
     issues = sorted({int(n) for n in _CLOSING_REF.findall(pr_row.get('body') or '')})
     if not issues:
-        return refused('the PR closes no issue')
+        return refused('the PR closes no issue', terminal=True)
+    # Only a live architect-pm on the issue blocks this start: the PR's own builder carries `#<issue>|<role>` too.
+    pm_title = '#%d|architect-pm' % issues[0]
+    if any(isinstance(w, dict) and str(w.get('_task_title') or '').startswith(pm_title) and worker_row_is_live(w)
+           for w in workers or []):
+        return refused('an architect-pm is already live on #%d' % issues[0], terminal=True)
     if can_start is not True:
         return refused(can_start or 'no free seat')
     scan = config.get('issue_scan') or {}
@@ -9006,11 +9036,6 @@ def start_fail_pm(config, repo, pr_row, workers, start_worker, pick_fn=None, can
     command = build_fail_pm_command(config, repo, pr_row, issues[0], chosen[0], chosen[1])
     if command is None:
         return refused('no repo root')
-    # Only a live architect-pm on the issue blocks this start: the PR's own builder carries `#<issue>|<role>` too.
-    pm_title = '#%d|architect-pm' % issues[0]
-    if any(isinstance(w, dict) and str(w.get('_task_title') or '').startswith(pm_title) and worker_row_is_live(w)
-           for w in workers or []):
-        return refused('an architect-pm is already live on #%d' % issues[0])
     if not start_allowed(start_cost(command)):
         return refused('pass budget')
     result = start_worker(command)
@@ -9018,7 +9043,7 @@ def start_fail_pm(config, repo, pr_row, workers, start_worker, pick_fn=None, can
     if code != 0:
         return refused(one_line_reason(reason or 'exit %d' % code))
     count_worker_started()
-    return 'FAIL: architect-pm started %s for #%d' % (dispatch_id_from_start(result) or 'ctx_unknown', number), True
+    return 'FAIL: architect-pm started %s for #%d' % (dispatch_id_from_start(result) or 'ctx_unknown', number), True, True
 
 
 def work_order_supply_line(config, now, workers, supply, host=None, admission=None, waiting=(), host_loads=None):
@@ -15131,32 +15156,37 @@ def _issue_scan_pass(
                 if mailed:
                     log_bits.append('rework_fail_builder=%d' % pr_num)
                 # A FAIL goes to architect-pm for redesign first, never to an automatic builder (#1209).
-                # fleet-watch starts that PM itself, once per head (#2506), a mailed builder or not. A pass-budget
-                # hold is not recorded, so a later pass can still start it, and this pass keeps the digest line.
+                # fleet-watch starts that PM itself, once per head (#2506), a mailed builder or not. Transient
+                # refusals leave fail_noted unset so a later pass retries (#3229), while keeping the digest line.
                 # A mailed builder already holds a FAIL no PM was due for (skipped, or no closing issue), so no line then.
                 if not fail_noted.get(head):
+                    local_blocked = refused or not _issue_scan_has_slot(host, config, admission, extra_starts)
                     if explicit_off:
                         can_start = 'issue scan drained'
-                    elif refused:
-                        can_start = 'host refused: %s' % one_line_reason(admission.get('reason') or 'unknown')
                     elif at_max_workers(config, workers, host_loads=effective_loads):
                         can_start = MAX_WORKERS_REASON
-                    elif not _issue_scan_has_slot(host, config, admission, extra_starts):
-                        can_start = 'host_cap'
+                    elif local_blocked and not _fail_pm_remote_seat(
+                        spill_hosts, repo, config, workers, admit_fn, effective_loads,
+                    ):
+                        if refused:
+                            can_start = 'host refused: %s' % one_line_reason(admission.get('reason') or 'unknown')
+                        else:
+                            can_start = 'host_cap'
                     else:
                         can_start = True
-                    line, started = start_fail_pm(
+                    line, started, terminal = start_fail_pm(
                         config, repo, pr_row, workers, start_worker, pick_fn=pick_fn, can_start=can_start)
                     if not (mailed and not started and (fail_pm_skip_reason(pr_row)
                                                          or not _CLOSING_REF.findall(pr_row.get('body') or ''))):
                         notices.append(line)
-                    if not str(line).endswith('(not started: pass budget)'):
+                    if started or terminal:
                         fail_noted[head] = True
                         if persist_state:
                             persist_state()
                     if started:
-                        extra_starts += 1
-                        count_host_started(host, config)
+                        if not local_blocked:
+                            extra_starts += 1
+                            count_host_started(host, config)
                         log_bits.append('fail_pm_start=%d' % pr_num)
                 if not mailed:
                     log_bits.append('rework_fail_digest=%d' % pr_num)

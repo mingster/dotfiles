@@ -898,5 +898,268 @@ class OwnerReceiptGate(unittest.TestCase):
             self.assertIsNone(fw.pr_owner_only_reason(pr, repo_root=tmp))
 
 
+class FailPmTransientRetry(unittest.TestCase):
+    """dotfiles #3229: transient start_fail_pm refusals retry and remote seats bypass local refusal."""
+
+    PICK = {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high'}}
+
+    def _config(self, enabled=True, host='local', local_host=None, host_caps=None, work_order=None):
+        cfg = {
+            'issue_scan': {
+                'enabled': enabled,
+                'repos': [REPO],
+                'pr_repos': [REPO],
+                'run': 'run_x',
+                'from_terminal': 'term_coord',
+                'host': host,
+                'agent': 'cursor',
+                'model': 'm1',
+                'repo_roots': {REPO: '/work/app'},
+            },
+            'host_caps': dict(host_caps) if host_caps is not None else {host: 4},
+            'config_mtime': 1,
+            'work_order': work_order,
+        }
+        if local_host is not None:
+            cfg['local_host'] = local_host
+        return cfg
+
+    def _pr(self, label='Verdict', body='Closes #5\nBuilder: agent=claude model=opus', comments=None):
+        if comments is None:
+            comments = [{'body': '%s: FAIL head=%s\nmissing coverage' % (label, HEAD),
+                         'url': 'https://github.com/o/r/pull/9#issuecomment-1',
+                         'createdAt': '2026-12-29T00:00:00Z'}]
+        return {
+            'number': 9, 'state': 'OPEN', 'isDraft': False, 'headRefOid': HEAD,
+            'headRefName': 'me/issue-5', 'body': body, 'comments': list(comments),
+            'statusCheckRollup': [], 'labels': [],
+        }
+
+    def _fake_rpc(self, *args):
+        if args[:2] == ('repo', 'list'):
+            return {'repos': [{'id': 'repo_1', 'path': '/work/app'}]}
+        raise fw.OrcaReadError('unexpected %s' % (args,))
+
+    def _run(self, prs, state, config=None, workers=(), admit_fn=None, start=None, pick_fn=None, host_loads=None):
+        starts = []
+        cfg = config if config is not None else self._config()
+        admit = admit_fn or (lambda *_a: {'admitted': True, 'occupied': 0})
+        picker = pick_fn if pick_fn is not None else (lambda _role, **_kw: self.PICK)
+
+        def start_worker(command):
+            starts.append(command)
+            return start(command) if start else fw.BabysitStartResult(0, '', 'ctx_pm1')
+
+        with unittest.mock.patch.object(fw, 'rpc', side_effect=self._fake_rpc):
+            notices, bits = fw.issue_scan_pass(
+                cfg, state, 1, list(workers),
+                pr_fetch=lambda _r: prs, list_issues=lambda _r: [],
+                gate_check=lambda _c: True, admit_fn=admit,
+                start_worker=start_worker, act=lambda _c: 0,
+                pick_fn=picker, host_loads=host_loads,
+            )
+        return starts, [str(n) for n in notices], bits
+
+    def _live_worker(self, title='#7|fullstack-dev', role='fullstack-dev', did='ctx_w1'):
+        return {
+            'terminal': 'term_%s' % did, 'dispatchId': did, 'role': role,
+            'workerState': 'running', 'dispatchStatus': 'dispatched', 'terminalState': 'active',
+            'projection': {'role': 'worker', 'liveness': {'verdict': 'live'}},
+            '_repo': REPO, '_task_title': title,
+        }
+
+    def _released_builder(self):
+        return {
+            'terminal': 'term_b', 'dispatchId': 'ctx_b', 'prNumber': 9, 'role': 'fullstack-dev',
+            'workerState': 'stopped', 'dispatchStatus': 'completed', 'terminalState': 'released',
+            'released': True, '_repo': REPO, '_task_title': '#5|fullstack-dev',
+        }
+
+    def test_transient_refusals_leave_fail_noted_unset_and_retry_on_next_tick(self):
+        cases = (
+            ('host refused',
+             lambda: (self._config(), [], lambda *_a: {'admitted': False, 'reason': 'load 1.25 >= 0.70'}, None, None)),
+            ('host_cap',
+             lambda: (self._config(), [], lambda *_a: {'admitted': True, 'occupied': 4}, None, None)),
+            ('max_workers',
+             lambda: (self._config(work_order={'min_active': 1, 'target_workers': 1, 'max_workers': 1}),
+                      [self._live_worker()], lambda *_a: {'admitted': True, 'occupied': 0}, None, None)),
+            ('issue scan drained',
+             lambda: (self._config(enabled=False), [], lambda *_a: {'admitted': True, 'occupied': 0}, None, None)),
+            ('no architect-pm model free',
+             lambda: (self._config(), [], lambda *_a: {'admitted': True, 'occupied': 0}, None, lambda _r, **_kw: None)),
+            ('usage_gate start exit',
+             lambda: (self._config(), [], lambda *_a: {'admitted': True, 'occupied': 0},
+                      lambda _c: fw.BabysitStartResult(2, 'usage_gate: provider depleted'), None)),
+            ('timeout start exit',
+             lambda: (self._config(), [], lambda *_a: {'admitted': True, 'occupied': 0},
+                      lambda _c: fw.BabysitStartResult(1, 'timed out after 180s'), None)),
+        )
+        for label, build_tick1 in cases:
+            with self.subTest(case=label):
+                state = {'issue_scan_backlog_sweep_at': 1}
+                cfg1, workers1, admit1, start1, pick1 = build_tick1()
+                starts1, notices1, _bits1 = self._run(
+                    [self._pr()], state, config=cfg1, workers=workers1,
+                    admit_fn=admit1, start=start1, pick_fn=pick1,
+                )
+                self.assertFalse(state.get('issue_scan_fail_noted', {}).get(REPO, {}).get(HEAD), (label, notices1))
+                if start1 is None:
+                    self.assertEqual(starts1, [], label)
+                self.assertTrue(any('not started:' in n for n in notices1), (label, notices1))
+
+                starts2, notices2, bits2 = self._run([self._pr()], state)
+                self.assertEqual(len(starts2), 1, (label, notices2))
+                self.assertIn('fail_pm_start=9', bits2, label)
+                self.assertTrue(state['issue_scan_fail_noted'][REPO][HEAD], label)
+
+                starts3, notices3, _bits3 = self._run([self._pr()], state)
+                self.assertEqual((starts3, notices3), ([], []), label)
+
+    def test_released_builder_verdict_fail_retries_and_starts_pm_after_transient_refusal(self):
+        state = {'issue_scan_backlog_sweep_at': 1}
+        pr = self._pr(label='Verdict')
+        released = [self._released_builder()]
+
+        starts1, notices1, bits1 = self._run(
+            [pr], state, workers=released,
+            admit_fn=lambda *_a: {'admitted': False, 'reason': 'load 1.25 >= 0.70'},
+        )
+        self.assertEqual(starts1, [])
+        self.assertIn('rework_fail_digest=9', bits1)
+        self.assertNotIn('rework_fail_builder=9', bits1)
+        self.assertFalse(state.get('issue_scan_fail_noted', {}).get(REPO, {}).get(HEAD), notices1)
+
+        starts2, notices2, bits2 = self._run([pr], state, workers=released)
+        self.assertEqual(len(starts2), 1, notices2)
+        self.assertEqual(starts2[0][starts2[0].index('--title') + 1], '#5|architect-pm')
+        self.assertIn('fail_pm_start=9', bits2)
+        self.assertIn('FAIL: architect-pm started ctx_pm1 for #9', notices2)
+        self.assertTrue(state['issue_scan_fail_noted'][REPO][HEAD])
+
+    def test_terminal_refusals_still_mark_fail_noted_and_do_not_retry(self):
+        old_a, old_b = '1' * 40, '2' * 40
+        cases = (
+            ('two-fail rule', self._pr(comments=[
+                {'body': 'Review: FAIL head=%s\nfirst' % old_a},
+                {'body': 'Review: FAIL head=%s\nsecond' % old_b},
+                {'body': 'Review: FAIL head=%s\nthird' % HEAD},
+            ]), []),
+            ('mechanical', self._pr(comments=[
+                {'body': 'Review: FAIL head=%s\nClass: mechanical agent=grok\n- [ ] fix typo' % HEAD},
+            ]), []),
+            ('paperwork', self._pr(comments=[
+                {'body': 'Verdict: FAIL head=%s\n- [ ] add the Self-check output' % HEAD},
+            ]), []),
+            ('no closing issue', self._pr(body=''), []),
+            ('live architect-pm', self._pr(), [self._live_worker(title='#5|architect-pm', role='architect-pm', did='ctx_pm0')]),
+        )
+        for label, pr, workers in cases:
+            with self.subTest(case=label):
+                state = {'issue_scan_backlog_sweep_at': 1}
+                starts1, notices1, _bits1 = self._run([pr], state, workers=workers)
+                self.assertEqual(starts1, [], (label, notices1))
+                self.assertTrue(state.get('issue_scan_fail_noted', {}).get(REPO, {}).get(HEAD), (label, notices1))
+
+                starts2, notices2, _bits2 = self._run([pr], state, workers=workers)
+                self.assertEqual((starts2, notices2), ([], []), label)
+
+    def test_local_refusal_and_local_cap_do_not_block_fail_pm_when_remote_host_has_seat(self):
+        cfg = self._config(host='niteking', local_host='niteking', host_caps={'niteking': 4, 'mini5': 8})
+        for label, local_receipt in (
+            ('local load refused', {'admitted': False, 'reason': 'load 1.25 >= 0.70'}),
+            ('local host cap', {'admitted': True, 'occupied': 4, 'cap': 4}),
+        ):
+            with self.subTest(case=label):
+                state = {'issue_scan_backlog_sweep_at': 1}
+
+                def admit(host, *_a, local=local_receipt):
+                    if host == 'niteking':
+                        return local
+                    return {'admitted': True, 'occupied': 2, 'cap': 8}
+
+                starts, notices, bits = self._run([self._pr()], state, config=cfg, admit_fn=admit)
+                self.assertEqual(len(starts), 1, (label, notices))
+                self.assertNotIn('--on', starts[0], label)
+                self.assertIn('fail_pm_start=9', bits, label)
+                self.assertTrue(state['issue_scan_fail_noted'][REPO][HEAD], label)
+
+    def test_local_refusal_with_all_remote_hosts_full_defers_then_retries_when_remote_opens(self):
+        cfg = self._config(host='niteking', local_host='niteking', host_caps={'niteking': 4, 'mini5': 8})
+        state = {'issue_scan_backlog_sweep_at': 1}
+
+        def admit_all_busy(host, *_a):
+            if host == 'niteking':
+                return {'admitted': False, 'reason': 'load 1.25 >= 0.70'}
+            return {'admitted': True, 'occupied': 8, 'cap': 8}
+
+        starts1, notices1, _bits1 = self._run([self._pr()], state, config=cfg, admit_fn=admit_all_busy)
+        self.assertEqual(starts1, [], notices1)
+        self.assertTrue(any('host refused' in n for n in notices1), notices1)
+        self.assertFalse(state.get('issue_scan_fail_noted', {}).get(REPO, {}).get(HEAD))
+
+        def admit_remote_free(host, *_a):
+            if host == 'niteking':
+                return {'admitted': False, 'reason': 'load 1.25 >= 0.70'}
+            return {'admitted': True, 'occupied': 6, 'cap': 8}
+
+        starts2, notices2, bits2 = self._run([self._pr()], state, config=cfg, admit_fn=admit_remote_free)
+        self.assertEqual(len(starts2), 1, notices2)
+        self.assertNotIn('--on', starts2[0])
+        self.assertIn('fail_pm_start=9', bits2)
+        self.assertTrue(state['issue_scan_fail_noted'][REPO][HEAD])
+
+    def test_pass_budget_and_remote_max_workers_or_load_breach_defer_and_retry(self):
+        state = {'issue_scan_backlog_sweep_at': 1}
+        with unittest.mock.patch.object(fw, 'start_allowed', return_value=False):
+            starts1, notices1, _bits1 = self._run([self._pr()], state)
+        self.assertEqual(starts1, [], notices1)
+        self.assertTrue(any('pass budget' in n for n in notices1), notices1)
+        self.assertFalse(state.get('issue_scan_fail_noted', {}).get(REPO, {}).get(HEAD))
+        starts2, notices2, bits2 = self._run([self._pr()], state)
+        self.assertEqual(len(starts2), 1, notices2)
+        self.assertIn('fail_pm_start=9', bits2)
+
+        cfg = self._config(
+            host='niteking', local_host='niteking', host_caps={'niteking': 4, 'mini5': 8},
+            work_order={'min_active': 1, 'target_workers': 1, 'max_workers': 1},
+        )
+        state_mw = {'issue_scan_backlog_sweep_at': 1}
+
+        def admit_remote(host, *_a):
+            if host == 'niteking':
+                return {'admitted': False, 'reason': 'load 1.25 >= 0.70'}
+            return {'admitted': True, 'occupied': 1, 'cap': 8}
+
+        starts_mw1, notices_mw1, _bits_mw1 = self._run(
+            [self._pr()], state_mw, config=cfg, workers=[self._live_worker()], admit_fn=admit_remote,
+        )
+        self.assertEqual(starts_mw1, [], notices_mw1)
+        self.assertTrue(any('max_workers' in n for n in notices_mw1), notices_mw1)
+        self.assertFalse(state_mw.get('issue_scan_fail_noted', {}).get(REPO, {}).get(HEAD))
+
+        starts_mw2, notices_mw2, bits_mw2 = self._run(
+            [self._pr()], state_mw, config=cfg, workers=[], admit_fn=admit_remote,
+        )
+        self.assertEqual(len(starts_mw2), 1, notices_mw2)
+        self.assertIn('fail_pm_start=9', bits_mw2)
+        self.assertTrue(state_mw['issue_scan_fail_noted'][REPO][HEAD])
+
+        cfg_hw = self._config(host='niteking', local_host='niteking', host_caps={'niteking': 4, 'mini5': 8})
+        state_hw = {'issue_scan_backlog_sweep_at': 1}
+        breached = {'mini5': {'load_1m': 20.0, 'cores': 8, 'free_gb': 16.0, 'mem_pressure': 'normal'}}
+        healthy = {'mini5': {'load_1m': 1.0, 'cores': 8, 'free_gb': 16.0, 'mem_pressure': 'normal'}}
+        starts_hw1, notices_hw1, _bits_hw1 = self._run(
+            [self._pr()], state_hw, config=cfg_hw, admit_fn=admit_remote, host_loads=breached,
+        )
+        self.assertEqual(starts_hw1, [], notices_hw1)
+        self.assertFalse(state_hw.get('issue_scan_fail_noted', {}).get(REPO, {}).get(HEAD))
+        starts_hw2, notices_hw2, bits_hw2 = self._run(
+            [self._pr()], state_hw, config=cfg_hw, admit_fn=admit_remote, host_loads=healthy,
+        )
+        self.assertEqual(len(starts_hw2), 1, notices_hw2)
+        self.assertIn('fail_pm_start=9', bits_hw2)
+
+
 if __name__ == '__main__':
     unittest.main()
