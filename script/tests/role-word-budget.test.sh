@@ -8,9 +8,15 @@ pass=0; fail=0
 ok()  { pass=$((pass+1)); echo "ok   $1"; }
 bad() { fail=$((fail+1)); echo "FAIL $1"; }
 
+check_role_budget() {
+  local file=$1 limit=$2 n
+  n=$(wc -w < "$file" | tr -d ' ')
+  [ "$n" -le "$limit" ]
+}
+
 for f in "$T"/.claude/agents/*.md; do
   n=$(wc -w < "$f" | tr -d ' ')
-  if [ "$n" -le "$BUDGET" ]; then ok "$(basename "$f") within budget ($n)"; else bad "$(basename "$f") $n words (budget $BUDGET)"; fi
+  if check_role_budget "$f" "$BUDGET"; then ok "$(basename "$f") within budget ($n)"; else bad "$(basename "$f") $n words (budget $BUDGET)"; fi
 done
 
 # Moved detail must still be reachable: role file names the doc, the doc holds the detail.
@@ -18,8 +24,38 @@ has() { grep -qF -- "$2" "$1" && ok "$3" || bad "$3"; }
 lacks() { grep -qF -- "$2" "$1" && bad "$3" || ok "$3"; }
 has "$T/docs/agents/deploy-facts.md" 'Host preflight' "host preflight lives in deploy-facts"
 has "$T/docs/agents/release-manager-work.md" 'Production job order' "release-manager-work holds the production job order pointer"
-has "$T/docs/agents/coordinator-operations.md" 'Small task method' "small task method lives in coordinator-operations"
 has "$T/docs/agents/release-manager-work.md" 'Host preflight' "release-manager-work still names host preflight"
+lacks "$T/docs/agents/coordinator-operations.md" 'Small task method' "stale Grok Small task method removed from coordinator-operations"
+lacks "$T/docs/agents/coordinator-operations.md" 'poteto-mode/playbooks/orchestrate.md' "dead orchestrate.md ref removed from coordinator-operations"
+lacks "$T/.claude/agents/elon.md" 'orchestrate.md' "dead orchestrate.md ref removed from elon.md"
+lacks "$T/docs/agents/team.md" 'WIP cap:' "obsolete WIP cap removed from team.md"
+lacks "$T/docs/agents/persistent-memory-protocol.md" 'bun run lint' "bun run lint removed from persistent-memory-protocol.md"
+lacks "$T/docs/agents/qa-sdet-execution.md" '<worktree>/.scratch/' "legacy scratch path removed from qa-sdet-execution.md"
+for f in "$T/docs/agents/team.md" "$T/.claude/agents/ux-uat.md" "$T/.claude/agents/sales-marketing.md"; do
+  lacks "$f" 'blueDevil' "$(basename "$f") does not hardcode blueDevil"
+done
+
+# Parser-locked lines must stay verbatim (#3178).
+check_parser_locked() {
+  local dir=$1
+  grep -Fxq '* Production data: production holds only test data' "$dir/docs/agents/deploy-facts.md" || return 1
+  grep -Fxq '* `team {{PROJECT_NAME}}`.' "$dir/docs/agents/team-facts.md" || return 1
+}
+check_parser_locked "$T" && ok "parser-locked lines preserved in deploy-facts.md and team-facts.md" || bad "parser-locked lines missing"
+
+# FOR_AGENTS.md operational upgrades present (#3178).
+has "$T/docs/agents/team.md" 'Pack vs project config boundary' "team.md defines pack vs project config boundary"
+for f in "$T/docs/agents/triage-worker-brief.md" "$T/docs/agents/fail-to-pm-brief.md" "$T/.claude/agents/architect-pm.md" "$T/docs/agents/qa-sdet-execution.md" "$T/docs/agents/elon-dispatch.md"; do
+  has "$f" 'Insufficient fix' "$(basename "$f") includes verify-existing-fix mode"
+done
+has "$T/docs/agents/qa-sdet-execution.md" 'read-only state cross-check' "qa-sdet-execution holds double repro and read-only cross-check"
+has "$T/.claude/agents/qa-sdet.md" 'read-only state cross-check' "qa-sdet holds double repro and read-only cross-check"
+has "$here/docs/agents/support-bot-core.md" 'Confident duplicate' "support-bot-core holds 4-tier dedupe"
+has "$here/docs/agents/support-bot-core.md" 'Thread-coordinate freeze' "support-bot-core holds thread-coordinate freeze"
+has "$T/docs/agents/elon-dispatch.md" 'decisions.tsv' "elon-dispatch holds overnight decisions.tsv"
+has "$T/docs/agents/daily-run.md" 'decisions.tsv' "daily-run audits overnight decisions.tsv"
+has "$T/docs/agents/daily-run.md" 'bot:sales-agent' "daily-run routes sales to bot:sales-agent"
+lacks "$T/docs/agents/daily-run.md" 'sales-marketing' "daily-run has no stale sales-marketing ref"
 
 # Rules that must survive the trim.
 has "$T/.claude/agents/release-manager.md" 'A production rollback is a production deploy' "rm keeps rollback guard"
@@ -132,17 +168,28 @@ done
 has "$T/.claude/agents/ux-uat.md" 'zero friction notes' "ux-uat.md distrusts a clean PASS"
 has "$W" 'zero friction notes' "ux-ui-walk distrusts a clean PASS"
 has "$W" 'the test passed' "ux-ui-walk never defends bad UX"
-# #2858: a theme or refactor approval never silently overwrites an approved screen spec.
-for f in "$T"/docs/agents/team.md "$T"/.claude/agents/{fullstack-dev,ux-uat}.md; do
-  has "$f" 'No Silent Spec Overwrite' "$(basename "$f") holds No Silent Spec Overwrite"
-  has "$f" 'superseded baseline' "$(basename "$f") deletes a superseded baseline"
+# #2858 / #3178: team.md holds canonical No Silent Spec Overwrite (including superseded baseline); roles point to it.
+has "$T/docs/agents/team.md" 'No Silent Spec Overwrite' "team.md holds No Silent Spec Overwrite"
+has "$T/docs/agents/team.md" 'superseded baseline' "team.md deletes a superseded baseline"
+for f in "$T"/.claude/agents/{fullstack-dev,ux-uat}.md; do
+  has "$f" 'No Silent Spec Overwrite' "$(basename "$f") points to No Silent Spec Overwrite"
 done
 has "$T/docs/agents/team.md" 'before and after screenshots' "team.md asks for before and after hero screenshots"
 has "$T/docs/agents/team.md" 'Class: mechanical' "team.md Redesign row follows the review Class line"
 has "$T/.claude/agents/qa-sdet.md" 'every fix as its own' "qa-sdet keeps the full FAIL list"
 has "$T/docs/agents/engineering-integration.md" 'even a new spec no worker could run' "merge rules keep rerun of a new spec"
-has "$T/docs/agents/coordinator-operations.md" '{{PROJECT_NAME}}/<lane>' "small task method keeps the project placeholder"
 has "$T/docs/agents/team.md" 'team-facts.md` only' "template team.md says project differences go in team-facts.md only"
 has "$T/docs/agents/team-facts.md" 'team-facts.md` only' "template team-facts.md says project differences go in team-facts.md only"
+
+# Failure-path proofs (#3178): over-budget role file and missing parser-locked lines must fail.
+mkdir -p "$A/fail-role" "$A/fail-tpl/docs/agents"
+awk 'BEGIN { for (i = 0; i < 805; i++) printf "word " }' > "$A/fail-role/big.md"
+! check_role_budget "$A/fail-role/big.md" "$BUDGET" && ok "failure path: role over budget fails" || bad "failure path: role over budget passed"
+grep -vFx '* Production data: production holds only test data' "$T/docs/agents/deploy-facts.md" > "$A/fail-tpl/docs/agents/deploy-facts.md"
+cp "$T/docs/agents/team-facts.md" "$A/fail-tpl/docs/agents/team-facts.md"
+! check_parser_locked "$A/fail-tpl" && ok "failure path: missing Production data line fails" || bad "failure path: missing Production data line passed"
+cp "$T/docs/agents/deploy-facts.md" "$A/fail-tpl/docs/agents/deploy-facts.md"
+grep -vFx '* `team {{PROJECT_NAME}}`.' "$T/docs/agents/team-facts.md" > "$A/fail-tpl/docs/agents/team-facts.md"
+! check_parser_locked "$A/fail-tpl" && ok "failure path: missing team shortcut line fails" || bad "failure path: missing team shortcut line passed"
 
 echo "pass=$pass fail=$fail"; [ "$fail" -eq 0 ]
