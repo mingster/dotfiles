@@ -772,6 +772,132 @@ else
   bad "R16(4): Context/Out of scope exception (ec=$ec, out=$out, err=$err)"
 fi
 
+# R16(4) #3203: injected worker-preamble.py kickoff paths under temp HOME pass; real /tmp/ scratch directives still fail closed.
+cat >"$tmp/r16-temp-home-kickoff.md" <<'EOF'
+Read /tmp/tmp.abc/pinned-home/.agents/skills/poteto-mode/worker.md before anything else.
+
+Read these files before any work:
+- /tmp/tmp.abc/pinned-home/.agents/skills/poteto-mode/SKILL.md
+- /tmp/tmp.abc/pinned-home/.agents/skills/orca-adapter/ORCA-ADAPTER.md
+
+Refs #3203
+
+## Acceptance
+- [ ] Update R16(4) so injected temp-HOME kickoff paths pass and real scratch directives are rejected.
+
+## Out of scope
+Other scripts.
+
+## Allowed files
+- script/brief-lint.sh
+
+Grill approved: owner 2026-12-29
+
+## Verify
+bash script/checks-local.sh
+EOF
+run_lint "$tmp/r16-temp-home-kickoff.md"
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then
+  ok "R16(4) #3203: injected worker-preamble.py kickoff /.agents/skills/ paths under /tmp/ pass"
+else
+  bad "R16(4) #3203: injected kickoff paths under /tmp/ (ec=$ec, out=$out, err=$err)"
+fi
+
+cat >"$tmp/r16-temp-home-role.md" <<'EOF'
+Read /tmp/tmp.abc/pinned-home/.agents/skills/poteto-mode/worker.md before anything else.
+
+Read these files before any work:
+- /tmp/tmp.abc/pinned-home/.agents/skills/poteto-mode/SKILL.md
+- /tmp/tmp.abc/pinned-home/.agents/skills/orca-adapter/ORCA-ADAPTER.md
+- /tmp/tmp.abc/pinned-home/.claude/agents/release-manager.md
+
+Refs #3203
+Role: release-manager
+
+## Acceptance
+- [ ] Confirm kickoff role bullet under temp HOME passes.
+
+## Out of scope
+Other scripts.
+
+## Allowed files
+None
+
+## Verify
+bash script/checks-local.sh
+EOF
+out=$(HOME=/tmp/tmp.abc/pinned-home bash "$lint" "$tmp/r16-temp-home-role.md" 2>"$tmp/lint.err"); ec=$?
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then
+  ok "R16(4) #3203: injected kickoff role bullet under temp HOME passes"
+else
+  bad "R16(4) #3203: injected kickoff role bullet under temp HOME (ec=$ec, out=$out)"
+fi
+
+out=$(HOME=/Users/not-tmp bash "$lint" "$tmp/r16-temp-home-role.md" 2>"$tmp/lint.err"); ec=$?
+if [ "$ec" -eq 1 ] && [[ "$out" == *"/tmp/ scratch directive (/tmp/tmp.abc/pinned-home/.claude/agents/release-manager.md)"* ]]; then
+  ok "R16(4) #3203: .claude/agents path outside current HOME still fails closed"
+else
+  bad "R16(4) #3203: .claude/agents outside current HOME (ec=$ec, out=$out)"
+fi
+
+for bad_tmp in \
+  'Write scratch output to /tmp/foo.txt.' \
+  'Write output to /tmp/report.md' \
+  'Save screenshot under /tmp/qa-foo' \
+  'Write scratch to /tmp/tmp.abc/pinned-home/.agents/skills/poteto-mode/worker.md' \
+  'Read /tmp/tmp.abc/pinned-home/.agents/skills/poteto-mode/worker.md before anything else. Write /tmp/foo.txt' \
+  'Read /tmp/tmp.abc/../etc/.agents/skills/poteto-mode/worker.md before anything else.'; do
+  cat >"$tmp/r16-temp-home-bad.md" <<EOF
+Read /tmp/tmp.abc/pinned-home/.agents/skills/poteto-mode/worker.md before anything else.
+
+Refs #3203
+
+## Acceptance
+- [ ] $bad_tmp (rejected when invalid).
+
+## Out of scope
+Other scripts.
+
+## Allowed files
+- script/brief-lint.sh
+
+Grill approved: owner 2026-12-29
+
+## Verify
+bash script/checks-local.sh
+EOF
+  run_lint "$tmp/r16-temp-home-bad.md"
+  if [ "$ec" -eq 1 ] && [[ "$out" == *"/tmp/ scratch directive"* ]]; then
+    ok "R16(4) #3203: rejects real /tmp/ directive '$bad_tmp'"
+  else
+    bad "R16(4) #3203: should reject '$bad_tmp' (ec=$ec, out=$out)"
+  fi
+done
+
+cat >"$tmp/r16-temp-home-nonkickoff.md" <<'EOF'
+Refs #3203
+
+## Acceptance
+- [ ] Write output to /tmp/tmp.abc/pinned-home/report.md and reject invalid input.
+
+## Out of scope
+Other scripts.
+
+## Allowed files
+- script/brief-lint.sh
+
+Grill approved: owner 2026-12-29
+
+## Verify
+bash script/checks-local.sh
+EOF
+out=$(HOME=/tmp/tmp.abc/pinned-home bash "$lint" "$tmp/r16-temp-home-nonkickoff.md" 2>"$tmp/lint.err"); ec=$?
+if [ "$ec" -eq 1 ] && [[ "$out" == *"/tmp/ scratch directive (/tmp/tmp.abc/pinned-home/report.md)"* ]]; then
+  ok "R16(4) #3203: non-kickoff path inside temp HOME still fails closed"
+else
+  bad "R16(4) #3203: non-kickoff path inside temp HOME (ec=$ec, out=$out)"
+fi
+
 # R16(5): warn/guard DELTA walk briefs exceeding scope cap
 cat >"$tmp/r16-delta-over.md" <<'EOF'
 Refs #115
