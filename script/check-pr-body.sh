@@ -100,6 +100,8 @@ def entries(body):
     found, cur = [], None
     for line, fence in section(body, re.compile(r'^##\s+self-check\b', re.I)):
         if fence:
+            if cur is not None:
+                cur.append(line)
             continue
         m = ITEM.match(line)
         if m:
@@ -109,11 +111,19 @@ def entries(body):
             cur.append(line)
         else:
             cur = None
-    return [tokens(' '.join(e)) for e in found]
+    return [('\n'.join(e), tokens(' '.join(e))) for e in found]
 
 
 def contains(seq, key):
     return any(seq[i:i + len(key)] == key for i in range(len(seq) - len(key) + 1))
+
+
+def load_gate(here):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('pr_body_gate', os.path.join(here, 'pr-body-gate.py'))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def main():
@@ -132,7 +142,7 @@ def main():
     owner = {}  # entry index -> box index
 
     def assign(b, seen):
-        for e, toks in enumerate(ents):
+        for e, (_raw, toks) in enumerate(ents):
             if e in seen or not contains(toks, keys[b]):
                 continue
             seen.add(e)
@@ -145,6 +155,14 @@ def main():
     if missing:
         print(f'check-pr-body: refused: the ## Self-check has no entry for these acceptance lines of #{n}:', file=sys.stderr)
         for box in missing:
+            print(f'  - {box}', file=sys.stderr)
+        return 1
+    gate = load_gate(sys.argv[4])
+    box_to_entry = {b: e for e, b in owner.items()}
+    unproved = [boxes[b] for b in range(len(boxes)) if b in box_to_entry and not gate.self_check_entry_has_proof(ents[box_to_entry[b]][0])]
+    if unproved:
+        print(f'check-pr-body: refused: ## Self-check entries for acceptance lines of #{n} must include command/output or n/a: <reason>:', file=sys.stderr)
+        for box in unproved:
             print(f'  - {box}', file=sys.stderr)
         return 1
     return 0
@@ -163,5 +181,5 @@ issue_body=$(cd "$repo_dir" && gh api "repos/${api_repo}/issues/$n" --jq '.body 
   echo "check-pr-body: refused: cannot read issue #$n (gh api failed)" >&2
   exit 1
 }
-ISSUE_BODY=$issue_body python3 -c "$acceptance_py" match "$file" "$n" || exit 1
+ISSUE_BODY=$issue_body python3 -c "$acceptance_py" match "$file" "$n" "$here" || exit 1
 exit 0

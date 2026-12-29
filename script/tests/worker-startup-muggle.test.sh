@@ -57,6 +57,9 @@ case "$*" in
     [ -z "${LIVE_MUGGLE:-}" ] || { printf '{"ok":true,"result":{"tasks":[{"id":"task_first","status":"dispatched","task_title":"#1|muggle","spec":"Walk the booking screen."}]}}'; exit 0; }
     printf '{"ok":true,"result":{"tasks":[]}}'; exit 0 ;;
   "repo add"*) printf '{"ok":true,"result":{"repo":{"id":"folder_1","kind":"folder"}}}'; exit "${REPO_ADD_RC:-0}" ;;
+  "terminal create"*disk_preflight_probe*) printf '{"ok":true,"result":{"terminal":{"handle":"term_disk"}}}'; exit 0 ;;
+  "terminal read"*term_disk*) printf '{"ok":true,"result":{"terminal":{"handle":"term_disk","status":"running","tail":["DISK_PREFLIGHT_RC=0"]}}}'; exit 0 ;;
+  "terminal close"*term_disk*) printf '{"ok":true,"result":{}}'; exit 0 ;;
   "terminal create"*) printf '{"result":{"terminal":{"handle":"term_pre"}}}'; exit 0 ;;
   "terminal wait"*) printf '{"result":{"wait":{"satisfied":true,"status":"exited","exitCode":0}}}'; exit 0 ;;
   "worktree list"*) printf '{"result":{"worktrees":[]}}'; exit 0 ;;

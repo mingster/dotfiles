@@ -882,10 +882,11 @@ ec=0; out=$(solo "$tmp/light-brief.md" --record) || ec=$?
     [ "$rel_ec" = 4 ] && grep -Fq 'ios_release_hosts: signhost' "$tmp/release.err" && ! started \
       || fail "an iOS release with $args is refused before any start (ec=$rel_ec): $(cat "$tmp/release.err" "$tmp/release.log")"
   done
-  rel_wt="$tmp/clean-release-wt"
-  git -C "$clean" worktree add -q -b release-wt "$rel_wt" main
+  rel_wt="$tmp/release-wt"
+  git -C "$clean" worktree add -q -b feat/ios-rel "$rel_wt" main
   release_start "$tmp/release.json" "$tmp/release-brief.txt" --worktree-path "$rel_wt" --local-only
-  [ "$rel_ec" = 4 ] && ! started || fail "an iOS release in an existing worktree is refused (ec=$rel_ec): $(cat "$tmp/release.err")"
+  [ "$rel_ec" = 4 ] && grep -Fq 'ios_release_hosts: signhost' "$tmp/release.err" && ! started \
+    || fail "an iOS release in an existing worktree is refused (ec=$rel_ec): $(cat "$tmp/release.err")"
   FAKE_HOST=signhost release_start "$tmp/release.json" "$tmp/release-brief.txt" "${new[@]}" --local-only
   [ "$rel_ec" = 0 ] && started || fail "an iOS release on the signing host starts (ec=$rel_ec): $(cat "$tmp/release.err")"
   release_start "$tmp/release-unset.json" "$tmp/release-brief.txt" "${new[@]}" --local-only
