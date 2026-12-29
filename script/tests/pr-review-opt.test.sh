@@ -621,7 +621,7 @@ ok "5a: small safe diff uses sparse changed-file checkout without tarball and no
 reset_fake
 printf 'src/lib/old.ts\nsrc/lib/new.ts\n' > "$tmp/files"
 printf '[{"filename":"src/lib/old.ts","additions":0,"deletions":5},{"filename":"src/lib/new.ts","additions":5,"deletions":0}]\n' > "$tmp/files-json"
-printf 'diff --git a/src/lib/old.ts b/src/lib/old.ts\n--- a/src/lib/old.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\ndiff --git a/src/lib/new.ts b/src/lib/new.ts\n--- /dev/null\n+++ b/src/lib/new.ts\n@@ -0,0 +1 @@\n+new\n' > "$tmp/diff-patch"
+printf 'diff --git a/src/lib/old.ts b/src/lib/old.ts\n--- a/src/lib/old.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-const old = 1;\ndiff --git a/src/lib/new.ts b/src/lib/new.ts\n--- /dev/null\n+++ b/src/lib/new.ts\n@@ -0,0 +1 @@\n+new\n' > "$tmp/diff-patch"
 FAKE_CONTENT_404="src/lib/old.ts" run_pr_review
 [ ! -e "$tmp/tarball-calls" ] || fail "5b: 404 deleted file must not trigger full tarball"
 [ -s "$tmp/seen-new-ts" ] || fail "5b: non-deleted file must be fetched into head/src/lib/new.ts"
@@ -888,6 +888,33 @@ reset_fake
 echo "$small_json" > "$tmp/files-json"
 review_in "$tmp/plain" PR_REVIEW_FULL_CHECKOUT=1
 from_clone "7d forced"
+reset_fake
+printf 'scripts/seed-customers.ts\n' > "$tmp/files"
+printf '[{"filename":"scripts/seed-customers.ts","additions":2,"deletions":0}]\n' > "$tmp/files-json"
+printf 'diff --git a/scripts/seed-customers.ts b/scripts/seed-customers.ts\n--- /dev/null\n+++ b/scripts/seed-customers.ts\n@@ -0,0 +1,2 @@\n+export const seed = () => {};\n' > "$tmp/diff-patch"
+review_in "$tmp/plain"
+from_clone "7d seeder"
+reset_fake
+printf 'locales/en/translation.json\n' > "$tmp/files"
+printf '[{"filename":"locales/en/translation.json","additions":1,"deletions":1}]\n' > "$tmp/files-json"
+printf 'diff --git a/locales/en/translation.json b/locales/en/translation.json\n--- a/locales/en/translation.json\n+++ b/locales/en/translation.json\n@@ -1 +1 @@\n-{"k":"a"}\n+{"k":"b"}\n' > "$tmp/diff-patch"
+review_in "$tmp/plain"
+from_clone "7d locale"
+reset_fake
+echo "$small_json" > "$tmp/files-json"
+printf 'diff --git a/src/lib/calc.ts b/src/lib/calc.ts\n--- a/src/lib/calc.ts\n+++ b/src/lib/calc.ts\n@@ -1 +1 @@\n-throw new Error("Invalid input");\n+throw new Error("Bad input");\n' > "$tmp/diff-patch"
+review_in "$tmp/plain"
+from_clone "7d removed error"
+reset_fake
+echo "$small_json" > "$tmp/files-json"
+printf 'diff --git a/src/lib/calc.ts b/src/lib/calc.ts\n--- a/src/lib/calc.ts\n+++ b/src/lib/calc.ts\n@@ -1 +1 @@\n-throw new SafeError(await getT("i18n_key"));\n+throw new SafeError(await getT("new_key"));\n' > "$tmp/diff-patch"
+review_in "$tmp/plain"
+from_clone "7d removed dotless i18n key"
+reset_fake
+echo "$small_json" > "$tmp/files-json"
+: > "$tmp/diff-patch"
+review_in "$tmp/plain"
+from_clone "7d empty diff"
 ok "7d: every PR that needs the full tree gets it from the clone"
 
 }

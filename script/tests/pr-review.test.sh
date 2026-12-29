@@ -320,8 +320,11 @@ for phrase in 'data loss or corruption' 'a security or permission hole' 'a main 
   "'Class: mechanical'" "'Class: repeat'" "'Class: design'" 'When unsure, design.' \
   "'Class: lazy-test'" 'unit test of a pure helper' 'mocks away the screen' 'empty or invalid state' \
   'collapses distinct failure causes' 'except blocker kind (6)' \
-  'silent spec overwrite' 'shared design token' 'superseded baseline' 'blocker kind (6) or (7)' \
+  'silent spec overwrite' 'shared design token' 'superseded baseline' \
+  'is not an unmet acceptance line or blocker kind (6), (7) or (8)' \
   'a broad theme, cleanup or refactor approval is not owner sign-off' \
+  'careless ripple' 'duplicate producer' 'two normal user actions that write the same table are never kind (8)' \
+  'dropped source field' 'unmigrated consumer' 'even when the broken file is untouched' \
   'friction alone is never a FAIL' \
   'When unsure whether data or money can be lost, FAIL.' 'A note must never hide a blocker.'; do
   grep -Fq -- "$phrase" "$tmp/claude-args" || fail "prompt names: $phrase"
@@ -1159,6 +1162,15 @@ grep -q '^## Earlier FAIL 1 (recorded class: lazy-test)' "$tmp/seen-prior-fails"
 grep -q 'Third patch allowed' "$tmp/posted" || fail "a mechanical FAIL after a lazy-test FAIL allows a third patch"
 grep -q 'or the earlier finding was blocker kind (6)' "$tmp/claude-args" || fail "a fix round never waives the missing real UI test"
 
+# #3248: a kind (8) careless ripple finding with Class: design posts Review: FAIL with Class: design.
+issue_comments_set
+printf 'Review: FAIL\nClass: design\nKind (8) duplicate producer: scripts/seed-customers.ts duplicates prisma/seed.ts.\n' > "$tmp/answer"
+run
+grep -qE "^Review: FAIL head=$sha model=sonnet( patch=[^ ]+)?\$" "$tmp/posted" || fail "kind (8) finding posts Review: FAIL"
+[ "$(line2)" = "Class: design agent=claude" ] || fail "kind (8) finding posts Class: design on line 2: $(line2)"
+[ "$(grep -c 'Class:' "$tmp/posted")" -eq 1 ] || fail "kind (8) finding keeps only the script Class line"
+grep -q 'Kind (8) duplicate producer: scripts/seed-customers.ts duplicates prisma/seed.ts.' "$tmp/posted" || fail "kind (8) finding text is preserved"
+
 # A second FAIL with Class: mechanical gets one more patch, and a later head still reviews.
 issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: design agent=claude\nfirst defect' "$h1")"
 printf 'Review: FAIL\n**Class: mechanical**\nNew miss.\n' > "$tmp/answer"
@@ -1406,6 +1418,185 @@ run
 one_file web/src/a.ts
 run
 used_sparse || fail "an ordinary 1-file code PR keeps the sparse checkout"
+# #3248: producer/wording paths, removed i18n keys (dotted and dotless), human-readable text or UI contracts
+# in non-test/non-doc files, and empty/unreadable diffs get the full head checkout for kind (8).
+one_file_diff() { # <path> <removed line> ...
+  local p=$1 line
+  shift
+  one_file "$p"
+  {
+    printf 'diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1,%d +1,1 @@\n' "$p" "$p" "$p" "$p" "$#"
+    for line in "$@"; do
+      printf -- '-%s\n' "$line"
+    done
+    printf '+// updated\n'
+  } > "$tmp/diff-patch"
+}
+printf '## Self-check\n```\nnpx playwright test checkout.spec.ts\n```\n1 passed (390x844 browser check)\n\nMobile parity: web-only (test fixture)\nReaders:\n- labelKey: covered by checkout.test.ts\nCloses #41\nBuilder: agent=claude model=sonnet\n' > "$tmp/pr-body"
+one_file_diff scripts/seed-customers.ts 'const count = 1;'
+run
+used_sparse && fail "a 1-file seeder PR must use the full head checkout"
+grep -q '/tarball/' "$tmp/calls" || fail "a 1-file seeder PR fetches the tarball"
+for wording_path in web/src/app/i18n/locales/en/translation.json ios/App/Localizable.strings android/app/src/main/res/values/strings.xml \
+  lang/en/checkout.php resources/lang/zh_TW.json messages/en.json; do
+  one_file_diff "$wording_path" 'const count = 1;'
+  run
+  used_sparse && fail "a 1-file locale/strings PR ($wording_path) must use the full head checkout"
+  grep -q '/tarball/' "$tmp/calls" || fail "a 1-file locale/strings PR ($wording_path) fetches the tarball"
+done
+# i18n keys: dotted keys plus dotless snake_case and single-word keys in i18n/error calls and attributes.
+for case_pair in \
+  'web/src/a.ts|  return t("checkout.empty");' \
+  'web/src/Checkout.tsx|{t("place_order")}' \
+  "web/src/Checkout.tsx|t('place_order')" \
+  'web/src/actions.ts|throw new SafeError(await getT("i18n_key"));' \
+  'ios/App/CheckoutView.swift|NSLocalizedString("save_button", comment: "")' \
+  'web/src/Checkout.tsx|<Trans i18nKey="empty" />' \
+  'web/src/Checkout.tsx|setError("required")'; do
+  p=${case_pair%%|*}
+  removed_line=${case_pair#*|}
+  one_file_diff "$p" "$removed_line"
+  run
+  used_sparse && fail "a 1-file PR ($p) removing i18n/error key ($removed_line) must use the full head checkout"
+  grep -q '/tarball/' "$tmp/calls" || fail "a 1-file PR ($p) removing i18n/error key fetches the tarball"
+done
+# Error text across languages and multi-line forms must get the full head checkout.
+for case_pair in \
+  'web/src/a.ts|  throw new SafeError("Invalid phone number");' \
+  'app/Services/Customer.php|throw new InvalidArgumentException("Invalid phone number");' \
+  'android/app/Customer.kt|throw IllegalStateException("Invalid phone")' \
+  "app/Http/CheckoutController.php|'message' => 'Invalid phone'," \
+  'api/checkout.py|return {"error": "Invalid phone"}' \
+  'web/src/checkout.ts|"Invalid phone number",' \
+  "app/Http/CustomerController.php|abort(422, 'Phone taken');"; do
+  p=${case_pair%%|*}
+  removed_line=${case_pair#*|}
+  one_file_diff "$p" "$removed_line"
+  run
+  used_sparse && fail "a 1-file PR ($p) removing error text ($removed_line) must use the full head checkout"
+  grep -q '/tarball/' "$tmp/calls" || fail "a 1-file PR ($p) removing error text fetches the tarball"
+done
+# User-facing text (JSX, bare lines, SwiftUI, non-ASCII, interpolated) and UI contracts must get the full head checkout.
+for case_pair in \
+  'web/src/Checkout.tsx|<button>Place order</button>' \
+  'web/src/Checkout.tsx|Place order' \
+  'web/src/Checkout.tsx|<p className="text-sm">Your cart is empty.</p>' \
+  'web/src/Checkout.tsx|return <b>Hi</b>;' \
+  'android/app/CheckoutScreen.kt|getString(R.string.save);' \
+  'ios/App/CheckoutView.swift|Button("Save order")' \
+  'ios/App/CheckoutView.swift|Button("Save")' \
+  'web/src/Checkout.tsx|<button>送出訂單</button>' \
+  'web/src/Checkout.tsx|送出訂單' \
+  'web/src/Checkout.tsx|You have {count} items' \
+  'web/src/Checkout.tsx|"Total: {x}"' \
+  'web/src/Checkout.tsx|"{count} items"' \
+  'web/src/Checkout.tsx|Checkout' \
+  'web/src/Checkout.tsx|<button data-testid="place-order">' \
+  'ios/App/CheckoutView.swift|button.accessibilityIdentifier = "place_order"'; do
+  p=${case_pair%%|*}
+  removed_line=${case_pair#*|}
+  one_file_diff "$p" "$removed_line"
+  run
+  used_sparse && fail "a 1-file PR ($p) removing user-facing text or UI contract ($removed_line) must use the full head checkout"
+  grep -q '/tarball/' "$tmp/calls" || fail "a 1-file PR ($p) removing user-facing text or UI contract fetches the tarball"
+done
+# #3248 Fix round Defect 1: sentences on their own line in .tsx must get the full head checkout.
+for removed_line in \
+  'Your cart is empty.' \
+  'Something went wrong. Please try again.' \
+  'Are you sure?' \
+  'no items yet' \
+  'import your contacts' \
+  'Total (incl. tax)' \
+  'Rate = price' \
+  'Pay now; cancel later' \
+  'Pay now;' \
+  'Terms &amp; conditions&nbsp;'; do
+  one_file_diff web/src/Checkout.tsx "$removed_line"
+  run
+  used_sparse && fail "a 1-file .tsx PR removing bare sentence ($removed_line) must use the full head checkout"
+  grep -q '/tarball/' "$tmp/calls" || fail "a 1-file .tsx PR removing bare sentence ($removed_line) fetches the tarball"
+done
+# #3248 Fix round Defect 2: one-word keys across languages must get the full head checkout.
+for case_pair in \
+  "app/Http/CheckoutController.php|__('save')" \
+  'ios/App/CheckoutView.swift|Text("place_order")' \
+  'web/src/checkout.ts|labelKey: "place_order"' \
+  'web/src/checkout.ts|"place_order",' \
+  'android/app/CheckoutScreen.kt|testTag("place_order")'; do
+  p=${case_pair%%|*}
+  removed_line=${case_pair#*|}
+  one_file_diff "$p" "$removed_line"
+  run
+  used_sparse && fail "a 1-file PR ($p) removing one-word key ($removed_line) must use the full head checkout"
+  grep -q '/tarball/' "$tmp/calls" || fail "a 1-file PR ($p) removing one-word key ($removed_line) fetches the tarball"
+done
+# #3248 Fix round Defect 3: dotted key names with no quotes in .ts must get the full head checkout.
+for removed_line in \
+  'return t.checkout.empty;' \
+  'const label = m.place_order();' \
+  'setError(messages.required);'; do
+  one_file_diff web/src/checkout.ts "$removed_line"
+  run
+  used_sparse && fail "a 1-file .ts PR removing unquoted dotted key ($removed_line) must use the full head checkout"
+  grep -q '/tarball/' "$tmp/calls" || fail "a 1-file .ts PR removing unquoted dotted key ($removed_line) fetches the tarball"
+done
+# A removed SQL comment (-- docs/old.md note -> diff line '--- docs/old.md note') must not be read as a file header.
+one_file_diff sql/check_phone.sql '-- docs/old.md note' "RAISE EXCEPTION 'Invalid phone';"
+run
+used_sparse && fail "a .sql PR removing '-- docs/old.md note' then error text must use the full head checkout"
+grep -q '/tarball/' "$tmp/calls" || fail "a .sql PR removing '-- docs/old.md note' then error text fetches the tarball"
+# Test files removing i18n keys or text and ordinary plain-code diffs keep the sparse checkout.
+for case_pair in \
+  'web/src/a.test.ts|  expect(msg).toBe("checkout.empty");' \
+  'web/src/Checkout.test.tsx|<button>送出訂單</button>' \
+  'web/src/a.ts|const count = 1;' \
+  'src/language.ts|const count = 1;' \
+  'web/src/a.ts|return total + tax;' \
+  'web/src/a.ts|refresh(cart, true);' \
+  'web/src/a.ts|total += tax;' \
+  'web/src/a.ts|});' \
+  'web/src/Checkout.tsx|</div>' \
+  'web/src/Checkout.tsx|import { x } from "react-dom";' \
+  'web/src/Checkout.tsx|className="flex items-center gap-2"' \
+  'web/src/Checkout.tsx|<div className="flex items-center gap-2">'; do
+  p=${case_pair%%|*}
+  removed_line=${case_pair#*|}
+  one_file_diff "$p" "$removed_line"
+  run
+  used_sparse || fail "a 1-file PR ($p) removing ($removed_line) must keep the sparse checkout"
+done
+# A 1-file PR that only adds lines keeps the sparse checkout.
+one_file web/src/a.ts
+printf 'diff --git a/web/src/a.ts b/web/src/a.ts\n--- a/web/src/a.ts\n+++ b/web/src/a.ts\n@@ -1,0 +1,2 @@\n+const label = "Your cart is empty.";\n+export const count = 1;\n' > "$tmp/diff-patch"
+run
+used_sparse || fail "a 1-file PR that only adds lines must keep the sparse checkout"
+# Failure path: empty diff, unreadable diff, or grep error falls back to the full tree.
+one_file web/src/a.ts
+: > "$tmp/diff-patch"
+run
+used_sparse && fail "an empty diff must fall back to the full head checkout"
+grep -q '/tarball/' "$tmp/calls" || fail "an empty diff fetches the tarball"
+printf 'diff --git a/web/src/a.ts b/web/src/a.ts\n--- a/web/src/a.ts\n+++ b/web/src/a.ts\n@@ -1 +1 @@\n-const count = 1;\n+const count = 2;\n' > "$tmp/unreadable.patch"
+chmod 000 "$tmp/unreadable.patch"
+awk '/^REVIEW_PLAIN_CODE\+?=/ {print} /^review_diff_removes_contract\(\) \{/,/^\}/{print}' \
+  "$root/script/pr-review.sh" > "$tmp/diff-helper.sh"
+if ! ( . "$tmp/diff-helper.sh" && review_diff_removes_contract "$tmp/unreadable.patch" ); then
+  chmod 600 "$tmp/unreadable.patch"
+  fail "an unreadable diff must fail closed to the full tree"
+fi
+chmod 600 "$tmp/unreadable.patch"
+# #3248 Fix round Defect 4: a grep error (status > 1) in either check fails closed to the full tree.
+if ! ( . "$tmp/diff-helper.sh" && REVIEW_PLAIN_CODE='[' review_diff_removes_contract "$tmp/unreadable.patch" 2>/dev/null ); then
+  fail "a grep error on an invalid REVIEW_PLAIN_CODE pattern must fail closed to the full tree"
+fi
+mkdir -p "$tmp/err-grep"
+printf '#!/usr/bin/env bash\nexit 2\n' > "$tmp/err-grep/grep"
+chmod +x "$tmp/err-grep/grep"
+if ! ( . "$tmp/diff-helper.sh" && PATH="$tmp/err-grep:$PATH" review_diff_removes_contract "$tmp/unreadable.patch" 2>/dev/null ); then
+  fail "a grep error (status 2) on the non-ASCII check must fail closed to the full tree"
+fi
+rm -rf "$tmp/err-grep" "$tmp/diff-patch" "$tmp/unreadable.patch" "$tmp/diff-helper.sh" "$tmp/pr-body"
 one_file docs/a.md
 run
 [ ! -e "$tmp/claude-args" ] || fail "an ordinary 1-file docs PR stays docs_only"
