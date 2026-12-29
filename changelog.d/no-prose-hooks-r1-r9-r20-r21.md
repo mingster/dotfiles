@@ -1,0 +1,1 @@
+- Encode `/no-prose` runtime guard rules `R1` to `R9` in `guard-bash.py`, `R20` in `worker-budget.py`, and `R21` in `rule-checks.py` and `owner-decisions-stop.py`, fix the dead `orchestrate.md` reference in `session-start.md`, and add coverage in `script/tests/test_no_prose_hooks.py` (#3179).

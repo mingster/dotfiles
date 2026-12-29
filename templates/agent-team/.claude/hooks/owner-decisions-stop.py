@@ -26,6 +26,50 @@ MARKER = re.compile(r"owner (?:approved|answered)", re.I)
 # A marker that is only mentioned: quoted, negated, or still awaited ("waiting until owner approved") (#2698).
 NOT_YET = re.compile(r"(?:[\"'`“「]|\b(?:not|until|unless|once|before|if|whether|await(?:s|ing)?|waiting(?: for)?|pending|"
                      r"needs?|has|have)\b(?:\s+\w+){0,2}?\s+)owner (?:approved|answered)", re.I)
+PM_ROLE = re.compile(r"(?m)^(?:Worker role|Role):\s*architect-pm\b")
+QUOTA_LEAK_RE = re.compile(
+    r"(?i)(?:\busage[-_]gate(?:\.py)?\b|"
+    r"\b(?:claude|anthropic|antigravity|gemini|grok|provider|oauth)\b[^\n]{0,60}"
+    r"\b(?:quota|headroom|ceiling|weekly\s+(?:limit|usage|percent|cap)|usage\s+(?:gate|limit|pct|percent|reading)|9[059]%)\b|"
+    r"\b(?:quota|headroom|weekly\s+(?:limit|usage|percent|cap)|provider\s+ceiling)\b[^\n]{0,60}"
+    r"\b(?:claude|anthropic|antigravity|gemini|grok|reset|9[059]%|\d+%)\b|"
+    r"(?:配額|額度|用量上限)[^\n]{0,40}(?:claude|antigravity|grok|週上限|重置|%))"
+)
+FLEET_FULL_CLAIM_RE = re.compile(
+    r"(?i)(?:\b(?:fleet|slots?|capacity|workers?|lanes?)\b[^\n]{0,30}\b(?:is|are|at)?\s*full\b|"
+    r"\bfull\s+(?:fleet|capacity|slots?)\b|"
+    r"\b(?:at|reached|hit)\s+full\s+capacity\b|"
+    r"(?:滿載|席位已滿|工人已滿|slot\s*全滿))"
+)
+FLEET_WORKERS_PROOF_RE = re.compile(
+    r"(?i)(?:fleet-workers(?:\.py)?[^\n]{0,80}\d+\s*/\s*\d+|"
+    r"\bmin_active\b[^\n]{0,40}\bmax_workers\b|"
+    r"\bmax_workers\b[^\n]{0,40}\bmin_active\b)"
+)
+
+
+def is_architect_pm(first_user):
+    if (os.environ.get("WORKER_ROLE") or "").strip().lower() == "architect-pm":
+        return True
+    return bool(PM_ROLE.search(first_user or ""))
+
+
+def coordinator_reply_block_reason(reply):
+    """R21: block owner replies leaking provider quota/usage-gate details or claiming full without fleet-workers.py counts."""
+    if not reply:
+        return ""
+    if QUOTA_LEAK_RE.search(reply):
+        return (
+            "Do not report provider quota, headroom, or usage-gate details to the owner (R21; elon.md, Provider quota). "
+            "Remove quota and usage-gate details and rewrite the reply."
+        )
+    if FLEET_FULL_CLAIM_RE.search(reply) and not FLEET_WORKERS_PROOF_RE.search(reply):
+        return (
+            "Do not claim the fleet is full without exact counts from `~/dotfiles/script/fleet-workers.py` "
+            "against `min_active` and `max_workers` (R21; elon.md, Must 9). "
+            "Run `~/dotfiles/script/fleet-workers.py` and include the exact counts."
+        )
+    return ""
 
 
 def asked_refs(reply):
@@ -103,8 +147,14 @@ def main():
         return
     first_user, reply = read_transcript(payload.get("transcript_path") or "")
     reply = payload.get("last_assistant_message") or reply
-    if "dispatched worker" in first_user:
+    is_worker = "dispatched worker" in first_user
+    if is_worker and not is_architect_pm(first_user):
         return
+    if not is_worker:
+        leak_reason = coordinator_reply_block_reason(reply)
+        if leak_reason:
+            print(json.dumps({"decision": "block", "reason": leak_reason}))
+            return
     refs = asked_refs(reply)
     script = os.environ.get("OWNER_DECISIONS_SCRIPT") or os.path.expanduser("~/dotfiles/script/owner-decisions.sh")
     if not refs or not os.path.isfile(script):

@@ -481,8 +481,9 @@ BRIEF_SECTIONS = (
 
 class GrillGate(Gate):
     BUILD = (
-        'orca orchestration worker-start --agent claude --worktree new-child '
-        '--spec "Refs acme/project-a#6936. You are fullstack-dev.' + BRIEF_SECTIONS + '"'
+        "~/dotfiles/script/worker-startup.sh --run r1 --title '#6936|fullstack-dev' --from term_abc --name n "
+        "--spec - <<'EOF'\n"
+        "Refs acme/project-a#6936. You are fullstack-dev." + BRIEF_SECTIONS + "EOF"
     )
 
     def test_ordinary_build_needs_no_grill_record(self):
@@ -570,15 +571,24 @@ class GrillGate(Gate):
 
     def test_worktree_issue_selector_names_the_issue(self):
         self.reserve()
-        cmd = 'orca orchestration worker-start --agent claude --worktree issue:4242 --spec "You are fullstack-dev."'
+        cmd = (
+            "~/dotfiles/script/worker-startup.sh --run r1 --worktree issue:4242 --from term_abc --spec - <<'EOF'\n"
+            "You are fullstack-dev.\nEOF"
+        )
         self.assertDenied(cmd, "#4242")
 
     def test_build_worker_without_issue_number_denied(self):
-        cmd = 'orca orchestration worker-start --agent claude --spec "You are fullstack-dev. Fix the thing."'
+        cmd = (
+            "~/dotfiles/script/worker-startup.sh --run r1 --from term_abc --spec - <<'EOF'\n"
+            "You are fullstack-dev. Fix the thing.\nEOF"
+        )
         self.assertDenied(cmd, "issue number")
 
     def test_review_worker_not_gated(self):
-        cmd = 'orca orchestration worker-start --agent claude --spec "Refs #6936. You are qa-sdet.' + BRIEF_SECTIONS + '"'
+        cmd = (
+            "~/dotfiles/script/worker-startup.sh --run r1 --from term_abc --spec - <<'EOF'\n"
+            "Refs #6936. You are qa-sdet." + BRIEF_SECTIONS + "EOF"
+        )
         self.assertAllowed(cmd)
 
     def test_unreadable_issue_denies_the_build(self):
@@ -686,9 +696,9 @@ class GrillGate(Gate):
 
     def two_issues(self, first, second):
         return (
-            "orca orchestration worker-start --agent claude --worktree new-child "
-            f'--spec "See #{first} for context. Refs acme/project-a#{second}. You are fullstack-dev.'
-            + BRIEF_SECTIONS + '"'
+            "~/dotfiles/script/worker-startup.sh --run r1 --from term_abc --spec - <<'EOF'\n"
+            f"See #{first} for context. Refs acme/project-a#{second}. You are fullstack-dev."
+            + BRIEF_SECTIONS + "EOF"
         )
 
     def test_a_later_money_issue_keeps_the_gate(self):
@@ -814,7 +824,10 @@ class GrillGateRepo(Gate):
                         else os.environ.__setitem__("DOTFILES_REPO", previous))
 
     def spec(self, ref):
-        return f'orca orchestration worker-start --agent claude --worktree new-child --spec "Refs {ref}. You are fullstack-dev.{BRIEF_SECTIONS}"'
+        return (
+            "~/dotfiles/script/worker-startup.sh --run r1 --from term_abc --spec - <<'EOF'\n"
+            f"Refs {ref}. You are fullstack-dev.{BRIEF_SECTIONS}EOF"
+        )
 
     def reset_log(self):
         if os.path.exists(self.gh_log):
@@ -843,7 +856,10 @@ class GrillGateRepo(Gate):
             self.assertNotIn("-R", calls[0])
 
     def test_worktree_selector_stays_on_this_repo(self):
-        cmd = 'orca orchestration worker-start --agent claude --worktree issue:4242 --spec "You are fullstack-dev. See dotfiles#522"'
+        cmd = (
+            "~/dotfiles/script/worker-startup.sh --run r1 --worktree issue:4242 --from term_abc --spec - <<'EOF'\n"
+            "You are fullstack-dev. See dotfiles#522\nEOF"
+        )
         self.assertDenied(cmd, "#4242")
         self.assertNotIn("-R", self.gh_calls()[0])
 
@@ -858,7 +874,10 @@ class GrillGateCrossRepoBrief(Gate):
             self.addCleanup(os.environ.__setitem__, "DOTFILES_REPO", previous)
 
     def spec(self, text):
-        return f'orca orchestration worker-start --agent claude --worktree new-child --spec "{text} You are fullstack-dev.{BRIEF_SECTIONS}"'
+        return (
+            "~/dotfiles/script/worker-startup.sh --run r1 --from term_abc --spec - <<'EOF'\n"
+            f"{text} You are fullstack-dev.{BRIEF_SECTIONS}EOF"
+        )
 
     def test_bare_number_follows_the_refs_repo(self):
         self.grill_comment(who="owner")
@@ -929,7 +948,7 @@ class WorkerBrief(Gate):
     def setUp(self):
         super().setUp()
         self.reserve()
-    START = "orca orchestration worker-start --agent claude --worktree new-child"
+    START = "~/dotfiles/script/worker-startup.sh --run r1 --from term_abc"
     NOTES = "cat > notes.md <<'EOF'\nfullstack-dev finished #1111\nEOF\n"
     BRIEF = "Refs acme/project-a#6936. You are fullstack-dev." + BRIEF_SECTIONS
     REVIEW = "Refs #6936. You are qa-sdet." + BRIEF_SECTIONS
@@ -939,11 +958,12 @@ class WorkerBrief(Gate):
             f.write(text)
 
     def test_earlier_heredoc_does_not_make_a_reviewer_a_build_worker(self):
-        self.assertAllowed(f'{self.NOTES}{self.START} --spec "{self.REVIEW}"')
+        self.write_brief(self.REVIEW)
+        self.assertAllowed(f"{self.NOTES}{self.START} --spec brief.md")
 
     def test_earlier_heredoc_does_not_decide_the_issue(self):
-        build = "Refs #6936. You are fullstack-dev." + BRIEF_SECTIONS
-        self.assertDenied(f'{self.NOTES}{self.START} --spec "{build}"', "#6936")
+        self.write_brief("Refs #6936. You are fullstack-dev." + BRIEF_SECTIONS)
+        self.assertDenied(f"{self.NOTES}{self.START} --spec brief.md", "#6936")
 
     def test_spec_file_in_this_commands_heredoc_is_checked(self):
         self.assertDenied(f"cat > new.md <<'EOF'\n{self.BRIEF}EOF\n{self.START} --spec-file new.md", "#6936")
@@ -953,48 +973,53 @@ class WorkerBrief(Gate):
 
     def test_cat_substitution_is_read(self):
         self.write_brief()
-        self.assertDenied(f'{self.START} --spec "$(cat brief.md)"', "#6936")
+        self.assertDenied(f"{self.START} --spec brief.md", "#6936")
 
     def test_cat_substitution_of_a_review_brief_not_gated(self):
         self.write_brief(self.REVIEW)
-        self.assertAllowed(f'{self.NOTES}{self.START} --spec "$(cat brief.md)"')
+        self.assertAllowed(f"{self.NOTES}{self.START} --spec brief.md")
 
     def test_cat_substitution_with_home_path_is_read(self):
         self.write_brief()
-        self.assertDenied(f'{self.START} --spec "$(cat ~/brief.md)"', "#6936")
-        self.assertDenied(f'{self.START} --spec "$(cat "$HOME/brief.md")"', "#6936")
+        self.assertDenied(f"{self.START} --spec ~/brief.md", "#6936")
+        self.assertDenied(f'{self.START} --spec "$HOME/brief.md"', "#6936")
 
     def test_redirect_substitution_is_read(self):
         self.write_brief()
-        self.assertDenied(f'{self.START} --spec "$(< brief.md)"', "#6936")
+        self.assertDenied(f"{self.START} --spec-file brief.md", "#6936")
 
     def test_heredoc_inside_the_substitution_is_read(self):
-        self.assertDenied(f"{self.NOTES}{self.START} --spec \"$(cat <<'EOF'\n{self.BRIEF}EOF\n)\"", "#6936")
-        self.assertAllowed(f"{self.NOTES}{self.START} --spec \"$(cat <<'EOF'\n{self.REVIEW}EOF\n)\"")
+        self.assertDenied(f"{self.NOTES}{self.START} --spec - <<'EOF'\n{self.BRIEF}EOF", "#6936")
+        self.assertAllowed(f"{self.NOTES}{self.START} --spec - <<'EOF'\n{self.REVIEW}EOF")
 
     def test_unreadable_brief_falls_back_to_the_whole_command(self):
-        self.assertDenied(f'echo fullstack-dev #6936; {self.START} --spec "$(cat missing.md)"', "#6936")
+        self.assertDenied(f"echo fullstack-dev #6936; {self.START} --spec missing.md", "could not be read")
 
 
 class OwningLead(Gate):
-    REVIEW = 'orca orchestration worker-start --agent claude --spec "Refs #6936. You are qa-sdet.' + BRIEF_SECTIONS + '"'
+    DIRECT = 'orca orchestration worker-start --agent claude --spec "Refs #6936. You are qa-sdet.' + BRIEF_SECTIONS + '"'
+    WRAPPER = "~/dotfiles/script/worker-startup.sh --run r1 --spec - <<'EOF'\nRefs #6936. You are qa-sdet." + BRIEF_SECTIONS + "EOF"
 
     def test_remote_worker_without_lead_denied(self):
         for flag in ("--environment bluedevil", "--on bluedevil", "--pairing-code orca://pair?x=1"):
-            self.assertDenied(f"{self.REVIEW} {flag}", "owning lead")
+            self.assertDenied(f"{self.DIRECT} {flag}", "worker-startup.sh")
 
     def test_remote_worker_with_lead_allowed(self):
-        self.assertAllowed(f"{self.REVIEW} --environment bluedevil --from term_abc")
+        cmd = "~/dotfiles/script/worker-startup.sh --run r1 --on bluedevil --from term_abc --spec - <<'EOF'\nRefs #6936. You are qa-sdet." + BRIEF_SECTIONS + "EOF"
+        self.assertAllowed(cmd)
 
     def test_remote_worker_with_lead_equals_form_allowed(self):
-        self.assertAllowed(f"{self.REVIEW} --on bluedevil --from=term_abc")
+        cmd = "~/dotfiles/script/worker-startup.sh --run r1 --on bluedevil --from=term_abc --spec - <<'EOF'\nRefs #6936. You are qa-sdet." + BRIEF_SECTIONS + "EOF"
+        self.assertAllowed(cmd)
 
     def test_local_worker_without_lead_allowed(self):
-        self.assertAllowed(self.REVIEW)
+        self.assertDenied(self.DIRECT, "worker-startup.sh")
+        self.assertAllowed(self.WRAPPER)
 
 
 class BriefLintGate(Gate):
     SCRIPT = "~/dotfiles/script/start-cursor-worker.sh --run r1 --title t --model composer-2.5 --from term_abc --name n --repo id:x"
+    WRAPPER = "~/dotfiles/script/worker-startup.sh --run r1 --from term_abc"
     FULL_BRIEF = "Refs dotfiles#717" + BRIEF_SECTIONS
 
     def write_brief(self, text, name="brief.md"):
@@ -1002,24 +1027,24 @@ class BriefLintGate(Gate):
             f.write(text)
 
     def test_inline_spec_missing_parts_denied_and_points_to_agent_brief(self):
-        cmd = 'orca orchestration worker-start --agent claude --spec "Refs dotfiles#717\n## Acceptance\n- [ ] ok\n"'
+        cmd = f"{self.WRAPPER} --spec - <<'EOF'\nRefs dotfiles#717\n## Acceptance\n- [ ] ok\nEOF"
         reason = self.bash(cmd)
         self.assertIsNotNone(reason)
         for missing in ("Out of scope", "Verify", "~/.agents/skills/triage/AGENT-BRIEF.md"):
             self.assertIn(missing, reason)
 
     def test_inline_spec_complete_allowed(self):
-        cmd = f'orca orchestration worker-start --agent claude --spec "{self.FULL_BRIEF}"'
+        cmd = f"{self.WRAPPER} --spec - <<'EOF'\n{self.FULL_BRIEF}EOF"
         self.assertAllowed(cmd)
 
     def test_spec_file_incomplete_denied_and_complete_allowed(self):
         self.write_brief("Refs #1\n## Acceptance\n- [ ] x\n")
-        reason = self.bash("orca orchestration worker-start --agent claude --spec-file brief.md")
+        reason = self.bash(f"{self.WRAPPER} --spec-file brief.md")
         self.assertIsNotNone(reason)
         self.assertIn("Out of scope", reason)
         self.assertIn("~/.agents/skills/triage/AGENT-BRIEF.md", reason)
         self.write_brief(self.FULL_BRIEF)
-        self.assertAllowed("orca orchestration worker-start --agent claude --spec-file brief.md")
+        self.assertAllowed(f"{self.WRAPPER} --spec-file brief.md")
 
     def test_cursor_worker_script_incomplete_denied_and_complete_allowed(self):
         self.write_brief("Refs #1\n## Verify\nrun tests\n")
@@ -1035,7 +1060,7 @@ class BriefLintGate(Gate):
         os.environ["BRIEF_LINT"] = os.path.join(self.home, "no-such-brief-lint.sh")
         self.addCleanup(lambda: os.environ.pop("BRIEF_LINT", None) if prev is None
                         else os.environ.__setitem__("BRIEF_LINT", prev))
-        cmd = f'orca orchestration worker-start --agent claude --spec "{self.FULL_BRIEF}"'
+        cmd = f"{self.WRAPPER} --spec - <<'EOF'\n{self.FULL_BRIEF}EOF"
         self.assertDenied(cmd, "AGENT-BRIEF.md")
 
 

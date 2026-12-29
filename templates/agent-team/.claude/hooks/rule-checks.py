@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 
-GH_TEXT = re.compile(r"(^|[;&|(]\s*|\s)gh\s+(pr|issue)\s+(create|edit|comment)\b")
+GH_TEXT = re.compile(r"(^|[;&|(]\s*|\s)gh\s+(?:pr\s+(?:create|edit|comment|review)|issue\s+(?:create|edit|comment))\b")
 PRODUCT = re.compile("claude" + r"[\s-]*code", re.I)
 TEST_PLAN = re.compile(r"^\s*(#{1,6}\s*|\*\*)test\s+plan\b", re.I | re.M)
 DASH = re.compile(r"(?<=\w) (?:—|–|-) (?=\w)")
@@ -36,6 +36,42 @@ FENCE = re.compile(r"^\s*(```|~~~)")
 INLINE_CODE = re.compile(r"`[^`\n]*`")
 AGENTS_LIMIT = 200
 GH_PR_BODY = re.compile(r"(^|[;&|(]\s*|\s)gh\s+pr\s+(create|edit)\b")
+GH_COMMENT_OR_REVIEW = re.compile(r"(^|[;&|(]\s*|\s)gh\s+(?:(?:pr|issue)\s+comment|pr\s+review)\b")
+GH_ISSUE_CREATE = re.compile(r"(^|[;&|(]\s*|\s)gh\s+issue\s+create\b")
+VERDICT_LINE_RE = re.compile(r"(?im)^\s*(?:\*\*)?(?:Review|Verdict|UX-UI-WALK)\s*:\s*\S")
+PRIORITY_LABELS = {"p0", "p1", "p2", "p3"}
+STATUS_LABELS = {
+    "needs-triage", "ready-for-agent", "ready-for-human", "blocked",
+    "needs-owner", "needs-elon", "deferred", "tracking",
+}
+PII_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+PII_PHONE_RE = re.compile(
+    r"(?<![A-Za-z0-9-])(?:"
+    r"09\d{2}[-\s]?\d{3}[-\s]?\d{3}|"
+    r"\+\d{1,3}[-\s]?\d{2,4}[-\s]?\d{3,4}[-\s]?\d{3,4}|"
+    r"\(\d{3}\)\s?\d{3}[-\s.]\d{4}|"
+    r"0[2-8]-\d{7,8}"
+    r")(?![A-Za-z0-9-])"
+)
+RAW_TOKEN_RE = re.compile(
+    r"(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|"
+    r"sk-(?:proj-|live-|ant-)?[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]+|pk_live_[A-Za-z0-9]+|"
+    r"AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|"
+    r"Bearer\s+[A-Za-z0-9._~+/=-]{16,}|"
+    r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|"
+    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----)"
+)
+CONN_STR_RE = re.compile(
+    r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver)"
+    r"://[^/\s:@]+:([^/\s@]+)@[^\s'\"]+",
+    re.I,
+)
+PLACEHOLDER_SECRET_RE = re.compile(
+    r"^(?:<[^>]+>|\.\.\.|\[redacted\]|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|"
+    r"password|pass|pwd|secret|token|changeme|example|dummy|test|xxx+|placeholder|\*+)$",
+    re.I,
+)
+ROLE_LINE_RE = re.compile(r"(?m)^(?:Worker role|Role):\s*([a-z0-9-]+)\b")
 HEREDOC_DELIM = re.compile(r"(-?)[ \t]*(\\?)(['\"]?)([\w.-]+)\3")
 CAT_HEREDOC = re.compile(r"\$\(\s*cat\s*<<(-?)[ \t]*(\\?)(['\"]?)([\w.-]+)\3[ \t]*\n")
 ANSI_C_ESCAPE = re.compile(r"\\(.)", re.S)
@@ -387,6 +423,156 @@ def check_pr_body(command, cwd):
             return
 
 
+def session_role(data):
+    """Best-effort role from transcript brief or WORKER_ROLE env."""
+    env_role = (os.environ.get("WORKER_ROLE") or "").strip().lower()
+    if env_role:
+        return "coordinator" if env_role == "elon" else env_role
+    path = data.get("transcript_path") if isinstance(data, dict) else ""
+    if not isinstance(path, str) or not path:
+        return ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            raw = fh.read(65536)
+    except OSError:
+        return ""
+    for line in raw.splitlines():
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(obj, dict) or obj.get("type") != "user" or obj.get("isMeta") or obj.get("toolUseResult"):
+            continue
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                continue
+            text = "\n".join(b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+        elif isinstance(content, str):
+            text = content
+        else:
+            continue
+        if not text:
+            continue
+        m = ROLE_LINE_RE.search(text)
+        if m:
+            role = m.group(1).lower()
+            return "coordinator" if role == "elon" else role
+        return ""
+    return ""
+
+
+def gh_subcommands(command, noun, verbs):
+    """(verb, args) for every `gh <noun> <verb>` in command position."""
+    try:
+        words = shell_words(command)
+    except ValueError:
+        return []
+    found = []
+    for i in range(len(words) - 2):
+        if (words[i] == ("gh", False) and words[i + 1] == (noun, False)
+                and words[i + 2][1] is not None and words[i + 2][0] in verbs
+                and at_command_start(words, i)):
+            args = []
+            for word in words[i + 3:]:
+                if word[1] is None and word[0] not in REDIRECTS:
+                    break
+                args.append(word)
+            found.append((words[i + 2][0], args))
+    return found
+
+
+def gh_comment_bodies(command, cwd):
+    bodies = []
+    for noun, verbs in (("pr", ("comment", "review")), ("issue", ("comment",))):
+        for verb, args in gh_subcommands(command, noun, verbs):
+            _gated, body = pr_body("edit", args, cwd)
+            if body:
+                bodies.append(body)
+    return bodies
+
+
+def check_verdict_role(command, cwd, data):
+    """R21: refuse non-qa-sdet posting Review:/Verdict:/UX-UI-WALK: on GitHub."""
+    if not GH_COMMENT_OR_REVIEW.search(command):
+        return False
+    bodies = gh_comment_bodies(command, cwd)
+    if not any(VERDICT_LINE_RE.search(b) for b in bodies):
+        return False
+    if session_role(data) == "qa-sdet":
+        return False
+    deny(
+        "Only `qa-sdet` may post `Review:`, `Verdict:`, or `UX-UI-WALK:` lines on GitHub (R21). "
+        "Run `bash ~/dotfiles/script/pr-review.sh <pr> <head_sha>` for cold review, or let `qa-sdet` "
+        "post the Verdict with `~/dotfiles/script/post-verdict.sh`."
+    )
+    return True
+
+
+def check_issue_create_labels(command):
+    """R21: enforce priority + status labels on gh issue create."""
+    if not GH_ISSUE_CREATE.search(command):
+        return False
+    for _verb, args in gh_subcommands(command, "issue", ("create",)):
+        labels = []
+        i = 0
+        while i < len(args):
+            tok, expands = args[i]
+            i += 1
+            if expands is None:
+                continue
+            val = None
+            if tok in ("--label", "-l"):
+                if i < len(args):
+                    val = args[i][0]
+                    i += 1
+            elif tok.startswith("--label="):
+                val = tok.split("=", 1)[1]
+            elif tok.startswith("-l") and len(tok) > 2:
+                val = tok[2:]
+            if val:
+                labels.extend(x.strip().lower() for x in val.split(",") if x.strip())
+        has_priority = any(lb in PRIORITY_LABELS for lb in labels)
+        has_status = any(lb in STATUS_LABELS or lb.startswith("status:") for lb in labels)
+        if not (has_priority and has_status):
+            missing = []
+            if not has_priority:
+                missing.append("priority (`P0`-`P3`)")
+            if not has_status:
+                missing.append("status (`needs-triage`, `ready-for-agent`, `blocked`, or `status:*`)")
+            deny(
+                f"`gh issue create` is missing required {' and '.join(missing)} label(s) (R21). "
+                'Pass both labels at creation, for example `gh issue create --title "..." --label P2 --label needs-triage`, '
+                "then run `~/dotfiles/script/issue-label-gate.sh --apply`."
+            )
+            return True
+    return False
+
+
+def check_support_csm_pii(command, text, data):
+    """R21: scan support-csm GitHub comments/issues for unredacted PII (email, phone, token)."""
+    if session_role(data) != "support-csm":
+        return False
+    cleaned = re.sub(r"\[redacted\]", "", text, flags=re.I)
+    hits = []
+    if PII_EMAIL_RE.search(cleaned):
+        hits.append("email")
+    if PII_PHONE_RE.search(cleaned):
+        hits.append("phone number")
+    if RAW_TOKEN_RE.search(cleaned):
+        hits.append("token/secret")
+    if hits:
+        deny(
+            f"`support-csm` GitHub text contains unredacted PII ({', '.join(hits)}) (R21). "
+            "Replace every personal email, phone number, and token with `[redacted]` before posting."
+        )
+        return True
+    return False
+
+
 def check_bash(data):
     command = data.get("tool_input", {}).get("command", "")
     if "gh" not in command or not GH_TEXT.search(command):
@@ -403,8 +589,47 @@ def check_bash(data):
         deny("PR and issue text never names the assistant product name (CLAUDE.md, Using GitHub). Remove it and retry.")
     elif TEST_PLAN.search(text):
         deny('PR text has no "Test plan" section (CLAUDE.md, Using GitHub). Remove that heading and retry.')
+    elif check_verdict_role(command, cwd, data):
+        return
+    elif check_issue_create_labels(command):
+        return
+    elif check_support_csm_pii(command, text, data):
+        return
     elif GH_PR_BODY.search(command):
         check_pr_body(command, cwd)
+
+
+def check_markdown_credentials(data):
+    """R21: block raw credentials and connection strings in Markdown writes."""
+    path = file_path(data)
+    if not path.endswith(".md"):
+        return
+    tool_input = data.get("tool_input", {})
+    pieces = []
+    if isinstance(tool_input.get("content"), str):
+        pieces.append(tool_input["content"])
+    if isinstance(tool_input.get("new_string"), str):
+        pieces.append(tool_input["new_string"])
+    if isinstance(tool_input.get("edits"), list):
+        for e in tool_input["edits"]:
+            if isinstance(e, dict) and isinstance(e.get("new_string"), str):
+                pieces.append(e["new_string"])
+    text = "\n".join(pieces)
+    if not text:
+        return
+    for m in CONN_STR_RE.finditer(text):
+        pwd = m.group(1).strip()
+        if pwd and not PLACEHOLDER_SECRET_RE.fullmatch(pwd):
+            deny(
+                f"{os.path.basename(path)} contains a raw connection string with embedded credentials (R21). "
+                'Replace the password with `<password>` or `[redacted]`, or inspect values via `python3 "$HOME/.claude/bin/env-peek.py"`.'
+            )
+            return
+    if RAW_TOKEN_RE.search(text):
+        deny(
+            f"{os.path.basename(path)} contains a raw secret token or private key (R21). "
+            'Remove the raw credential and use a placeholder or `python3 "$HOME/.claude/bin/env-peek.py"`.'
+        )
 
 
 def file_path(data):
@@ -486,6 +711,7 @@ def main():
             check_bash(data)
         elif event == "PreToolUse" and tool in ("Write", "Edit", "MultiEdit"):
             check_changelog(data)
+            check_markdown_credentials(data)
         elif event == "PostToolUse" and tool in ("Write", "Edit", "MultiEdit"):
             check_written(data)
     except Exception:
