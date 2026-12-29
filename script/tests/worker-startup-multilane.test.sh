@@ -550,11 +550,25 @@ term_disc='{"ok":true,"result":{"terminals":[{"handle":"term_disc3180","title":"
 ML_TERMINALS="$term_disc" DOTFILES_REPO=off ml_run "#3180|fullstack-dev" "$ops_spec"
 [ "$ml_ec" = 0 ] && ok || bad "6a: disconnected/exited terminal without status must not block restart (ec=$ml_ec) $(cat "$tmp/ml.err")"
 
-# 6b. Lingering pane whose worker already completed does NOT block a new start.
+# 6b. Lingering pane whose worker already completed does NOT block a new start (agentTerminalHandle, resource.terminalHandle, and terminal).
 done_worker='{"ok":true,"result":{"workers":[{"dispatchId":"ctx_done3180","taskId":"task_done3180","state":"completed","liveness":"settled","terminalState":"released","terminal":"term_done3180"}]}}'
 term_linger='{"ok":true,"result":{"terminals":[{"handle":"term_done3180","title":"#3180|fullstack-dev","liveness":"alive","connected":true,"worktreePath":"/tmp/workspaces/app/issue-3180"}]}}'
 ML_WORKERS="$done_worker" ML_TERMINALS="$term_linger" DOTFILES_REPO=off ml_run "#3180|fullstack-dev" "$ops_spec"
-[ "$ml_ec" = 0 ] && ok || bad "6b: lingering pane of completed worker must not block restart (ec=$ml_ec) $(cat "$tmp/ml.err")"
+[ "$ml_ec" = 0 ] && ok || bad "6b: lingering pane of completed worker (terminal) must not block restart (ec=$ml_ec) $(cat "$tmp/ml.err")"
+
+# Cross-run completed worker reporting agentTerminalHandle (real Orca schema) with open pane must not block restart.
+done_agent_handle='{"ok":true,"result":{"workers":[{"dispatchId":"ctx_done_ah","taskId":"task_other","state":"completed","liveness":"settled","terminalState":"released","agentTerminalHandle":"term_ah3180"}]}}'
+term_ah='{"ok":true,"result":{"terminals":[{"handle":"term_ah3180","title":"#3180|fullstack-dev","liveness":"alive","connected":true,"worktreePath":"/tmp/workspaces/app/issue-3180"}]}}'
+ML_FLEET_WORKERS="$done_agent_handle" ML_TERMINALS="$term_ah" DOTFILES_REPO=off ml_run "#3180|release-manager" "$ops_spec"
+[ "$ml_ec" = 0 ] && ok || bad "6b-ah: lingering pane of completed cross-run worker (agentTerminalHandle) must not block restart (ec=$ml_ec) $(cat "$tmp/ml.err")"
+grep -E 'orchestration worker-list --include-remote --json --limit 200' "$tmp/orca-ml.log" >/dev/null \
+  && ok || bad "6b-ah: fleet-wide worker-list omits --terminal-state active so completed workers expose terminal handles"
+
+# Completed worker reporting resource.terminalHandle (real Orca schema) with open pane must not block restart.
+done_res_handle='{"ok":true,"result":{"workers":[{"dispatchId":"ctx_done_rh","taskId":"task_other","state":"succeeded","liveness":"settled","terminalState":"released","resource":{"terminalHandle":"term_rh3180"}}]}}'
+term_rh='{"ok":true,"result":{"terminals":[{"handle":"term_rh3180","title":"#3180|fullstack-dev","liveness":"alive","connected":true,"worktreePath":"/tmp/workspaces/app/issue-3180"}]}}'
+ML_FLEET_WORKERS="$done_res_handle" ML_TERMINALS="$term_rh" DOTFILES_REPO=off ml_run "#3180|fullstack-dev" "$ops_spec"
+[ "$ml_ec" = 0 ] && ok || bad "6b-rh: lingering pane of completed worker (resource.terminalHandle) must not block restart (ec=$ml_ec) $(cat "$tmp/ml.err")"
 
 # 6c. Cross-run worker or terminal in ANOTHER project (/workspaces/other-project/issue-3180) or with unresolvable repo does NOT block acme/app#3180.
 other_proj_workers='{"ok":true,"result":{"workers":[{"dispatchId":"ctx_other_proj","taskId":"task_other","state":"running","liveness":"live","terminalState":"active","workspace":"repo::/tmp/workspaces/other-project/issue-3180"},{"dispatchId":"ctx_unknown_repo","taskId":"task_unknown","state":"running","liveness":"live","terminalState":"active","workspace":"repo::/tmp/unknown/b3180"}]}}'
@@ -628,6 +642,13 @@ ec_tmphome=$?
 set -e
 rm -rf "$tmp_root"
 [ "$ec_tmphome" = 0 ] && ok || bad "6f: HOME under /tmp must not trigger brief-lint R16 on injected preamble (ec=$ec_tmphome) $(cat "$tmp/tmphome.err")"
+
+# 6g. Non-dotfiles worker whose brief prose mentions "Refs acme/dots#4" mid-line must NOT unlock the parallel lane.
+prose_other_workers='{"ok":true,"result":{"workers":[{"dispatchId":"ctx_other_prose","taskId":"task_other_prose","state":"ready","liveness":"live","terminalState":"active","workspace":"repo::/tmp/workspaces/app/issue-99"}]}}'
+prose_other_tasks='{"ok":true,"result":{"tasks":[{"id":"task_other_prose","title":"#99|fullstack-dev","spec":"Refs acme/app#99\nSee note mentioning Refs acme/dots#4 inline.\n"}]}}'
+ML_WORKERS="$prose_other_workers" ML_TASKS="$prose_other_tasks" DOTFILES_REPO=acme/dots GH_STUB_ISSUES="$ready_issue" \
+  ml_run "#7950|fullstack-dev" "$app_spec"
+[ "$ml_ec" -ne 0 ] && ok || bad "6g: inline prose mention of dotfiles Ref in non-dotfiles worker must not unlock parallel lane (ec=$ml_ec)"
 
 echo "worker-startup-multilane: $pass passed, $fail failed"
 [ "$fail" = 0 ]

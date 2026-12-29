@@ -2497,7 +2497,7 @@ live_issue_numbers() { # <run>: comma list of issue numbers with a live worker o
   local run=$1 tasks workers fleet_workers terminals
   tasks=$("$orca" orchestration task-list --run "$run" --full --json 2>/dev/null) || return 1
   workers=$("$orca" orchestration worker-list --run "$run" --include-remote --json 2>/dev/null) || return 1
-  fleet_workers=$("$orca" orchestration worker-list --include-remote --terminal-state active --json --limit 100 2>/dev/null) || fleet_workers='{"ok":true,"result":{"workers":[]}}'
+  fleet_workers=$("$orca" orchestration worker-list --include-remote --json --limit 200 2>/dev/null) || fleet_workers='{"ok":true,"result":{"workers":[]}}'
   terminals=$("$orca" terminal list --json 2>/dev/null) || terminals='{"ok":true,"result":{"terminals":[]}}'
   WORKER_LIVENESS_PY=$worker_liveness_py "$python3" - 3<<<"$tasks" 4<<<"$workers" 5<<<"$fleet_workers" 6<<<"$terminals" <<'PY'
 import json, os, re, sys
@@ -2528,10 +2528,24 @@ for w in load(4, 'workers', strict=True) + load(5, 'workers', strict=False):
     workers.append(w)
 dead = re.compile(r'^(completed|succeeded|failed|stopped|cancelled|abandoned|released|rejected)$')
 def worker_term_handle(w):
-    t = w.get('terminal')
-    if isinstance(t, dict):
-        return t.get('handle') or t.get('id') or ''
-    return str(t or '')
+    res = w.get('resource') if isinstance(w.get('resource'), dict) else {}
+    proj = w.get('projection') if isinstance(w.get('projection'), dict) else {}
+    proj_term = proj.get('terminal') if isinstance(proj.get('terminal'), dict) else {}
+    for cand in (
+        w.get('agentTerminalHandle'),
+        res.get('terminalHandle'),
+        w.get('terminalHandle'),
+        proj_term.get('handle'),
+        proj_term.get('id'),
+        w.get('terminal'),
+    ):
+        if isinstance(cand, dict):
+            h = cand.get('handle') or cand.get('id') or ''
+            if h:
+                return str(h)
+        elif isinstance(cand, str) and cand.strip():
+            return cand.strip()
+    return ''
 nums = set()
 live_handles, dead_handles = set(), set()
 for w in workers:
@@ -2742,12 +2756,12 @@ for w in workers:
 if hits:
     for line in hits:
         print(line)
-    sys.exit(1)
+    sys.exit(10)
 PY
 }
 
 refuse_overlapping_issue() { # <spec_file> <title> <allow_reason> [<run> <repo_sel> <worktree>]
-  local spec_file=$1 title=$2 allow=$3 run=${4:-} start_repo=${5:-} start_wt=${6:-} role ref repo num btype out live live_args=()
+  local spec_file=$1 title=$2 allow=$3 run=${4:-} start_repo=${5:-} start_wt=${6:-} role ref repo num btype out ov_rc=0 live live_args=()
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
   is_writer_role "$role" || return 0
@@ -2759,7 +2773,8 @@ refuse_overlapping_issue() { # <spec_file> <title> <allow_reason> [<run> <repo_s
   repo=${ref%%#*}
   [ -n "$repo" ] || repo=$(start_repo_slug "$start_repo" "$start_wt")
   # 1. Direct live-worker Allowed files check (in-memory across live builder/ops workers in the same repo).
-  if ! out=$(check_live_worker_file_overlap "$spec_file" "$num" "$repo" "$run" 2>&1); then
+  out=$(check_live_worker_file_overlap "$spec_file" "$num" "$repo" "$run" 2>&1) || ov_rc=$?
+  if [ "$ov_rc" -eq 10 ]; then
     if [ -n "$allow" ]; then
       printf '%s\n' "$out" >&2
       echo "worker-startup: warning: --allow-overlap: $ref starts despite the overlap ($allow)" >&2
@@ -2768,6 +2783,9 @@ refuse_overlapping_issue() { # <spec_file> <title> <allow_reason> [<run> <repo_s
       echo "worker-startup: refused: $ref overlaps other work in flight; bundle it into one issue, or pass --allow-overlap REASON" >&2
       exit 2
     fi
+  elif [ "$ov_rc" -ne 0 ]; then
+    echo "worker-startup: warning: live-worker file-overlap helper exited $ov_rc; falling back to GitHub overlap check" >&2
+    [ -z "$out" ] || printf '%s\n' "$out" >&2
   fi
   # 2. GitHub live status:進行中 issues + open PRs changed files check.
   local overlap_cli=${ISSUE_OVERLAP_CLI:-$here/check-issue-overlap.sh}
@@ -2807,7 +2825,11 @@ refuse_live_duplicate() { # <spec_file> <title> <run> <allow_reason> [<repo_sel>
   ref=$(started_issue_ref "$spec_file" "$title")
   cand_repo=${ref%%#*}
   [ -n "$cand_repo" ] || cand_repo=$(start_repo_slug "$start_repo" "$start_wt")
-  fleet_workers=$("$orca" orchestration worker-list --include-remote --terminal-state active --json --limit 100 2>/dev/null) || fleet_workers='{"ok":true,"result":{"workers":[]}}'
+  # Omit --terminal-state active so completed cross-run workers still expose their terminal handles for dead-pane filtering (#3185).
+  fleet_workers=$("$orca" orchestration worker-list --include-remote --json --limit 200 2>/dev/null) || {
+    echo "worker-startup: warning: could not read fleet-wide worker list; checking active run only" >&2
+    fleet_workers='{"ok":true,"result":{"workers":[]}}'
+  }
   terminals=$("$orca" terminal list --json 2>/dev/null) || terminals='{"ok":true,"result":{"terminals":[]}}'
   if [ -n "$env_name" ] && is_other_host "$env_name"; then
     remote_terminals=$("$orca" terminal list --environment "$env_name" --json 2>/dev/null) || remote_terminals='{"ok":true,"result":{"terminals":[]}}'
@@ -2923,10 +2945,24 @@ def same_repo_compat(cand_repo, other_repo, other_ws, allow_unknown=True):
     return allow_unknown
 
 def worker_term_handle(w):
-    t = w.get('terminal')
-    if isinstance(t, dict):
-        return t.get('handle') or t.get('id') or ''
-    return str(t or '')
+    res = w.get('resource') if isinstance(w.get('resource'), dict) else {}
+    proj = w.get('projection') if isinstance(w.get('projection'), dict) else {}
+    proj_term = proj.get('terminal') if isinstance(proj.get('terminal'), dict) else {}
+    for cand in (
+        w.get('agentTerminalHandle'),
+        res.get('terminalHandle'),
+        w.get('terminalHandle'),
+        proj_term.get('handle'),
+        proj_term.get('id'),
+        w.get('terminal'),
+    ):
+        if isinstance(cand, dict):
+            h = cand.get('handle') or cand.get('id') or ''
+            if h:
+                return str(h)
+        elif isinstance(cand, str) and cand.strip():
+            return cand.strip()
+    return ''
 
 tasks = load(3, 'tasks', strict=True)
 run_workers = load(4, 'workers', strict=True)
@@ -3485,7 +3521,7 @@ for w in load(4, 'workers') + load(5, 'workers'):
         seen.add(did)
     workers.append(w)
 dead = re.compile(r'^(completed|succeeded|failed|stopped|cancelled|abandoned|released|rejected)$')
-ref_re = re.compile(r'(?:Refs|Closes|Fixes|Resolves|Issues):?\s+' + re.escape(dot) + r'#[0-9]+', re.I)
+ref_re = re.compile(r'^(?:Refs|Closes|Fixes|Resolves|Issues):?\s+' + re.escape(dot) + r'#[0-9]+', re.I | re.M)
 ws_re = re.compile(r'(?:^|/)' + re.escape(dot_name) + r'(?:/|$)', re.I)
 for w in workers:
     if dead.match(str(w.get('dispatchStatus') or w.get('workerState') or w.get('state') or '').lower()):
@@ -3506,7 +3542,7 @@ for w in workers:
     spec = str(t.get('spec') or '')
     title = str(t.get('title') or t.get('task_title') or t.get('display_name') or w.get('title') or '')
     explicit_repos = [f.strip().lower() for f in fields if f.strip()]
-    for m in re.finditer(r'(?:Refs|Closes|Fixes|Resolves|Issues):?\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#[0-9]+', spec):
+    for m in re.finditer(r'^(?:Refs|Closes|Fixes|Resolves|Issues):?\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#[0-9]+', spec, re.M):
         explicit_repos.append(m.group(1).lower())
     if explicit_repos:
         matched = dot in explicit_repos
