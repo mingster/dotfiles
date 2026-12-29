@@ -1,0 +1,1 @@
+- `script/brief-lint.sh` R16(4) now allows `worker-preamble.py` kickoff lines referencing `/.agents/skills/` (and `/.claude/agents/<role>.md` under a `/tmp/` `HOME`) while still rejecting real `/tmp/` scratch directives (#3203).
