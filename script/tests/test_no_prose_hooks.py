@@ -578,10 +578,20 @@ class TestRuleChecksAndOwnerStopR21(HookTestBase):
 
     def test_r21_support_csm_pii_scan(self):
         csm_t = self.worker_transcript("support-csm")
+        fake_ant_api = "-".join(["sk", "ant", "api03", "AbCdEf1234", "GhIjKl5678MnOpQr90"])
+        fake_ant_oat = "-".join(["sk", "ant", "oat01", "AbCdEf1234", "GhIjKl5678MnOpQr90"])
+        fake_ant_admin = "-".join(["sk", "ant", "admin01", "AbCdEf1234", "GhIjKl5678MnOpQr90"])
+        fake_svcacct = "-".join(["sk", "svcacct", "AbCdEf1234", "GhIjKl5678MnOpQr90"])
+        fake_proj_early_hyphen = "-".join(["sk", "proj", "ab12", "cd34ef56", "gh78ij90kl12"])
         for body in (
             "Customer email alice@gmail.com needs help",
             "Call back 0912-345-678 for order",
             "User token ghp_1234567890abcdefghij123456 failed",
+            f"Customer pasted {fake_ant_api} in ticket",
+            f"Customer pasted {fake_ant_oat} in ticket",
+            f"Customer pasted {fake_ant_admin} in ticket",
+            f"Customer pasted {fake_svcacct} in ticket",
+            f"Customer pasted {fake_proj_early_hyphen} in ticket",
         ):
             with self.subTest(body=body):
                 dec, reason = self.run_rule_checks(
@@ -599,9 +609,19 @@ class TestRuleChecksAndOwnerStopR21(HookTestBase):
 
     def test_r21_markdown_writes_block_raw_credentials_and_connection_strings(self):
         md_path = os.path.join(self.repo, "docs/notes.md")
+        fake_ant_api = "-".join(["sk", "ant", "api03", "AbCdEf1234", "GhIjKl5678MnOpQr90"])
+        fake_ant_oat = "-".join(["sk", "ant", "oat01", "AbCdEf1234", "GhIjKl5678MnOpQr90"])
+        fake_ant_admin = "-".join(["sk", "ant", "admin01", "AbCdEf1234", "GhIjKl5678MnOpQr90"])
+        fake_svcacct = "-".join(["sk", "svcacct", "AbCdEf1234", "GhIjKl5678MnOpQr90"])
+        fake_proj_early_hyphen = "-".join(["sk", "proj", "ab12", "cd34ef56", "gh78ij90kl12"])
         for bad in (
             "DB: postgresql://admin:Sup3rS3cret99@db.prod.local:5432/app\n",
             "Token: ghp_1234567890abcdefghij123456\n",
+            f"Key: {fake_ant_api}\n",
+            f"Key: {fake_ant_oat}\n",
+            f"Key: {fake_ant_admin}\n",
+            f"Key: {fake_svcacct}\n",
+            f"Key: {fake_proj_early_hyphen}\n",
             "-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n",
         ):
             with self.subTest(bad=bad):
