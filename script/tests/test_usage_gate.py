@@ -4049,7 +4049,7 @@ class DotfilesBuilds2703(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root, True)
-        for name, value in (("_with_preamble", lambda text, _role: text), ("local_repo_selector", lambda root: root),
+        for name, value in (("_with_preamble", lambda text, _role, **_kwargs: text), ("local_repo_selector", lambda root: root),
                             ("pr_base_ref", lambda _root, branch: branch), ("run_gh", lambda *_a, **_k: 0),
                             ("brief_lint_missing", lambda *_a, **_k: []), ("log_fleet_watch", lambda *_a, **_k: None)):
             patcher = mock.patch.object(self.fw, name, value)

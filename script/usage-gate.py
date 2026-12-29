@@ -24,6 +24,8 @@ cross-family Strong FIRST (direct Claude or Antigravity claude-opus-5-5-high / c
 as last resort for --avoid-family gemini). Fleet-wide untracked pauses in ~/agent-state/usage-gate-pauses.json
 or entries with "scope": "fleet" in ~/.local/state/agent-team/usage-gate-runtime-pauses.json apply across
 all hosts including remote --host queries, while host-local runtime pauses remain scoped to the local host.
+Model-scoped Claude pauses ("provider": "claude/fable", "claude/opus", "claude/sonnet", "claude/haiku")
+block only matching Claude models (normalized via claude_model()) while leaving other Claude models allowed.
 Corrupt fleet or runtime pause JSON fails closed.
 Owner decision 2026-12-26 (#3055): Grok is demoted from automatic routing across
 builders, Light, verifiers and every other role, and paused in usage-gate.config.json until the owner
@@ -1973,6 +1975,16 @@ def _pause_until_epoch(pause, now=None):
     return ts, text, False
 
 
+def _claude_pause_model(target):
+    """Normalized Claude model ('fable', 'opus', 'sonnet', 'haiku') for a 'claude/<model>' target, else None."""
+    if not isinstance(target, str):
+        return None
+    prefix, sep, raw = target.partition("/")
+    if not sep or prefix.lower() != "claude":
+        return None
+    return claude_model(raw)
+
+
 def _pause_matches(pause, provider, model, pool=None):
     target = pause.get("provider")
     if not isinstance(target, str) or not target:
@@ -1985,6 +1997,16 @@ def _pause_matches(pause, provider, model, pool=None):
             eff_pool = pool or (antigravity_pool(model) if model else None)
             return eff_pool is not None and pause_pool == eff_pool
         return False
+    if provider == "claude":
+        pause_model = _claude_pause_model(target)
+        if pause_model is not None:
+            return model is not None and claude_model(model) == pause_model
+    if provider.startswith("claude/"):
+        req_model = _claude_pause_model(provider)
+        if target == "claude":
+            return pause.get("pool") is None
+        if req_model is not None and _claude_pause_model(target) == req_model:
+            return True
     if provider.startswith("antigravity/"):
         eff_pool = provider.split("/", 1)[1]
         if target == "antigravity":
@@ -2001,42 +2023,62 @@ def _pause_matches(pause, provider, model, pool=None):
     return False
 
 
-def active_pause(provider, model, now, pool=None, include_runtime=True):
-    """The active pause (merged from config, untracked fleet pauses, and optional host-local runtime
-    pauses) covering this provider/pool (or its model family when match_family is true), or None.
-    Fleet-wide pauses (from ~/agent-state/usage-gate-pauses.json or entries with scope='fleet' in
-    the runtime pause file) apply even when include_runtime=False.
-    When multiple pauses match, returns the one expiring latest. Corrupt fleet or runtime pause JSON
-    fails closed."""
+def _collect_pauses(include_runtime=True, include_local_claude_provider=True):
+    """Return (pauses_list, corrupt_pause_or_None) merged from config, fleet, and runtime pause files."""
     fleet_entries, fleet_err = load_fleet_pauses()
     if fleet_err:
-        return {"provider": provider, "reason": fleet_err,
-                "_source": fleet_pauses_path(), "_corrupt": True,
-                "_scope": "fleet", "_fleet_file": True}
+        return [], {"reason": fleet_err, "_source": fleet_pauses_path(), "_corrupt": True,
+                    "_scope": "fleet", "_fleet_file": True}
     runtime_entries, runtime_err = load_runtime_pauses()
     if runtime_err:
-        return {"provider": provider, "reason": runtime_err,
-                "_source": runtime_pauses_path(), "_corrupt": True}
+        return [], {"reason": runtime_err, "_source": runtime_pauses_path(), "_corrupt": True}
     cfg_pauses = load_config().get("pauses", [])
     all_pauses = []
     if isinstance(cfg_pauses, list):
         all_pauses.extend(p for p in cfg_pauses if isinstance(p, dict))
     all_pauses.extend(fleet_entries)
-    if include_runtime:
-        all_pauses.extend(runtime_entries)
-    else:
-        all_pauses.extend(p for p in runtime_entries if _is_fleet_pause(p))
-    today = datetime.fromtimestamp(now).date()
+    for entry in runtime_entries:
+        is_fleet = _is_fleet_pause(entry)
+        if not include_runtime and not is_fleet:
+            continue
+        if (not include_local_claude_provider and not is_fleet
+                and entry.get("provider") == "claude"):
+            continue
+        all_pauses.append(entry)
+    return all_pauses, None
+
+
+def _pause_is_active(pause, now):
+    """Return until_epoch when pause is currently active at now, else None."""
+    until_ts, _label, is_date_only = _pause_until_epoch(pause, now)
+    if until_ts is None:
+        return None
+    if is_date_only:
+        if datetime.fromtimestamp(now).date() >= datetime.fromtimestamp(until_ts).date():
+            return None
+    elif now >= until_ts:
+        return None
+    return until_ts
+
+
+def active_pause(provider, model, now, pool=None, include_runtime=True, include_local_claude_provider=True):
+    """The active pause (merged from config, untracked fleet pauses, and optional host-local runtime
+    pauses) covering this provider/pool/model (or its model family when match_family is true), or None.
+    Fleet-wide pauses (from ~/agent-state/usage-gate-pauses.json or entries with scope='fleet' in
+    the runtime pause file) apply even when include_runtime=False.
+    When multiple pauses match, returns the one expiring latest. Corrupt fleet or runtime pause JSON
+    fails closed."""
+    all_pauses, corrupt = _collect_pauses(
+        include_runtime=include_runtime,
+        include_local_claude_provider=include_local_claude_provider,
+    )
+    if corrupt:
+        return {"provider": provider, **corrupt}
     best = None
     best_until = -1.0
     for pause in all_pauses:
-        until_ts, _label, is_date_only = _pause_until_epoch(pause, now)
+        until_ts = _pause_is_active(pause, now)
         if until_ts is None:
-            continue
-        if is_date_only:
-            if today >= datetime.fromtimestamp(until_ts).date():
-                continue
-        elif now >= until_ts:
             continue
         if _pause_matches(pause, provider, model, pool=pool) and until_ts > best_until:
             best = pause
@@ -2044,11 +2086,32 @@ def active_pause(provider, model, now, pool=None, include_runtime=True):
     return best
 
 
+def active_claude_model_pauses(now, include_runtime=True):
+    """Return {model: latest_active_pause} for active model-scoped Claude pauses ('claude/<model>')."""
+    all_pauses, corrupt = _collect_pauses(include_runtime=include_runtime)
+    if corrupt:
+        return {}
+    best = {}
+    best_until = {}
+    for pause in all_pauses:
+        model = _claude_pause_model(pause.get("provider"))
+        if model is None:
+            continue
+        until_ts = _pause_is_active(pause, now)
+        if until_ts is None:
+            continue
+        if until_ts > best_until.get(model, -1.0):
+            best[model] = pause
+            best_until[model] = until_ts
+    return {m: best[m] for m in _CLAUDE_MODELS if m in best}
+
+
 def paused_result(provider, pause):
     source = pause.get("_source") or CONFIG
     is_fleet_file = bool(pause.get("_fleet_file"))
     is_fleet = _is_fleet_pause(pause)
     is_runtime = bool(pause.get("_source")) and not is_fleet_file
+    pause_model = _claude_pause_model(pause.get("provider"))
     if pause.get("_corrupt"):
         res = {"provider": provider, "verdict": "blocked",
                "reason": pause.get("reason") or ("fleet pause file unreadable or invalid JSON"
@@ -2064,6 +2127,8 @@ def paused_result(provider, pause):
         res = {"provider": provider, "verdict": "blocked",
                "reason": pause.get("reason") or "invalid pause entry",
                "source": source, "reading_age_min": None, "paused": True}
+        if pause_model:
+            res["model"] = pause_model
         if is_runtime:
             res["runtime_pause"] = True
         if is_fleet:
@@ -2072,6 +2137,8 @@ def paused_result(provider, pause):
     reason = f"paused until {label}" + (f": {pause['reason']}" if pause.get("reason") else "")
     res = {"provider": provider, "verdict": "blocked", "reason": reason, "source": source,
            "reading_age_min": None, "paused": True, "blocked_until": until, "blocked_until_local": local(until)}
+    if pause_model:
+        res["model"] = pause_model
     if is_runtime:
         res["runtime_pause"] = True
     if is_fleet:
@@ -2402,14 +2469,15 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
         # Never let a host-local runtime pause block a remote Claude query (fleet/config pauses still do).
         if is_host_local and remote_claude_host:
             pause = active_pause(provider, model, now, include_runtime=False)
-        # Nor let a host-local runtime pause block a multi-account Claude setup when another account has headroom.
-        elif is_host_local and provider == "claude":
+        # Nor let a host-local provider-wide runtime pause block a multi-account Claude setup when another account has headroom.
+        # Model-scoped Claude pauses (e.g. claude/fable) are never bypassed by overall weekly pct headroom.
+        elif is_host_local and provider == "claude" and _claude_pause_model(pause.get("provider")) is None:
             accts = orca_claude_accounts()
             if accts and accts["others"]:
                 active_key = accts["active_id"] or "system"
                 all_entries = [(active_key, accts["active"]), *((o["id"], o) for o in accts["others"])]
                 if any(k not in accts["out"] and r["pct"] < ceiling for k, r in all_entries):
-                    pause = active_pause(provider, model, now, include_runtime=False)
+                    pause = active_pause(provider, model, now, include_local_claude_provider=False)
         # Nor let a coordinator host-local runtime pause block a remote Antigravity host with its own fresh quota file.
         elif (is_host_local and provider == "antigravity" and remote_agy_host
               and READERS[provider] is antigravity_reading):
@@ -2986,17 +3054,25 @@ def _verifiers_blocked(chain, families, rows):
     return saw
 
 
-def _mark_claude_fallback(candidates, chain, rows, avoid_model=None, skip_model=None, failed=()):
-    """When no other family has quota, offer Fable, Opus and Sonnet and select the first."""
-    base = next((candidate for candidate in candidates if family(candidate) == "claude"), None)
+def _mark_claude_fallback(candidates, chain, rows, avoid_model=None, skip_model=None, failed=(), eval_row=None):
+    """When no other family has quota, offer Fable, Opus and Sonnet and select the first allowed one."""
+    base = next((candidate for candidate in candidates
+                 if candidate["provider"] == "claude" and candidate["verdict"] == "allowed"), None)
+    if base is None:
+        base = next((candidate for candidate in candidates if family(candidate) == "claude"), None)
     if base is None:
         return None
-    key = None
-    for entry in chain:
-        if family(entry) == "claude":
-            key = (entry["provider"], _gated_model(entry))
-            break
-    if key is None or rows[key]["verdict"] != "allowed":
+    has_allowed = any(
+        family(entry) == "claude" and rows[(entry["provider"], _gated_model(entry))]["verdict"] == "allowed"
+        for entry in chain
+    )
+    has_model_pause = any(
+        entry["provider"] == "claude"
+        and rows[(entry["provider"], _gated_model(entry))].get("paused")
+        and rows[(entry["provider"], _gated_model(entry))].get("model") is not None
+        for entry in chain
+    )
+    if not has_allowed and not has_model_pause:
         return None
     present = {(candidate["provider"], candidate["model"]) for candidate in candidates}
     for extra in _CLAUDE_FALLBACK:
@@ -3004,13 +3080,36 @@ def _mark_claude_fallback(candidates, chain, rows, avoid_model=None, skip_model=
         if (same_claude_model(extra["model"], avoid_model) or same_claude_model(extra["model"], skip_model)
                 or is_failed(extra, failed)):
             continue
+        extra_key = (extra["provider"], _gated_model(extra))
+        if extra_key in rows:
+            extra_row = rows[extra_key]
+        elif eval_row is not None:
+            extra_row = eval_row(extra)
+            rows[extra_key] = extra_row
+        else:
+            extra_row = None
+        if extra_row is not None and extra_row["verdict"] != "allowed":
+            continue
         if pair in present:
             for candidate in candidates:
-                if (candidate["provider"], candidate["model"]) == pair:
+                if (candidate["provider"], candidate["model"]) == pair and candidate["verdict"] == "allowed":
                     candidate["same_family_fallback"] = True
             continue
+        extra_fields = {}
+        if extra_row is not None and base["verdict"] != "allowed":
+            room, fraction = headroom(extra_row)
+            extra_fields = {
+                "verdict": extra_row["verdict"],
+                "headroom": room,
+                "headroom_fraction": fraction,
+                "headroom_per_day": pace(extra_row, time.time()),
+                "reason": extra_row.get("reason"),
+                "reading_age_min": extra_row.get("reading_age_min"),
+                "last_headroom": extra_row.get("headroom"),
+            }
         candidates.append({
             **base,
+            **extra_fields,
             **extra,
             "excluded_family": True,
             "eligible": False,
@@ -3019,7 +3118,8 @@ def _mark_claude_fallback(candidates, chain, rows, avoid_model=None, skip_model=
             "cli_args": cli_args({**base, **extra}),
         })
     for candidate in candidates:
-        if (candidate.get("same_family_fallback") and not same_claude_model(candidate["model"], avoid_model)
+        if (candidate.get("same_family_fallback") and candidate["verdict"] == "allowed"
+                and not same_claude_model(candidate["model"], avoid_model)
                 and not same_claude_model(candidate["model"], skip_model) and not is_failed(candidate, failed)):
             return candidate
     return None
@@ -3056,9 +3156,11 @@ def is_agy_claude(entry):
 
 
 def _gated_model(entry):
-    """Antigravity readings are per model; other providers share one pool."""
+    """Antigravity readings are per model; Claude models can carry model-scoped pauses; other providers share one pool."""
     if entry["provider"] == "antigravity":
         return entry["model"]
+    if entry["provider"] == "claude":
+        return claude_model(entry["model"]) or entry["model"]
     return None
 
 
@@ -3167,7 +3269,11 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         chosen = allowed[0][1]
     if (role in ("qa-sdet", "reviewer", REVIEWER_LIGHT_ROLE) and avoid == "claude" and chosen is None
             and _verifiers_blocked(chain, verifiers, rows)):
-        fallback = _mark_claude_fallback(candidates, chain, rows, avoid_model, skip_model, failed)
+        def _eval_fallback_row(entry):
+            return run(entry["provider"], cap, ceiling, per_worker=per_worker, model=_gated_model(entry), auto=auto,
+                       role=reported, **({"host": target} if target and entry["provider"] in ("grok", "claude", "antigravity") else {}))
+        fallback = _mark_claude_fallback(candidates, chain, rows, avoid_model, skip_model, failed,
+                                         eval_row=_eval_fallback_row)
         if fallback is not None:
             chosen = fallback
             print(f"no other family has room: falling back to Claude {fallback['model']}, "
@@ -3202,7 +3308,7 @@ def main(argv=None):
                     help="pool-cooldown: parse stdin for monthly spend limit / usageLimitReached / rate limit and resetsAt")
     ap.add_argument("--host", action="append", default=[])
     ap.add_argument("--provider", choices=["claude", "cursor", "antigravity", "grok"])
-    ap.add_argument("--model", help="Antigravity model id (pool), or Cursor model checked against included usage")
+    ap.add_argument("--model", help="Antigravity model id (pool), Claude model (for model-scoped pauses), or Cursor model checked against included usage")
     ap.add_argument("--role")
     ap.add_argument("--tier", choices=["strong", "medium"],
                     help="medium: a size:M builder unit, Claude opus then sonnet (ignored with --sensitive). strong: a complex (size:L) unit: walk the Strong chain, fable high, opus high, then gemini-helium-high, never Grok; wins over --sensitive")
@@ -3388,6 +3494,14 @@ def main(argv=None):
             if a.cmd == "show" and name == "grok":
                 row = _annotate_grok_show(row, target_host)
             out.append(row)
+            if a.cmd == "show" and name == "claude" and not a.model and not row.get("paused"):
+                now = time.time()
+                remote = remote_host(target_host) if target_host else None
+                for model_name, pause in active_claude_model_pauses(now, include_runtime=not bool(remote)).items():
+                    paused_row = paused_result(f"claude/{model_name}", pause)
+                    if remote:
+                        paused_row["host"] = remote
+                    out.append(paused_row)
     if a.cmd == "show" and not a.json:
         print(table(out))
     else:
