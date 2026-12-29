@@ -448,7 +448,7 @@ class IssueStartBudget(unittest.TestCase):
         self.assertTrue(clash('./src/a.sh', 'src/a.sh'))
         self.assertTrue(clash('src/*.sh', 'src/a.sh'))
         self.assertFalse(clash('src/a.sh', 'src/a.sh', other_repo='o/other'))
-        self.assertTrue(clash('src/a.sh', 'src/b.sh', other_repo='o/dotfiles'))
+        self.assertFalse(clash('src/a.sh', 'src/b.sh', other_repo='o/dotfiles'))
         nothing = dict(ready_issue(2), body='no file list')
         self.assertTrue(fw.issue_starts_conflict('o/r', ready_issue(1), 'o/r', nothing))
 

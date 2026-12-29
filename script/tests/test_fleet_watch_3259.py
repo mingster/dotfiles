@@ -1,0 +1,687 @@
+"""#3259: mixed local/remote waves, dotfiles wave sharing, non-overlapping ready_supply, and refill scheduling."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fleet_watch_test_env  # noqa: F401  keeps log lines off ~/.orca/logs (#1864)
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+spec = importlib.util.spec_from_file_location('fleet_watch_3259', ROOT / 'script/fleet-watch.py')
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+
+from test_fleet_watch_1204 import fake_rpc, live_worker  # noqa: E402
+from test_fleet_watch_1216 import row as base_issue_row  # noqa: E402
+
+REPO = 'mingster/app'
+DOTFILES = 'mingster/dotfiles'
+NOW = 1_800_000_000.0
+PICK_AGY = {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}}
+PICK_CLAUDE = {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}}
+
+
+def make_issue(number, path=None, labels=('ready-for-agent',), extra_body=''):
+    out = base_issue_row(number, labels=labels)
+    out['body'] = out['body'].replace('src/foo.sh', path or ('src/file_%d.sh' % number))
+    if extra_body:
+        out['body'] = extra_body + '\n\n' + out['body']
+    return out
+
+
+def fleet_config(
+    repos=(REPO,),
+    local_host='niteking',
+    scan_host='local',
+    host_caps=None,
+    work_order=None,
+    repo_roots=None,
+    host_load_ceilings=None,
+):
+    roots = repo_roots or {r: '/work/%s' % r.rsplit('/', 1)[-1] for r in repos}
+    cfg = {
+        'issue_scan': {
+            'enabled': True,
+            'repos': list(repos),
+            'pr_repos': list(repos),
+            'run': 'run_3259',
+            'from_terminal': 'term_coord',
+            'host': scan_host,
+            'agent': 'antigravity',
+            'model': 'gemini-helium-high',
+            'repo_roots': roots,
+        },
+        'local_host': local_host,
+        'host_caps': dict(host_caps) if host_caps is not None else {
+            local_host: 2, 'mini5': 9, 'mini6': 8, 'blueDevil': 5,
+        },
+        'work_order': dict(work_order) if work_order is not None else {
+            'min_active': 12, 'target_workers': 18, 'max_workers': 18, 'max_starts_per_pass': 10,
+        },
+    }
+    if host_load_ceilings is not None:
+        cfg['host_load_ceilings'] = dict(host_load_ceilings)
+    return cfg
+
+
+def flag(command, name):
+    return command[command.index(name) + 1]
+
+
+def run_wave(
+    issues_by_repo,
+    config=None,
+    state=None,
+    workers=(),
+    admit_fn=None,
+    elapsed=100.0,
+    start_seconds=95.0,
+    reply=None,
+    gate_check=None,
+    host_loads=None,
+    pick_fn=None,
+    messages=None,
+    list_needs_triage=None,
+    read_full=None,
+    act=None,
+    now=NOW,
+):
+    cfg = config or fleet_config(repos=tuple(issues_by_repo))
+    st = {'issue_scan_backlog_sweep_at': now} if state is None else state
+    clock = {'t': now}
+    lock = threading.Lock()
+    rec = {'running': 0, 'peak': 0, 'commands': [], 'envs': [], 'acts': []}
+    caps = cfg.get('host_caps') or {}
+    local_name = cfg.get('local_host') or 'local'
+
+    def default_admit(host, _c, _w):
+        cap = caps.get(host, caps.get(local_name, 4))
+        return {'admitted': True, 'occupied': 0, 'cap': cap}
+
+    def start_worker(command):
+        with lock:
+            begin = clock['t']
+            rec['commands'].append(list(command))
+            rec['envs'].append({
+                'FLEET_WATCH': os.environ.get('FLEET_WATCH'),
+                'FLEET_WATCH_DOTFILES_LANE': os.environ.get('FLEET_WATCH_DOTFILES_LANE'),
+            })
+            rec['running'] += 1
+            rec['peak'] = max(rec['peak'], rec['running'])
+        threading.Event().wait(0.08)
+        with lock:
+            rec['running'] -= 1
+            clock['t'] = max(clock['t'], begin + start_seconds)
+        return reply(command) if reply else 0
+
+    def act_cb(cmd):
+        rec['acts'].append(list(cmd))
+        return act(cmd) if act else 0
+
+    with patch.object(fw.time, 'time', lambda: clock['t']), \
+            patch.object(fw, 'rpc', side_effect=fake_rpc), \
+            patch.object(fw, 'run_gh', return_value=0), \
+            patch.object(fw, 'brief_lint_missing', return_value=[]), \
+            patch.object(fw, 'local_repo_selector', return_value='id:local-app'), \
+            patch.object(fw, '_host_maps_repo', return_value=True):
+        fw.begin_pass_counts()
+        fw.begin_pass_clock(now=clock['t'])
+        clock['t'] += elapsed
+        try:
+            notices, bits = fw.issue_scan_pass(
+                cfg, st, now, list(workers),
+                pr_fetch=lambda _r: [],
+                list_issues=lambda r: issues_by_repo.get(r),
+                gate_check=gate_check or (lambda _c: True),
+                admit_fn=admit_fn or default_admit,
+                start_worker=start_worker,
+                act=act_cb,
+                repo_id_lookup=lambda h, _r: 'id-%s' % h,
+                pick_fn=pick_fn or (lambda _role, **_kw: PICK_CLAUDE),
+                list_backlog=lambda _r: 0,
+                host_loads=host_loads,
+                messages=messages,
+                read_full=read_full,
+                list_needs_triage=list_needs_triage,
+            )
+        finally:
+            fw.end_pass_clock()
+            fw._PASS = None
+    rec['elapsed'] = clock['t'] - now
+    rec['notices'] = [str(n) for n in notices]
+    rec['bits'] = bits
+    rec['state'] = st
+    return rec
+
+
+class MixedLocalRemoteWave(unittest.TestCase):
+    """#3259: healthy coordinator (2 free seats) + remote hosts (9/8/5) overlap 6 starts in one mixed wave."""
+
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+        fw.end_pass_clock()
+
+    def _run_wave(self, *args, **kwargs):
+        return run_wave(*args, **kwargs)
+
+    def test_healthy_coordinator_and_remote_hosts_overlap_six_starts(self):
+        cfg = fleet_config(local_host='niteking', host_caps={'niteking': 2, 'mini5': 9, 'mini6': 8, 'blueDevil': 5})
+        rec = self._run_wave({REPO: [make_issue(n) for n in range(1, 7)]}, config=cfg, elapsed=100.0, start_seconds=95.0)
+        self.assertEqual(len(rec['commands']), 6, rec['bits'])
+        self.assertEqual(rec['peak'], 6, 'expected 6 overlapping starts in one mixed wave, got %d' % rec['peak'])
+        local_cmds = [c for c in rec['commands'] if '--on' not in c]
+        remote_cmds = [c for c in rec['commands'] if '--on' in c]
+        self.assertEqual(len(local_cmds), 2, rec['commands'])
+        self.assertEqual(len(remote_cmds), 4, rec['commands'])
+        for cmd in local_cmds:
+            self.assertIn('--local-only', cmd)
+            self.assertNotIn('--on', cmd)
+        for cmd in remote_cmds:
+            self.assertIn('--on', cmd)
+            self.assertNotIn('--local-only', cmd)
+        self.assertLess(rec['elapsed'], fw.PASS_KILL_LIMIT)
+
+    def test_one_seat_left_on_a_host_is_never_booked_twice_in_a_wave(self):
+        cfg = fleet_config(local_host='niteking', host_caps={'niteking': 2, 'mini5': 9, 'mini6': 8, 'blueDevil': 5})
+        occupied = {'local': 1, 'niteking': 1, 'mini5': 8, 'mini6': 0, 'blueDevil': 0}
+
+        def admit_fn(host, _c, _w):
+            cap = cfg['host_caps'].get(host, 2)
+            return {'admitted': True, 'occupied': occupied[host], 'cap': cap}
+
+        rec = self._run_wave(
+            {REPO: [make_issue(n) for n in range(1, 7)]}, config=cfg, admit_fn=admit_fn,
+            elapsed=50.0, start_seconds=45.0,
+        )
+        self.assertEqual(rec['peak'], 6, rec['bits'])
+        hosts = [flag(c, '--on') if '--on' in c else 'local' for c in rec['commands']]
+        self.assertEqual(hosts.count('local'), 1, hosts)
+        self.assertEqual(hosts.count('mini5'), 1, hosts)
+        self.assertEqual(hosts.count('mini6'), 4, hosts)
+
+    def test_wave_and_pass_caps_stay_bounded(self):
+        cfg = fleet_config(work_order={'min_active': 12, 'target_workers': 18, 'max_workers': 18, 'max_starts_per_pass': 8})
+        rec = self._run_wave(
+            {REPO: [make_issue(n) for n in range(1, 13)]}, config=cfg, elapsed=20.0, start_seconds=40.0,
+        )
+        self.assertEqual(rec['peak'], fw.ISSUE_START_WAVE)
+        self.assertEqual(len(rec['commands']), 8, rec['bits'])
+        budget_skips = [b for b in rec['bits'] if b.startswith('issue_start_budget=')]
+        self.assertEqual(len(budget_skips), 4, rec['bits'])
+
+    def test_coordinator_over_load_limit_sends_all_starts_to_remote_wave(self):
+        cfg = fleet_config(local_host='niteking', host_caps={'niteking': 2, 'mini5': 2, 'mini6': 2, 'blueDevil': 2})
+
+        def real_like_admit(host, c, w):
+            if host in ('local', 'niteking'):
+                with patch.dict(os.environ, {'FLEET_WATCH_TEST_LOAD_PER_CORE': '0.75', 'FLEET_WATCH_TEST_FREE_GB': '32'}), \
+                        patch.object(fw, 'head_checks_gate_lock', return_value=None):
+                    return fw.admit(host, c, w)
+            return {'admitted': True, 'occupied': 0, 'cap': cfg['host_caps'][host]}
+
+        rec = self._run_wave(
+            {REPO: [make_issue(n) for n in range(1, 7)]}, config=cfg, admit_fn=real_like_admit,
+            elapsed=50.0, start_seconds=45.0,
+        )
+        self.assertEqual(rec['peak'], 6, rec['bits'])
+        self.assertEqual(len(rec['commands']), 6, rec['bits'])
+        hosts = [flag(c, '--on') for c in rec['commands']]
+        self.assertEqual((hosts.count('mini5'), hosts.count('mini6'), hosts.count('blueDevil')), (2, 2, 2))
+        self.assertTrue(all('--local-only' not in c for c in rec['commands']))
+
+    def test_every_host_overloaded_or_full_starts_nothing_and_leaves_issues_unchanged(self):
+        cfg = fleet_config(local_host='niteking', host_caps={'niteking': 2, 'mini5': 9, 'mini6': 8, 'blueDevil': 5})
+
+        def admit_fn(host, _c, _w):
+            if host in ('local', 'niteking'):
+                return {'admitted': False, 'occupied': 2, 'cap': 2, 'reason': 'coordinator 1m load per core 0.90 >= 0.70'}
+            if host == 'mini5':
+                return {'admitted': False, 'occupied': 4, 'cap': 9, 'reason': 'load ceiling'}
+            return {'admitted': True, 'occupied': cfg['host_caps'][host], 'cap': cfg['host_caps'][host]}
+
+        st = {}
+        rec = self._run_wave(
+            {REPO: [make_issue(n) for n in range(1, 5)]}, config=cfg, state=st, admit_fn=admit_fn,
+        )
+        self.assertEqual(rec['commands'], [])
+        self.assertEqual(rec['acts'], [])
+        self.assertTrue(any(b.startswith('issue_scan_refused=') for b in rec['bits']), rec['bits'])
+        self.assertIn('issue_scan_full_mini6', rec['bits'])
+        self.assertIn('issue_scan_full_blueDevil', rec['bits'])
+        self.assertIn('backlog_sweep_skip_load', rec['bits'])
+        self.assertNotIn('issue_scan_backlog_sweep_at', st)
+
+    def test_conflicting_issues_never_overlap(self):
+        cases = [
+            ('shared_file', [make_issue(1, 'src/a.sh'), make_issue(2, 'src/a.sh')]),
+            ('shared_bundle', [make_issue(1, 'src/a.sh', extra_body='Issues: #99'), make_issue(2, 'src/b.sh', extra_body='Issues: #99')]),
+            ('no_files', [dict(make_issue(1, 'src/a.sh'), body='## Acceptance\n- [ ] ok\n'), make_issue(2, 'src/b.sh')]),
+        ]
+        for name, issues in cases:
+            with self.subTest(case=name):
+                rec = self._run_wave({REPO: issues}, elapsed=20.0, start_seconds=20.0)
+                self.assertEqual(rec['peak'], 1, (name, rec['bits']))
+
+    def test_failed_or_refused_start_frees_seat_and_leaves_deferred_issue_ready(self):
+        cfg = fleet_config(
+            local_host='niteking',
+            host_caps={'niteking': 1, 'mini5': 1},
+            work_order={'min_active': 12, 'target_workers': 2, 'max_workers': 2, 'max_starts_per_pass': 10},
+        )
+        attempts = {'1': 0}
+
+        def reply(cmd):
+            title = flag(cmd, '--title')
+            if title.startswith('#1|'):
+                attempts['1'] += 1
+                return fw.BabysitStartResult(4, 'worker-startup: refused: pull lock busy')
+            return 0
+
+        rec = self._run_wave(
+            {REPO: [make_issue(1), make_issue(2), make_issue(3)]},
+            config=cfg, reply=reply, elapsed=20.0, start_seconds=20.0,
+        )
+        self.assertEqual(rec['peak'], 2, rec['bits'])
+        # Wave 1 ran #1 (local, deferred -> seat NOT consumed) and #2 (mini5, ok).
+        # Wave 2 sees local seat still free and starts #3 on local.
+        self.assertIn('issue_start_deferred=1:worker-startup: refused: pull lock busy', rec['bits'])
+        self.assertIn('issue_start=2', rec['bits'])
+        self.assertIn('issue_start=3', rec['bits'])
+        # Issue #1 was NOT relabelled (stays ready-for-agent).
+        edited_issues = [cmd[3] for cmd in rec['acts'] if cmd[:3] == ['gh', 'issue', 'edit']]
+        self.assertNotIn('1', edited_issues, rec['acts'])
+        self.assertIn('2', edited_issues, rec['acts'])
+        self.assertIn('3', edited_issues, rec['acts'])
+
+    def test_pass_budget_usage_gate_and_single_grok_per_wave(self):
+        # Late pass holds starts before 280s kill.
+        late = self._run_wave({REPO: [make_issue(n) for n in range(1, 5)]}, elapsed=230.0, start_seconds=45.0)
+        self.assertEqual(late['commands'], [])
+        self.assertEqual(sum(1 for b in late['bits'] if b.startswith('issue_start_budget=')), 4)
+        self.assertLess(late['elapsed'], fw.PASS_KILL_LIMIT)
+
+        # Usage gate runs for each start and stops when closed mid-preparation.
+        gate_answers = iter([True, True, False])
+        gated = self._run_wave(
+            {REPO: [make_issue(n) for n in range(1, 5)]},
+            gate_check=lambda _c: next(gate_answers, False),
+            elapsed=20.0, start_seconds=20.0,
+        )
+        self.assertEqual(len(gated['commands']), 2, gated['bits'])
+        self.assertTrue(any(b.startswith('issue_scan_gate=') for b in gated['bits']), gated['bits'])
+
+        # At most one start in a wave may take Grok.
+        grok = self._run_wave({REPO: [make_issue(n) for n in range(1, 7)]}, elapsed=20.0, start_seconds=20.0)
+        self.assertEqual(sum(1 for c in grok['commands'] if fw.start_may_take_grok(c)), 1, grok['commands'])
+
+
+class DotfilesWaveSharing(unittest.TestCase):
+    """#3259: dotfiles and another repo share a wave, passing FLEET_WATCH_DOTFILES_LANE=scheduled only when earned."""
+
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+        fw.end_pass_clock()
+
+    def test_dotfiles_and_other_repo_share_wave_with_scheduled_mark(self):
+        cfg = fleet_config(
+            repos=(DOTFILES, REPO),
+            local_host='niteking',
+            host_caps={'niteking': 2, 'mini5': 9},
+        )
+        rec = run_wave(
+            {
+                DOTFILES: [make_issue(1, 'docs/a.md')],
+                REPO: [make_issue(10, 'src/x.sh'), make_issue(11, 'src/y.sh')],
+            },
+            config=cfg, elapsed=50.0, start_seconds=45.0,
+        )
+        self.assertEqual(rec['peak'], 3, rec['bits'])
+        self.assertEqual(len(rec['commands']), 3, rec['bits'])
+        for env in rec['envs']:
+            self.assertEqual(env['FLEET_WATCH'], '1')
+            self.assertEqual(env['FLEET_WATCH_DOTFILES_LANE'], 'scheduled')
+
+    def test_scheduled_mark_is_not_passed_without_a_dotfiles_start(self):
+        cfg = fleet_config(repos=(DOTFILES, REPO), local_host='niteking', host_caps={'niteking': 2, 'mini5': 9})
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('FLEET_WATCH_DOTFILES_LANE', None)
+            rec = run_wave(
+                {DOTFILES: [], REPO: [make_issue(10, 'src/x.sh'), make_issue(11, 'src/y.sh')]},
+                config=cfg, elapsed=50.0, start_seconds=45.0,
+            )
+        self.assertEqual(len(rec['commands']), 2)
+        for env in rec['envs']:
+            self.assertIsNone(env['FLEET_WATCH_DOTFILES_LANE'])
+
+    def test_scheduled_mark_carries_to_later_wave_only_if_dotfiles_started(self):
+        cfg = fleet_config(
+            repos=(DOTFILES, REPO),
+            local_host='niteking',
+            host_caps={'niteking': 2, 'mini5': 9},
+            work_order={'min_active': 12, 'target_workers': 18, 'max_workers': 18, 'max_starts_per_pass': 10},
+        )
+        # Wave 1 has dotfiles #1 (fails with exit 4 deferred) + 5 app issues; wave 2 has app #16.
+        # Because dotfiles #1 did NOT succeed and wave 2 has no dotfiles issue, wave 2 must NOT get the mark.
+        issues_app = [make_issue(10 + i, 'src/f%d.sh' % i) for i in range(6)]
+        rec_fail = run_wave(
+            {DOTFILES: [make_issue(1, 'docs/a.md')], REPO: issues_app},
+            config=cfg, elapsed=10.0, start_seconds=10.0,
+            reply=lambda cmd: fw.BabysitStartResult(4, 'deferred') if flag(cmd, '--title').startswith('#1|') else 0,
+        )
+        self.assertEqual(len(rec_fail['envs']), 7)
+        self.assertEqual(rec_fail['envs'][0]['FLEET_WATCH_DOTFILES_LANE'], 'scheduled')
+        self.assertIsNone(rec_fail['envs'][-1]['FLEET_WATCH_DOTFILES_LANE'])
+
+        # When dotfiles #1 succeeds in wave 1, wave 2 DOES get the mark.
+        rec_ok = run_wave(
+            {DOTFILES: [make_issue(1, 'docs/a.md')], REPO: issues_app},
+            config=cfg, elapsed=10.0, start_seconds=10.0,
+        )
+        self.assertEqual(len(rec_ok['envs']), 7)
+        self.assertEqual(rec_ok['envs'][-1]['FLEET_WATCH_DOTFILES_LANE'], 'scheduled')
+
+    def test_worker_startup_allows_other_repo_when_scheduled_mark_set(self):
+        """Real worker-startup.sh refuse_before_dotfiles allows the other repo with FLEET_WATCH_DOTFILES_LANE=scheduled and refuses without it."""
+        startup = ROOT / 'script/worker-startup.sh'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            (bin_dir / 'gh').write_text(
+                '#!/usr/bin/env bash\n'
+                'if [ "$1" = issue ] && [ "$2" = list ]; then\n'
+                '  echo \'[{"number":1,"labels":[{"name":"ready-for-agent"}],"title":"dot","body":"## Acceptance\\n- x","comments":[]}]\'\n'
+                '  exit 0\n'
+                'fi\n'
+                'if [ "$1" = issue ] && [ "$2" = view ]; then\n'
+                '  echo \'{"labels":[{"name":"ready-for-agent"}],"title":"app"}\'\n'
+                '  exit 0\n'
+                'fi\n'
+                'exit 0\n',
+                encoding='utf-8',
+            )
+            (bin_dir / 'orca').write_text(
+                '#!/usr/bin/env bash\n'
+                'echo \'{"ok":true,"result":{"workers":[],"tasks":[]}}\'\n',
+                encoding='utf-8',
+            )
+            (bin_dir / 'gh').chmod(0o755)
+            (bin_dir / 'orca').chmod(0o755)
+            spec_file = root / 'spec.md'
+            spec_file.write_text('Refs mingster/app#10\n\n## Acceptance\n- [ ] ok\n', encoding='utf-8')
+            startup_text = startup.read_text(encoding='utf-8')
+            liveness_start = startup_text.index("worker_liveness_py='")
+            liveness_end = startup_text.index("\n'\n", liveness_start) + 3
+            block_start = startup_text.index('drop_blocked_issues() {')
+            block_end = startup_text.index('\nrun_label_gate() {', block_start)
+            harness_file = root / 'harness.sh'
+            harness_file.write_text(
+                'set -euo pipefail\n'
+                'here="%s"\n'
+                '. "$here/lib/worker-role.sh"\n'
+                'orca=orca\n'
+                'python3=python3\n'
+                'role_class() { echo builder; }\n'
+                'die() { echo "worker-startup: $*" >&2; exit 1; }\n'
+                '%s\n%s\n'
+                'refuse_before_dotfiles "%s" "#10|fullstack-dev" "" "run_x"\n'
+                % (ROOT / 'script', startup_text[liveness_start:liveness_end], startup_text[block_start:block_end], spec_file),
+                encoding='utf-8',
+            )
+            base_env = {
+                **os.environ,
+                'PATH': '%s:%s' % (bin_dir, os.environ['PATH']),
+                'DOTFILES_REPO': DOTFILES,
+                'FLEET_WATCH_STATE': str(root / 'none.json'),
+                'WORKER_STARTUP_LOCK_DIR': str(root / 'locks'),
+            }
+            base_env.pop('FLEET_WATCH_MULTILANE', None)
+            base_env.pop('FLEET_WATCH_DOTFILES_ACTIVE', None)
+            base_env.pop('FLEET_WATCH_DOTFILES_LANE', None)
+            base_env.pop('FLEET_WATCH', None)
+
+            refused = subprocess.run(['bash', str(harness_file)], capture_output=True, text=True, env=base_env, check=False)
+            self.assertNotEqual(refused.returncode, 0, refused.stderr)
+            self.assertIn('dotfiles issue #1 is ready and not started', refused.stderr)
+
+            allowed_env = {**base_env, 'FLEET_WATCH': '1', 'FLEET_WATCH_DOTFILES_LANE': 'scheduled'}
+            allowed = subprocess.run(['bash', str(harness_file)], capture_output=True, text=True, env=allowed_env, check=False)
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
+            self.assertIn('multi-lane: allowing mingster/app#10', allowed.stderr)
+
+
+class RefillSchedulingHostSupplyAndStop(unittest.TestCase):
+    """#3259: refill wave sharing, hardware-aware host selection, non-overlapping supply, and nothing-left stop/re-arm."""
+
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+        fw.end_pass_clock()
+
+    def test_refill_shares_first_wave_with_issue_starts_on_running_pass_clock(self):
+        cfg = fleet_config(local_host='niteking', host_caps={'niteking': 2, 'mini5': 9, 'mini6': 8, 'blueDevil': 5})
+        # 10 non-overlapping ready issues (< 12 floor), refill due (state={}), clock starts at 100s with 95s per start
+        # so only ONE wave fits in the pass. Wave 1 must overlap 5 ready issues + 1 refill = 6 starts.
+        rec = run_wave(
+            {REPO: [make_issue(n) for n in range(1, 11)]},
+            config=cfg, state={}, elapsed=100.0, start_seconds=95.0,
+        )
+        self.assertEqual(rec['peak'], 6, rec['bits'])
+        self.assertIn('backlog_sweep_start=architect-pm', rec['bits'])
+        self.assertNotIn('backlog_sweep_budget=%s' % REPO, rec['bits'])
+        refills = [c for c in rec['commands'] if flag(c, '--name') == 'backlog-architect-pm']
+        self.assertEqual(len(refills), 1)
+        # Mixed wave: every local start has --local-only, every remote start has --on.
+        for cmd in rec['commands']:
+            self.assertTrue(('--local-only' in cmd) ^ ('--on' in cmd), cmd)
+
+    def test_refill_avoids_coordinator_over_load_hardware_or_cap_and_picks_remote(self):
+        cases = [
+            (
+                'load_limit',
+                lambda h, _c, _w: {'admitted': h not in ('local', 'niteking'), 'occupied': 0, 'cap': 2, 'reason': 'coordinator 1m load per core 0.80 >= 0.70'},
+                None,
+            ),
+            (
+                'hardware_limit',
+                lambda h, _c, _w: {'admitted': True, 'occupied': 0, 'cap': 2},
+                {'niteking': (8.0, 8, 8.0, 32.0), 'mini5': (1.0, 14, 1.0, 32.0)},
+            ),
+            (
+                'host_cap',
+                lambda h, _c, _w: {'admitted': True, 'occupied': 2 if h in ('local', 'niteking') else 0, 'cap': 2},
+                None,
+            ),
+        ]
+        for label, admit_fn, loads in cases:
+            with self.subTest(case=label):
+                cfg = fleet_config(
+                    local_host='niteking',
+                    host_caps={'niteking': 2, 'mini5': 9, 'mini6': 8, 'blueDevil': 5},
+                    host_load_ceilings={'niteking': 8, 'mini5': 14} if loads else None,
+                )
+                rec = run_wave(
+                    {REPO: []}, config=cfg, state={}, admit_fn=admit_fn, host_loads=loads,
+                    elapsed=20.0, start_seconds=10.0,
+                )
+                refills = [c for c in rec['commands'] if flag(c, '--name') == 'backlog-architect-pm']
+                self.assertEqual(len(refills), 1, (label, rec['bits']))
+                self.assertEqual(flag(refills[0], '--on'), 'mini5', (label, refills[0]))
+
+    def test_ready_supply_counts_only_non_overlapping_issues(self):
+        # 12 ready issues sharing one file count as 1 and trigger refill.
+        shared = [(REPO, make_issue(n, 'src/shared.sh')) for n in range(1, 13)]
+        self.assertEqual(fw.ready_supply(shared, lambda _r, _i: False), 1)
+        # 12 ready issues sharing a bundle issue count as 1.
+        bundled = [(REPO, make_issue(n, 'src/f%d.sh' % n, extra_body='Issues: #999')) for n in range(1, 13)]
+        self.assertEqual(fw.ready_supply(bundled, lambda _r, _i: False), 1)
+        # 12 ready issues with no Allowed files count as 1.
+        no_files = [(REPO, dict(make_issue(n), body='## Acceptance\n- [ ] ok\n')) for n in range(1, 13)]
+        self.assertEqual(fw.ready_supply(no_files, lambda _r, _i: False), 1)
+        # 12 separate-file issues + 1 no-files issue still count as 12 (the no-files issue does not shadow all 12).
+        mixed = [(REPO, dict(make_issue(1), body='## Acceptance\n- [ ] ok\n'))] + [
+            (REPO, make_issue(n, 'src/f%d.sh' % n)) for n in range(2, 14)
+        ]
+        self.assertEqual(fw.ready_supply(mixed, lambda _r, _i: False), 12)
+        # Different repos never conflict even with identical filenames.
+        cross = [(REPO, make_issue(n, 'src/f%d.sh' % n)) for n in range(1, 7)] + [
+            (DOTFILES, make_issue(n, 'src/f%d.sh' % n)) for n in range(1, 7)
+        ]
+        self.assertEqual(fw.ready_supply(cross, lambda _r, _i: False), 12)
+
+        # End-to-end pass: 12 issues sharing one file log backlog_floor_low=1 and start refill.
+        rec = run_wave(
+            {REPO: [make_issue(n, 'src/shared.sh') for n in range(1, 13)]},
+            state={}, elapsed=20.0, start_seconds=10.0,
+        )
+        self.assertIn('backlog_floor_low=1', rec['bits'])
+        self.assertIn('backlog_sweep_start=architect-pm', rec['bits'])
+
+    def test_refill_stops_only_on_clear_nothing_left_and_rearms_on_new_or_changed_issue_or_spec(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'app'
+            spec_dir = root / 'docs' / 'intent' / 'feat-a'
+            spec_dir.mkdir(parents=True)
+            spec_file = spec_dir / 'spec.md'
+            spec_file.write_text('Status: Proposed\n', encoding='utf-8')
+            cfg = fleet_config(repos=(REPO,), repo_roots={REPO: str(root)})
+            triage_rows = {'50': {'updated_at': '2026-12-30T00:00:00Z', 'labels': ['needs-triage']}}
+            st = {}
+
+            # Pass 1: refill starts and records dispatch id + baseline.
+            rec1 = run_wave(
+                {REPO: []}, config=cfg, state=st, now=NOW,
+                reply=lambda _c: fw.BabysitStartResult(0, '', 'ctx_refill_1'),
+                list_needs_triage=lambda _r: dict(triage_rows),
+            )
+            self.assertIn('backlog_sweep_start=architect-pm', rec1['bits'])
+            self.assertEqual(st['issue_scan_backlog_sweep_run']['dispatch_id'], 'ctx_refill_1')
+
+            # Pass 2 (40 min later): refill finished succeeded with 'Refill: nothing left' -> stops future refills.
+            done_msg = {
+                'id': 'm1', 'type': 'worker_done',
+                'body': 'Promoted: none\nFiled: none\nRefill: nothing left\n',
+                'payload': {'dispatchId': 'ctx_refill_1', 'outcome': 'succeeded'},
+            }
+            done_worker = {
+                'dispatchId': 'ctx_refill_1', 'state': 'succeeded', 'terminalState': 'released',
+                '_task_title': '#0|architect-pm',
+            }
+            rec2 = run_wave(
+                {REPO: []}, config=cfg, state=st, now=NOW + 2400,
+                workers=[done_worker], messages=[done_msg],
+                list_needs_triage=lambda _r: dict(triage_rows),
+            )
+            self.assertIn('backlog_sweep_skip_exhausted', rec2['bits'])
+            self.assertEqual(rec2['commands'], [])
+            self.assertIn('issue_scan_backlog_sweep_exhausted', st)
+
+            # Pass 3 (2 hours later): still nothing changed -> stays stopped.
+            rec3 = run_wave(
+                {REPO: []}, config=cfg, state=st, now=NOW + 7200,
+                list_needs_triage=lambda _r: dict(triage_rows),
+            )
+            self.assertIn('backlog_sweep_skip_exhausted', rec3['bits'])
+            self.assertEqual(rec3['commands'], [])
+
+            # Pass 4a: existing needs-triage issue updated -> re-arms and starts refill!
+            triage_rows['50'] = {'updated_at': '2026-12-30T02:00:00Z', 'labels': ['needs-triage']}
+            rec4 = run_wave(
+                {REPO: []}, config=cfg, state=st, now=NOW + 7500,
+                reply=lambda _c: fw.BabysitStartResult(0, '', 'ctx_refill_2'),
+                list_needs_triage=lambda _r: dict(triage_rows),
+            )
+            self.assertIn('backlog_sweep_start=architect-pm', rec4['bits'])
+
+            # Remote rejected worker_done reporting nothing left also marks exhausted.
+            remote_rejected = {
+                'id': 'm2', 'type': 'worker_done',
+                'body': 'Orca rejected this worker_done: worker_done references unknown dispatch\n\nOriginal body:\nNo unblocked needs-triage issues left. No accepted spec without tickets.',
+                'payload': {'dispatchId': 'ctx_refill_2'},
+            }
+            remote_worker = {
+                'dispatchId': 'ctx_refill_2', 'state': 'succeeded', 'terminalState': 'released',
+                '_task_title': '#0|architect-pm',
+            }
+            rec5 = run_wave(
+                {REPO: []}, config=cfg, state=st, now=NOW + 9600,
+                workers=[remote_worker], messages=[remote_rejected],
+                list_needs_triage=lambda _r: dict(triage_rows),
+            )
+            self.assertIn('backlog_sweep_skip_exhausted', rec5['bits'])
+
+            # Pass 6: spec changes from Proposed to Accepted -> re-arms immediately!
+            spec_file.write_text('Status: Accepted\n', encoding='utf-8')
+            rec6 = run_wave(
+                {REPO: []}, config=cfg, state=st, now=NOW + 9900,
+                reply=lambda _c: fw.BabysitStartResult(0, '', 'ctx_refill_3'),
+                list_needs_triage=lambda _r: dict(triage_rows),
+            )
+            self.assertIn('backlog_sweep_start=architect-pm', rec6['bits'])
+
+    def test_failed_stopped_or_unclear_refill_never_counts_as_nothing_left(self):
+        cases = [
+            ('failed', 'failed', 'Refill: nothing left'),
+            ('stopped', 'stopped', 'Refill: nothing left'),
+            ('unclear', 'succeeded', 'Finished looking through issues.'),
+            ('partial_only_specs', 'succeeded', 'No accepted spec has an unfiled ticket.'),
+            ('partial_only_triage', 'succeeded', 'No unblocked needs-triage issues left.'),
+            ('truncated_unread', 'succeeded', 'Checking backlog...\n[truncated]'),
+        ]
+        for label, outcome, body in cases:
+            with self.subTest(case=label):
+                st = {}
+                rec1 = run_wave(
+                    {REPO: []}, state=st, now=NOW,
+                    reply=lambda _c: fw.BabysitStartResult(0, '', 'ctx_r'),
+                    list_needs_triage=lambda _r: {},
+                )
+                self.assertIn('backlog_sweep_start=architect-pm', rec1['bits'])
+                worker = {'dispatchId': 'ctx_r', 'state': outcome, 'terminalState': 'released', '_task_title': '#0|architect-pm'}
+                msg = {'id': 'm1', 'type': 'worker_done', 'body': body, 'payload': {'dispatchId': 'ctx_r', 'outcome': outcome}}
+                # Before 30 minutes: skipped as recent, NOT exhausted.
+                rec2 = run_wave(
+                    {REPO: []}, state=st, now=NOW + 600, workers=[worker], messages=[msg],
+                    list_needs_triage=lambda _r: {},
+                )
+                self.assertNotIn('issue_scan_backlog_sweep_exhausted', st, label)
+                self.assertIn('backlog_sweep_skip_recent', rec2['bits'], label)
+                # At 30 minutes: runs again normally!
+                rec3 = run_wave(
+                    {REPO: []}, state=st, now=NOW + 1800, workers=[], messages=[],
+                    list_needs_triage=lambda _r: {},
+                )
+                self.assertIn('backlog_sweep_start=architect-pm', rec3['bits'], label)
+
+    def test_refill_negative_paths_unreadable_live_and_caps(self):
+        # Unreadable issue list starts no refill.
+        st = {}
+        rec_unreadable = run_wave({REPO: None}, state=st, now=NOW)
+        self.assertEqual(rec_unreadable['commands'], [])
+        self.assertIn('backlog_sweep_list_failed', rec_unreadable['bits'])
+        self.assertNotIn('issue_scan_backlog_sweep_at', st)
+
+        # Already live refill blocks a second one.
+        live_refill = live_worker('#0|architect-pm')
+        rec_live = run_wave({REPO: []}, state={}, workers=[live_refill], now=NOW)
+        self.assertEqual(rec_live['commands'], [])
+        self.assertIn('backlog_sweep_skip_live', rec_live['bits'])
+
+        # Refill counts against target_workers and max_workers when sharing wave with ready issues.
+        cfg = fleet_config(work_order={'min_active': 1, 'target_workers': 2, 'max_workers': 2, 'max_starts_per_pass': 10})
+        rec_cap = run_wave(
+            {REPO: [make_issue(1), make_issue(2)]}, config=cfg, state={}, now=NOW,
+            elapsed=20.0, start_seconds=10.0,
+        )
+        self.assertEqual(len(rec_cap['commands']), 2)
+        self.assertEqual([c for c in rec_cap['commands'] if flag(c, '--name') == 'backlog-architect-pm'], [])
+
+
+if __name__ == '__main__':
+    unittest.main()
