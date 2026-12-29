@@ -1591,7 +1591,7 @@ def _path_matches_allowed_entry(rel, entry):
     if any(ch in entry for ch in "*?["):
         return fnmatch.fnmatchcase(rel, entry)
     prefix = entry.rstrip("/")
-    return bool(prefix) and rel.startswith(prefix + "/")
+    return bool(prefix) and (rel == prefix or rel.startswith(prefix + "/"))
 
 
 def check_builder_owner_path(tool, full):
@@ -1608,7 +1608,7 @@ def check_builder_owner_path(tool, full):
     if not root:
         return
     rel = os.path.relpath(os.path.realpath(full), os.path.realpath(root)).replace("\\", "/")
-    if rel.startswith("../") or any(_path_matches_allowed_entry(rel, a) for a in brief_allowed_files(text)):
+    if rel.startswith("../") or rel in brief_allowed_files(text):
         return
     if rel in ship_protected({rel}):
         deny(f"{tool} on `{rel}` is refused: that path needs the owner, and this brief's `Allowed files:` does not name it. "
@@ -1654,7 +1654,7 @@ def _is_cache_or_state_write(full):
     home = os.path.expanduser("~")
     if any(
         _is_under_dir(full, os.path.join(home, sub))
-        for sub in (".claude/state", ".local/state/agent-team", ".cache/agent-team", "agent-state")
+        for sub in (".claude/state", ".claude/projects", ".claude/notes", ".local/state/agent-team", ".cache/agent-team", "agent-state")
     ):
         return True
     parts = os.path.normpath(full).replace("\\", "/").split("/")
@@ -1702,7 +1702,7 @@ def _tool_written_text(tool_input):
     return "\n".join(parts)
 
 
-PM_INTENT_DECISION = re.compile(r"(?im)^\s*(?:[*_#>-]\s*)*status\s*:\s*(?:accepted|rejected)\b")
+PM_INTENT_DECISION = re.compile(r"(?im)^\s*(?:[*_#>-]\s*)*status(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(?:accepted|rejected)\b")
 
 
 def check_role_write_boundary(tool, full, tool_input=None, cwd=None):
@@ -3606,8 +3606,10 @@ REMOTE_BUILD_OR_TEST_RE = re.compile(
     r"swift\s+(?:test|build)\b|next\s+build\b|tsc\b|heavy-gate\.sh\b)"
 )
 RM_SECRET_CONFIG_RE = re.compile(
-    r"(?i)\b(?:secret|secrets|config|smtp|token|tokens|env|credential|credentials|keychain|"
-    r"oauth|password|passwords|api[_ -]?key|pass|wiring)\b"
+    r"(?i)(?:\b(?:secret|secrets|smtp|token|tokens|credential|credentials|keychain|"
+    r"oauth|password|passwords|api[_ -]?key|wiring)\b|"
+    r"\bpass\s+(?:store|entry|show)\b|\benv\s*(?:var|file|key|wiring)\b|\.env\b|"
+    r"\b(?:host|missing|service)\s+config\b)"
 )
 MERGED_PR_CITE_RE = re.compile(
     r"(?i)(?:\bpr\s*#?\d+\b|pull/\d+|\bmerged\b[^.\n]{0,30}#\d+|#\d+[^.\n]{0,30}\bmerged\b)"
@@ -3632,9 +3634,10 @@ def _shell_wrapped_script(base, args):
 
 def check_polling_loop(command):
     """R3: refuse polling loops (while/until/for/watch/sleep) calling orca worker-list/check/terminal read."""
-    if not POLLING_LOOP_ORCA_RE.search(command):
+    masked = mask_inert_text(command)
+    if not POLLING_LOOP_ORCA_RE.search(masked):
         return
-    if POLLING_LOOP_CONSTRUCT_RE.search(command) or POLLING_SLEEP_RE.search(command):
+    if POLLING_LOOP_CONSTRUCT_RE.search(masked) or POLLING_SLEEP_RE.search(masked):
         deny(
             "Polling loops calling `orca` (`worker-list`, `check`, or `terminal read` in a `while`/`until`/`for`/`watch`/`sleep` loop) "
             "are refused (R3). Wait with `orca orchestration check --run <run_id> --wait "
@@ -3773,10 +3776,11 @@ def check_no_prose_bash(segment, base, args, cwd=None):
     # R4 & R5: git subcommand checks
     if base == "git":
         sub, rest, _cdir = git_subcommand(args)
-        if sub == "rebase" and worker_role:
+        if sub == "rebase" and worker_role and "--abort" not in rest:
             deny(
                 "Worker `git rebase` is refused (R4). "
-                "Update your branch with `git fetch origin main && git merge origin/main` instead."
+                "Update your branch with `git fetch origin main && git merge origin/main` instead "
+                "(only `git rebase --abort` is allowed to exit an in-progress rebase)."
             )
         if sub == "commit" and any(a == "--allow-empty" for a in rest):
             deny(
@@ -3833,10 +3837,10 @@ def check_no_prose_bash(segment, base, args, cwd=None):
                     "to dispatch the job on a host that supports it via `~/dotfiles/script/worker-startup.sh --on <host>`."
                 )
 
-    # R7: block pass show and security find-*-password -w
+    # R7: block pass show (and bare pass <entry>) and security find-*-password -w/-g
     if base == "pass":
         pos = [a for a in args if not a.startswith("-")]
-        if pos and pos[0] == "show":
+        if pos and (pos[0] == "show" or pos[0] not in {"ls", "list", "find", "init", "git", "version", "help"}):
             deny(
                 "`pass show` prints raw secret values into the session log and is refused (R7). "
                 "List entry names with `pass ls` instead."
@@ -3844,14 +3848,14 @@ def check_no_prose_bash(segment, base, args, cwd=None):
     if base == "security" and args:
         sub = next((a for a in args if not a.startswith("-")), "")
         if re.fullmatch(r"find-[a-z-]+-password", sub):
-            has_w = any(
-                a == "-w" or (a.startswith("-") and not a.startswith("--") and "w" in a[1:])
+            has_secret_flag = any(
+                a in ("-w", "-g") or (a.startswith("-") and not a.startswith("--") and any(ch in a[1:] for ch in "wg"))
                 for a in args
             )
-            if has_w:
+            if has_secret_flag:
                 deny(
-                    f"`security {sub} -w` prints raw Keychain secret values and is refused (R7). "
-                    f"Omit `-w` (`security {sub} -s <service>`) or use `security dump-keychain` to inspect item names only."
+                    f"`security {sub} -w/-g` prints raw Keychain secret values and is refused (R7). "
+                    f"Omit `-w` and `-g` (`security {sub} -s <service>`) or use `security dump-keychain` to inspect item names only."
                 )
 
     # R8: gh issue close as completed without merged PR; gh issue edit --remove-label status:進行中 with live worker
