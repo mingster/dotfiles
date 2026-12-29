@@ -181,8 +181,78 @@ has "$T/docs/agents/engineering-integration.md" 'even a new spec no worker could
 has "$T/docs/agents/team.md" 'team-facts.md` only' "template team.md says project differences go in team-facts.md only"
 has "$T/docs/agents/team-facts.md" 'team-facts.md` only' "template team-facts.md says project differences go in team-facts.md only"
 
-# Failure-path proofs (#3178): over-budget role file and missing parser-locked lines must fail.
-mkdir -p "$A/fail-role" "$A/fail-tpl/docs/agents"
+# #3247: pstack adoption in team.md, fullstack-dev.md, qa-sdet, ORCA-ADAPTER.md and opening-a-pr.md.
+has "$T/docs/agents/team.md" 'Adopt existing first (pstack)' "team.md holds Adopt existing first rule"
+has "$T/docs/agents/team.md" 'unslop' "team.md holds shared unslop rule"
+has "$T/docs/agents/team.md" 'Verify-existing-fix mode' "team.md holds canonical Verify-existing-fix mode"
+has "$T/docs/agents/team.md" 'verify-this' "team.md Verify-existing-fix points at verify-this"
+has "$T/docs/agents/team.md" 'Duplicate producer' "team.md holds Duplicate producer class"
+has "$T/docs/agents/team.md" 'Dropped source field' "team.md holds Dropped source field class"
+has "$T/docs/agents/team.md" 'Orphaned downstream reference' "team.md holds Orphaned downstream reference class"
+has "$T/docs/agents/team.md" '.agents/skills/poteto-mode/playbooks/visual-parity.md' "team.md No Silent Spec Overwrite points at visual-parity.md"
+grep '^| \*\*Strikes:\*\*' "$T/docs/agents/team.md" | grep -qF 'principle-attack-the-premise' \
+  && ok "team.md Strikes row wires principle-attack-the-premise on Strike 2" \
+  || bad "team.md Strikes row missing principle-attack-the-premise"
+lacks "$T/docs/agents/team.md" '40 to 60 lines' "team.md removes repeated 40 to 60 lines"
+lacks "$T/.claude/agents/fullstack-dev.md" '40 to 60 lines' "fullstack-dev.md removes repeated 40 to 60 lines"
+
+for tok in \
+  '.agents/skills/tdd/SKILL.md' 'architect' 'typescript-best-practices' 'fix-merge-conflicts' 'blast-radius' \
+  'principle-type-system-discipline' 'principle-boundary-discipline' 'principle-make-operations-idempotent' \
+  'principle-migrate-callers-then-delete-legacy-apis' 'principle-model-the-domain' 'principle-build-the-lever' \
+  'principle-foundational-thinking' 'principle-minimize-reader-load' 'principle-fix-root-causes' \
+  'principle-explain-the-number' 'principle-laziness-protocol' 'principle-prove-it-works' \
+  'principle-test-behavior-not-implementation' 'principle-attack-the-premise' 'make-pr-easy-to-review' \
+  '.agents/skills/poteto-mode/playbooks/perf-issue.md' '.agents/skills/poteto-mode/playbooks/hillclimb.md' \
+  '.agents/skills/poteto-mode/playbooks/authoring-a-skill.md' '.agents/skills/poteto-mode/playbooks/visual-parity.md' \
+  'Pre-PR Step-Back scan' 'e2e/' 'source vs saved fields' 'producer'; do
+  has "$T/.claude/agents/fullstack-dev.md" "$tok" "fullstack-dev.md holds $tok"
+done
+
+for tok in \
+  'blast-radius' 'principle-build-the-lever' 'principle-explain-the-number' \
+  '.agents/skills/poteto-mode/playbooks/trace-forensics.md' \
+  'Blocking carelessness classes' 'principle-attack-the-premise'; do
+  has "$T/.claude/agents/qa-sdet.md" "$tok" "qa-sdet.md holds $tok"
+done
+has "$T/docs/agents/qa-sdet-execution.md" 'verify-this' "qa-sdet-execution.md points Verify-existing-fix at verify-this"
+lacks "$T/docs/agents/qa-sdet-execution.md" 'baseline vs candidate' "qa-sdet-execution.md drops repeated baseline vs candidate prose"
+has "$T/docs/agents/qa-sdet-execution.md" 'Verdict: PASS|PASS+NOTES|FAIL' "qa-sdet-execution.md keeps Verdict format"
+
+OA="$T/.agents/skills/orca-adapter/ORCA-ADAPTER.md"
+OP="$T/.agents/skills/orca-adapter/playbooks/opening-a-pr.md"
+has "$OP" 'make-pr-easy-to-review' "opening-a-pr overlay names make-pr-easy-to-review"
+has "$OP" 'no History Cleanup, interactive rebase or force push' "opening-a-pr overlay bans history rewrite on agent branches"
+for tok in 'make-pr-easy-to-review' 'what-did-i-get-done' 'thermo-nuclear-code-quality-review' '40 to 60 lines'; do
+  has "$OA" "$tok" "ORCA-ADAPTER.md holds $tok"
+done
+
+# Every principle-* name and poteto-mode/playbooks/<file> path in template roles and team docs must exist.
+check_pstack_refs() {
+  local dir=$1 skills_dir=$2 bad_found=0 f name pb
+  for f in "$dir"/.claude/agents/*.md "$dir"/docs/agents/*.md; do
+    [ -f "$f" ] || continue
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      if [ ! -f "$skills_dir/$name/SKILL.md" ]; then
+        bad_found=1
+      fi
+    done < <(grep -oE 'principle-[a-z0-9]+(-[a-z0-9]+)*' "$f" | sort -u || true)
+    while IFS= read -r pb; do
+      [ -n "$pb" ] || continue
+      if [ ! -f "$skills_dir/poteto-mode/playbooks/$pb" ]; then
+        bad_found=1
+      fi
+    done < <(grep -oE 'poteto-mode/playbooks/[a-z0-9-]+(\.[a-z0-9-]+)*' "$f" | sed 's|^poteto-mode/playbooks/||' | sort -u || true)
+  done
+  [ "$bad_found" -eq 0 ]
+}
+check_pstack_refs "$T" "$T/.agents/skills" \
+  && ok "all principle-* names and poteto-mode/playbooks/ paths resolve to files" \
+  || bad "missing principle-* skill or poteto-mode/playbooks/ file"
+
+# Failure-path proofs (#3178, #3247): over-budget role file, missing parser-locked lines, and missing pstack refs must fail.
+mkdir -p "$A/fail-role" "$A/fail-tpl/docs/agents" "$A/fail-pstack-p/.claude/agents" "$A/fail-pstack-pb/docs/agents"
 awk 'BEGIN { for (i = 0; i < 805; i++) printf "word " }' > "$A/fail-role/big.md"
 ! check_role_budget "$A/fail-role/big.md" "$BUDGET" && ok "failure path: role over budget fails" || bad "failure path: role over budget passed"
 grep -vFx '* Production data: production holds only test data' "$T/docs/agents/deploy-facts.md" > "$A/fail-tpl/docs/agents/deploy-facts.md"
@@ -191,5 +261,9 @@ cp "$T/docs/agents/team-facts.md" "$A/fail-tpl/docs/agents/team-facts.md"
 cp "$T/docs/agents/deploy-facts.md" "$A/fail-tpl/docs/agents/deploy-facts.md"
 grep -vFx '* `team {{PROJECT_NAME}}`.' "$T/docs/agents/team-facts.md" > "$A/fail-tpl/docs/agents/team-facts.md"
 ! check_parser_locked "$A/fail-tpl" && ok "failure path: missing team shortcut line fails" || bad "failure path: missing team shortcut line passed"
+printf 'Use `principle-not-a-real-skill` here.\n' > "$A/fail-pstack-p/.claude/agents/fake.md"
+! check_pstack_refs "$A/fail-pstack-p" "$T/.agents/skills" && ok "failure path: made-up principle name rejected" || bad "failure path: made-up principle name passed"
+printf 'See `.agents/skills/poteto-mode/playbooks/not-a-real-playbook.md`.\n' > "$A/fail-pstack-pb/docs/agents/fake.md"
+! check_pstack_refs "$A/fail-pstack-pb" "$T/.agents/skills" && ok "failure path: made-up playbook path rejected" || bad "failure path: made-up playbook path passed"
 
 echo "pass=$pass fail=$fail"; [ "$fail" -eq 0 ]
