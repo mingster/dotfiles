@@ -1,9 +1,8 @@
 {
   "version": "1.0.0",
   "default_chain": [
-    "claude",
     "antigravity",
-    "grok"
+    "claude"
   ],
   "roles": {
     "elon": {
@@ -28,21 +27,16 @@
     },
     "architect-pm": {
       "tier": "strong",
-      "description": "Product architect and specification designer",
+      "description": "Product architect and specification designer. Routine triage walks Antigravity Neon high, then Claude Opus high, never Fable (#3216). With --tier strong, walks Claude Opus high, then Antigravity Neon high.",
       "chain": [
         {
-          "provider": "claude",
-          "model": "fable",
-          "effort": "high"
+          "provider": "antigravity",
+          "model": "gemini-4-neon-high"
         },
         {
           "provider": "claude",
           "model": "opus",
           "effort": "high"
-        },
-        {
-          "provider": "antigravity",
-          "model": "gemini-4-neon-high"
         }
       ]
     },
@@ -68,36 +62,32 @@
     },
     "fullstack-dev": {
       "tier": "workhorse",
-      "description": "Fullstack developer implementing features test-first. Broad work: Claude Opus, then Antigravity, then Grok (owner 2026-12-13, dotfiles#2509)",
+      "description": "Fullstack developer implementing features test-first. Antigravity Helium high, then Claude Opus medium, never Grok (owner 2026-12-26 #3055, 2026-12-27 #3106)",
       "chain": [
-        {
-          "provider": "claude",
-          "model": "opus",
-          "effort": "medium"
-        },
         {
           "provider": "antigravity",
           "model": "gemini-helium-high"
         },
         {
-          "provider": "grok",
-          "model": "grok-4.7"
+          "provider": "claude",
+          "model": "opus",
+          "effort": "medium"
         }
       ],
       "pin": true
     },
     "fullstack-dev-sensitive": {
       "tier": "strong",
-      "description": "fullstack-dev --sensitive: payments, sign-in and permissions, database schema, Chinese UI copy. Never Grok (owner 2026-12-13, dotfiles#2509)",
+      "description": "fullstack-dev --sensitive: payments, sign-in and permissions, database schema, Chinese UI copy. Antigravity Neon high, then Claude Opus high, never Grok (owner 2026-12-27 #3106)",
       "chain": [
+        {
+          "provider": "antigravity",
+          "model": "gemini-4-neon-high"
+        },
         {
           "provider": "claude",
           "model": "opus",
           "effort": "high"
-        },
-        {
-          "provider": "antigravity",
-          "model": "gemini-helium-high"
         }
       ]
     },
@@ -123,70 +113,66 @@
     },
     "qa-sdet": {
       "tier": "strong",
-      "description": "Quality assurance and dual-axis test/spec reviewer (distinct from developer models)",
+      "description": "Quality assurance and dual-axis test/spec reviewer (distinct from developer models). Defaults to Claude Opus high ahead of Fable high for non-Claude authors, and Antigravity Neon high for Claude authors; --sensitive escalates Fable high ahead of Opus high (#3216)",
       "chain": [
+        {
+          "provider": "claude",
+          "model": "opus",
+          "effort": "high"
+        },
         {
           "provider": "claude",
           "model": "fable",
           "effort": "high"
         },
         {
-          "provider": "claude",
-          "model": "opus",
-          "effort": "high"
-        },
-        {
           "provider": "antigravity",
           "model": "gemini-4-neon-high"
-        },
-        {
-          "provider": "grok",
-          "model": "grok-4.7"
         }
       ]
     },
     "release-manager": {
       "tier": "workhorse",
-      "description": "Release manager running staging promotions and deploys",
+      "description": "Release manager running staging promotions and deploys. Antigravity Helium high, then Claude Sonnet medium (owner 2026-12-27 #3106)",
       "chain": [
+        {
+          "provider": "antigravity",
+          "model": "gemini-helium-high"
+        },
         {
           "provider": "claude",
           "model": "sonnet",
           "effort": "medium"
-        },
-        {
-          "provider": "antigravity",
-          "model": "gemini-helium-high"
         }
       ]
     },
     "sales-marketing": {
       "tier": "strong",
-      "description": "Customer messaging, market analysis, and product copy. Claude Opus high, then Antigravity Neon high, never Sonnet, Light or Grok (owner 2026-12-19, dotfiles#2672)",
+      "description": "Customer messaging, market analysis, and product copy. Antigravity Neon high, then Claude Opus high, never Sonnet, Light or Grok (owner 2026-12-19 #2672, 2026-12-27 #3106)",
       "chain": [
+        {
+          "provider": "antigravity",
+          "model": "gemini-4-neon-high"
+        },
         {
           "provider": "claude",
           "model": "opus",
           "effort": "high"
-        },
-        {
-          "provider": "antigravity",
-          "model": "gemini-4-neon-high"
         }
       ]
     },
     "ux-uat": {
       "tier": "strong",
-      "description": "Product UX and design reviewer. Same models as sales-marketing (owner 2026-12-21, dotfiles#2794)",
+      "description": "Product UX and design reviewer. Same models as sales-marketing: Antigravity Neon high, then Claude Opus high (owner 2026-12-21 #2794, 2026-12-27 #3106)",
       "chain": [
+        {
+          "provider": "antigravity",
+          "model": "gemini-4-neon-high"
+        },
         {
           "provider": "claude",
           "model": "opus",
           "effort": "high"
-        },
-        {
-          "provider": "antigravity",
-          "model": "gemini-4-neon-high"
         }
       ]
     },
@@ -207,16 +193,16 @@
     },
     "support-csm": {
       "tier": "workhorse",
-      "description": "Customer support triage and telemetry diagnosis",
+      "description": "Customer support triage and telemetry diagnosis. Antigravity Helium high, then Claude Sonnet medium (owner 2026-12-27 #3106)",
       "chain": [
+        {
+          "provider": "antigravity",
+          "model": "gemini-helium-high"
+        },
         {
           "provider": "claude",
           "model": "sonnet",
           "effort": "medium"
-        },
-        {
-          "provider": "antigravity",
-          "model": "gemini-helium-high"
         }
       ]
     },
@@ -232,31 +218,22 @@
         {
           "provider": "antigravity",
           "model": "gemini-4-neon-high"
-        },
-        {
-          "provider": "grok",
-          "model": "grok-4.7"
         }
       ]
     },
     "reviewer_strong": {
       "tier": "strong",
-      "description": "Strong cold PR reviewer: Fable, then Opus, then Grok (owner 2026-12-13, #2539), then Antigravity (#2640). Each entry may carry effort and max_per_host; usage-gate pick --failed skips one exact pair (#2533).",
+      "description": "Strong cold PR reviewer: Claude Opus high, then Fable high, then Antigravity Neon high (#3216; Grok omitted #3055). --sensitive escalates Fable high ahead of Opus high; usage-gate pick --failed skips one exact pair (#2533).",
       "chain": [
-        {
-          "provider": "claude",
-          "model": "fable",
-          "effort": "high"
-        },
         {
           "provider": "claude",
           "model": "opus",
           "effort": "high"
         },
         {
-          "provider": "grok",
-          "model": "grok-4.7",
-          "max_per_host": 2
+          "provider": "claude",
+          "model": "fable",
+          "effort": "high"
         },
         {
           "provider": "antigravity",
@@ -266,21 +243,21 @@
     },
     "fullstack-dev-small": {
       "tier": "light",
-      "description": "Fix or chore touching 3 files or fewer (owner 2026-10-09)",
+      "description": "Fix or chore touching 3 files or fewer. Antigravity Helium high, then Claude Haiku (owner 2026-12-27 #3106)",
       "chain": [
-        {
-          "provider": "claude",
-          "model": "haiku"
-        },
         {
           "provider": "antigravity",
           "model": "gemini-helium-high"
+        },
+        {
+          "provider": "claude",
+          "model": "haiku"
         }
       ]
     },
     "fullstack-dev-debug": {
       "tier": "workhorse",
-      "description": "Takes over an Neon worktree stalled on bun run build or a CLI deploy step with hard environment or type errors (owner 2026-11-01)",
+      "description": "Takes over a Neon worktree stalled on bun run build or a CLI deploy step with hard environment or type errors (owner 2026-11-01)",
       "chain": [
         {
           "provider": "claude",
@@ -301,8 +278,12 @@
     },
     "fullstack-dev-strong": {
       "tier": "strong",
-      "description": "Builder unit labelled size:L: cross cutting, concurrency, money, auth, tenancy or schema (dotfiles#1216)",
+      "description": "Builder unit labelled size:L: cross cutting, concurrency, money, auth, tenancy or schema. Antigravity Neon high, then Claude Fable high, then Opus high (owner 2026-12-27 #3106)",
       "chain": [
+        {
+          "provider": "antigravity",
+          "model": "gemini-4-neon-high"
+        },
         {
           "provider": "claude",
           "model": "fable",
@@ -312,10 +293,6 @@
           "provider": "claude",
           "model": "opus",
           "effort": "high"
-        },
-        {
-          "provider": "antigravity",
-          "model": "gemini-helium-high"
         }
       ]
     }
