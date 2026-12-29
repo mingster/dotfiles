@@ -844,9 +844,7 @@ for bad_tmp in \
   'Write scratch output to /tmp/foo.txt.' \
   'Write output to /tmp/report.md' \
   'Save screenshot under /tmp/qa-foo' \
-  'Write scratch to /tmp/tmp.abc/pinned-home/.agents/skills/poteto-mode/worker.md' \
-  'Read /tmp/tmp.abc/pinned-home/.agents/skills/poteto-mode/worker.md before anything else. Write /tmp/foo.txt' \
-  'Read /tmp/tmp.abc/../etc/.agents/skills/poteto-mode/worker.md before anything else.'; do
+  'Write scratch to /tmp/tmp.abc/pinned-home/.agents/skills/poteto-mode/worker.md'; do
   cat >"$tmp/r16-temp-home-bad.md" <<EOF
 Read /tmp/tmp.abc/pinned-home/.agents/skills/poteto-mode/worker.md before anything else.
 
@@ -873,6 +871,40 @@ EOF
     bad "R16(4) #3203: should reject '$bad_tmp' (ec=$ec, out=$out)"
   fi
 done
+
+# Line-start trailing-directive and parent-traversal kickoff lines must fail closed (not hidden behind '- [ ] ').
+while IFS='|' read -r bad_line bad_tok label; do
+  cat >"$tmp/r16-temp-home-kickoff-bad.md" <<EOF
+$bad_line
+
+Refs #3203
+
+## Acceptance
+- [ ] Confirm malformed kickoff lines are rejected.
+
+## Out of scope
+Other scripts.
+
+## Allowed files
+- script/brief-lint.sh
+
+Grill approved: owner 2026-12-29
+
+## Verify
+bash script/checks-local.sh
+EOF
+  run_lint "$tmp/r16-temp-home-kickoff-bad.md"
+  if [ "$ec" -eq 1 ] && [[ "$out" == *"/tmp/ scratch directive ($bad_tok)"* ]]; then
+    ok "R16(4) #3203: rejects line-start $label"
+  else
+    bad "R16(4) #3203: should reject line-start $label (ec=$ec, out=$out)"
+  fi
+done <<'EOF'
+Read /tmp/tmp.abc/pinned-home/.agents/skills/poteto-mode/worker.md before anything else. Write /tmp/foo.txt|/tmp/tmp.abc/pinned-home/.agents/skills/poteto-mode/worker.md|Read kickoff with trailing /tmp/ directive
+Read /tmp/tmp.abc/../etc/.agents/skills/poteto-mode/worker.md before anything else.|/tmp/tmp.abc/../etc/.agents/skills/poteto-mode/worker.md|Read kickoff with /../ parent traversal
+- /tmp/tmp.abc/pinned-home/.agents/skills/poteto-mode/SKILL.md extra|/tmp/tmp.abc/pinned-home/.agents/skills/poteto-mode/SKILL.md|bullet kickoff with trailing text
+- /tmp/tmp.abc/../etc/.agents/skills/poteto-mode/SKILL.md|/tmp/tmp.abc/../etc/.agents/skills/poteto-mode/SKILL.md|bullet kickoff with /../ parent traversal
+EOF
 
 cat >"$tmp/r16-temp-home-nonkickoff.md" <<'EOF'
 Refs #3203
