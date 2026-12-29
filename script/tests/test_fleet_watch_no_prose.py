@@ -277,6 +277,11 @@ class ElonTickR13AndPlaybookTests(unittest.TestCase):
                 snap = tick.gather(args, config, rate_limit_fn=lambda: 499)
             self.assertEqual(gh_calls, [])
             self.assertTrue(snap['github_budget_paused'])
+            self.assertIn(REPO, snap['repos'])
+            self.assertIsInstance(snap['repos'][REPO]['prs'], tick.Unreadable)
+            self.assertIsInstance(snap['repos'][REPO]['issues'], tick.Unreadable)
+            self.assertIn('budget paused', str(snap['repos'][REPO]['prs']))
+            self.assertIn('budget paused', str(snap['repos'][REPO]['issues']))
             self.assertIn(tick.GITHUB_BUDGET_LOG, err.getvalue())
             self.assertEqual(tick.check_github_budget(snap), [tick.GITHUB_BUDGET_LOG])
 
@@ -303,7 +308,53 @@ class ElonTickR13AndPlaybookTests(unittest.TestCase):
                 snap = tick.gather(args, config)
             self.assertEqual(gh_calls, [])
             self.assertTrue(snap['github_budget_paused'])
+            self.assertIn(REPO, snap['repos'])
+            self.assertIsInstance(snap['repos'][REPO]['prs'], tick.Unreadable)
+            self.assertIsInstance(snap['repos'][REPO]['issues'], tick.Unreadable)
+            self.assertIn('budget paused', str(snap['repos'][REPO]['prs']))
+            self.assertIn('budget paused', str(snap['repos'][REPO]['issues']))
             self.assertIn(tick.GITHUB_BUDGET_LOG, err.getvalue())
+
+    def test_paused_gather_marks_every_repo_unreadable_and_checks_report_not_checked(self):
+        repos = [REPO, 'acme/other']
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / 'state.json'
+            state_path.write_text(json.dumps({'open_asks': {}}))
+            args = types.SimpleNamespace(run='run_t', state=str(state_path))
+            config = {
+                'pr_watch': {'repos': repos},
+                'repo_roots': {},
+                'work_order': {'target_workers': 4, 'backlog_floor': 3},
+            }
+            gh_calls = []
+            err = io.StringIO()
+            with patch.object(tick, 'gh_list', side_effect=lambda *a: gh_calls.append(a)), \
+                 patch.object(tick, 'tasks', return_value={}), \
+                 patch.object(tick, 'workers', return_value=[]), \
+                 patch.object(tick, 'cleanup_plan', return_value=[]), \
+                 patch.object(tick, 'fleet_watch_status', return_value=None), \
+                 patch.object(tick, 'waiter_alive', return_value=True), \
+                 patch.object(tick, 'real_live_count', return_value=0), \
+                 patch.object(tick, 'worker_watch', return_value=[]), \
+                 contextlib.redirect_stderr(err):
+                snap = tick.gather(args, config, rate_limit_fn=lambda: 499)
+            self.assertEqual(gh_calls, [])
+            self.assertEqual(set(snap['repos']), set(repos))
+            for repo in repos:
+                for key in ('prs', 'issues'):
+                    entry = snap['repos'][repo][key]
+                    self.assertIsInstance(entry, tick.Unreadable)
+                    self.assertIn('budget paused', str(entry))
+            lines = [line for check in tick.CHECKS for line in check(snap)]
+            joined = '\n'.join(lines)
+            self.assertIn('[W3] NOT CHECKED', joined)
+            self.assertNotIn('no ready-for-agent issue', joined)
+            self.assertNotIn('idle_seats_mean_grill', joined)
+            self.assertNotIn('backlog_floor_low', joined)
+            self.assertTrue(
+                '[M1] NOT CHECKED' in joined or '[M4] NOT CHECKED' in joined,
+                msg='expected [M1] NOT CHECKED or [M4] NOT CHECKED in:\n' + joined,
+            )
 
     def test_gather_runs_gh_scans_when_rate_limit_at_500(self):
         with tempfile.TemporaryDirectory() as tmp:

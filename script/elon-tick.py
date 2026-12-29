@@ -149,6 +149,9 @@ def gather(args, config, rate_limit_fn=None):
     repos = (config.get('pr_watch') or {}).get('repos') or (config.get('issue_scan') or {}).get('repos') or []
     if snap['github_budget_paused']:
         print(GITHUB_BUDGET_LOG, file=sys.stderr)
+        for repo in repos:
+            reason = '%s: GitHub core rate_limit < %d (budget paused)' % (repo, GITHUB_RATE_LIMIT_FLOOR)
+            snap['repos'][repo] = {'prs': Unreadable(reason), 'issues': Unreadable(reason)}
     else:
         for repo in repos:
             entry = {}
