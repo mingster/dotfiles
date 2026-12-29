@@ -607,6 +607,40 @@ class RefusedStartRules(FleetWatch3239Base):
         self.assertEqual(state2.get('issue_scan_rework_rounds', {}).get(REPO, {}).get('10', 0), 0)
         self.assertFalse(state2.get('parked'))
 
+    def test_killed_pass_stale_pending_mark_recovers_after_expiry(self):
+        """A pass killed mid-start leaves only issue_scan_pending (not rework_pending); after 600s it recovers."""
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        pr = make_pr(comments=[review_fail()])
+
+        def crash_mid_start(_cmd):
+            raise RuntimeError('simulated pass kill')
+
+        with self.assertRaises(RuntimeError):
+            self.run_pass(issues=[make_issue()], prs=[pr], state=state, start_result=crash_mid_start)
+        # No permanent rework_pending mark was written, and error cleanup cleared issue_scan_pending.
+        self.assertNotIn(HEAD, state.get('issue_scan_rework_pending', {}).get(REPO, {}))
+        self.assertEqual(state.get('issue_scan_rework_rounds', {}).get(REPO, {}).get('9', 0), 0)
+
+        # Simulate a hard SIGTERM kill that persisted issue_scan_pending before exit without running cleanup.
+        state['issue_scan_pending'] = {REPO: [5]}
+        state['issue_scan_pending_at'] = {REPO: {'5': NOW}}
+
+        # Within the 600s pending window, the issue is held as claimed.
+        starts_during, _n1, bits1, _st1, _a1 = self.run_pass(
+            issues=[make_issue()], prs=[pr], state=state, now=NOW + 60,
+        )
+        self.assertEqual(starts_during, [], bits1)
+        self.assertEqual(state['issue_scan_skips'][REPO]['5']['reason'], 'claimed')
+
+        # After 600s, issue_scan_pending expires and the fix round starts automatically.
+        starts_after, _n2, bits2, _st2, _a2 = self.run_pass(
+            issues=[make_issue()], prs=[pr], state=state, now=NOW + fw.ISSUE_PENDING_STALE_SECONDS + 1,
+        )
+        self.assertEqual(len(starts_after), 1, bits2)
+        self.assertEqual(arg(starts_after[0], '--pr'), '9')
+        self.assertEqual(state['issue_scan_rework_rounds'][REPO]['9'], 1)
+        self.assertTrue(state['issue_scan_rework'][REPO][HEAD])
+
 
 if __name__ == '__main__':
     unittest.main()

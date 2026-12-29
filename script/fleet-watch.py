@@ -8314,8 +8314,7 @@ def classify_fix_round_pr(
     if pr_has_live_worker(workers, open_pr, repo=repo, config=config):
         return None, 'issue_fix_round_live', 'fix_round_live'
     head = open_pr.get('headRefOid') or ''
-    if (state.get('issue_scan_rework', {}).get(repo, {}).get(head)
-            or state.get('issue_scan_rework_pending', {}).get(repo, {}).get(head)):
+    if state.get('issue_scan_rework', {}).get(repo, {}).get(head):
         return None, 'issue_fix_round_seen', 'fix_round_seen'
     if int(state.get('issue_scan_rework_rounds', {}).get(repo, {}).get(str(open_pr['number']), 0)) >= 2:
         return None, 'issue_fix_round_cap', 'fix_round_cap'
@@ -15691,7 +15690,10 @@ def _issue_scan_pass(
 
     def ready_issues_for(target_repo):
         if target_repo not in ready_issues_cache:
-            ready_issues_cache[target_repo] = (list_issues or fetch_ready_issues)(target_repo)
+            fetched = (list_issues or fetch_ready_issues)(target_repo)
+            if fetched is not None:
+                ready_issues_cache[target_repo] = fetched
+            return fetched
         return ready_issues_cache[target_repo]
 
     def pr_has_planned_fix_round(target_repo, pr_row):
@@ -16556,8 +16558,6 @@ def _issue_scan_pass(
             pending_list.remove(row['number'])
         pending_at.get(repo, {}).pop(str(row['number']), None)
         fix_head = (fix_pr.get('headRefOid') or '') if fix_pr else ''
-        if fix_head:
-            rework_pending.get(repo, {}).pop(fix_head, None)
         suffix = ':%s' % reason if reason else ''
         if code == AGY_SIGNIN_HELD_EXIT:
             # The antigravity start was signed out and worker-startup undid it: the host is marked, the dispatch stopped and
@@ -16651,10 +16651,6 @@ def _issue_scan_pass(
         for item in ready:
             issue_pending.setdefault(item.repo, []).append(item.row['number'])
             pending_at.setdefault(item.repo, {})[str(item.row['number'])] = now
-            if item.fix_pr:
-                fix_head = item.fix_pr.get('headRefOid') or ''
-                if fix_head:
-                    rework_pending.setdefault(item.repo, {})[fix_head] = True
         if persist_state:
             persist_state()
         tried_by_issue = {}
@@ -16666,6 +16662,10 @@ def _issue_scan_pass(
             errors = []
             for idx, (item, (result, error)) in enumerate(zip(batch, results)):
                 if error is not None:
+                    pending_list = issue_pending.get(item.repo, [])
+                    if item.row['number'] in pending_list:
+                        pending_list.remove(item.row['number'])
+                    pending_at.get(item.repo, {}).pop(str(item.row['number']), None)
                     errors.append(error)
                     continue
                 code, reason = start_result_parts(result)
@@ -16684,6 +16684,13 @@ def _issue_scan_pass(
                             continue
                 settle(item, result)
             if errors:
+                for queued in retry_batch:
+                    pending_list = issue_pending.get(queued.repo, [])
+                    if queued.row['number'] in pending_list:
+                        pending_list.remove(queued.row['number'])
+                    pending_at.get(queued.repo, {}).pop(str(queued.row['number']), None)
+                if persist_state:
+                    persist_state()
                 raise errors[0]
             batch = retry_batch
 
