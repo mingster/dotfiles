@@ -340,6 +340,62 @@ class RuntimePausesTest(unittest.TestCase):
             self.assertIsNotNone(p)
             self.assertEqual(p["_source"], path)
 
+    def test_pool_cooldown_blocks_claude_without_blocking_antigravity_or_other_pool(self):
+        pools_path = os.path.join(self.tmp.name, "claude-pool-cooldowns.json")
+        state_dir = os.path.join(self.tmp.name, "ug-state")
+        pool_1 = "11111111-1111-1111-1111-111111111111"
+        pool_2 = "22222222-2222-2222-2222-222222222222"
+        now = datetime.now(timezone.utc).timestamp()
+        fut = now + 7200
+        for host, pct, org in (("pool1-a", 20.0, pool_1), ("pool2-a", 55.0, pool_2)):
+            host_dir = os.path.join(state_dir, "hosts", host.lower())
+            os.makedirs(host_dir, exist_ok=True)
+            with open(os.path.join(host_dir, "claude-rate-limits.json"), "w", encoding="utf-8") as f:
+                json.dump({
+                    "_written_at": int(now),
+                    "org_uuid": org,
+                    "seven_day": {"used_percentage": pct, "resets_at": fut},
+                }, f)
+        agy_pools = {"gemini-pro": {"pct": 15.0, "resets_at": fut, "observed_at": now}}
+        with mock.patch.dict(os.environ, {
+                "USAGE_GATE_RUNTIME_PAUSES": self.pauses_path,
+                "USAGE_GATE_FLEET_PAUSES": self.fleet_pauses_path,
+                "USAGE_GATE_CLAUDE_POOLS": pools_path,
+            }), \
+                mock.patch.object(ug, "CONFIG", self.config_path), \
+                mock.patch.object(ug, "STATE", state_dir), \
+                mock.patch.object(ug, "this_host", return_value="coord"), \
+                mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)), \
+                mock.patch.object(ug, "read_claude_json", return_value={}), \
+                mock.patch.dict(ug.READERS, {"antigravity": lambda: agy_pools}):
+            ug.record_claude_pool_cooldown(pool_1, until=fut, reason="monthly spend limit", now=now)
+            p1_claude = ug.run("claude", None, 99.0, now=now, host="pool1-a")
+            p2_claude = ug.run("claude", None, 99.0, now=now, host="pool2-a")
+            p1_agy = ug.run("antigravity", None, 90.0, now=now, model="gemini-4-neon-high", host="pool1-a")
+        self.assertEqual((p1_claude["verdict"], p1_claude["pool_blocked"], p1_claude["org_uuid"]),
+                         ("blocked", True, pool_1))
+        self.assertEqual((p2_claude["verdict"], p2_claude["org_uuid"]), ("allowed", pool_2))
+        self.assertEqual(p1_agy["verdict"], "allowed")
+
+    def test_corrupt_pool_cooldown_json_fails_closed_even_without_runtime_pauses(self):
+        pools_path = os.path.join(self.tmp.name, "claude-pool-cooldowns.json")
+        with open(pools_path, "w", encoding="utf-8") as f:
+            f.write("{corrupt")
+        now = datetime.now(timezone.utc).timestamp()
+        with mock.patch.dict(os.environ, {
+                "USAGE_GATE_RUNTIME_PAUSES": self.pauses_path,
+                "USAGE_GATE_FLEET_PAUSES": self.fleet_pauses_path,
+                "USAGE_GATE_CLAUDE_POOLS": pools_path,
+            }), \
+                mock.patch.object(ug, "CONFIG", self.config_path), \
+                mock.patch.object(ug, "this_host", return_value="coord"), \
+                mock.patch.object(ug, "remote_claude_result", side_effect=AssertionError("must fail closed")):
+            res = ug.run("claude", None, 99.0, now=now, host="pool1-a")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = ug.main(["check", "--provider", "claude", "--host", "pool1-a"])
+        self.assertEqual((res["verdict"], res["pool_cooldown_error"], rc), ("blocked", True, 3))
+
 
 if __name__ == "__main__":
     unittest.main()
