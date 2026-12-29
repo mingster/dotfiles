@@ -898,5 +898,612 @@ class OwnerReceiptGate(unittest.TestCase):
             self.assertIsNone(fw.pr_owner_only_reason(pr, repo_root=tmp))
 
 
+class ClaudeModelLimitFailover(unittest.TestCase):
+    """#3219: detect Claude per-model quota limits on failed/stopped workers, write fleet runtime pauses, and fail over once."""
+
+    NOW = 1_798_527_600.0  # 2026-12-29T07:00:00Z (15:00+08:00)
+
+    def _worker(
+        self, did='ctx_fable', task_id='task_1', status='failed', worker_state='failed',
+        agent='claude', model='claude-fable-5-2-high', title='#7|secops-finops', terminal='term_f1',
+    ):
+        return {
+            'dispatchId': did,
+            'taskId': task_id,
+            'runId': 'run_1',
+            'dispatchStatus': status,
+            'workerState': worker_state,
+            'terminal': terminal,
+            'terminalState': 'active',
+            '_task_title': title,
+            'resource': {'worktreeId': 'path:/tmp/wt-fable'},
+            'projection': {
+                'provider': {'id': agent, 'model': model},
+                'workspace': {'id': 'path:/tmp/wt-fable'},
+            },
+        }
+
+    def _config(self):
+        return {
+            'runs': [{'id': 'run_1', 'terminal': 'term_coord'}],
+            'issue_scan': {'startup': '/bin/true', 'from_terminal': 'term_coord'},
+        }
+
+    def _orca_screen(self, *lines):
+        return json.dumps({'ok': True, 'result': {'terminal': {'tail': list(lines)}}})
+
+    def _seed_usage_gate_env(self, tmp, pauses_path, claude_pct=62.0, pause_antigravity=False):
+        """Seed isolated usage-gate state with Claude headroom (e.g. 62% used) so real usage-gate.py pick runs cleanly."""
+        state_dir = Path(tmp) / 'ug-state'
+        state_dir.mkdir(parents=True, exist_ok=True)
+        now = fw.time.time()
+        reset_ts = now + 5 * 86400
+        (state_dir / 'claude-rate-limits.json').write_text(json.dumps({
+            'seven_day': {'used_percentage': claude_pct, 'resets_at': reset_ts},
+            '_written_at': now,
+        }), encoding='utf-8')
+        orca = Path(tmp) / 'orca'
+        orca.write_text(
+            '#!/bin/sh\n'
+            'if [ "$2" = run-list ]; then echo \'{"ok":true,"result":{"runs":[{"id":"r1"}]}}\'; '
+            'else echo \'{"ok":true,"result":{"workers":[]}}\'; fi\n',
+            encoding='utf-8',
+        )
+        orca.chmod(0o755)
+        cfg = json.loads((ROOT / 'usage-gate.config.json').read_text(encoding='utf-8'))
+        cfg.pop('pauses', None)
+        if pause_antigravity:
+            future_iso = fw.datetime.datetime.fromtimestamp(
+                int(now + 4 * 86400), tz=fw.datetime.timezone.utc
+            ).strftime('%Y-%m-%dT%H:%M:%SZ')
+            cfg['pauses'] = [{'provider': 'antigravity', 'until': future_iso, 'reason': 'test agy blocked'}]
+        cfg_path = Path(tmp) / 'usage-gate.config.json'
+        cfg_path.write_text(json.dumps(cfg), encoding='utf-8')
+        return {
+            'HOME': tmp,
+            'USAGE_GATE_PRESETS': str(ROOT.parent / '.orca' / 'presets.json'),
+            'USAGE_GATE_PROJECT_PRESETS': '',
+            'USAGE_GATE_STATE': str(state_dir),
+            'USAGE_GATE_ORCA': str(orca),
+            'USAGE_GATE_CONFIG': str(cfg_path),
+            'USAGE_GATE_RUNTIME_PAUSES': str(pauses_path),
+            'USAGE_GATE_FLEET_PAUSES': str(Path(tmp) / 'no-fleet-pauses.json'),
+            'USAGE_GATE_CLAUDE_POOLS': str(Path(tmp) / 'no-pools.json'),
+            'USAGE_GATE_SSH': '',
+            'HOST_TELEMETRY_FILE': str(Path(tmp) / 'no-host-telemetry.json'),
+            'FLEET_PULL_CONFIG': str(Path(tmp) / 'no-pull.json'),
+        }
+
+    def test_detect_claude_model_quota_limit_parses_markers_and_reset_formats(self):
+        hit = fw.detect_claude_model_quota_limit(
+            "\x1b[31mYou've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)\x1b[0m",
+            worker_model=None, now=self.NOW,
+        )
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit['provider'], 'claude/fable')
+        self.assertEqual(hit['model'], 'fable')
+        self.assertEqual(hit['until'], '2027-01-04T03:00:00+08:00')
+        self.assertTrue(hit['reset_parsed'])
+
+        hit_iso = fw.detect_claude_model_quota_limit(
+            '{"error":{"code":"usageLimitReached","resetsAt":"2027-01-04T03:00:00Z"}}',
+            worker_model='claude-fable-5-2-high', now=self.NOW,
+        )
+        self.assertIsNotNone(hit_iso)
+        self.assertEqual(hit_iso['provider'], 'claude/fable')
+        self.assertEqual(hit_iso['until'], '2027-01-04T03:00:00Z')
+        self.assertEqual(hit_iso['marker'], 'usageLimitReached')
+        self.assertTrue(hit_iso['reset_parsed'])
+
+        hit_api_json = fw.detect_claude_model_quota_limit(
+            'API Error: 429 {"type":"error","error":{"type":"usage_limit_reached","resets_at":"2027-01-04T03:00:00Z"}}',
+            worker_model='fable', now=self.NOW,
+        )
+        self.assertIsNotNone(hit_api_json)
+        self.assertEqual(hit_api_json['provider'], 'claude/fable')
+        self.assertEqual(hit_api_json['until'], '2027-01-04T03:00:00Z')
+
+        hit_unquoted = fw.detect_claude_model_quota_limit(
+            'Error: usageLimitReached resetsAt=2027-01-04T03:00:00+08:00',
+            worker_model='opus', now=self.NOW,
+        )
+        self.assertEqual(hit_unquoted['provider'], 'claude/opus')
+        self.assertEqual(hit_unquoted['until'], '2027-01-04T03:00:00+08:00')
+
+        hit_weekly = fw.detect_claude_model_quota_limit(
+            'Weekly limit reached\nResets in 4h 30m',
+            worker_model='sonnet', now=self.NOW,
+        )
+        self.assertEqual(hit_weekly['provider'], 'claude/sonnet')
+        self.assertEqual(hit_weekly['until'], '2026-12-29T11:30:00Z')
+        self.assertEqual(hit_weekly['marker'], 'Weekly limit')
+        self.assertTrue(hit_weekly['reset_parsed'])
+
+        hit_bullet = fw.detect_claude_model_quota_limit(
+            'Weekly limit \u2219 resets 5pm (Asia/Taipei)',
+            worker_model='fable', now=self.NOW,
+        )
+        self.assertIsNotNone(hit_bullet)
+        self.assertEqual(hit_bullet['provider'], 'claude/fable')
+        self.assertEqual(hit_bullet['until'], '2026-12-29T17:00:00+08:00')
+
+        hit_fallback = fw.detect_claude_model_quota_limit(
+            "You've hit your limit", worker_model='fable', now=self.NOW,
+        )
+        self.assertEqual(hit_fallback['provider'], 'claude/fable')
+        self.assertEqual(hit_fallback['until'], '2026-12-29T09:00:00Z')
+        self.assertFalse(hit_fallback['reset_parsed'])
+
+        hit_past = fw.detect_claude_model_quota_limit(
+            "You've hit your limit · resets Jan 1, 2020 at 3am (UTC)",
+            worker_model='fable', now=self.NOW,
+        )
+        self.assertEqual(hit_past['until'], '2026-12-29T09:00:00Z')
+        self.assertFalse(hit_past['reset_parsed'])
+
+        hit_later = fw.detect_claude_model_quota_limit(
+            "You've hit your limit · resets 5pm (Asia/Taipei)",
+            worker_model='fable', now=self.NOW,
+        )
+        self.assertEqual(hit_later['until'], '2026-12-29T17:00:00+08:00')
+        hit_tomorrow = fw.detect_claude_model_quota_limit(
+            "You've hit your limit · resets 1pm (Asia/Taipei)",
+            worker_model='fable', now=self.NOW,
+        )
+        self.assertEqual(hit_tomorrow['until'], '2026-12-30T13:00:00+08:00')
+
+    def test_detect_matches_worker_watch_claude_stop_phrases_and_rejects_quoted_assertions(self):
+        hit_weekly_phrase = fw.detect_claude_model_quota_limit(
+            'You have hit your weekly limit (1% left)',
+            worker_model='claude-fable-5-2-high', now=self.NOW,
+        )
+        self.assertIsNotNone(hit_weekly_phrase)
+        self.assertEqual(hit_weekly_phrase['provider'], 'claude/fable')
+        self.assertEqual(hit_weekly_phrase['marker'], 'Weekly limit')
+
+        hit_weekly_contraction = fw.detect_claude_model_quota_limit(
+            "You've hit your weekly limit · resets Jan 4, 2027 at 3am (Asia/Taipei)",
+            worker_model='opus', now=self.NOW,
+        )
+        self.assertIsNotNone(hit_weekly_contraction)
+        self.assertEqual(hit_weekly_contraction['provider'], 'claude/opus')
+        self.assertEqual(hit_weekly_contraction['until'], '2027-01-04T03:00:00+08:00')
+
+        hit_usage_no_colon = fw.detect_claude_model_quota_limit(
+            'Claude usage limit reached. Your limit will reset at 5pm (Asia/Taipei)',
+            worker_model='claude-opus-5-6', now=self.NOW,
+        )
+        self.assertIsNotNone(hit_usage_no_colon)
+        self.assertEqual(hit_usage_no_colon['provider'], 'claude/opus')
+        self.assertEqual(hit_usage_no_colon['marker'], 'usageLimitReached')
+        self.assertEqual(hit_usage_no_colon['until'], '2026-12-29T17:00:00+08:00')
+        self.assertTrue(hit_usage_no_colon['reset_parsed'])
+
+        hit_usage_colon = fw.detect_claude_model_quota_limit(
+            'Claude: usage limit reached. Resets in 3h',
+            worker_model='sonnet', now=self.NOW,
+        )
+        self.assertIsNotNone(hit_usage_colon)
+        self.assertEqual(hit_usage_colon['provider'], 'claude/sonnet')
+        self.assertEqual(hit_usage_colon['until'], '2026-12-29T10:00:00Z')
+
+        hit_your_usage = fw.detect_claude_model_quota_limit(
+            "You've hit your usage limit",
+            worker_model='fable', now=self.NOW,
+        )
+        self.assertIsNotNone(hit_your_usage)
+        self.assertEqual(hit_your_usage['provider'], 'claude/fable')
+
+        # Non-stop status warning and quoted assertions must never match
+        for rejected in (
+            'FAIL: banner should read "Weekly limit"',
+            'AssertionError: "Claude usage limit reached" not in out',
+            'expect(msg).toContain("You have hit your weekly limit")',
+            'expected = \'{"error":{"code":"usageLimitReached"}}\'',
+            '   ⚠ weekly limit: 25% left · resets at 1:03 PM on 20 Oct · /status',
+            '  12 | Claude usage limit reached',
+            '+ You have hit your weekly limit',
+        ):
+            with self.subTest(line=rejected):
+                self.assertIsNone(fw.detect_claude_model_quota_limit(rejected, worker_model='fable', now=self.NOW))
+
+    def test_runtime_pause_write_is_atomic_idempotent_locked_and_preserves_corrupt_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            pauses.write_text(json.dumps({
+                'schema': 1,
+                'pauses': [{'provider': 'grok', 'until': '2027-02-01T00:00:00Z', 'reason': 'existing'}],
+            }), encoding='utf-8')
+            res = fw.write_claude_model_runtime_pause(
+                'claude-fable-5-2-high', '2027-01-04T03:00:00+08:00', 'runtime test',
+                now=self.NOW, path=pauses,
+            )
+            self.assertTrue(res['ok'])
+            self.assertTrue(res['written'])
+            self.assertTrue(Path(str(pauses) + '.lock').exists())
+            doc = json.loads(pauses.read_text(encoding='utf-8'))
+            self.assertEqual(doc['schema'], 1)
+            by_prov = {p['provider']: p for p in doc['pauses']}
+            self.assertIn('grok', by_prov)
+            self.assertEqual(by_prov['claude/fable']['scope'], 'fleet')
+            self.assertEqual(by_prov['claude/fable']['until'], '2027-01-04T03:00:00+08:00')
+
+            res2 = fw.write_claude_model_runtime_pause(
+                'fable', '2027-01-02T00:00:00+08:00', 'shorter',
+                now=self.NOW, path=pauses,
+            )
+            self.assertTrue(res2['ok'])
+            self.assertFalse(res2['written'])
+            self.assertEqual(
+                {p['provider']: p for p in json.loads(pauses.read_text(encoding='utf-8'))['pauses']}['claude/fable']['until'],
+                '2027-01-04T03:00:00+08:00',
+            )
+
+            longer_iso = '2027-01-10T00:00:00Z'
+            local_longer = Path(tmp) / 'local-longer-pauses.json'
+            local_longer.write_text(json.dumps({
+                'schema': 1,
+                'pauses': [{'provider': 'claude/fable', 'until': longer_iso, 'reason': 'manual longer pause'}],
+            }), encoding='utf-8')
+            res_long = fw.write_claude_model_runtime_pause(
+                'fable', '2027-01-04T03:00:00+08:00', 'shorter runtime',
+                now=self.NOW, path=local_longer,
+            )
+            self.assertTrue(res_long['ok'])
+            self.assertTrue(res_long['written'])
+            upgraded = json.loads(local_longer.read_text(encoding='utf-8'))['pauses'][0]
+            self.assertEqual(upgraded['scope'], 'fleet')
+            self.assertEqual(upgraded['until'], longer_iso)
+
+            corrupt = Path(tmp) / 'corrupt-pauses.json'
+            corrupt.write_text('{corrupt', encoding='utf-8')
+            bad = fw.write_claude_model_runtime_pause(
+                'fable', '2027-01-04T03:00:00+08:00', 'runtime test',
+                now=self.NOW, path=corrupt,
+            )
+            self.assertFalse(bad['ok'])
+            self.assertEqual(corrupt.read_text(encoding='utf-8'), '{corrupt')
+
+    def test_runtime_pause_lock_oserror_fails_closed_and_emits_urgent_notice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Make parent path a regular file so entering _runtime_pauses_lock raises OSError (FileExistsError/NotADirectoryError)
+            blocker_file = Path(tmp) / 'not-a-dir'
+            blocker_file.write_text('x', encoding='utf-8')
+            pauses = blocker_file / 'usage-gate-runtime-pauses.json'
+
+            res = fw.write_claude_model_runtime_pause(
+                'fable', '2027-01-04T03:00:00+08:00', 'runtime test',
+                now=self.NOW, path=pauses,
+            )
+            self.assertFalse(res['ok'])
+            self.assertFalse(res['written'])
+            self.assertTrue(res['error'])
+
+            # Also test lock file open OSError (lock path is an existing directory)
+            pauses2 = Path(tmp) / 'pauses2.json'
+            (Path(tmp) / 'pauses2.json.lock').mkdir()
+            starts = []
+            screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+            state = {'own_dispatches': {'ctx_lock_err': {'kind': 'secops'}}}
+            summary = fw.claude_model_limit_watch(
+                self._config(), [self._worker(did='ctx_lock_err')], state=state, now=self.NOW,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_never'},
+                pauses_path=pauses2,
+            )
+            self.assertEqual(starts, [])
+            self.assertEqual(summary['paused'], [])
+            self.assertEqual(len(summary['blocked']), 1)
+            self.assertEqual(len(summary['notices']), 1)
+            self.assertIsInstance(summary['notices'][0], fw.Urgent)
+            self.assertIn('could not write runtime pause', summary['notices'][0])
+            self.assertTrue(state['own_dispatches']['ctx_lock_err']['startup_handled'])
+
+    def test_failed_fable_worker_writes_fleet_pause_and_restarts_once_on_real_usage_gate_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            env = self._seed_usage_gate_env(tmp, pauses, claude_pct=62.0)
+            env.pop('USAGE_GATE_CLI', None)
+            now = fw.time.time()
+            future_iso = fw.datetime.datetime.fromtimestamp(
+                int(now + 4 * 86400), tz=fw.datetime.timezone.utc
+            ).strftime('%Y-%m-%dT%H:%M:%SZ')
+            screen = self._orca_screen(
+                'Claude Code session ended',
+                "You've hit your Fable limit · resets %s" % future_iso,
+            )
+            worker = self._worker(
+                did='ctx_fable_1', task_id='task_sec_7', status='failed', worker_state='stopped',
+                agent='claude', model='claude-fable-5-2-high', title='#7|secops-finops',
+            )
+            state = {'own_dispatches': {'ctx_fable_1': {'kind': 'secops', 'repo': REPO, 'pr': 7, 'head': HEAD}}}
+            rpc_calls = []
+            starts = []
+
+            def fake_rpc(*args):
+                rpc_calls.append(args)
+                return {'ok': True}
+
+            def fake_start(cmd):
+                starts.append(cmd)
+                return {'dispatchId': 'ctx_opus_backup'}
+
+            with unittest.mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop('USAGE_GATE_CLI', None)
+                summary = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=now,
+                    read=lambda _t, _e: screen, rpc_call=fake_rpc, run_restart=fake_start,
+                    pauses_path=pauses,
+                )
+                summary2 = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=now + 60,
+                    read=lambda _t, _e: screen, rpc_call=fake_rpc, run_restart=fake_start,
+                    pauses_path=pauses,
+                )
+
+            self.assertEqual(len(summary['paused']), 1)
+            self.assertEqual(summary['paused'][0]['provider'], 'claude/fable')
+            self.assertEqual(summary['paused'][0]['until'], future_iso)
+            doc = json.loads(pauses.read_text(encoding='utf-8'))
+            self.assertEqual(len(doc['pauses']), 1)
+            self.assertEqual(doc['pauses'][0]['provider'], 'claude/fable')
+            self.assertEqual(doc['pauses'][0]['scope'], 'fleet')
+            self.assertEqual(doc['pauses'][0]['until'], future_iso)
+
+            self.assertEqual(len(starts), 1)
+            cmd = starts[0]
+            self.assertEqual(cmd[cmd.index('--retry-of') + 1], 'ctx_fable_1')
+            self.assertEqual(cmd[cmd.index('--agent') + 1], 'claude')
+            self.assertEqual(cmd[cmd.index('--model') + 1], 'opus')
+            self.assertNotEqual(cmd[cmd.index('--model') + 1], 'fable')
+            self.assertEqual(summary['restarted'][0]['newDispatchId'], 'ctx_opus_backup')
+            self.assertTrue(state['own_dispatches']['ctx_fable_1']['restarted'])
+            self.assertEqual(state['own_dispatches']['ctx_opus_backup']['retry_of'], 'ctx_fable_1')
+            self.assertEqual(state['own_dispatches']['ctx_opus_backup']['model'], 'opus')
+            self.assertEqual(summary2['restarted'], [])
+            self.assertTrue(any(c[:2] == ('orchestration', 'worker-release') for c in rpc_calls))
+
+    def test_non_quota_failures_never_write_pause_or_restart(self):
+        cases = (
+            ('test-failure', 'FAIL: test_checkout\nAssertionError: expected 200 got 500\nFAILED (failures=1)'),
+            ('quoted-weekly-limit', 'FAIL: banner should read "Weekly limit"\nFAILED (failures=1)'),
+            ('quoted-hit-limit', 'AssertionError: "You\'ve hit your limit" not found in output'),
+            ('quoted-usage-limit', 'E       assert "usageLimitReached" in response.text'),
+            ('quoted-json-fixture', 'expected = \'{"error":{"code":"usageLimitReached"}}\''),
+            ('diff-weekly-limit', '+    expected = "Weekly limit reached"'),
+            ('syntax-error', '  File "app.py", line 14\nSyntaxError: invalid syntax'),
+            ('auth-error', 'Error: 401 Unauthorized: authentication_error: invalid x-api-key'),
+            ('empty-output', ''),
+        )
+        for name, output in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+                starts = []
+                picks = []
+                state = {}
+                summary = fw.claude_model_limit_watch(
+                    self._config(), [self._worker()], state=state, now=self.NOW,
+                    read=lambda _t, _e, text=output: self._orca_screen(*text.splitlines()),
+                    rpc_call=lambda *_a: {'ok': True},
+                    pick=lambda *a, **kw: picks.append((a, kw)) or None,
+                    run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_bad'},
+                    pauses_path=pauses,
+                )
+                self.assertFalse(pauses.exists(), name)
+                self.assertEqual(starts, [], name)
+                self.assertEqual(picks, [], name)
+                self.assertEqual(
+                    summary, {'paused': [], 'restarted': [], 'blocked': [], 'deferred': [], 'notices': []}, name,
+                )
+
+    def test_live_succeeded_and_non_claude_workers_are_ignored(self):
+        screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+        ignored = (
+            self._worker(did='ctx_live', status='running', worker_state='ready'),
+            self._worker(did='ctx_ok', status='completed', worker_state='succeeded'),
+            self._worker(did='ctx_agy', agent='antigravity', model='claude-opus-4-6-thinking'),
+            self._worker(did='ctx_agy_slash', agent='antigravity/claude-opus-4-6-thinking', model=''),
+            self._worker(did='ctx_grok', agent='grok', model='grok-4.7'),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            reads = []
+            starts = []
+            summary = fw.claude_model_limit_watch(
+                self._config(), list(ignored), state={}, now=self.NOW,
+                read=lambda t, _e: reads.append(t) or screen,
+                rpc_call=lambda *_a: {'ok': True},
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_x'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(reads, [])
+            self.assertEqual(starts, [])
+            self.assertFalse(pauses.exists())
+            self.assertEqual(summary, {'paused': [], 'restarted': [], 'blocked': [], 'deferred': [], 'notices': []})
+
+    def test_claude_slash_model_agent_form_pauses_and_restarts_on_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            worker = {
+                'dispatchId': 'ctx_slash',
+                'taskId': 'task_slash',
+                'runId': 'run_1',
+                'dispatchStatus': 'failed',
+                'workerState': 'failed',
+                'agent': 'claude/claude-opus-5-6',
+                'terminal': 'term_slash',
+                'terminalState': 'active',
+                '_task_title': '#9|qa-sdet',
+                'resource': {'worktreeId': 'path:/tmp/wt-slash'},
+            }
+            self.assertEqual(fw._worker_claude_identity(worker), (True, 'claude-opus-5-6'))
+            rpc_calls = []
+            starts = []
+
+            def fake_rpc(*args):
+                rpc_calls.append(args)
+                if args[:2] == ('terminal', 'read'):
+                    return {'terminal': {'tail': ["You've hit your limit · resets Jan 4, 2027 at 3am (Asia/Taipei)"]}}
+                return {'ok': True}
+
+            summary = fw.claude_model_limit_watch(
+                self._config(), [worker], state={}, now=self.NOW,
+                rpc_call=fake_rpc,
+                pick=lambda _role, **_kw: {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}},
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_slash_backup'},
+                pauses_path=pauses,
+            )
+            self.assertIn(('terminal', 'read', '--terminal', 'term_slash', '--screen'), rpc_calls)
+            doc = json.loads(pauses.read_text(encoding='utf-8'))
+            self.assertEqual(doc['pauses'][0]['provider'], 'claude/opus')
+            self.assertEqual(doc['pauses'][0]['scope'], 'fleet')
+            self.assertEqual(len(starts), 1)
+            self.assertEqual(starts[0][starts[0].index('--agent') + 1], 'antigravity')
+            self.assertEqual(starts[0][starts[0].index('--model') + 1], 'gemini-4-neon-high')
+            self.assertEqual(summary['restarted'][0]['newDispatchId'], 'ctx_slash_backup')
+
+    def test_transient_start_refusal_defers_without_releasing_and_retries_next_pass(self):
+        for mode in ('return-code', 'raised-exception'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+                screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+                worker = self._worker(did='ctx_defer_' + mode, title='#7|secops-finops')
+                state = {'own_dispatches': {worker['dispatchId']: {'kind': 'secops'}}}
+                rpc_calls = []
+                attempts = []
+
+                def fake_restart(cmd, _mode=mode, _attempts=attempts):
+                    _attempts.append(cmd)
+                    if len(_attempts) == 1:
+                        if _mode == 'return-code':
+                            return 3
+                        err = fw.OrcaReadError('orca CLI failed')
+                        err.__cause__ = subprocess.CalledProcessError(4, cmd, '', 'host cap full')
+                        raise err
+                    return {'dispatchId': 'ctx_retry_ok'}
+
+                summary1 = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=self.NOW,
+                    read=lambda _t, _e: screen,
+                    rpc_call=lambda *a: rpc_calls.append(a) or {'ok': True},
+                    pick=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                    run_restart=fake_restart,
+                    pauses_path=pauses,
+                )
+                self.assertEqual(len(summary1['deferred']), 1)
+                self.assertEqual(summary1['restarted'], [])
+                self.assertEqual(summary1['notices'], [])
+                self.assertNotIn(worker['dispatchId'], state['claude_model_limit_handled'])
+                self.assertTrue(state['own_dispatches'][worker['dispatchId']]['startup_handled'])
+                self.assertFalse(any(c[:2] == ('orchestration', 'worker-release') for c in rpc_calls))
+
+                summary2 = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=self.NOW + 60,
+                    read=lambda _t, _e: screen,
+                    rpc_call=lambda *a: rpc_calls.append(a) or {'ok': True},
+                    pick=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                    run_restart=fake_restart,
+                    pauses_path=pauses,
+                )
+                self.assertEqual(len(summary2['restarted']), 1)
+                self.assertEqual(summary2['restarted'][0]['newDispatchId'], 'ctx_retry_ok')
+                self.assertTrue(any(c[:2] == ('orchestration', 'worker-release') for c in rpc_calls))
+
+    def test_missed_deadline_marks_startup_handled_and_defers_without_restarting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+            worker = self._worker(did='ctx_deadline', title='#7|secops-finops')
+            state = {'own_dispatches': {'ctx_deadline': {'kind': 'secops'}}}
+            starts = []
+            with unittest.mock.patch.object(fw, 'start_fits_pass', return_value=False):
+                summary = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=self.NOW,
+                    read=lambda _t, _e: screen,
+                    rpc_call=lambda *_a: {'ok': True},
+                    pick=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                    run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_never'},
+                    pauses_path=pauses,
+                )
+            self.assertEqual(starts, [])
+            self.assertEqual(len(summary['deferred']), 1)
+            self.assertEqual(summary['deferred'][0]['reason'], 'deadline')
+            self.assertTrue(state['own_dispatches']['ctx_deadline']['startup_handled'])
+            self.assertNotIn('ctx_deadline', state['claude_model_limit_handled'])
+
+    def test_all_backups_blocked_exit_3_fails_closed_without_restarting_or_crashing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            env = self._seed_usage_gate_env(tmp, pauses, claude_pct=62.0, pause_antigravity=True)
+            now = fw.time.time()
+            future_iso = fw.datetime.datetime.fromtimestamp(
+                int(now + 4 * 86400), tz=fw.datetime.timezone.utc
+            ).strftime('%Y-%m-%dT%H:%M:%SZ')
+            pauses.write_text(json.dumps({
+                'schema': 1,
+                'pauses': [{'provider': 'claude/opus', 'scope': 'fleet', 'until': future_iso, 'reason': 'opus out'}],
+            }), encoding='utf-8')
+            worker = self._worker(did='ctx_fable_blocked', title='#7|secops-finops')
+            state = {'own_dispatches': {'ctx_fable_blocked': {'kind': 'secops'}}}
+            starts = []
+            screen = self._orca_screen("You've hit your Fable limit · resets %s" % future_iso)
+
+            with unittest.mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop('USAGE_GATE_CLI', None)
+                summary = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=now,
+                    read=lambda _t, _e: screen,
+                    rpc_call=lambda *_a: {'ok': True},
+                    run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_never'},
+                    pauses_path=pauses,
+                )
+
+            self.assertEqual(starts, [])
+            self.assertEqual(len(summary['paused']), 1)
+            self.assertEqual(len(summary['blocked']), 1)
+            self.assertEqual(summary['blocked'][0]['reason'], 'no_backup')
+            self.assertEqual(len(summary['notices']), 1)
+            self.assertIsInstance(summary['notices'][0], fw.Urgent)
+            self.assertIn('no backup model available', summary['notices'][0])
+            self.assertTrue(state['own_dispatches']['ctx_fable_blocked']['startup_handled'])
+            by_prov = {p['provider']: p for p in json.loads(pauses.read_text(encoding='utf-8'))['pauses']}
+            self.assertIn('claude/fable', by_prov)
+            self.assertIn('claude/opus', by_prov)
+
+    def test_never_reuses_paused_model_even_if_pick_returns_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            starts = []
+            screen = self._orca_screen("You've hit your limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+            summary = fw.claude_model_limit_watch(
+                self._config(), [self._worker(did='ctx_same', model='fable')], state={}, now=self.NOW,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                pick=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'claude-fable-5-2-high', 'eligible': True}},
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_never'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(starts, [])
+            self.assertEqual(summary['restarted'], [])
+            self.assertEqual(summary['blocked'][0]['reason'], 'no_backup')
+
+    def test_pick_role_exit_3_fails_closed_and_passes_skip_model(self):
+        seen = []
+
+        def fake_run(command, **_kw):
+            seen.append(command)
+            return subprocess.CompletedProcess(
+                command, 3,
+                stdout=json.dumps({'selected': {'provider': 'claude', 'model': 'opus'}, 'candidates': []}),
+                stderr='queue',
+            )
+
+        data = fw.pick_role('secops-finops', run=fake_run, skip_model='fable')
+        self.assertIn('--skip-model', seen[0])
+        self.assertIn('fable', seen[0])
+        self.assertIsNone(data['selected'])
+
+
 if __name__ == '__main__':
     unittest.main()
