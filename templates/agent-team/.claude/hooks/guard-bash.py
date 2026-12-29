@@ -1634,6 +1634,8 @@ def check_builder_allowed_files(tool, full):
     rel = os.path.relpath(os.path.realpath(full), os.path.realpath(root)).replace("\\", "/")
     if rel.startswith("../"):
         return
+    if rel == "active_run.md" or rel == ".scratch" or rel.startswith(".scratch/"):
+        return
     if any(_path_matches_allowed_entry(rel, a) for a in allowed):
         return
     sample = ", ".join(sorted(allowed)[:8])
@@ -3673,27 +3675,105 @@ def _check_xcodebuild_qa_sdet(args):
         )
 
 
-def _active_worker_holding_issue(issue_num):
-    out = gate_run(["orca", "orchestration", "worker-list", "--json", "--limit", "100"], None)
-    if not out:
-        return None
+def _orca_json_result(subargs):
+    """Run `orca orchestration <subargs>` and return (result_dict, error_str)."""
+    out = gate_run(["orca", "orchestration"] + list(subargs), None)
+    if out is None:
+        return None, f"`orca orchestration {subargs[0]}` failed or timed out"
     try:
-        workers = json.loads(out).get("result", {}).get("workers", [])
+        payload = json.loads(out)
     except Exception:
-        return None
-    pat = re.compile(rf"(?:^|[^0-9])(?:#|issue[-:/]?){re.escape(str(issue_num))}(?:[^0-9]|$)", re.I)
-    for w in workers:
-        if not isinstance(w, dict):
-            continue
-        if w.get("terminalState") == "released" or w.get("state") in SETTLED_STATES:
-            continue
-        fields = " ".join(
-            str(w.get(k) or "")
-            for k in ("title", "taskTitle", "branch", "worktree", "name", "issue", "spec")
-        )
-        if str(w.get("issue") or "") == str(issue_num) or pat.search(fields):
-            return w.get("dispatchId") or w.get("terminal") or w.get("title") or "active-worker"
-    return None
+        return None, f"`orca orchestration {subargs[0]}` returned invalid JSON"
+    if not isinstance(payload, dict) or payload.get("ok") is False:
+        return None, f"`orca orchestration {subargs[0]}` returned an error response"
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        return None, f"`orca orchestration {subargs[0]}` response missing `result` object"
+    return result, None
+
+
+def _active_worker_holding_issue(issue_num):
+    """R8: return (holder_id, error_str); fail closed when Orca worker/task data cannot be read."""
+    result, err = _orca_json_result(["worker-list", "--json", "--limit", "100"])
+    if err:
+        return None, err
+    workers = result.get("workers")
+    if not isinstance(workers, list):
+        return None, "`orca orchestration worker-list` response missing `workers` list"
+
+    live_workers = [
+        w for w in workers
+        if isinstance(w, dict)
+        and w.get("terminalState") != "released"
+        and w.get("state") not in SETTLED_STATES
+    ]
+    if not live_workers:
+        return None, None
+
+    run_ids = []
+    scope = result.get("scope")
+    if isinstance(scope, dict) and isinstance(scope.get("run"), str) and scope["run"].strip():
+        run_ids.append(scope["run"].strip())
+    for w in live_workers:
+        for rk in ("runId", "run_id"):
+            rv = w.get(rk)
+            if isinstance(rv, str) and rv.strip() and rv.strip() not in run_ids:
+                run_ids.append(rv.strip())
+
+    need_tasks = any(isinstance(w.get("taskId"), str) and w["taskId"].strip() for w in live_workers)
+    tasks_by_id = {}
+    if need_tasks:
+        if not run_ids:
+            run_res, run_err = _orca_json_result(["run-list", "--json"])
+            if run_err:
+                return None, run_err
+            runs = run_res.get("runs")
+            if not isinstance(runs, list):
+                return None, "`orca orchestration run-list` response missing `runs` list"
+            for r in runs:
+                if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"].strip():
+                    rid = r["id"].strip()
+                    if rid not in run_ids:
+                        run_ids.append(rid)
+        for run_id in run_ids:
+            t_res, t_err = _orca_json_result(["task-list", "--run", run_id, "--full", "--json"])
+            if t_err:
+                return None, t_err
+            t_rows = t_res.get("tasks")
+            if not isinstance(t_rows, list):
+                return None, f"`orca orchestration task-list --run {run_id}` response missing `tasks` list"
+            for t in t_rows:
+                if isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"]:
+                    tasks_by_id[t["id"]] = t
+
+    issue_str = re.escape(str(issue_num))
+    text_pat = re.compile(rf"(?:#|\bissue(?::\s*|[-/\s])?){issue_str}(?!\d)", re.I)
+    ws_pat = re.compile(rf"(?:^|[^A-Za-z0-9]|issue){issue_str}(?:[^A-Za-z0-9]|$)", re.I)
+
+    for w in live_workers:
+        tid = w.get("taskId")
+        task = tasks_by_id.get(tid) if isinstance(tid, str) and tid else None
+        matched = False
+        if task is not None:
+            title_fields = " ".join(
+                str(task.get(k) or "")
+                for k in ("task_title", "title", "display_name")
+            )
+            if text_pat.search(title_fields):
+                matched = True
+            else:
+                spec = str(task.get("spec") or "")
+                if spec and text_pat.search(spec):
+                    matched = True
+        else:
+            ws = str(w.get("workspace") or "")
+            ws_path = ws.split("::", 1)[1] if "::" in ws else ws
+            ws_leaf = os.path.basename(ws_path.rstrip("/\\"))
+            if ws_leaf and ws_pat.search(ws_leaf):
+                matched = True
+        if matched:
+            return w.get("dispatchId") or w.get("terminal") or tid or "active-worker", None
+    return None, None
 
 
 def _gh_flag_values(args, names):
@@ -3878,7 +3958,13 @@ def check_no_prose_bash(segment, base, args, cwd=None):
             if "status:進行中" in removed:
                 pos = [a for a in args[2:] if not a.startswith("-") and a.isdigit()]
                 if pos:
-                    holder = _active_worker_holding_issue(pos[0])
+                    holder, err = _active_worker_holding_issue(pos[0])
+                    if err:
+                        deny(
+                            f"Removing `status:進行中` from #{pos[0]} is refused because the Orca worker list could not be read ({err}) (R8). "
+                            "Verify Orca is reachable with `orca orchestration worker-list --json --limit 100`, confirm no active worker holds "
+                            f"#{pos[0]}, and retry `gh issue edit {pos[0]} --remove-label status:進行中`."
+                        )
                     if holder:
                         deny(
                             f"Removing `status:進行中` from #{pos[0]} is refused while an active worker (`{holder}`) holds it (R8). "

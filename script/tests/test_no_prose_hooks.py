@@ -370,20 +370,111 @@ class TestGuardBashR1ToR9(HookTestBase):
         self.assertGuardAllowed("Bash", {"command": 'gh issue close 123 --comment "Merged https://github.com/mingster/dotfiles/pull/456"'})
         self.assertGuardAllowed("Bash", {"command": 'gh issue close 123 --reason "not planned" --comment "duplicate"'})
 
+        # R8: real Orca worker-list (no title key) joined to task-list --run <id>, plus workspace fallback and fail-closed
         self.write_fake_bin(
             "orca",
-            'cat <<\'JSON\'\n{"ok":true,"result":{"workers":[{"dispatchId":"ctx_live","state":"running","terminalState":"active","title":"#123|fullstack-dev"}]}}\nJSON',
+            '''sub="${2:-}"
+case "$sub" in
+  worker-list)
+    cat <<'JSON'
+{"ok":true,"result":{"workers":[{"dispatchId":"ctx_live","taskId":"task_123","state":"ready","outcome":"in_progress","liveness":"live","agent":"claude","terminal":"term_1","terminalState":"active","workspace":"ws_0::/workspaces/example/ws_0","host":"local"}]}}
+JSON
+    ;;
+  run-list)
+    cat <<'JSON'
+{"ok":true,"result":{"runs":[{"id":"run_test1"}]}}
+JSON
+    ;;
+  task-list)
+    if [[ " $* " == *" --run run_test1 "* ]]; then
+      cat <<'JSON'
+{"ok":true,"result":{"tasks":[{"id":"task_123","run_id":"run_test1","task_title":"#123|fullstack-dev","display_name":"#123|fullstack-dev","spec":"Issue: #123","status":"in_progress","dispatch_id":"ctx_live","assignee_handle":"term_1"}]}}
+JSON
+    else
+      cat <<'JSON'
+{"ok":true,"result":{"tasks":[]}}
+JSON
+    fi
+    ;;
+esac''',
         )
         self.assertGuardDenied(
             "Bash",
             {"command": "gh issue edit 123 --remove-label status:進行中"},
             needle="active worker",
         )
+        # Whole-number matching: issue 12 must not match a worker on #123
+        self.assertGuardAllowed("Bash", {"command": "gh issue edit 12 --remove-label status:進行中"})
         self.assertGuardAllowed("Bash", {"command": "gh issue edit 999 --remove-label status:進行中"})
 
+        # Workspace fallback when task row is missing
         self.write_fake_bin(
             "orca",
-            'cat <<\'JSON\'\n{"ok":true,"result":{"workers":[{"dispatchId":"ctx_done","state":"succeeded","terminalState":"released","title":"#123|fullstack-dev"}]}}\nJSON',
+            '''sub="${2:-}"
+case "$sub" in
+  worker-list)
+    cat <<'JSON'
+{"ok":true,"result":{"workers":[{"dispatchId":"ctx_ws","taskId":"task_missing","state":"ready","outcome":"in_progress","liveness":"live","agent":"claude","terminal":"term_2","terminalState":"active","workspace":"ws_1::/workspaces/dotfiles/dotfiles-123-r2","host":"local"}],"scope":{"run":"run_test2","source":"flag"}}}
+JSON
+    ;;
+  task-list)
+    cat <<'JSON'
+{"ok":true,"result":{"tasks":[]}}
+JSON
+    ;;
+esac''',
+        )
+        self.assertGuardDenied(
+            "Bash",
+            {"command": "gh issue edit 123 --remove-label status:進行中"},
+            needle="active worker",
+        )
+        self.assertGuardAllowed("Bash", {"command": "gh issue edit 12 --remove-label status:進行中"})
+
+        # Fail closed when orca exits non-zero
+        self.write_fake_bin("orca", "exit 1")
+        self.assertGuardDenied(
+            "Bash",
+            {"command": "gh issue edit 123 --remove-label status:進行中"},
+            needle="worker list",
+        )
+
+        # Fail closed when orca outputs invalid JSON
+        self.write_fake_bin("orca", 'echo "not valid json"')
+        self.assertGuardDenied(
+            "Bash",
+            {"command": "gh issue edit 123 --remove-label status:進行中"},
+            needle="worker list",
+        )
+
+        # Settled row allows label removal
+        self.write_fake_bin(
+            "orca",
+            '''sub="${2:-}"
+case "$sub" in
+  worker-list)
+    cat <<'JSON'
+{"ok":true,"result":{"workers":[{"dispatchId":"ctx_done","taskId":"task_123","state":"succeeded","liveness":"exited","agent":"claude","terminal":"term_3","terminalState":"released","workspace":"ws_2::/workspaces/dotfiles/issue-123","host":"local"}]}}
+JSON
+    ;;
+  run-list)
+    cat <<'JSON'
+{"ok":true,"result":{"runs":[{"id":"run_test1"}]}}
+JSON
+    ;;
+  task-list)
+    cat <<'JSON'
+{"ok":true,"result":{"tasks":[{"id":"task_123","run_id":"run_test1","task_title":"#123|fullstack-dev","display_name":"#123|fullstack-dev","spec":"Issue: #123","status":"completed","dispatch_id":"ctx_done","assignee_handle":"term_3"}]}}
+JSON
+    ;;
+esac''',
+        )
+        self.assertGuardAllowed("Bash", {"command": "gh issue edit 123 --remove-label status:進行中"})
+
+        # Empty worker-list allows label removal
+        self.write_fake_bin(
+            "orca",
+            'cat <<\'JSON\'\n{"ok":true,"result":{"workers":[]}}\nJSON',
         )
         self.assertGuardAllowed("Bash", {"command": "gh issue edit 123 --remove-label status:進行中"})
 
@@ -408,10 +499,15 @@ class TestGuardBashR1ToR9(HookTestBase):
         scoped_t = self.worker_transcript("fullstack-dev", extra_brief="## Allowed files\n- src/allowed.ts\n- src/pkg/\n- tests/*.test.ts\n", name="r9-scoped.jsonl")
         self.assertGuardDenied("Edit", {"file_path": os.path.join(self.repo, "src/other.ts"), "old_string": "a", "new_string": "b"}, transcript=scoped_t, needle="Allowed files")
         self.assertGuardDenied("Bash", {"command": "echo x > src/other.ts"}, transcript=scoped_t, needle="Allowed files")
+        self.assertGuardDenied("Write", {"file_path": os.path.join(self.repo, "src/active_run.md"), "content": "nested"}, transcript=scoped_t, needle="Allowed files")
         self.assertGuardAllowed("Edit", {"file_path": os.path.join(self.repo, "src/allowed.ts"), "old_string": "a", "new_string": "b"}, transcript=scoped_t)
         self.assertGuardAllowed("Write", {"file_path": os.path.join(self.repo, "src/pkg/sub.ts"), "content": "x"}, transcript=scoped_t)
         self.assertGuardAllowed("Bash", {"command": "mkdir -p src/pkg"}, transcript=scoped_t)
         self.assertGuardAllowed("Write", {"file_path": os.path.join(self.repo, "tests/foo.test.ts"), "content": "x"}, transcript=scoped_t)
+        # Team-required root active_run.md and .scratch/ are always exempt from Allowed files
+        self.assertGuardAllowed("Write", {"file_path": os.path.join(self.repo, "active_run.md"), "content": "[Blockers]\n"}, transcript=scoped_t)
+        self.assertGuardAllowed("Write", {"file_path": os.path.join(self.repo, ".scratch/notes.md"), "content": "tmp\n"}, transcript=scoped_t)
+        self.assertGuardAllowed("Bash", {"command": "echo x > .scratch/out.log"}, transcript=scoped_t)
 
         # Monotonicity: owner-gated path still requires exact match (glob or dir prefix must not bypass check_builder_owner_path)
         wide_t = self.worker_transcript("fullstack-dev", extra_brief="## Allowed files\n- .claude/\n- docs/intent/\n- *\n", name="r9-wide.jsonl")
