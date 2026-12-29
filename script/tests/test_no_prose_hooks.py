@@ -370,29 +370,47 @@ class TestGuardBashR1ToR9(HookTestBase):
         self.assertGuardAllowed("Bash", {"command": 'gh issue close 123 --comment "Merged https://github.com/mingster/dotfiles/pull/456"'})
         self.assertGuardAllowed("Bash", {"command": 'gh issue close 123 --reason "not planned" --comment "duplicate"'})
 
-        # R8: real Orca worker-list (no title key) joined to task-list --run <id>, plus workspace fallback and fail-closed
+        # R8: full Orca worker-list rows joined to task-list --run <id>, plus workspace fallback and fail-closed
+        orca_log = os.path.join(self.tmp, "orca-calls.log")
         self.write_fake_bin(
             "orca",
-            '''sub="${2:-}"
+            f'''echo "$*" >> "{orca_log}"
+sub="${{2:-}}"
+has_full=0; has_remote=0; has_active=0; run_id=""; cursor=""
+args=("$@")
+i=0
+while [ $i -lt ${{#args[@]}} ]; do
+  case "${{args[$i]}}" in
+    --full) has_full=1 ;;
+    --include-remote) has_remote=1 ;;
+    --terminal-state)
+      if [ "${{args[$((i+1))]:-}}" = "active" ]; then has_active=1; fi
+      i=$((i+1)) ;;
+    --run) run_id="${{args[$((i+1))]:-}}"; i=$((i+1)) ;;
+    --cursor) cursor="${{args[$((i+1))]:-}}"; i=$((i+1)) ;;
+  esac
+  i=$((i+1))
+done
 case "$sub" in
   worker-list)
-    cat <<'JSON'
-{"ok":true,"result":{"workers":[{"dispatchId":"ctx_live","taskId":"task_123","state":"ready","outcome":"in_progress","liveness":"live","agent":"claude","terminal":"term_1","terminalState":"active","workspace":"ws_0::/workspaces/example/ws_0","host":"local"}]}}
-JSON
-    ;;
-  run-list)
-    cat <<'JSON'
-{"ok":true,"result":{"runs":[{"id":"run_test1"}]}}
-JSON
-    ;;
-  task-list)
-    if [[ " $* " == *" --run run_test1 "* ]]; then
+    if [ "$has_full" -eq 1 ] && [ "$has_remote" -eq 1 ] && [ "$has_active" -eq 1 ]; then
       cat <<'JSON'
-{"ok":true,"result":{"tasks":[{"id":"task_123","run_id":"run_test1","task_title":"#123|fullstack-dev","display_name":"#123|fullstack-dev","spec":"Issue: #123","status":"in_progress","dispatch_id":"ctx_live","assignee_handle":"term_1"}]}}
+{{"ok":true,"result":{{"workers":[{{"dispatchId":"ctx_live","runId":"run_test1","taskId":"task_123","workerState":"ready","terminalState":"active","projection":{{"host":{{"kind":"local","id":"local"}},"workspace":{{"id":"ws_0::/workspaces/example/ws_0"}}}}}}],"scope":{{"source":"all"}},"page":{{"limit":100,"total":1,"hasMore":false,"nextCursor":null}}}}}}
 JSON
     else
       cat <<'JSON'
-{"ok":true,"result":{"tasks":[]}}
+{{"ok":true,"result":{{"workers":[],"scope":{{"source":"all"}}}}}}
+JSON
+    fi
+    ;;
+  task-list)
+    if [ "$run_id" = "run_test1" ] && [ "$has_full" -eq 1 ]; then
+      cat <<'JSON'
+{{"ok":true,"result":{{"tasks":[{{"id":"task_123","run_id":"run_test1","task_title":"#123|fullstack-dev","display_name":"#123|fullstack-dev","spec":"Issue: #123","status":"in_progress","dispatch_id":"ctx_live"}}]}}}}
+JSON
+    else
+      cat <<'JSON'
+{{"ok":true,"result":{{"tasks":[]}}}}
 JSON
     fi
     ;;
@@ -406,15 +424,22 @@ esac''',
         # Whole-number matching: issue 12 must not match a worker on #123
         self.assertGuardAllowed("Bash", {"command": "gh issue edit 12 --remove-label status:進行中"})
         self.assertGuardAllowed("Bash", {"command": "gh issue edit 999 --remove-label status:進行中"})
+        with open(orca_log, encoding="utf-8") as fh:
+            wl_lines = [ln.strip() for ln in fh if " worker-list " in f" {ln.strip()} "]
+        self.assertTrue(wl_lines)
+        for ln in wl_lines:
+            self.assertIn("--include-remote", ln)
+            self.assertIn("--terminal-state active", ln)
+            self.assertIn("--full", ln)
 
-        # Workspace fallback when task row is missing
+        # Workspace fallback when task row is missing (uses projection.workspace.id)
         self.write_fake_bin(
             "orca",
             '''sub="${2:-}"
 case "$sub" in
   worker-list)
     cat <<'JSON'
-{"ok":true,"result":{"workers":[{"dispatchId":"ctx_ws","taskId":"task_missing","state":"ready","outcome":"in_progress","liveness":"live","agent":"claude","terminal":"term_2","terminalState":"active","workspace":"ws_1::/workspaces/dotfiles/dotfiles-123-r2","host":"local"}],"scope":{"run":"run_test2","source":"flag"}}}
+{"ok":true,"result":{"workers":[{"dispatchId":"ctx_ws","runId":"run_test2","taskId":"task_missing","workerState":"ready","terminalState":"active","projection":{"host":{"kind":"local","id":"local"},"workspace":{"id":"ws_1::/workspaces/dotfiles/dotfiles-123-r2"}}}],"scope":{"source":"all"},"page":{"limit":100,"total":1,"hasMore":false,"nextCursor":null}}}
 JSON
     ;;
   task-list)
@@ -447,24 +472,19 @@ esac''',
             needle="worker list",
         )
 
-        # Settled row allows label removal
+        # Settled row allows label removal (full row shape uses workerState)
         self.write_fake_bin(
             "orca",
             '''sub="${2:-}"
 case "$sub" in
   worker-list)
     cat <<'JSON'
-{"ok":true,"result":{"workers":[{"dispatchId":"ctx_done","taskId":"task_123","state":"succeeded","liveness":"exited","agent":"claude","terminal":"term_3","terminalState":"released","workspace":"ws_2::/workspaces/dotfiles/issue-123","host":"local"}]}}
-JSON
-    ;;
-  run-list)
-    cat <<'JSON'
-{"ok":true,"result":{"runs":[{"id":"run_test1"}]}}
+{"ok":true,"result":{"workers":[{"dispatchId":"ctx_done","runId":"run_test1","taskId":"task_123","workerState":"succeeded","terminalState":"released","projection":{"host":{"kind":"local","id":"local"},"workspace":{"id":"ws_2::/workspaces/dotfiles/issue-123"}}}],"scope":{"source":"all"},"page":{"limit":100,"total":1,"hasMore":false,"nextCursor":null}}}
 JSON
     ;;
   task-list)
     cat <<'JSON'
-{"ok":true,"result":{"tasks":[{"id":"task_123","run_id":"run_test1","task_title":"#123|fullstack-dev","display_name":"#123|fullstack-dev","spec":"Issue: #123","status":"completed","dispatch_id":"ctx_done","assignee_handle":"term_3"}]}}
+{"ok":true,"result":{"tasks":[{"id":"task_123","run_id":"run_test1","task_title":"#123|fullstack-dev","display_name":"#123|fullstack-dev","spec":"Issue: #123","status":"completed","dispatch_id":"ctx_done"}]}}
 JSON
     ;;
 esac''',
@@ -474,7 +494,7 @@ esac''',
         # Empty worker-list allows label removal
         self.write_fake_bin(
             "orca",
-            'cat <<\'JSON\'\n{"ok":true,"result":{"workers":[]}}\nJSON',
+            'cat <<\'JSON\'\n{"ok":true,"result":{"workers":[],"scope":{"source":"all"},"page":{"limit":100,"total":0,"hasMore":false,"nextCursor":null}}}\nJSON',
         )
         self.assertGuardAllowed("Bash", {"command": "gh issue edit 123 --remove-label status:進行中"})
 
@@ -493,6 +513,318 @@ esac''',
         self.assertGuardAllowed("Write", {"file_path": "/tmp/app_live-check/state.json", "content": "{}"})
         self.assertGuardAllowed("Bash", {"command": "echo hi > ~/.cache/agent-team/tmp/notes.txt"})
         self.assertGuardAllowed("Bash", {"command": "cat /tmp/existing.log"})
+
+    def _assert_orca_worker_list_flags(self, log_path):
+        with open(log_path, encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh if ln.strip()]
+        wl_lines = [ln for ln in lines if " worker-list " in f" {ln} "]
+        self.assertTrue(wl_lines, f"expected worker-list call in {lines}")
+        for ln in wl_lines:
+            self.assertIn("--include-remote", ln)
+            self.assertIn("--terminal-state active", ln)
+            self.assertIn("--full", ln)
+        return lines
+
+    # R8 redesign contract: remote hosts, all Runs, pagination, warnings, missing task+workspace, title/Refs precedence
+    def test_r8_orca_worker_sweep_contract(self):
+        # 1. Remote live worker with no workspace and no terminal, returned only with --include-remote
+        log_remote = os.path.join(self.tmp, "orca-remote.log")
+        self.write_fake_bin(
+            "orca",
+            f'''echo "$*" >> "{log_remote}"
+sub="${{2:-}}"
+has_full=0; has_remote=0; has_active=0; run_id=""
+args=("$@")
+i=0
+while [ $i -lt ${{#args[@]}} ]; do
+  case "${{args[$i]}}" in
+    --full) has_full=1 ;;
+    --include-remote) has_remote=1 ;;
+    --terminal-state)
+      if [ "${{args[$((i+1))]:-}}" = "active" ]; then has_active=1; fi
+      i=$((i+1)) ;;
+    --run) run_id="${{args[$((i+1))]:-}}"; i=$((i+1)) ;;
+  esac
+  i=$((i+1))
+done
+case "$sub" in
+  worker-list)
+    if [ "$has_full" -eq 1 ] && [ "$has_remote" -eq 1 ] && [ "$has_active" -eq 1 ]; then
+      cat <<'JSON'
+{{"ok":true,"result":{{"workers":[{{"dispatchId":"ctx_remote","runId":"run_rem","taskId":"task_rem","workerState":"ready","terminalState":"active","projection":{{"host":{{"kind":"remote","id":"mini2"}}}}}}],"scope":{{"source":"all"}},"page":{{"limit":100,"total":1,"hasMore":false,"nextCursor":null}}}}}}
+JSON
+    else
+      cat <<'JSON'
+{{"ok":true,"result":{{"workers":[],"scope":{{"source":"all"}}}}}}
+JSON
+    fi
+    ;;
+  task-list)
+    if [ "$run_id" = "run_rem" ] && [ "$has_full" -eq 1 ]; then
+      cat <<'JSON'
+{{"ok":true,"result":{{"tasks":[{{"id":"task_rem","run_id":"run_rem","task_title":"#123|fullstack-dev","spec":"Refs: mingster/dotfiles#123"}}]}}}}
+JSON
+    else
+      cat <<'JSON'
+{{"ok":true,"result":{{"tasks":[]}}}}
+JSON
+    fi
+    ;;
+esac''',
+        )
+        self.assertGuardDenied(
+            "Bash",
+            {"command": "gh issue edit 123 --remove-label status:進行中"},
+            needle="ctx_remote",
+        )
+        self._assert_orca_worker_list_flags(log_remote)
+
+        # 2. scope.source == bound: first sweep empty, run-list lists 2 Runs, live row only under --run run_second
+        log_bound = os.path.join(self.tmp, "orca-bound.log")
+        self.write_fake_bin(
+            "orca",
+            f'''echo "$*" >> "{log_bound}"
+sub="${{2:-}}"
+has_full=0; has_remote=0; has_active=0; run_id=""
+args=("$@")
+i=0
+while [ $i -lt ${{#args[@]}} ]; do
+  case "${{args[$i]}}" in
+    --full) has_full=1 ;;
+    --include-remote) has_remote=1 ;;
+    --terminal-state)
+      if [ "${{args[$((i+1))]:-}}" = "active" ]; then has_active=1; fi
+      i=$((i+1)) ;;
+    --run) run_id="${{args[$((i+1))]:-}}"; i=$((i+1)) ;;
+  esac
+  i=$((i+1))
+done
+case "$sub" in
+  worker-list)
+    if [ "$has_full" -eq 1 ] && [ "$has_remote" -eq 1 ] && [ "$has_active" -eq 1 ] && [ "$run_id" = "run_second" ]; then
+      cat <<'JSON'
+{{"ok":true,"result":{{"workers":[{{"dispatchId":"ctx_run2","taskId":"task_run2","workerState":"ready","terminalState":"active","projection":{{"host":{{"kind":"local","id":"local"}}}}}}],"scope":{{"run":"run_second","source":"flag"}},"page":{{"limit":100,"total":1,"hasMore":false,"nextCursor":null}}}}}}
+JSON
+    else
+      cat <<'JSON'
+{{"ok":true,"result":{{"workers":[],"scope":{{"run":"run_first","source":"bound"}},"page":{{"limit":100,"total":0,"hasMore":false,"nextCursor":null}}}}}}
+JSON
+    fi
+    ;;
+  run-list)
+    cat <<'JSON'
+{{"ok":true,"result":{{"runs":[{{"id":"run_first"}},{{"id":"run_second"}}],"nextCursor":null}}}}
+JSON
+    ;;
+  task-list)
+    if [ "$run_id" = "run_second" ] && [ "$has_full" -eq 1 ]; then
+      cat <<'JSON'
+{{"ok":true,"result":{{"tasks":[{{"id":"task_run2","run_id":"run_second","task_title":"#123|qa-sdet","spec":"Refs: mingster/dotfiles#123"}}]}}}}
+JSON
+    else
+      cat <<'JSON'
+{{"ok":true,"result":{{"tasks":[]}}}}
+JSON
+    fi
+    ;;
+esac''',
+        )
+        self.assertGuardDenied(
+            "Bash",
+            {"command": "gh issue edit 123 --remove-label status:進行中"},
+            needle="ctx_run2",
+        )
+        lines = self._assert_orca_worker_list_flags(log_bound)
+        self.assertTrue(any("run-list" in ln for ln in lines))
+        self.assertTrue(any("--run run_second" in ln for ln in lines))
+
+        # 3. Pagination: live row for #123 is on page 2, returned only with --cursor <page1.nextCursor>
+        log_page = os.path.join(self.tmp, "orca-page.log")
+        self.write_fake_bin(
+            "orca",
+            f'''echo "$*" >> "{log_page}"
+sub="${{2:-}}"
+has_full=0; has_remote=0; has_active=0; run_id=""; cursor=""
+args=("$@")
+i=0
+while [ $i -lt ${{#args[@]}} ]; do
+  case "${{args[$i]}}" in
+    --full) has_full=1 ;;
+    --include-remote) has_remote=1 ;;
+    --terminal-state)
+      if [ "${{args[$((i+1))]:-}}" = "active" ]; then has_active=1; fi
+      i=$((i+1)) ;;
+    --run) run_id="${{args[$((i+1))]:-}}"; i=$((i+1)) ;;
+    --cursor) cursor="${{args[$((i+1))]:-}}"; i=$((i+1)) ;;
+  esac
+  i=$((i+1))
+done
+case "$sub" in
+  worker-list)
+    if [ "$has_full" -eq 1 ] && [ "$has_remote" -eq 1 ] && [ "$has_active" -eq 1 ] && [ "$cursor" = "cur_page2" ]; then
+      cat <<'JSON'
+{{"ok":true,"result":{{"workers":[{{"dispatchId":"ctx_p2","runId":"run_p2","taskId":"task_p2","workerState":"ready","terminalState":"active","projection":{{"host":{{"kind":"remote","id":"mini2"}}}}}}],"scope":{{"source":"all"}},"page":{{"limit":100,"total":2,"hasMore":false,"nextCursor":null}}}}}}
+JSON
+    elif [ -z "$cursor" ]; then
+      cat <<'JSON'
+{{"ok":true,"result":{{"workers":[{{"dispatchId":"ctx_p1","runId":"run_p1","taskId":"task_p1","workerState":"ready","terminalState":"active","projection":{{"host":{{"kind":"local","id":"local"}},"workspace":{{"id":"ws_1::/workspaces/dotfiles/dotfiles-200"}}}}}}],"scope":{{"source":"all"}},"page":{{"limit":100,"total":2,"hasMore":true,"nextCursor":"cur_page2"}}}}}}
+JSON
+    else
+      cat <<'JSON'
+{{"ok":true,"result":{{"workers":[],"scope":{{"source":"all"}},"page":{{"limit":100,"total":2,"hasMore":false,"nextCursor":null}}}}}}
+JSON
+    fi
+    ;;
+  task-list)
+    if [ "$run_id" = "run_p2" ] && [ "$has_full" -eq 1 ]; then
+      cat <<'JSON'
+{{"ok":true,"result":{{"tasks":[{{"id":"task_p2","run_id":"run_p2","task_title":"#123|fullstack-dev","spec":"Refs: mingster/dotfiles#123"}}]}}}}
+JSON
+    elif [ "$run_id" = "run_p1" ] && [ "$has_full" -eq 1 ]; then
+      cat <<'JSON'
+{{"ok":true,"result":{{"tasks":[{{"id":"task_p1","run_id":"run_p1","task_title":"#200|fullstack-dev","spec":"Refs: mingster/dotfiles#200"}}]}}}}
+JSON
+    else
+      cat <<'JSON'
+{{"ok":true,"result":{{"tasks":[]}}}}
+JSON
+    fi
+    ;;
+esac''',
+        )
+        self.assertGuardDenied(
+            "Bash",
+            {"command": "gh issue edit 123 --remove-label status:進行中"},
+            needle="ctx_p2",
+        )
+        page_lines = self._assert_orca_worker_list_flags(log_page)
+        self.assertTrue(any("--cursor cur_page2" in ln for ln in page_lines))
+
+        # 3b. Repeated cursor fails closed
+        self.write_fake_bin(
+            "orca",
+            'cat <<\'JSON\'\n{"ok":true,"result":{"workers":[],"scope":{"source":"all"},"nextCursor":"cur_loop"}}\nJSON',
+        )
+        self.assertGuardDenied(
+            "Bash",
+            {"command": "gh issue edit 123 --remove-label status:進行中"},
+            needle="nextCursor",
+        )
+
+        # 4. Warning: incomplete observations from a host fails closed
+        self.write_fake_bin(
+            "orca",
+            '''cat <<'JSON'
+{"ok":true,"result":{"workers":[],"scope":{"source":"all"},"warnings":["worker observations from mini2 are incomplete: peer_changed"]}}
+JSON''',
+        )
+        self.assertGuardDenied(
+            "Bash",
+            {"command": "gh issue edit 123 --remove-label status:進行中"},
+            needle="incomplete",
+        )
+
+        # 4b. Warning: capped paired server listing fails closed
+        self.write_fake_bin(
+            "orca",
+            '''cat <<'JSON'
+{"ok":true,"result":{"workers":[],"scope":{"source":"all"},"warnings":["Showing the newest 100 of 150 workers on paired servers"]}}
+JSON''',
+        )
+        self.assertGuardDenied(
+            "Bash",
+            {"command": "gh issue edit 123 --remove-label status:進行中"},
+            needle="newest 100",
+        )
+
+        # 5. Live row with no task row and no workspace fails closed naming dispatchId
+        self.write_fake_bin(
+            "orca",
+            '''sub="${2:-}"
+case "$sub" in
+  worker-list)
+    cat <<'JSON'
+{"ok":true,"result":{"workers":[{"dispatchId":"ctx_orphan","runId":"run_o","taskId":"task_missing","workerState":"ready","terminalState":"active","projection":{"host":{"kind":"remote","id":"mini2"}}}],"scope":{"source":"all"},"page":{"limit":100,"total":1,"hasMore":false,"nextCursor":null}}}
+JSON
+    ;;
+  task-list)
+    cat <<'JSON'
+{"ok":true,"result":{"tasks":[]}}
+JSON
+    ;;
+esac''',
+        )
+        self.assertGuardDenied(
+            "Bash",
+            {"command": "gh issue edit 123 --remove-label status:進行中"},
+            needle="ctx_orphan",
+        )
+
+        # 6. Allow: worker titled #200|fullstack-dev with Refs: mingster/dotfiles#200 and "Blocked by #123" in spec
+        log_refs = os.path.join(self.tmp, "orca-refs.log")
+        self.write_fake_bin(
+            "orca",
+            f'''echo "$*" >> "{log_refs}"
+sub="${{2:-}}"
+run_id=""
+args=("$@")
+i=0
+while [ $i -lt ${{#args[@]}} ]; do
+  case "${{args[$i]}}" in
+    --run) run_id="${{args[$((i+1))]:-}}"; i=$((i+1)) ;;
+  esac
+  i=$((i+1))
+done
+case "$sub" in
+  worker-list)
+    cat <<'JSON'
+{{"ok":true,"result":{{"workers":[{{"dispatchId":"ctx_200","runId":"run_200","taskId":"task_200","workerState":"ready","terminalState":"active","projection":{{"host":{{"kind":"local","id":"local"}},"workspace":{{"id":"ws_2::/workspaces/dotfiles/dotfiles-200"}}}}}}],"scope":{{"source":"all"}},"page":{{"limit":100,"total":1,"hasMore":false,"nextCursor":null}}}}}}
+JSON
+    ;;
+  task-list)
+    if [ "$run_id" = "run_200" ]; then
+      cat <<'JSON'
+{{"ok":true,"result":{{"tasks":[{{"id":"task_200","run_id":"run_200","task_title":"#200|fullstack-dev","spec":"Refs: mingster/dotfiles#200\\nBlocked by #123 while waiting on review."}}]}}}}
+JSON
+    else
+      cat <<'JSON'
+{{"ok":true,"result":{{"tasks":[]}}}}
+JSON
+    fi
+    ;;
+esac''',
+        )
+        self.assertGuardAllowed("Bash", {"command": "gh issue edit 123 --remove-label status:進行中"})
+        self.assertGuardDenied(
+            "Bash",
+            {"command": "gh issue edit 200 --remove-label status:進行中"},
+            needle="ctx_200",
+        )
+        self._assert_orca_worker_list_flags(log_refs)
+
+        # 6b. No issue in title: Refs: line wins over rest of spec
+        self.write_fake_bin(
+            "orca",
+            '''sub="${2:-}"
+case "$sub" in
+  worker-list)
+    cat <<'JSON'
+{"ok":true,"result":{"workers":[{"dispatchId":"ctx_refonly","runId":"run_r","taskId":"task_r","workerState":"ready","terminalState":"active","projection":{"host":{"kind":"local","id":"local"}}}],"scope":{"source":"all"},"page":{"limit":100,"total":1,"hasMore":false,"nextCursor":null}}}
+JSON
+    ;;
+  task-list)
+    cat <<'JSON'
+{"ok":true,"result":{"tasks":[{"id":"task_r","run_id":"run_r","task_title":"architect-pm","spec":"Refs: mingster/dotfiles#200\\nBlocked by #123."}]}}
+JSON
+    ;;
+esac''',
+        )
+        self.assertGuardAllowed("Bash", {"command": "gh issue edit 123 --remove-label status:進行中"})
+        self.assertGuardDenied(
+            "Bash",
+            {"command": "gh issue edit 200 --remove-label status:進行中"},
+            needle="ctx_refonly",
+        )
 
     # R9: builder edits outside brief Allowed files when scope is known
     def test_r9_builder_allowed_files_scope(self):

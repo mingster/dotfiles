@@ -3675,104 +3675,233 @@ def _check_xcodebuild_qa_sdet(args):
         )
 
 
+def _orca_warning_error(payload, result, cmd_str):
+    for container in (result, payload):
+        warnings = container.get("warnings")
+        if warnings is None:
+            continue
+        if not isinstance(warnings, list):
+            return (
+                f"`{cmd_str}` returned a non-list `warnings` field; "
+                f"run `{cmd_str}` by hand and retry the label removal"
+            )
+        for entry in warnings:
+            text = str(entry)
+            if re.search(r"\bobservations?\b.*\bincomplete\b", text, re.I) or (
+                re.search(r"showing (?:only )?the newest\b", text, re.I)
+                and re.search(r"\bpaired servers?\b", text, re.I)
+            ):
+                return (
+                    f"`{cmd_str}` returned an incomplete or capped warning ({text}); "
+                    f"run `{cmd_str}` by hand and retry the label removal"
+                )
+    return None
+
+
 def _orca_json_result(subargs):
     """Run `orca orchestration <subargs>` and return (result_dict, error_str)."""
+    cmd_str = "orca orchestration " + " ".join(subargs)
     out = gate_run(["orca", "orchestration"] + list(subargs), None)
     if out is None:
-        return None, f"`orca orchestration {subargs[0]}` failed or timed out"
+        return None, f"`{cmd_str}` failed or timed out; run `{cmd_str}` by hand and retry the label removal"
     try:
         payload = json.loads(out)
     except Exception:
-        return None, f"`orca orchestration {subargs[0]}` returned invalid JSON"
+        return None, f"`{cmd_str}` returned invalid JSON; run `{cmd_str}` by hand and retry the label removal"
     if not isinstance(payload, dict) or payload.get("ok") is False:
-        return None, f"`orca orchestration {subargs[0]}` returned an error response"
+        return None, f"`{cmd_str}` returned an error response; run `{cmd_str}` by hand and retry the label removal"
     result = payload.get("result")
     if not isinstance(result, dict):
-        return None, f"`orca orchestration {subargs[0]}` response missing `result` object"
+        return None, f"`{cmd_str}` response missing `result` object; run `{cmd_str}` by hand and retry the label removal"
+    warn_err = _orca_warning_error(payload, result, cmd_str)
+    if warn_err:
+        return None, warn_err
     return result, None
+
+
+def _orca_list_pages(subargs, list_key):
+    """Collect every result page of an Orca list command; return (pages, error_str)."""
+    pages = []
+    cursor = None
+    seen = set()
+    base_cmd = "orca orchestration " + " ".join(subargs)
+    while True:
+        cmd_args = list(subargs) + (["--cursor", cursor] if cursor is not None else [])
+        result, err = _orca_json_result(cmd_args)
+        if err:
+            return None, err
+        if not isinstance(result.get(list_key), list):
+            return None, (
+                f"`{base_cmd}` response missing `{list_key}` list; "
+                f"run `{base_cmd}` by hand and retry the label removal"
+            )
+        pages.append(result)
+        if "page" in result and result["page"] is not None:
+            page = result["page"]
+            if not isinstance(page, dict) or not isinstance(page.get("hasMore"), bool):
+                return None, (
+                    f"`{base_cmd}` returned a malformed `page` object; "
+                    f"run `{base_cmd}` by hand and retry the label removal"
+                )
+            cursor = page.get("nextCursor") if page["hasMore"] else None
+            if page["hasMore"] and cursor is None:
+                return None, (
+                    f"`{base_cmd}` reported `hasMore: true` without `nextCursor`; "
+                    f"run `{base_cmd}` by hand and retry the label removal"
+                )
+        else:
+            cursor = result.get("nextCursor")
+        if cursor is None:
+            return pages, None
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            return None, (
+                f"`{base_cmd}` returned an invalid or repeated `nextCursor`; "
+                f"run `{base_cmd}` by hand and retry the label removal"
+            )
+        seen.add(cursor)
+
+
+def _task_matches_issue(task, issue_num):
+    """Match issue_num by title first, then Refs: lines, then full spec only when neither names an issue."""
+    target_pat = re.compile(rf"(?:#|\bissue(?::\s*|[-/\s])?){re.escape(str(issue_num))}(?!\d)", re.I)
+    any_issue_pat = re.compile(r"(?:#|\bissue(?::\s*|[-/\s])?)\d+", re.I)
+    title_fields = " ".join(str(task.get(k) or "") for k in ("task_title", "title", "display_name"))
+    if any_issue_pat.search(title_fields):
+        return bool(target_pat.search(title_fields))
+    spec = str(task.get("spec") or "")
+    refs_lines = [ln for ln in spec.splitlines() if re.match(r"^\s*(?:[-*]\s+)?Refs\s*:", ln, re.I)]
+    if refs_lines:
+        return bool(target_pat.search("\n".join(refs_lines)))
+    return bool(target_pat.search(spec))
 
 
 def _active_worker_holding_issue(issue_num):
     """R8: return (holder_id, error_str); fail closed when Orca worker/task data cannot be read."""
-    result, err = _orca_json_result(["worker-list", "--json", "--limit", "100"])
+    sweep_args = [
+        "worker-list",
+        "--full",
+        "--include-remote",
+        "--terminal-state",
+        "active",
+        "--limit",
+        "100",
+        "--json",
+    ]
+    sweep_cmd = "orca orchestration " + " ".join(sweep_args)
+    first_pages, err = _orca_list_pages(sweep_args, "workers")
     if err:
         return None, err
-    workers = result.get("workers")
-    if not isinstance(workers, list):
-        return None, "`orca orchestration worker-list` response missing `workers` list"
 
-    live_workers = [
-        w for w in workers
-        if isinstance(w, dict)
-        and w.get("terminalState") != "released"
-        and w.get("state") not in SETTLED_STATES
-    ]
-    if not live_workers:
+    seen_dispatches = {}
+    extra_live = []
+
+    def _collect_live(pages, default_run_id=None):
+        for page in pages:
+            for w in page["workers"]:
+                if not (
+                    isinstance(w, dict)
+                    and w.get("terminalState") != "released"
+                    and w.get("workerState") not in SETTLED_STATES
+                ):
+                    continue
+                rid_raw = w.get("runId")
+                rid = rid_raw.strip() if isinstance(rid_raw, str) and rid_raw.strip() else default_run_id
+                disp = w.get("dispatchId")
+                if isinstance(disp, str) and disp:
+                    if disp in seen_dispatches:
+                        if not seen_dispatches[disp][1] and rid:
+                            seen_dispatches[disp] = (seen_dispatches[disp][0], rid)
+                        continue
+                    seen_dispatches[disp] = (w, rid)
+                else:
+                    extra_live.append((w, rid))
+
+    scope = first_pages[0].get("scope")
+    scope_source = scope.get("source") if isinstance(scope, dict) else None
+    scope_run = (
+        scope["run"].strip()
+        if isinstance(scope, dict) and isinstance(scope.get("run"), str) and scope["run"].strip()
+        else None
+    )
+    _collect_live(first_pages, default_run_id=scope_run)
+
+    if scope_source != "all":
+        run_args = ["run-list", "--limit", "100", "--json"]
+        run_cmd = "orca orchestration " + " ".join(run_args)
+        run_pages, run_err = _orca_list_pages(run_args, "runs")
+        if run_err:
+            return None, run_err
+        run_ids = []
+        for page in run_pages:
+            for r in page["runs"]:
+                if not isinstance(r, dict) or not isinstance(r.get("id"), str) or not r["id"].strip():
+                    return None, (
+                        f"`{run_cmd}` returned a malformed run entry; "
+                        f"run `{run_cmd}` by hand and retry the label removal"
+                    )
+                rid = r["id"].strip()
+                if rid not in run_ids:
+                    run_ids.append(rid)
+        for rid in run_ids:
+            r_pages, r_err = _orca_list_pages(sweep_args + ["--run", rid], "workers")
+            if r_err:
+                return None, r_err
+            _collect_live(r_pages, default_run_id=rid)
+
+    live_entries = list(seen_dispatches.values()) + extra_live
+    if not live_entries:
         return None, None
 
-    run_ids = []
-    scope = result.get("scope")
-    if isinstance(scope, dict) and isinstance(scope.get("run"), str) and scope["run"].strip():
-        run_ids.append(scope["run"].strip())
-    for w in live_workers:
-        for rk in ("runId", "run_id"):
-            rv = w.get(rk)
-            if isinstance(rv, str) and rv.strip() and rv.strip() not in run_ids:
-                run_ids.append(rv.strip())
+    task_run_ids = []
+    for w, rid in live_entries:
+        tid = w.get("taskId")
+        if isinstance(tid, str) and tid.strip() and rid and rid not in task_run_ids:
+            task_run_ids.append(rid)
 
-    need_tasks = any(isinstance(w.get("taskId"), str) and w["taskId"].strip() for w in live_workers)
-    tasks_by_id = {}
-    if need_tasks:
-        if not run_ids:
-            run_res, run_err = _orca_json_result(["run-list", "--json"])
-            if run_err:
-                return None, run_err
-            runs = run_res.get("runs")
-            if not isinstance(runs, list):
-                return None, "`orca orchestration run-list` response missing `runs` list"
-            for r in runs:
-                if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"].strip():
-                    rid = r["id"].strip()
-                    if rid not in run_ids:
-                        run_ids.append(rid)
-        for run_id in run_ids:
-            t_res, t_err = _orca_json_result(["task-list", "--run", run_id, "--full", "--json"])
-            if t_err:
-                return None, t_err
-            t_rows = t_res.get("tasks")
-            if not isinstance(t_rows, list):
-                return None, f"`orca orchestration task-list --run {run_id}` response missing `tasks` list"
-            for t in t_rows:
-                if isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"]:
-                    tasks_by_id[t["id"]] = t
+    tasks_by_run = {}
+    for rid in task_run_ids:
+        t_args = ["task-list", "--run", rid, "--full", "--json"]
+        t_cmd = "orca orchestration " + " ".join(t_args)
+        t_res, t_err = _orca_json_result(t_args)
+        if t_err:
+            return None, t_err
+        t_rows = t_res.get("tasks")
+        if not isinstance(t_rows, list):
+            return None, (
+                f"`{t_cmd}` response missing `tasks` list; "
+                f"run `{t_cmd}` by hand and retry the label removal"
+            )
+        idx = {}
+        for t in t_rows:
+            if isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"]:
+                idx[t["id"]] = t
+        tasks_by_run[rid] = idx
 
     issue_str = re.escape(str(issue_num))
-    text_pat = re.compile(rf"(?:#|\bissue(?::\s*|[-/\s])?){issue_str}(?!\d)", re.I)
     ws_pat = re.compile(rf"(?:^|[^A-Za-z0-9]|issue){issue_str}(?:[^A-Za-z0-9]|$)", re.I)
 
-    for w in live_workers:
-        tid = w.get("taskId")
-        task = tasks_by_id.get(tid) if isinstance(tid, str) and tid else None
-        matched = False
+    for w, rid in live_entries:
+        tid_raw = w.get("taskId")
+        tid = tid_raw.strip() if isinstance(tid_raw, str) else ""
+        disp_id = w.get("dispatchId") or w.get("agentTerminalHandle") or tid or "active-worker"
+        task = tasks_by_run.get(rid, {}).get(tid) if (rid and tid) else None
         if task is not None:
-            title_fields = " ".join(
-                str(task.get(k) or "")
-                for k in ("task_title", "title", "display_name")
+            if _task_matches_issue(task, issue_num):
+                return disp_id, None
+            continue
+        proj = w.get("projection")
+        ws_obj = proj.get("workspace") if isinstance(proj, dict) else None
+        ws_raw = ws_obj.get("id") if isinstance(ws_obj, dict) else ""
+        ws_str = ws_raw.strip() if isinstance(ws_raw, str) else ""
+        ws_path = ws_str.split("::", 1)[1] if "::" in ws_str else ws_str
+        ws_leaf = os.path.basename(ws_path.rstrip("/\\"))
+        if not ws_leaf:
+            return None, (
+                f"live worker `{disp_id}` has no task row and no workspace in `projection.workspace.id`; "
+                f"run `{sweep_cmd}` by hand and retry the label removal"
             )
-            if text_pat.search(title_fields):
-                matched = True
-            else:
-                spec = str(task.get("spec") or "")
-                if spec and text_pat.search(spec):
-                    matched = True
-        else:
-            ws = str(w.get("workspace") or "")
-            ws_path = ws.split("::", 1)[1] if "::" in ws else ws
-            ws_leaf = os.path.basename(ws_path.rstrip("/\\"))
-            if ws_leaf and ws_pat.search(ws_leaf):
-                matched = True
-        if matched:
-            return w.get("dispatchId") or w.get("terminal") or tid or "active-worker", None
+        if ws_pat.search(ws_leaf):
+            return disp_id, None
     return None, None
 
 
@@ -3962,7 +4091,7 @@ def check_no_prose_bash(segment, base, args, cwd=None):
                     if err:
                         deny(
                             f"Removing `status:進行中` from #{pos[0]} is refused because the Orca worker list could not be read ({err}) (R8). "
-                            "Verify Orca is reachable with `orca orchestration worker-list --json --limit 100`, confirm no active worker holds "
+                            "Verify Orca is reachable with `orca orchestration worker-list --full --include-remote --terminal-state active --limit 100 --json`, confirm no active worker holds "
                             f"#{pos[0]}, and retry `gh issue edit {pos[0]} --remove-label status:進行中`."
                         )
                     if holder:
