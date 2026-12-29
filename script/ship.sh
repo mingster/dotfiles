@@ -516,8 +516,8 @@ verdict_re='^Verdict: (PASS\+NOTES|PASS|FAIL) head=([0-9a-f]{40}) verifier=([a-z
 # v_tag is set only by the tag at the end of the Verdict line (cut off before the line is matched) or by a line that
 # holds nothing but the tag, with or without "Tag: ", so notes that only mention the tag never set it (#3062).
 load_newest_verdict() {
-  verdict_status="" verdict_head="" v_agent="" v_model="" v_tag=""
-  while IFS= read -r flagged && IFS= read -r line && IFS= read -r tag; do
+  verdict_status="" verdict_head="" v_agent="" v_model="" v_tag="" verdict_idx=""
+  while IFS= read -r idx && IFS= read -r flagged && IFS= read -r line && IFS= read -r tag; do
     if [[ "$line" =~ $verdict_re ]]; then
       if [ "$flagged" = true ] && [ "${BASH_REMATCH[1]}" != FAIL ]; then continue; fi
       # A role= Verdict (secops-finops) never stands in for the un-roled qa Verdict. 4b reads its own role and 4c blocks on any role's FAIL.
@@ -527,13 +527,60 @@ load_newest_verdict() {
       verdict_head="${BASH_REMATCH[2]}"
       v_agent="${BASH_REMATCH[6]}" v_model="${BASH_REMATCH[7]}"
       v_tag=$tag
+      verdict_idx=$idx
       break
     fi
   done < <(jq -r '"same-family-different-model" as $t
     | [ .comments[]? | (.body // "" | split("\n")) as $ls | ($ls[0] // "") as $first
         | {f: ((.includesCreatedEdit // false) or (.isMinimized // false)), l: ($first | rtrimstr(" " + $t)),
            tag: (if ($first | endswith(" " + $t)) or any($ls[1:][]; test("^\\s*(Tag: )?" + $t + "\\s*$")) then $t else "" end)} ]
-    | reverse[] | .f, .l, .tag' <<<"$info")
+    | to_entries | reverse[] | .key, .value.f, .value.l, .value.tag' <<<"$info")
+}
+
+# R19: when a Verdict is PASS+NOTES and carries note lines, every note must be addressed in non-minimized,
+# non-receipt PR comment(s) posted after that Verdict, each with "verified safe: <evidence>" or "#<issue>".
+check_pass_notes_addressed() { # <comment_idx> <label>
+  local idx=$1 label=$2 reason=""
+  [ -n "$idx" ] || return 0
+  if ! reason=$(python3 -c '
+import json, re, sys
+idx = int(sys.argv[1])
+label = sys.argv[2]
+comments = (json.load(sys.stdin).get("comments") or [])
+if idx < 0 or idx >= len(comments):
+    sys.exit(0)
+body = (comments[idx].get("body") or "").replace("\r", "")
+lines = body.split("\n")[1:]
+meta_re = re.compile(
+    r"^(Command:|Correction:|Tag:|Does not hold:|>|Notes:\s*$|#{1,6}\s+|same-family-different-model\s*$)"
+)
+notes = [raw.strip() for raw in lines if raw.strip() and not meta_re.match(raw.strip())]
+if not notes:
+    sys.exit(0)
+receipt_re = re.compile(r"^(Checks:|Review:|Verdict:|Countersign:)")
+verified_re = re.compile(r"\bverified safe:\s*\S", re.I)
+issue_re = re.compile(r"(?:^|[\s(,:;\[])#[1-9][0-9]*\b")
+addressed = 0
+for c in comments[idx + 1:]:
+    if c.get("isMinimized"):
+        continue
+    cbody = (c.get("body") or "").replace("\r", "")
+    first = cbody.split("\n", 1)[0].strip()
+    if receipt_re.match(first):
+        continue
+    for raw in cbody.split("\n"):
+        s = raw.strip()
+        if s and (verified_re.search(s) or issue_re.search(s)):
+            addressed += 1
+if addressed < len(notes):
+    print(
+        f"{label} PASS+NOTES has {len(notes)} note(s), only {addressed} addressed in later PR comments "
+        "(address each note with verified safe: <evidence> or #<issue>)"
+    )
+    sys.exit(1)
+' "$idx" "$label" <<<"$info"); then
+    refuse "${reason:-PASS+NOTES notes on PR $pr are not addressed}"
+  fi
 }
 
 # Every Review: FAIL at the merge head must be covered (#1770). A FAIL is covered by a later cold Review: PASS
@@ -1138,6 +1185,7 @@ docs|small)
         *) refuse "$([ "$lane" = small ] && echo "$lane_why" || echo docs only) PR $pr needs a cold 'Review: PASS head=$head model=<name>' comment or a Verdict: PASS at that head (no Verdict: PASS found there; Review: PASS model=none is not a cold review)" ;;
       esac ;;
   esac
+  [ "$verdict_status" != "PASS+NOTES" ] || check_pass_notes_addressed "$verdict_idx" "Verdict on PR $pr"
   ;;
 verdict)
   # Newest Verdict comment (exact post-verdict.sh first-line shape) is PASS or PASS+NOTES.
@@ -1149,6 +1197,7 @@ verdict)
   esac
   [ -n "$v_agent" ] || refuse "Verdict on PR $pr does not record the verifier agent and model; post it with post-verdict.sh --agent <agent> --model <model>"
   same_pair_gate "$pr_body" "$v_agent" "$v_model" "PR $pr" "$v_tag" "$diff"
+  [ "$verdict_status" != "PASS+NOTES" ] || check_pass_notes_addressed "$verdict_idx" "Verdict on PR $pr"
 
   # Verdict head equals current head, or git patch-id --stable of merge-base(origin/main, head)..head matches.
   if [ "$verdict_head" != "$head" ] && ! verdict_carry "$verdict_head" "$head" && ! wording_only_carry "$verdict_head" "$head"; then
@@ -1180,18 +1229,20 @@ if [ "$lane" != generated ]; then
   [ -z "$secops_issue" ] || secops_why="issue #$secops_issue says Secops: required"
   if [ -n "$secops_why" ]; then
     # The newest secops Verdict at this head decides: a FAIL (even edited) counts, a PASS counts when unedited and its verifier is not its author.
-    secops_pick=$(jq -r --arg h "$head" '[.comments[]? | (.includesCreatedEdit // false) as $e | (.isMinimized // false) as $mn
+    secops_pick=$(jq -r --arg h "$head" '[(.comments // []) | to_entries[] | .key as $idx | .value
+        | (.includesCreatedEdit // false) as $e | (.isMinimized // false) as $mn
         | (.body // "") as $b
         | ($b | split("\n")[0]
            | capture("^Verdict: (?<r>PASS\\+NOTES|PASS|FAIL) head=(?<h>[0-9a-f]{40}) verifier=(?<v>[a-zA-Z0-9_-]+) author=(?<a>[a-zA-Z0-9_-]+) agent=(?<ag>[A-Za-z0-9._-]+) model=(?<mo>[A-Za-z0-9._:-]+) role=secops-finops$")?)
         | select(.h == $h and (.r == "FAIL" or (($e or $mn | not) and .v != .a)))
-        | . + {tag: (if ($b | test("same-family-different-model")) then "same-family-different-model" else "-" end)}]
-        | last | if . != null and .r != "FAIL" then "\(.ag) \(.mo) \(.tag)" else empty end' <<<"$info") \
+        | . + {idx: $idx, tag: (if ($b | test("same-family-different-model")) then "same-family-different-model" else "-" end)}]
+        | last | if . != null and .r != "FAIL" then "\(.ag) \(.mo) \(.tag) \(.r) \(.idx)" else empty end' <<<"$info") \
       && [ -n "$secops_pick" ] || refuse "needs secops-finops Verdict at ${head:0:12} ($secops_why)"
     # The secops verifier is compared with the builder like the qa verifier: the qa lane no longer reads this Verdict.
-    read -r secops_agent secops_model secops_tag <<<"$secops_pick"
+    read -r secops_agent secops_model secops_tag secops_res secops_idx <<<"$secops_pick"
     [ "$secops_tag" != - ] || secops_tag=""
     same_pair_gate "$pr_body" "$secops_agent" "$secops_model" "PR $pr secops-finops Verdict" "$secops_tag"
+    [ "$secops_res" != "PASS+NOTES" ] || check_pass_notes_addressed "$secops_idx" "secops-finops Verdict on PR $pr"
   fi
   # 4c. Per role (#2241). The newest Verdict of each role decides, so a FAIL from one role is not hidden by a PASS from another.
   # Not limited to $head: a carried head can drop a FAIL posted at an older head. A flagged (edited or minimized) PASS does not count.

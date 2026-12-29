@@ -89,6 +89,13 @@ if [ -e "$shared_dir" ] && [ ! -d "$shared_dir" ]; then
   die "refused: shared-screenshots is not a directory: $shared_dir" 1
 fi
 
+# R23: fail closed before mutating disk when screenshot filenames or Finding blocks violate the muggle contract.
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+if [ -f "$script_dir/check-muggle-report.py" ]; then
+  python3 "$script_dir/check-muggle-report.py" "$walk_dir" >&2 \
+    || die "refused: muggle report or screenshot check failed for $walk_dir" 1
+fi
+
 dest="$archive_dir/$walk_id"
 if [ -e "$dest" ] || [ -L "$dest" ]; then
   stamp=$(date +%Y%m%dT%H%M%S)

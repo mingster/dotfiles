@@ -557,6 +557,36 @@ run_ship --repo example/repo --pr "$so_pr"; so_expect "a role=secops-finops PASS
 so_case "Closes #900"; post_verdict "$so_pr" PASS "$so_head"; so_secops "$so_pr" FAIL "$so_head"
 run_ship --repo example/repo --pr "$so_pr"; so_expect "a role=secops-finops FAIL still blocks beside a qa PASS" refused 'needs secops-finops Verdict\|Verdict FAIL from secops-finops'
 
+# #3183 R19: PASS+NOTES with note lines refuses until every note is addressed with verified safe: or #<issue>.
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+- Confirm retry limit" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES with unaddressed note refuses" refused 'PASS+NOTES'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: retry limit bounded to 3 in unit test" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES merges once note is addressed" merged
+
+# #3183 R19 rework: in docs and small lanes, a cold Review: PASS must not bypass unaddressed PASS+NOTES at the same head.
+printf 'plain size:S issue\n' > "$so_dir/issue-903.txt"
+printf 'size:S\n' > "$so_dir/issue-903.labels"
+so_case "Closes #903" "small-note.sh"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+- Check retry backoff under load" >/dev/null
+gh pr comment "$so_pr" --repo example/repo --body "Review: PASS head=$so_head model=opus" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "size:S with Review PASS and unaddressed PASS+NOTES refuses" refused 'PASS+NOTES has 1 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: backoff capped at 30s in test" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "size:S with Review PASS and addressed PASS+NOTES merges" merged
+
+so_case "Body" "docs-note.md"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+- Check retry backoff under load" >/dev/null
+gh pr comment "$so_pr" --repo example/repo --body "Review: PASS head=$so_head model=opus" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "docs only with Review PASS and unaddressed PASS+NOTES refuses" refused 'PASS+NOTES has 1 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: backoff capped at 30s in test" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "docs only with Review PASS and addressed PASS+NOTES merges" merged
+
 rm -rf "$so_dir"
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

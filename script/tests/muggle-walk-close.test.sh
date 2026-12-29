@@ -34,21 +34,21 @@ check() {
 mkdir -p "$walks/slot-2/2026-12-28-audit-1/screenshots" "$walks/slot-2/2026-12-28-audit-1/shared-screenshots"
 echo brief >"$walks/slot-2/2026-12-28-audit-1/brief.md"
 echo report >"$walks/slot-2/2026-12-28-audit-1/report.md"
-echo raw >"$walks/slot-2/2026-12-28-audit-1/screenshots/01-live.png"
-echo copy >"$walks/slot-2/2026-12-28-audit-1/shared-screenshots/01-shared.png"
+echo raw >"$walks/slot-2/2026-12-28-audit-1/screenshots/01-admin-live.png"
+echo copy >"$walks/slot-2/2026-12-28-audit-1/shared-screenshots/01-admin-shared.png"
 
 dry_out=$(bash "$script" --dry-run slot-2 2026-12-28-audit-1 2>&1)
 check 'dry-run plans shared-screenshots removal' grep -Fq "would remove $walks/slot-2/2026-12-28-audit-1/shared-screenshots" <<<"$dry_out"
 check 'dry-run plans walk archive' grep -Fq "would archive $walks/slot-2/2026-12-28-audit-1 -> $walks/archive/2026-12-28-audit-1" <<<"$dry_out"
 check 'dry-run leaves walk folder in slot' test -d "$walks/slot-2/2026-12-28-audit-1"
-check 'dry-run leaves shared-screenshots in place' test -f "$walks/slot-2/2026-12-28-audit-1/shared-screenshots/01-shared.png"
+check 'dry-run leaves shared-screenshots in place' test -f "$walks/slot-2/2026-12-28-audit-1/shared-screenshots/01-admin-shared.png"
 
 # 2. Apply by short slot name deletes shared-screenshots/, archives walk folder, and keeps .claude/.
 bash "$script" slot-2 2026-12-28-audit-1 >"$tmp/close2.out" 2>&1
 check 'slot-2 walk folder moved out of slot' test ! -e "$walks/slot-2/2026-12-28-audit-1"
 check 'slot-2 walk archived under walks/archive' test -d "$walks/archive/2026-12-28-audit-1"
 check 'archived walk keeps brief.md and report.md' bash -c '[ -f "$1/brief.md" ] && [ -f "$1/report.md" ]' _ "$walks/archive/2026-12-28-audit-1"
-check 'archived walk keeps raw screenshots' test -f "$walks/archive/2026-12-28-audit-1/screenshots/01-live.png"
+check 'archived walk keeps raw screenshots' test -f "$walks/archive/2026-12-28-audit-1/screenshots/01-admin-live.png"
 check 'shared-screenshots copies deleted' test ! -e "$walks/archive/2026-12-28-audit-1/shared-screenshots"
 check 'slot-2 .claude/ survives close' test -f "$walks/slot-2/.claude/settings.json"
 
@@ -117,6 +117,15 @@ check 'slot-1 under wrong walks root refused' test "$rc" -ne 0
 check 'elsewhere slot-1 shared-screenshots/e.png stays in place' test -f "$tmp/elsewhere/walks/slot-1/walk-else/shared-screenshots/e.png"
 check 'elsewhere walks/archive not created' test ! -e "$tmp/elsewhere/walks/archive"
 check 'real walks/archive does not receive walk-else' test ! -e "$walks/archive/walk-else"
+
+# 6. #3183 R23: bad screenshot filename or incomplete Finding block refuses close with zero disk mutation.
+mkdir -p "$walks/slot-1/2026-12-29-badshot/screenshots" "$walks/slot-1/2026-12-29-badshot/shared-screenshots"
+echo bad >"$walks/slot-1/2026-12-29-badshot/screenshots/01-live.png"
+echo keep >"$walks/slot-1/2026-12-29-badshot/shared-screenshots/01-admin-shared.png"
+rc=0; out=$(bash "$script" slot-1 2026-12-29-badshot 2>&1) || rc=$?
+check 'bad screenshot filename refused by muggle-walk-close' test "$rc" -ne 0
+check 'bad screenshot filename keeps shared-screenshots intact' test -f "$walks/slot-1/2026-12-29-badshot/shared-screenshots/01-admin-shared.png"
+check 'bad screenshot filename not archived' test ! -e "$walks/archive/2026-12-29-badshot"
 
 echo "muggle-walk-close: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]
