@@ -127,6 +127,17 @@ F
 # claude sleeps (a slow reviewer with a child process) unless FAKE_CLAUDE_FAST is set.
 cat > "$tmp/bin/claude" <<'F'
 #!/usr/bin/env bash
+if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
+  echo "auth-status" >> "$FAKE/claude-auth-calls"
+  if [ -n "${FAKE_CLAUDE_AUTH_HANG:-}" ]; then
+    sleep 300 &
+    echo "$!" >> "$FAKE/sleep-pids"
+    wait
+    exit 0
+  fi
+  echo '{"loggedIn":true}'
+  exit 0
+fi
 echo "$*" > "$FAKE/claude-args"
 [ -z "${FAKE_CLAUDE_FAST:-}" ] || { printf 'Review: PASS\nok\n'; exit 0; }
 [ -z "${FAKE_CLAUDE_SKIP:-}" ] || skip-clock "$FAKE_CLAUDE_SKIP"
@@ -251,7 +262,92 @@ WALL=890 FAKE_CLAUDE_SKIP=850 FAKE_CLAUDE_LATE=1 run || { cat "$tmp/out"; fail "
 timing "dual" "attempts=2 timeouts=0"
 }
 
-parts="walls budget left sides"
+part_keychain_hang() {
+# 9. #3170: on macOS without CLAUDE_CODE_OAUTH_TOKEN, a Keychain hang in claude auth preflight fails fast
+# (well under the 60s/480s wall timeout), leaves no orphan child, and falls back to healthy Linux miniu.
+cat > "$tmp/keychain-gate" <<'F'
+#!/usr/bin/env bash
+host="" prev=""
+for a in "$@"; do
+  [ "$prev" != --host ] || host=$a
+  prev=$a
+done
+if [ -n "$host" ]; then
+  if [ "$host" = "miniu" ]; then
+    echo '{"selected":{"provider":"claude","model":"sonnet","verdict":"allowed","headroom":50.0,"cli_args":["--model","sonnet"]}}'
+    exit 0
+  fi
+  if [ "$host" = "mac-locked" ]; then
+    echo '{"selected":{"provider":"claude","model":"sonnet","verdict":"allowed","headroom":95.0,"cli_args":["--model","sonnet"]}}'
+    exit 0
+  fi
+  echo '{"selected":null}'; exit 3
+fi
+case "$*" in
+  *"--avoid-provider claude"*|*"--failed claude:sonnet"*)
+    echo '{"selected":null}'; exit 3 ;;
+esac
+echo '{"selected":{"provider":"claude","model":"sonnet","verdict":"allowed","headroom":80.0,"cli_args":["--model","sonnet"]}}'
+F
+cat > "$tmp/keychain-ssh" <<'F'
+#!/usr/bin/env bash
+host=$5
+cmd=$6
+case "$cmd" in
+  *PR_REVIEW_HEADLESS_OAUTH*)
+    echo "PR_REVIEW_HEADLESS_OAUTH=0"
+    exit 0
+    ;;
+esac
+echo "$host" >> "$FAKE/ssh-hosts"
+cat >/dev/null
+printf 'Review: PASS\nRemote %s ok.\n' "$host"
+F
+chmod +x "$tmp/keychain-gate" "$tmp/keychain-ssh"
+
+echo "Review PR {{PR}}." > "$tmp/short-prompt.txt"
+rm -f "$tmp/clock" "$tmp/posted" "$tmp/sleep-pids" "$tmp/claude-args" "$tmp/claude-auth-calls" "$tmp/ssh-hosts"
+start=$SECONDS
+env -u CLAUDE_CODE_OAUTH_TOKEN \
+  FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp/bin:$PATH" GITHUB_REPOSITORY=fake/o \
+  REVIEW_USAGE_GATE="$tmp/keychain-gate" AUTHOR_FAMILY=gemini \
+  REVIEW_PROMPT_FILE="$tmp/short-prompt.txt" \
+  PR_REVIEW_LOCAL_OS=Darwin PR_REVIEW_THIS_HOST=coord-host PR_REVIEW_CLAUDE_PREFLIGHT_SEC=2 \
+  CLAUDE_HEADLESS_OAUTH_ENV="$tmp/no-oauth.env" \
+  PR_REVIEW_WALL_TIMEOUT_SEC=60 \
+  PR_REVIEW_SSH="$tmp/keychain-ssh" \
+  PR_REVIEW_REMOTE_HOSTS="mac-locked miniu" \
+  FLEET_WATCH_CONFIG=/nonexistent \
+  FAKE_CLAUDE_AUTH_HANG=1 \
+  bash "$root/script/pr-review.sh" 7 "$sha" >"$tmp/out" 2>&1 || { cat "$tmp/out"; fail "macOS Keychain hang must fail fast and fall back to miniu"; }
+elapsed=$((SECONDS - start))
+invoke_s=$(sed -nE 's/.*review_timing .* invoke_s=([0-9]+).*/\1/p' "$tmp/out" | tail -n 1)
+[ -n "$invoke_s" ] && [ "$invoke_s" -lt 15 ] || { cat "$tmp/out"; fail "macOS Keychain hang invoke_s=${invoke_s:-missing} instead of failing fast under preflight limit"; }
+[ "$elapsed" -lt 45 ] || { cat "$tmp/out"; fail "macOS Keychain hang took ${elapsed}s instead of failing fast under 60s wall timeout"; }
+! orphans || fail "no orphan sleep after macOS Keychain preflight timeout"
+[ "$(tr '\n' ' ' < "$tmp/ssh-hosts")" = "miniu " ] || fail "Keychain hang fallback must route to miniu ahead of mac-locked (got $(cat "$tmp/ssh-hosts" 2>/dev/null || true))"
+grep -qE "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "miniu fallback after Keychain hang posts Review PASS"
+
+# 10. #3170: with CLAUDE_CODE_OAUTH_TOKEN in headless-oauth.env, macOS Keychain preflight is bypassed.
+printf 'export CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-bypass-preflight-test\n' > "$tmp/oauth.env"
+chmod 600 "$tmp/oauth.env"
+rm -f "$tmp/clock" "$tmp/posted" "$tmp/sleep-pids" "$tmp/claude-args" "$tmp/claude-auth-calls" "$tmp/ssh-hosts"
+env -u CLAUDE_CODE_OAUTH_TOKEN \
+  FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp/bin:$PATH" GITHUB_REPOSITORY=fake/o \
+  REVIEW_USAGE_GATE="$tmp/keychain-gate" AUTHOR_FAMILY=gemini \
+  REVIEW_PROMPT_FILE="$tmp/short-prompt.txt" \
+  PR_REVIEW_LOCAL_OS=Darwin PR_REVIEW_THIS_HOST=coord-host PR_REVIEW_CLAUDE_PREFLIGHT_SEC=2 \
+  CLAUDE_HEADLESS_OAUTH_ENV="$tmp/oauth.env" \
+  PR_REVIEW_WALL_TIMEOUT_SEC=60 \
+  FLEET_WATCH_CONFIG=/nonexistent \
+  FAKE_CLAUDE_AUTH_HANG=1 FAKE_CLAUDE_FAST=1 \
+  bash "$root/script/pr-review.sh" 7 "$sha" >"$tmp/out" 2>&1 || { cat "$tmp/out"; fail "headless-oauth.env must bypass macOS Keychain preflight"; }
+[ ! -e "$tmp/claude-auth-calls" ] || fail "headless-oauth.env must skip claude auth status preflight"
+! grep -qF "sk-ant-oat01-bypass-preflight-test" "$tmp/out" || fail "token must never appear in output"
+grep -qE "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "local claude with headless-oauth.env posts Review PASS"
+}
+
+parts="walls budget left sides keychain_hang"
 base=$tmp
 pids=()
 for part in $parts; do
