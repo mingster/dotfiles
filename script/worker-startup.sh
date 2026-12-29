@@ -1482,7 +1482,20 @@ prepend_role_preamble() { # <spec_file> <title> [repo_dir]
     has_skill_header=1
   fi
   if [ "$has_worker_line" = 1 ]; then
-    printf '%s\n' "$spec_file"
+    local rest_para
+    rest_para=$(tail -n +2 "$spec_file" | awk 'NF == 0 && seen { exit } NF > 0 { seen = 1; print }')
+    if grep -qE '^-[[:space:]]+.*poteto-mode/SKILL\.md[[:space:]]*$' <<<"$rest_para" \
+      && grep -qE '^-[[:space:]]+.*ORCA-ADAPTER\.md[[:space:]]*$' <<<"$rest_para"; then
+      printf '%s\n' "$spec_file"
+      return 0
+    fi
+    out=$(mktemp "$WORKER_BRIEF_DIR/preamble.XXXXXX") || { echo "worker-startup: cannot write the spec copy" >&2; return 1; }
+    {
+      head -n 1 "$spec_file"
+      printf '%s\n\n' "$(printf '%s\n' "$preamble" | tail -n +2)"
+      tail -n +2 "$spec_file"
+    } >"$out" || return 1
+    printf '%s\n' "$out"
     return 0
   fi
   out=$(mktemp "$WORKER_BRIEF_DIR/preamble.XXXXXX") || { echo "worker-startup: cannot write the spec copy" >&2; return 1; }
@@ -1609,6 +1622,12 @@ unrecord_placed_claim() { # drop the recent-start claim if placement recorded on
   WORKER_STARTUP_PLACED_HOST=
   WORKER_STARTUP_PLACED_CLAIM=
   claim_at_risk=
+}
+
+fail_after_claim() { # <exit_code>: unrecord placed claim while preserving the original non-zero exit code (#3185)
+  local rc=${1:-1}
+  unrecord_placed_claim
+  exit "$rc"
 }
 
 # The start line of the worker duration log (#1978). title and agent come from run_mode. Never fails a start.
@@ -2382,7 +2401,7 @@ muggle_scratch_setup() { # <scratch> <agent> <environment> <spec_file> <walk_id>
 }
 
 build_brief_spec() { # <orig_spec> <run> <title> <agent> <model> [repo_dir]
-  local s repo_dir=${6:-}
+  local s repo_dir=${6:-} lint_s
   if [ "$(role_from_title "$3" || true)" = muggle ]; then
     muggle_brief_spec "$1" "$3"
     return
@@ -2393,6 +2412,12 @@ build_brief_spec() { # <orig_spec> <run> <title> <agent> <model> [repo_dir]
   s=$(with_owner_decisions "$s" "$3" "$4") || return $?
   if [ -n "${PR_START_NUMBER:-}" ] && [ -n "${PR_START_BRANCH:-}" ]; then
     s=$(with_pr_branch_line "$s" "$PR_START_NUMBER" "$PR_START_BRANCH") || return $?
+  fi
+  # Save a pre-preamble stamped copy for brief-lint so system-injected $HOME/.agents paths under /tmp on CI
+  # never trigger R16 /tmp/ scratch directive false positives while author-written /tmp/ paths are still caught (#3185).
+  if [ -n "${LINT_SPEC_OUT:-}" ]; then
+    lint_s=$(stamp_worker_role "$s" "$3") || return $?
+    cp "$lint_s" "$LINT_SPEC_OUT" || return $?
   fi
   s=$(prepend_role_preamble "$s" "$3" "$repo_dir") || return $?
   s=$(stamp_worker_role "$s" "$3") || return $?
@@ -2502,14 +2527,26 @@ for w in load(4, 'workers', strict=True) + load(5, 'workers', strict=False):
         seen.add(did)
     workers.append(w)
 dead = re.compile(r'^(completed|succeeded|failed|stopped|cancelled|abandoned|released|rejected)$')
+def worker_term_handle(w):
+    t = w.get('terminal')
+    if isinstance(t, dict):
+        return t.get('handle') or t.get('id') or ''
+    return str(t or '')
 nums = set()
+live_handles, dead_handles = set(), set()
 for w in workers:
-    if dead.match(str(w.get('dispatchStatus') or w.get('workerState') or w.get('state') or '').lower()):
+    is_dead = (
+        bool(dead.match(str(w.get('dispatchStatus') or w.get('workerState') or w.get('state') or '').lower()))
+        or not worker_is_live(w)
+        or bool(re.match(r'^(released|release_unknown)$', str(w.get('terminalState') or 'active')))
+    )
+    th = worker_term_handle(w)
+    if is_dead:
+        if th:
+            dead_handles.add(th)
         continue
-    if not worker_is_live(w):
-        continue
-    if re.match(r'^(released|release_unknown)$', str(w.get('terminalState') or 'active')):
-        continue
+    if th:
+        live_handles.add(th)
     t = by_id.get(w.get('taskId')) or {}
     title = t.get('title') or t.get('task_title') or t.get('display_name') or w.get('title') or ''
     m = re.match(r'^#([0-9]+)\|', title)
@@ -2529,9 +2566,21 @@ for w in workers:
         b = re.search(r'(?:^|/)(?:[bw]|issue-)([0-9]+)$', name.rstrip('/'))
         if b:
             nums.add(b.group(1))
+dead_handles -= live_handles
 dead_term = re.compile(r'^(exited|closed|stopped|terminated|dead)$')
+dead_live = re.compile(r'^(exited|sleep|settled|closed|dead|stopped)$')
 for term in load(6, 'terminals', strict=False):
+    if term.get('connected') is False:
+        continue
     if dead_term.match(str(term.get('status') or '').lower()):
+        continue
+    if dead_live.match(str(term.get('liveness') or '').lower()):
+        continue
+    proj = (term.get('projection') or {}).get('liveness') or {}
+    if isinstance(proj, dict) and dead_live.match(str(proj.get('verdict') or '').lower()):
+        continue
+    th = term.get('handle') or term.get('id') or ''
+    if th and th in dead_handles:
         continue
     ttitle = term.get('title') or term.get('paneTitle') or term.get('name') or term.get('displayName') or ''
     tm = re.search(r'#([0-9]+)\|', str(ttitle))
@@ -2847,10 +2896,43 @@ def dir_repo_slug(path):
     m = re.match(r'^(?:git@[^:/]+:|[A-Za-z+]+://[^/]+/)([^/]+/[^/]+?)(?:\.git)?$', url)
     return m.group(1) if m else ''
 
+def ws_repo_hint(ws):
+    raw = str(ws or '').strip()
+    if not raw:
+        return '', ''
+    full = ''
+    if '::' in raw:
+        prefix, path = raw.split('::', 1)
+        if '/' in prefix and not prefix.startswith('/'):
+            full = prefix
+    else:
+        path = raw
+    m = re.search(r'(?:^|/)workspaces/([^/]+)/[^/]+/?$', path.rstrip('/'))
+    return full, (m.group(1) if m else '')
+
+def same_repo_compat(cand_repo, other_repo, other_ws, allow_unknown=True):
+    if not cand_repo:
+        return True
+    ws_full, ws_name = ws_repo_hint(other_ws)
+    eff_repo = other_repo or ws_full
+    if eff_repo:
+        return cand_repo.lower() == eff_repo.lower()
+    if ws_name:
+        cand_name = cand_repo.rsplit('/', 1)[-1]
+        return cand_name.lower() == ws_name.lower()
+    return allow_unknown
+
+def worker_term_handle(w):
+    t = w.get('terminal')
+    if isinstance(t, dict):
+        return t.get('handle') or t.get('id') or ''
+    return str(t or '')
+
 tasks = load(3, 'tasks', strict=True)
 run_workers = load(4, 'workers', strict=True)
 fleet_workers = load(5, 'workers', strict=False)
-terminals = load(6, 'terminals', strict=False) + load(7, 'terminals', strict=False)
+local_terminals = load(6, 'terminals', strict=False)
+remote_terminals = load(7, 'terminals', strict=False)
 by_id = {t.get('id'): t for t in tasks}
 num, spec_repo, mine = parse(title, open(spec_file, encoding='utf-8').read())
 repo = spec_repo or cand_repo_arg
@@ -2858,15 +2940,28 @@ if repo and not spec_repo:
     mine = {(r or repo, n) for r, n in mine}
 seen_dispatches = set()
 workers = []
-for w in run_workers + fleet_workers:
-    did = w.get('dispatchId')
-    if did and did in seen_dispatches:
-        continue
-    if did:
-        seen_dispatches.add(did)
-    workers.append(w)
+for is_cross, lst in ((False, run_workers), (True, fleet_workers)):
+    for w in lst:
+        did = w.get('dispatchId')
+        if did and did in seen_dispatches:
+            continue
+        if did:
+            seen_dispatches.add(did)
+        workers.append((w, is_cross))
 dead_state = re.compile(r'^(completed|succeeded|failed|stopped|cancelled|abandoned|released|rejected)$')
-for w in workers:
+live_term_handles, dead_term_handles = set(), set()
+for w, _ in workers:
+    is_dead = (
+        bool(dead_state.match(str(w.get('dispatchStatus') or w.get('workerState') or w.get('state') or '').lower()))
+        or not worker_is_live(w)
+        or bool(re.match(r'^(released|release_unknown)$', str(w.get('terminalState') or 'active')))
+    )
+    th = worker_term_handle(w)
+    if th:
+        (dead_term_handles if is_dead else live_term_handles).add(th)
+dead_term_handles -= live_term_handles
+
+for w, is_cross in workers:
     if dead_state.match(str(w.get('dispatchStatus') or w.get('workerState') or w.get('state') or '').lower()):
         continue
     if not worker_is_live(w):
@@ -2876,16 +2971,27 @@ for w in workers:
     t = by_id.get(w.get('taskId')) or {}
     ttitle = t.get('title') or t.get('task_title') or t.get('display_name') or w.get('title') or ''
     tm = re.match(r'^#[0-9]+\|([A-Za-z0-9_:-]+)', ttitle)
-    w_repo = w.get('repo') or w.get('repoSlug') or t.get('repo') or ''
+    ws_str = str(w.get('workspace') or '')
+    ws_path = ws_str.split('::')[-1]
+    w_repo = w.get('repo') or w.get('repoSlug') or w.get('repository') or t.get('repo') or dir_repo_slug(ws_path)
     if not tm:
-        # A hand start or cross-run worker with no "#N|role" title counts as a writer and holds the issues its spec Refs
-        # and its branch/worktree folder (b<N>, w<N>, or issue-<N>) name.
+        # A hand start or cross-run worker with no "#N|role" title counts as a writer only when its role is not a
+        # known non-writer role and its repo is compatible (cross-run untitled workers require a repo match so
+        # unrelated projects never block this one, #3185).
         if kind != 'writer' or not num:
+            continue
+        w_role = str(w.get('role') or t.get('role') or '').strip()
+        if w_role and klass(w_role) != 'writer':
+            continue
+        base_wt = os.path.basename(ws_path.rstrip('/'))
+        if re.match(r'^(verify|vd|v)-?[0-9]+', base_wt, re.I):
+            continue
+        if not same_repo_compat(repo, w_repo, ws_str, allow_unknown=not is_cross):
             continue
         _, _, theirs = parse('', t.get('spec') or '')
         if w_repo:
             theirs = {(r or w_repo, x) for r, x in theirs}
-        for name in (str(w.get('workspace') or '').split('::')[-1], str(w.get('branch') or '')):
+        for name in (ws_path, str(w.get('branch') or '')):
             bm = re.search(r'(?:^|/)(?:[bw]|issue-)([0-9]+)$', name.rstrip('/'))
             if bm:
                 theirs = theirs | {(w_repo, bm.group(1))}
@@ -2900,15 +3006,29 @@ for w in workers:
     if not trepo and w_repo:
         trepo = w_repo
         theirs = {(r or trepo, x) for r, x in theirs}
+    if not same_repo_compat(repo, trepo, ws_str, allow_unknown=True):
+        continue
     if (num and covers(theirs, repo, num)) or (tnum and covers(mine, trepo, tnum)):
         label = (repo or trepo or '') + '#' + (num or tnum)
         print('%s\t%s\t%s\tworker\t' % (label, trole, w.get('dispatchId') or w.get('taskId') or '?'))
         sys.exit(0)
 
 # Live terminal title scan (#<issue>|<role>) to prevent duplicates even before worker-list reflects a concurrent start (#3185).
+# Skip disconnected, exited/settled, or finished-worker terminals and terminals belonging to a different repo.
 dead_term = re.compile(r'^(exited|closed|stopped|terminated|dead)$')
-for term in terminals:
+dead_live = re.compile(r'^(exited|sleep|settled|closed|dead|stopped)$')
+for term in local_terminals + remote_terminals:
+    if term.get('connected') is False:
+        continue
     if dead_term.match(str(term.get('status') or '').lower()):
+        continue
+    if dead_live.match(str(term.get('liveness') or '').lower()):
+        continue
+    proj = (term.get('projection') or {}).get('liveness') or {}
+    if isinstance(proj, dict) and dead_live.match(str(proj.get('verdict') or '').lower()):
+        continue
+    handle = term.get('handle') or term.get('id') or ''
+    if handle and handle in dead_term_handles:
         continue
     ttitle = str(term.get('title') or term.get('paneTitle') or term.get('name') or term.get('displayName') or '').strip()
     tm = re.search(r'#([0-9]+)\|([A-Za-z0-9_:-]+)', ttitle)
@@ -2917,11 +3037,13 @@ for term in terminals:
     tnum, trole = tm.group(1), tm.group(2)
     if klass(trole) != kind:
         continue
-    term_repo = term.get('repo') or term.get('repoSlug') or dir_repo_slug(term.get('worktreePath') or '')
-    if (num and tnum == num and (not repo or not term_repo or repo.lower() == term_repo.lower())) or covers(mine, term_repo, tnum):
+    t_wt = term.get('worktreePath') or ''
+    term_repo = term.get('repo') or term.get('repoSlug') or term.get('repository') or dir_repo_slug(t_wt)
+    if not same_repo_compat(repo, term_repo, t_wt, allow_unknown=False):
+        continue
+    if (num and tnum == num) or covers(mine, term_repo, tnum):
         label = (repo or term_repo or '') + '#' + tnum
-        handle = term.get('handle') or term.get('id') or '?'
-        print('%s\t%s\t%s\tterminal\t%s' % (label, trole, handle, ttitle))
+        print('%s\t%s\t%s\tterminal\t%s' % (label, trole, handle or '?', ttitle))
         sys.exit(0)
 PY
   ); then
@@ -3134,7 +3256,7 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
     agent=$want_agent
     model=$want_model
     effort_args=(${want_extra[@]+"${want_extra[@]}"}) effort_for="$agent/$model"
-    spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || { unrecord_placed_claim; exit "$?"; }
+    spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || fail_after_claim "$?"
     return 0
   fi
   # The swap before placement wrote claude/sonnet with no pick to ask (agy_host_rule). The pick now names the Claude model
@@ -3142,7 +3264,7 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
   if [ -n "$agy_swapped" ] && [ "$agent" = claude ] && [ "$want_agent" = claude ] && [ -n "$want_model" ]; then
     model=$want_model
     effort_args=(${want_extra[@]+"${want_extra[@]}"}) effort_for="$agent/$model"
-    spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || { unrecord_placed_claim; exit "$?"; }
+    spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || fail_after_claim "$?"
     return 0
   fi
   if [ -n "$strong" ]; then
@@ -4019,7 +4141,9 @@ run_mode() {
   refuse_before_dotfiles "$spec" "$title" "$skip_dotfiles" "$run"
   claim_repo_sel=$repo # the caller's own selector, before a remote placement rewrites it (#1778)
   warn_live_verifier "$spec" "$title" "$name" "$run" "$allow_overlap"
-  spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || exit "$?"
+  local lint_spec="$WORKER_BRIEF_DIR/lint-spec"
+  rm -f "$lint_spec"
+  spec=$(LINT_SPEC_OUT="$lint_spec" build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || exit "$?"
   lint_dir=${wt:-}
   if [ -z "$lint_dir" ] && [ "$agent" != cursor ]; then
     case "$repo" in
@@ -4031,7 +4155,8 @@ run_mode() {
   if [ "$start_role" = muggle ]; then
     lint_out=$(muggle_brief_lint "$orig_spec") || die "$lint_out"
   else
-    lint_out=$(bash "$here/brief-lint.sh" "$spec" "$lint_dir" 2>&1) || die "$lint_out"
+    [ -f "$lint_spec" ] || lint_spec=$spec
+    lint_out=$(bash "$here/brief-lint.sh" "$lint_spec" "$lint_dir" 2>&1) || die "$lint_out"
   fi
   [ -z "$lint_out" ] || printf '%s\n' "$lint_out" >&2
   [ -n "$from" ] || die "need --from or ORCA_TERMINAL_HANDLE"
@@ -4104,7 +4229,7 @@ run_mode() {
       # No eligible host is signed in to agy: a verifier exits 4, any other start swaps and picks again (#1966).
       agy_host_rule before all "$orig_spec" "$title"
       agy_swapped=1
-      spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || { unrecord_placed_claim; exit "$?"; }
+      spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || fail_after_claim "$?"
       apply_worker_placement "$spec" "$repo" --record "$agent"
     fi
     [ -n "${WORKER_STARTUP_PLACED_ENV:-}" ] && environment=$WORKER_STARTUP_PLACED_ENV
@@ -4135,7 +4260,7 @@ run_mode() {
   # A host marked agy-unavailable (signed out): --on, a --force-host reason or a local start (#1240, #1966).
   if [ "$agent" = antigravity ] && ! agy_usable "$(agy_host_label "$environment")"; then
     agy_host_rule before "$(agy_host_label "$environment")" "$orig_spec" "$title"
-    spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || { unrecord_placed_claim; exit "$?"; }
+    spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || fail_after_claim "$?"
   fi
 
   if is_other_host "$environment"; then

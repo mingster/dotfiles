@@ -273,8 +273,8 @@ grep -q 'worktree create' "$tmp/orca-ml.log" && bad "2c: refused racing writer m
 # 3. Atomic pre-dispatch live terminal scan & status:進行中 + live dispatch check
 # ============================================================================
 
-# 3a. Live terminal title matching #3180|release-manager refuses #3180|fullstack-dev before worktree creation (exit 2).
-term_hit='{"ok":true,"result":{"terminals":[{"handle":"term_live3180","title":"#3180|release-manager","status":"running","worktreePath":"/tmp/wt-3180"}]}}'
+# 3a. Live terminal title matching #3180|release-manager in the same repo refuses #3180|fullstack-dev before worktree creation (exit 2).
+term_hit='{"ok":true,"result":{"terminals":[{"handle":"term_live3180","title":"#3180|release-manager","status":"running","liveness":"alive","connected":true,"worktreePath":"/tmp/workspaces/app/issue-3180"}]}}'
 ML_TERMINALS="$term_hit" DOTFILES_REPO=off ml_run "#3180|fullstack-dev" "$ops_spec"
 [ "$ml_ec" = 2 ] && ok || bad "3a: live terminal #3180|release-manager must refuse #3180|fullstack-dev with exit 2 (ec=$ml_ec) $(cat "$tmp/ml.err")"
 grep -Fq 'term_live3180' "$tmp/ml.err" && ok || bad "3a: refusal names live terminal handle ($(cat "$tmp/ml.err"))"
@@ -510,6 +510,122 @@ cap_run "#7952|fullstack-dev" "$header_spec"
   && ok || bad "5e: pre-headed brief gets worker.md prepended above header (got: $(sed -n '2p' "$tmp/captured-spec.txt"))"
 [ "$(grep -c '^Read these files before any work:$' "$tmp/captured-spec.txt")" = 1 ] \
   && ok || bad "5e: pre-headed brief does not duplicate skill header"
+
+# 5f. Short brief that starts with worker.md but omits SKILL/ADAPTER still gets the full skill list below worker.md.
+short_worker_spec="$tmp/short-worker-spec.md"
+cat >"$short_worker_spec" <<'EOF'
+Read .agents/skills/poteto-mode/worker.md before anything else.
+
+Refs acme/app#7953
+
+Grill approved: owner "go" 2026-12-29
+
+## Acceptance
+- [ ] Complete task.
+- [ ] Failure path: refuse invalid input with non-zero exit.
+
+## Allowed files
+- src/feature.ts
+
+## Out of scope
+- Unrelated files.
+
+## Verify
+Run bash script/checks-local.sh.
+EOF
+cap_run "#7953|fullstack-dev" "$short_worker_spec"
+[ "$cap_ec" = 0 ] && [ -f "$tmp/captured-spec.txt" ] && ok || bad "5f: short worker.md-only brief starts (ec=$cap_ec) $(cat "$tmp/cap.err")"
+[ "$(sed -n '2p' "$tmp/captured-spec.txt")" = "Read .agents/skills/poteto-mode/worker.md before anything else." ] \
+  && ok || bad "5f: short worker.md-only brief keeps worker.md first (got: $(sed -n '2p' "$tmp/captured-spec.txt"))"
+grep -Fxq -- '- .agents/skills/poteto-mode/SKILL.md' "$tmp/captured-spec.txt" \
+  && ok || bad "5f: short worker.md-only brief still gets skill list"
+
+# ============================================================================
+# 6. Regression tests: realistic dead terminals, cross-project isolation,
+#    post-placement brief failure exit code, and /tmp HOME brief-lint hygiene
+# ============================================================================
+
+# 6a. Disconnected/exited terminal (liveness=exited, connected=false, no status) does NOT block restart.
+term_disc='{"ok":true,"result":{"terminals":[{"handle":"term_disc3180","title":"#3180|fullstack-dev","liveness":"exited","connected":false,"worktreePath":"/tmp/workspaces/app/issue-3180"}]}}'
+ML_TERMINALS="$term_disc" DOTFILES_REPO=off ml_run "#3180|fullstack-dev" "$ops_spec"
+[ "$ml_ec" = 0 ] && ok || bad "6a: disconnected/exited terminal without status must not block restart (ec=$ml_ec) $(cat "$tmp/ml.err")"
+
+# 6b. Lingering pane whose worker already completed does NOT block a new start.
+done_worker='{"ok":true,"result":{"workers":[{"dispatchId":"ctx_done3180","taskId":"task_done3180","state":"completed","liveness":"settled","terminalState":"released","terminal":"term_done3180"}]}}'
+term_linger='{"ok":true,"result":{"terminals":[{"handle":"term_done3180","title":"#3180|fullstack-dev","liveness":"alive","connected":true,"worktreePath":"/tmp/workspaces/app/issue-3180"}]}}'
+ML_WORKERS="$done_worker" ML_TERMINALS="$term_linger" DOTFILES_REPO=off ml_run "#3180|fullstack-dev" "$ops_spec"
+[ "$ml_ec" = 0 ] && ok || bad "6b: lingering pane of completed worker must not block restart (ec=$ml_ec) $(cat "$tmp/ml.err")"
+
+# 6c. Cross-run worker or terminal in ANOTHER project (/workspaces/other-project/issue-3180) or with unresolvable repo does NOT block acme/app#3180.
+other_proj_workers='{"ok":true,"result":{"workers":[{"dispatchId":"ctx_other_proj","taskId":"task_other","state":"running","liveness":"live","terminalState":"active","workspace":"repo::/tmp/workspaces/other-project/issue-3180"},{"dispatchId":"ctx_unknown_repo","taskId":"task_unknown","state":"running","liveness":"live","terminalState":"active","workspace":"repo::/tmp/unknown/b3180"}]}}'
+other_proj_terms='{"ok":true,"result":{"terminals":[{"handle":"term_other_proj","title":"#3180|fullstack-dev","liveness":"alive","connected":true,"worktreePath":"/tmp/workspaces/other-project/issue-3180"},{"handle":"term_unknown_repo","title":"#3180|fullstack-dev","liveness":"alive","connected":true,"worktreePath":"/tmp/unmapped/wt-3180"}]}}'
+ML_FLEET_WORKERS="$other_proj_workers" ML_TERMINALS="$other_proj_terms" DOTFILES_REPO=off ml_run "#3180|fullstack-dev" "$ops_spec"
+[ "$ml_ec" = 0 ] && ok || bad "6c: worker/terminal in another or unknown project must not block acme/app#3180 (ec=$ml_ec) $(cat "$tmp/ml.err")"
+
+# 6d. Cross-run untitled verifier worktree (verify-3180) does NOT block acme/app#3180|fullstack-dev.
+other_verify_workers='{"ok":true,"result":{"workers":[{"dispatchId":"ctx_verify3180","taskId":"task_v","state":"running","liveness":"live","terminalState":"active","workspace":"repo::/tmp/workspaces/app/verify-3180"}]}}'
+ML_FLEET_WORKERS="$other_verify_workers" DOTFILES_REPO=off ml_run "#3180|fullstack-dev" "$ops_spec"
+[ "$ml_ec" = 0 ] && ok || bad "6d: cross-run verifier worktree must not block builder (ec=$ml_ec) $(cat "$tmp/ml.err")"
+
+# 6e. Failed build_brief_spec AFTER placement claim exits non-zero (never 0) even when unrecord_placed_claim succeeds.
+post_fail_home="$tmp/post-fail-home"
+mkdir -p "$post_fail_home/.agents/skills/poteto-mode" "$post_fail_home/.agents/skills/orca-adapter"
+printf 'worker\n' >"$post_fail_home/.agents/skills/poteto-mode/worker.md"
+printf 'skill\n' >"$post_fail_home/.agents/skills/poteto-mode/SKILL.md"
+printf 'adapter\n' >"$post_fail_home/.agents/skills/orca-adapter/ORCA-ADAPTER.md"
+make_repo "$post_fail_home/dotfiles" "$tmp/post-fail-dotfiles.git"
+# Stub pick-stub that deletes worker.md right before resolve_builder_provider rebuilds the brief after placement.
+cat >"$tmp/pick-delete-worker.py" <<EOS
+#!/usr/bin/env python3
+import json, os
+try:
+    os.remove("$post_fail_home/.agents/skills/poteto-mode/worker.md")
+except FileNotFoundError:
+    pass
+print(json.dumps({"selected": {"provider": "claude", "model": "sonnet", "cli_args": ["--model", "sonnet"]}}))
+EOS
+: >"$tmp/orca-ml.log"
+set +e
+env -u BASH_ENV \
+  HOME="$post_fail_home" DOTFILES="$post_fail_home/dotfiles" DOTFILES_DIR="$post_fail_home/dotfiles" \
+  PATH="$ml_path" ORCA_CLI_COMMAND="$tmp/orca-ml" ORCA_STUB_LOG="$tmp/orca-ml.log" \
+  FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+  USAGE_GATE_PICK="$tmp/pick-delete-worker.py" USAGE_GATE_PRESETS="$root/.orca/presets.json" \
+  WORKER_STARTUP_STATE="$route_state" WORKER_STARTUP_AGY_WAIT=0 \
+  WORKER_STARTUP_LOCK_DIR="$WORKER_STARTUP_LOCK_DIR" DOTFILES_REPO=off \
+  bash --noprofile --norc "$script" --run run_ml --spec "$app_spec" --title "#7950|fullstack-dev" \
+  --from term_coord --name npostfail --repo "path:$clean" \
+  >"$tmp/postfail.out" 2>"$tmp/postfail.err"
+ec_postfail=$?
+set -e
+[ "$ec_postfail" -ne 0 ] && ok || bad "6e: post-placement build_brief_spec failure must exit non-zero, never 0 (ec=$ec_postfail)"
+grep -q 'orchestration worker-start' "$tmp/orca-ml.log" && bad "6e: failed post-placement brief rebuild must not reach worker-start" || ok
+
+# 6f. HOME under /tmp (Linux CI layout) does NOT trigger brief-lint R16 /tmp/ scratch directive on injected kickoff paths.
+tmp_home=$(mktemp -d /tmp/ws-ci-home.XXXXXX)
+mkdir -p "$tmp_home/.agents/skills/poteto-mode" "$tmp_home/.agents/skills/orca-adapter"
+printf 'worker\n' >"$tmp_home/.agents/skills/poteto-mode/worker.md"
+printf 'skill\n' >"$tmp_home/.agents/skills/poteto-mode/SKILL.md"
+printf 'adapter\n' >"$tmp_home/.agents/skills/orca-adapter/ORCA-ADAPTER.md"
+make_repo "$tmp_home/dotfiles" "$tmp/tmp-home-dotfiles.git"
+: >"$tmp/orca-ml.log"
+set +e
+env -u BASH_ENV \
+  HOME="$tmp_home" DOTFILES="$tmp_home/dotfiles" DOTFILES_DIR="$tmp_home/dotfiles" \
+  PATH="$ml_path" ORCA_CLI_COMMAND="$tmp/orca-ml" ORCA_STUB_LOG="$tmp/orca-ml.log" \
+  FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+  USAGE_GATE_PICK="$tmp/pick-stub.py" USAGE_GATE_PRESETS="$root/.orca/presets.json" \
+  PICK_STUB_MODE=sonnet PICK_STUB_LOG="$tmp/pick-stub.log" \
+  WORKER_STARTUP_STATE="$route_state" WORKER_STARTUP_AGY_WAIT=0 \
+  WORKER_STARTUP_LOCK_DIR="$WORKER_STARTUP_LOCK_DIR" DOTFILES_REPO=off \
+  bash --noprofile --norc "$script" --run run_ml --spec "$app_spec" --title "#7950|fullstack-dev" \
+  --agent claude --model claude-sonnet-5-5-medium \
+  --from term_coord --name ntmphome --repo "path:$clean" \
+  >"$tmp/tmphome.out" 2>"$tmp/tmphome.err"
+ec_tmphome=$?
+set -e
+rm -rf "$tmp_home"
+[ "$ec_tmphome" = 0 ] && ok || bad "6f: HOME under /tmp must not trigger brief-lint R16 on injected preamble (ec=$ec_tmphome) $(cat "$tmp/tmphome.err")"
 
 echo "worker-startup-multilane: $pass passed, $fail failed"
 [ "$fail" = 0 ]
