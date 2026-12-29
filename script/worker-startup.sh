@@ -979,7 +979,6 @@ model_family_of() { # <agent> <model> -> claude|gpt|composer|grok|gemini|""
 
 # Resolve the coordinator's model family for cross-family architect-pm enforcement (R11, #3181).
 resolve_coordinator_family() {
-  local fam cfg presets prov mod
   if [ -n "${COORDINATOR_FAMILY:-}" ]; then
     printf '%s' "$COORDINATOR_FAMILY" | tr '[:upper:]' '[:lower:]'
     return 0
@@ -987,14 +986,6 @@ resolve_coordinator_family() {
   if [ -n "${COORDINATOR_AGENT:-}" ] || [ -n "${COORDINATOR_MODEL:-}" ]; then
     model_family_of "${COORDINATOR_AGENT:-}" "${COORDINATOR_MODEL:-}"
     return 0
-  fi
-  cfg=$(resolve_placement_config)
-  if [ -f "$cfg" ]; then
-    fam=$(jq -r '.coordinator_family // empty' "$cfg" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
-    if [ -n "$fam" ]; then
-      printf '%s' "$fam"
-      return 0
-    fi
   fi
   if [ "${CLAUDECODE:-}" = 1 ] || [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] || [ -n "${CLAUDE_SESSION_ID:-}" ]; then
     printf 'claude'
@@ -1004,22 +995,18 @@ resolve_coordinator_family() {
     printf 'gemini'
     return 0
   fi
-  presets=$(resolve_presets_file)
-  if [ -f "$presets" ]; then
-    prov=$(jq -r '.roles.elon.chain[0].provider // empty' "$presets" 2>/dev/null || true)
-    mod=$(jq -r '.roles.elon.chain[0].model // empty' "$presets" 2>/dev/null || true)
-    model_family_of "$prov" "$mod"
-  fi
 }
 
 # R11 (#3181): architect-pm must run on a different model family than the coordinator.
-# Sets caller avoid_family when unset and refuses same-family models unless --route-override is given.
+# Skips FLEET_WATCH=1 starts (fleet-watch avoids the author's family itself).
+# Refuses same-family models on hand starts unless --route-override is given.
 enforce_architect_pm_cross_family() { # <agent> <model> <route_override>
   local req_agent=$1 req_model=$2 override=${3:-} coord_fam req_fam
-  coord_fam=$(resolve_coordinator_family)
-  if [ -z "${avoid_family:-}" ] && [ -n "$coord_fam" ]; then
-    avoid_family=$coord_fam
+  if [ "${FLEET_WATCH:-}" = 1 ]; then
+    echo "worker-startup: R11 cross-family check skipped for fleet-watch start ($req_agent/$req_model)" >&2
+    return 0
   fi
+  coord_fam=$(resolve_coordinator_family)
   req_fam=$(model_family_of "$req_agent" "$req_model")
   [ -n "$req_fam" ] || return 0
   if [ -n "$coord_fam" ] && [ "$req_fam" = "$coord_fam" ]; then
@@ -1113,25 +1100,15 @@ check_disk_space_preflight() { # <target_dir> [environment]
     fi
     return 0
   fi
-  local cmd term_json handle wait_json read_json rrc
+  local cmd rrc
   cmd="bash -c $(printf '%q' "$(declare -f disk_preflight_probe); disk_preflight_probe $(printf '%q' "$target") $min_mb")"
   cmd="$cmd; rc=\$?; echo DISK_PREFLIGHT_RC=\$rc; exit \$rc"
-  term_json=$("$orca" terminal create --environment "$env" --worktree "path:$target" --json --command "$cmd" 2>/dev/null) || term_json=
-  handle=$(jq -r '.result.terminal.handle // empty' <<<"$term_json" 2>/dev/null || true)
-  if [ -z "$handle" ]; then
-    echo "worker-startup: warning: could not open a terminal on $env for disk-space preflight" >&2
-    return 0
-  fi
-  wait_json=$("$orca" terminal wait --environment "$env" --terminal "$handle" --for exit --timeout-ms 30000 --json 2>/dev/null) || wait_json=
-  read_json=$("$orca" terminal read --environment "$env" --terminal "$handle" --json 2>/dev/null) || read_json=
-  rrc=$(jq -r '[.result.terminal.tail[]? | capture("^DISK_PREFLIGHT_RC=(?<rc>[0-9]+)$").rc] | first // empty' <<<"$read_json" 2>/dev/null || true)
-  [ -n "$rrc" ] || rrc=$(jq -r '.result.wait | select(.satisfied == true and .status == "exited") | .exitCode // empty' <<<"$wait_json" 2>/dev/null || true)
-  "$orca" terminal close --environment "$env" --terminal "$handle" --json >/dev/null 2>&1 || true
+  rrc=$(remote_marker_rc "$env" "$target" "$cmd" DISK_PREFLIGHT_RC) || {
+    echo "worker-startup: refused: disk-space preflight could not read free space on $env ($target)" >&2
+    return 4
+  }
   case "$rrc" in
     0) return 0 ;;
-    ''|*[!0-9]*)
-      echo "worker-startup: warning: disk-space preflight on $env reported no result" >&2
-      return 0 ;;
     *)
       echo "worker-startup: refused: disk-space preflight failed on $env ($target, exit $rrc)" >&2
       return 4 ;;

@@ -154,6 +154,14 @@ case " \$* " in
     printf '%s\n' '{"ok":true,"result":{"dispatchId":"ctx_9495d9c62de4","taskId":"task_bb8ffda3ea2e","runId":"run_4ab48cf93d6c","state":"ready","agent":"claude","model":"claude-sonnet-5-5-medium","mode":"terminal","terminal":"term_fixture4242","workspace":"repo::'"$wt_proof"'","next":"next"}}'
     exit 0
     ;;
+  *" terminal create "*disk_preflight_probe*)
+    printf '%s\n' '{"ok":true,"result":{"terminal":{"handle":"term_disk_stub"}}}'
+    exit 0
+    ;;
+  *" terminal read "*term_disk_stub*)
+    printf '%s\n' '{"ok":true,"result":{"terminal":{"handle":"term_disk_stub","status":"running","tail":["DISK_PREFLIGHT_RC=0"]}}}'
+    exit 0
+    ;;
   *" terminal read "*)
     printf '%s\n' '{"result":{"terminal":{"handle":"term_fixture","status":"running","tail":[]}}}'
     exit 0
@@ -452,6 +460,14 @@ case " \$* " in
   *" terminal wait "*)
     rc=\$(cat "$tmp/rem-term.rc")
     printf '%s\n' "{\"ok\":true,\"result\":{\"wait\":{\"satisfied\":true,\"status\":\"exited\",\"exitCode\":\$rc}}}"
+    exit 0
+    ;;
+  *" terminal read "*)
+    if [ -f "$tmp/rem-term.out" ]; then
+      jq -Rsc '{ok:true,result:{terminal:{tail:split("\n")}}}' "$tmp/rem-term.out"
+    else
+      printf '%s\n' '{"ok":true,"result":{"terminal":{"tail":[]}}}'
+    fi
     exit 0
     ;;
   *" terminal close "*)

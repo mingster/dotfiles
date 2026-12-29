@@ -33,12 +33,14 @@ case "$*" in
   "orchestration task-list"*) printf '{"ok":true,"result":{"tasks":[]}}'; exit 0 ;; # #1839: an unreadable list refuses the start
   "worktree create"*) printf '{"result":{"worktree":{"path":"%s"}}}' "$WT_PATH"; exit 0 ;;
   "worktree list"*) printf '{"result":{"worktrees":[{"path":"%s","isMainWorktree":true}]}}' "$WT_PATH"; exit 0 ;;
+  "terminal create"*disk_preflight_probe*) printf '{"ok":true,"result":{"terminal":{"handle":"term_disk"}}}'; exit 0 ;;
   "terminal create"*--git-only*) printf '{"result":{"terminal":{"handle":"term_git"}}}'; exit 0 ;;
   "terminal create"*) printf '{"result":{"terminal":{"handle":"term_stub"}}}'; exit 0 ;;
   # Real shapes from a paired remote host (#1262): the terminal is an interactive shell that never exits, so
   # `wait --for exit` times out, and the command's own result line shows in the read tail.
   "terminal wait"*term_git*) printf '{"id":"x","ok":false,"error":{"code":"timeout","message":"timeout"}}'; exit 1 ;;
   "terminal wait"*) printf '{"result":{"wait":{"satisfied":true,"status":"exited","exitCode":0}}}'; exit 0 ;;
+  "terminal read"*term_disk*) printf '{"ok":true,"result":{"terminal":{"handle":"term_disk","status":"running","tail":["DISK_PREFLIGHT_RC=0"]}}}'; exit 0 ;;
   "terminal read"*) printf '{"ok":true,"result":{"terminal":{"handle":"term_git","status":"running","tail":["","❯  cd /p && bash worktree-setup.sh --git-only; echo GIT_ONLY_RC=$?","GIT_ONLY_RC=%s","","❯ "]}}}' "${GIT_ONLY_RC:-0}"; exit 0 ;;
   "terminal close"*) printf '{"result":{}}'; exit 0 ;;
   "orchestration worker-start"*) printf '{"result":{"dispatchId":"ctx_w","terminal":{"handle":"term_w"}}}'; exit 0 ;;

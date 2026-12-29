@@ -209,7 +209,7 @@ case " \$* " in
     ;;
   *" terminal read "*)
     printf '%s\n' "\$0 \$*" >>"\$log"
-    line=\$(grep -E '^(PR_FETCH_RC|PR_UPSTREAM_RC)=' "$tmp/rem-term.out" 2>/dev/null | tail -1)
+    line=\$(grep -E '^(PR_FETCH_RC|PR_UPSTREAM_RC|DISK_PREFLIGHT_RC)=' "$tmp/rem-term.out" 2>/dev/null | tail -1)
     [ -n "\$line" ] || line='PR_FETCH_RC=1'
     printf '%s\n' "{\"ok\":true,\"result\":{\"terminal\":{\"tail\":[\"\$line\"]}}}"
     exit 0

@@ -31,6 +31,11 @@ np_run() { # <label> <orca_bin> <extra_path> <args...>
     ${NP_ENV_CLAUDECODE:+CLAUDECODE="$NP_ENV_CLAUDECODE"} \
     ${NP_ENV_MIN_FREE_MB:+WORKER_STARTUP_MIN_FREE_MB="$NP_ENV_MIN_FREE_MB"} \
     ${NP_ENV_FLEET_WATCH:+FLEET_WATCH="$NP_ENV_FLEET_WATCH"} \
+    ${NP_ENV_PRESETS:+USAGE_GATE_PRESETS="$NP_ENV_PRESETS"} \
+    ${NP_ENV_GIT_ONLY_TRIES:+WORKER_STARTUP_GIT_ONLY_TRIES="$NP_ENV_GIT_ONLY_TRIES"} \
+    ${NP_ENV_DISK_MODE:+NP_DISK_MODE="$NP_ENV_DISK_MODE"} \
+    ${NP_ENV_LOAD_SCRIPT:+FLEET_LOAD_SCRIPT="$NP_ENV_LOAD_SCRIPT"} \
+    ${NP_ENV_WATCH_CONFIG:+FLEET_WATCH_CONFIG="$NP_ENV_WATCH_CONFIG"} \
     bash --noprofile --norc "$script" "$@" >"$tmp/np.out" 2>"$tmp/np.err"
   np_ec=$?
   set -e
@@ -104,6 +109,47 @@ NP_ENV_COORDINATOR_FAMILY=claude np_run "R11: architect-pm cross-family (gemini 
   --run run_r11f --spec "$good_spec" --title "#0|architect-pm" \
   --agent antigravity --model gemini-4-neon-high --from term_coord --name n_r11f --repo "path:$clean"
 expect_started
+
+# Fix round 1 (Defect 1): fleet-watch starts skip R11; hand starts never guess coordinator family from presets.
+r11_presets="$tmp/r11-presets.json"
+cat >"$r11_presets" <<'EOF'
+{
+  "roles": {
+    "elon": {
+      "chain": [
+        { "provider": "antigravity", "model": "gemini-4-neon-high" }
+      ]
+    }
+  }
+}
+EOF
+fw_spec="$tmp/fleet-watch-spec-3181.md"
+cp "$good_spec" "$fw_spec"
+
+NP_ENV_FLEET_WATCH=1 NP_ENV_PRESETS="$r11_presets" np_run "R11: FLEET_WATCH=1 skips check with gemini elon preset and no markers" "$orca_stub" "" \
+  --run run_r11_fw1 --spec "$fw_spec" --role architect-pm --title "#0|architect-pm" \
+  --agent antigravity --model gemini-4-neon-high --from term_coord --name n_r11_fw1 --repo "path:$clean"
+expect_started
+
+NP_ENV_FLEET_WATCH=1 NP_ENV_COORDINATOR_FAMILY=gemini NP_ENV_PRESETS="$r11_presets" np_run "R11: FLEET_WATCH=1 with COORDINATOR_FAMILY=gemini exits 0 and logs skip" "$orca_stub" "" \
+  --run run_r11_fw2 --spec "$fw_spec" --role architect-pm --title "#0|architect-pm" \
+  --agent antigravity --model gemini-4-neon-high --from term_coord --name n_r11_fw2 --repo "path:$clean"
+if [ "$np_ec" = 0 ] && grep -q 'orchestration worker-start' "$tmp/np-orca.log" \
+  && grep -Eq 'antigravity/gemini-4-neon-high.*skip|skip.*antigravity/gemini-4-neon-high' "$tmp/np.err"; then
+  ok
+else
+  bad "$np_label: expected exit 0 and skip line naming antigravity/gemini-4-neon-high (ec=$np_ec, err=$(cat "$tmp/np.err"), orca=$(cat "$tmp/np-orca.log"))"
+fi
+
+NP_ENV_PRESETS="$r11_presets" np_run "R11: hand start with no markers and no COORDINATOR_* does not guess from presets" "$orca_stub" "" \
+  --run run_r11_no_guess --spec "$good_spec" --role architect-pm --title "#0|architect-pm" \
+  --agent antigravity --model gemini-4-neon-high --from term_coord --name n_r11_ng --repo "path:$clean"
+expect_started
+
+NP_ENV_COORDINATOR_FAMILY=gemini NP_ENV_PRESETS="$r11_presets" np_run "R11: guard: hand start with COORDINATOR_FAMILY=gemini still refuses gemini" "$orca_stub" "" \
+  --run run_r11_guard --spec "$good_spec" --role architect-pm --title "#0|architect-pm" \
+  --agent antigravity --model gemini-4-neon-high --from term_coord --name n_r11_g --repo "path:$clean"
+expect_refused 'same family.*gemini'
 
 # ==============================================================================
 # R12(1) & R12(2): --pr live verifier conflict & Review: PASS gate
@@ -402,6 +448,96 @@ if [ "$post_ec2" = 0 ] && [ ! -s "$post_log" ]; then
 else
   bad "Postinstall: should skip bun run postinstall when generated client already exists (ec=$post_ec2, log=$(cat "$post_log"), err=$(cat "$tmp/np.err"))"
 fi
+
+# ==============================================================================
+# Fix round 1 (Defect 2): remote disk-space preflight fails closed via remote_marker_rc
+# ==============================================================================
+setup_remote_fixtures
+cat >"$tmp/load-np-disk.sh" <<'EOS'
+#!/usr/bin/env bash
+printf 'rem-env cores=8 load=1.0 1.0 1.0\n'
+EOS
+chmod +x "$tmp/load-np-disk.sh"
+printf '{"hosts":["rem-env"]}\n' >"$tmp/fleet-np-disk.json"
+
+orca_disk_stub="$tmp/orca-np-disk"
+cat >"$orca_disk_stub" <<EOS
+#!/usr/bin/env bash
+log="\${ORCA_STUB_LOG:-/dev/null}"
+case " \$* " in
+  *" terminal create "*)
+    if [[ "\$*" == *disk_preflight_probe* ]]; then
+      printf '%s\n' "\$0 \$*" >>"\$log"
+      case "\${NP_DISK_MODE:-}" in
+        create_fail)
+          exit 1 ;;
+        no_marker)
+          printf '0' >"$tmp/np-disk.rc"
+          : >"$tmp/np-disk.tail"
+          printf '%s\n' '{"ok":true,"result":{"terminal":{"handle":"term_disk_1"}}}'
+          exit 0 ;;
+        low_space)
+          printf '4' >"$tmp/np-disk.rc"
+          printf 'DISK_PREFLIGHT_RC=4\n' >"$tmp/np-disk.tail"
+          printf '%s\n' '{"ok":true,"result":{"terminal":{"handle":"term_disk_1"}}}'
+          exit 0 ;;
+        ok)
+          printf '0' >"$tmp/np-disk.rc"
+          printf 'DISK_PREFLIGHT_RC=0\n' >"$tmp/np-disk.tail"
+          printf '%s\n' '{"ok":true,"result":{"terminal":{"handle":"term_disk_1"}}}'
+          exit 0 ;;
+      esac
+    fi ;;
+  *" terminal wait "*term_disk_1*)
+    printf '%s\n' "\$0 \$*" >>"\$log"
+    rc=\$(cat "$tmp/np-disk.rc" 2>/dev/null || echo 0)
+    printf '%s\n' "{\"ok\":true,\"result\":{\"wait\":{\"satisfied\":true,\"status\":\"exited\",\"exitCode\":\$rc}}}"
+    exit 0 ;;
+  *" terminal read "*term_disk_1*)
+    printf '%s\n' "\$0 \$*" >>"\$log"
+    jq -Rsc '{ok:true,result:{terminal:{tail:split("\n")}}}' "$tmp/np-disk.tail"
+    exit 0 ;;
+  *" terminal close "*term_disk_1*)
+    printf '%s\n' "\$0 \$*" >>"\$log"
+    printf '%s\n' '{"ok":true,"result":{}}'
+    exit 0 ;;
+esac
+exec "$orca_remote_stub" "\$@"
+EOS
+chmod +x "$orca_disk_stub"
+
+expect_remote_disk_refused() { # <expected_ec> <pattern>
+  local want_ec=$1 pat=$2
+  if [ "$np_ec" = "$want_ec" ] && grep -Eq -- "$pat" "$tmp/np.err" && ! grep -q 'orchestration worker-start' "$tmp/np-orca.log"; then
+    ok
+  else
+    bad "$np_label: expected exit $want_ec matching '$pat' without worker-start (ec=$np_ec, err=$(cat "$tmp/np.err"), orca=$(cat "$tmp/np-orca.log"))"
+  fi
+}
+
+NP_ENV_DISK_MODE=create_fail NP_ENV_GIT_ONLY_TRIES=1 NP_ENV_LOAD_SCRIPT="$tmp/load-np-disk.sh" NP_ENV_WATCH_CONFIG="$tmp/fleet-np-disk.json" \
+  np_run "R12(4) remote: terminal create failure exits 4" "$orca_disk_stub" "" \
+  --run run_r12_r1 --spec "$good_spec" --title "#14|fullstack-dev" \
+  --agent claude --model claude-sonnet-5-5-medium --from term_coord --on rem-env --name n_r12_r1 --repo "path:$rem_app"
+expect_remote_disk_refused 4 'could not read free space'
+
+NP_ENV_DISK_MODE=no_marker NP_ENV_GIT_ONLY_TRIES=1 NP_ENV_LOAD_SCRIPT="$tmp/load-np-disk.sh" NP_ENV_WATCH_CONFIG="$tmp/fleet-np-disk.json" \
+  np_run "R12(4) remote: missing DISK_PREFLIGHT_RC marker exits 4 even when wait reports 0" "$orca_disk_stub" "" \
+  --run run_r12_r2 --spec "$good_spec" --title "#14|fullstack-dev" \
+  --agent claude --model claude-sonnet-5-5-medium --from term_coord --on rem-env --name n_r12_r2 --repo "path:$rem_app"
+expect_remote_disk_refused 4 'could not read free space'
+
+NP_ENV_DISK_MODE=low_space NP_ENV_GIT_ONLY_TRIES=1 NP_ENV_LOAD_SCRIPT="$tmp/load-np-disk.sh" NP_ENV_WATCH_CONFIG="$tmp/fleet-np-disk.json" \
+  np_run "R12(4) remote: DISK_PREFLIGHT_RC=4 exits 4" "$orca_disk_stub" "" \
+  --run run_r12_r3 --spec "$good_spec" --title "#14|fullstack-dev" \
+  --agent claude --model claude-sonnet-5-5-medium --from term_coord --on rem-env --name n_r12_r3 --repo "path:$rem_app"
+expect_remote_disk_refused 4 'disk-space preflight failed'
+
+NP_ENV_DISK_MODE=ok NP_ENV_GIT_ONLY_TRIES=1 NP_ENV_LOAD_SCRIPT="$tmp/load-np-disk.sh" NP_ENV_WATCH_CONFIG="$tmp/fleet-np-disk.json" \
+  np_run "R12(4) remote: DISK_PREFLIGHT_RC=0 proceeds to worker-start" "$orca_disk_stub" "" \
+  --run run_r12_r4 --spec "$good_spec" --title "#14|fullstack-dev" \
+  --agent claude --model claude-sonnet-5-5-medium --from term_coord --on rem-env --name n_r12_r4 --repo "path:$rem_app"
+expect_started
 
 echo "worker-startup-no-prose: $pass passed, $fail failed"
 [ "$fail" = 0 ]
