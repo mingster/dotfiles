@@ -269,6 +269,9 @@ map_file() {
     script/agy-signin-host.sh|script/tests/fixtures/agy/*)
       add_if_exists "script/tests/agy-signin.test.sh"
       ;;
+    script/check-intent-roots.sh|script/check-ux-scar.sh|script/check-muggle-report.py|script/check-store-release-walk.sh|script/check-approval-preflight.sh)
+      add_if_exists "script/tests/no-prose-gates-r19-r24.test.sh"
+      ;;
     script/*.sh)
       base=${path#script/}
       base=${base%.sh}
