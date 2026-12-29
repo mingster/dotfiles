@@ -1,0 +1,1 @@
+Start planned fix rounds from `ready-for-agent` issues via the normal issue start path with `--pr` (once per failed head, up to 2 rounds), spill rework starts to remote hosts with `--on`, `--pr`, and `--repo owner/name`, retry or defer on `is already checked out`, and count local load refusals only when no other host takes the work (#3239).

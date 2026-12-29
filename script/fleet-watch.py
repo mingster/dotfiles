@@ -2996,11 +2996,29 @@ def transient_overlap_refusal(reason):
 
 
 def start_gate_refusal(reason):
-    """True when worker-startup refused on a gate that says nothing about the brief (#1170 follow-up, #1839)."""
+    """True when worker-startup refused on a gate that says nothing about the brief (#1170 follow-up, #1839, #3239)."""
     text = str(reason or '').lower()
     return ('is ready and not started' in text or transient_overlap_refusal(text)
             or 'cannot read the live task list' in text
-            or 'refused: could not read the labels of' in text)
+            or 'refused: could not read the labels of' in text
+            or 'is already checked out' in text)
+
+
+def pr_branch_checked_out_refusal(reason):
+    """True when worker-startup refused --pr because a worktree on that host already holds the branch (#3239)."""
+    return 'is already checked out' in str(reason or '').lower()
+
+
+def _command_for_remote_pr_host(command, repo, candidate):
+    """Clone a --pr start command to target remote host ``candidate`` with --repo owner/name (#3239)."""
+    cmd = list(command)
+    if '--repo' in cmd:
+        cmd[cmd.index('--repo') + 1] = repo
+    if '--on' in cmd:
+        cmd[cmd.index('--on') + 1] = candidate
+    else:
+        cmd += ['--on', candidate]
+    return cmd
 
 
 def count_refused(token):
@@ -7305,6 +7323,33 @@ def open_pr_for_issue(prs, number):
     return None
 
 
+_FIX_ROUND_HEADING_RE = re.compile(r'^\s*##\s+Fix round\b', re.I | re.M)
+
+
+def issue_has_fix_round_heading(row):
+    """True when the issue body carries a `## Fix round` heading (#3239)."""
+    return bool(_FIX_ROUND_HEADING_RE.search((row or {}).get('body') or ''))
+
+
+def fix_round_ready_issue(row):
+    """True when an issue is ready-for-agent without a hold/claim label and has a `## Fix round` heading (#3239)."""
+    labels = _issue_label_names(row)
+    return (
+        'ready-for-agent' in labels
+        and not (labels & ISSUE_HOLD_LABELS)
+        and ISSUE_CLAIM_LABEL not in labels
+        and issue_has_fix_round_heading(row)
+    )
+
+
+def pr_has_unanswered_fail_at_head(pr_row):
+    """True when a PR's current head carries an unanswered Review or Verdict FAIL (#3239)."""
+    head = (pr_row or {}).get('headRefOid') or ''
+    if not head:
+        return False
+    return review_failed_at_head(pr_row) or head in uncovered_verdict_fails(pr_row).values()
+
+
 def issue_scan_priority(issue):
     """P0 to P3 as 0 to 3. A `bug` label ranks as P0 (owner 2026-11-25, #1791). No P label ranks as P2."""
     labels = _issue_label_names(issue)
@@ -8227,6 +8272,56 @@ def pr_has_live_fix_worker(workers, pr_row):
     return False
 
 
+def pr_has_live_worker(workers, pr_row, repo=None, config=None):
+    """True when any live worker (builder, rework, or verifier) holds ``pr_row`` (#3239)."""
+    number = pr_row.get('number')
+    branch = pr_row.get('headRefName') or ''
+    names = (
+        {
+            'rework-%s' % number, 'fix-%s' % number, 'verify-%s' % number,
+            'rework #%s' % number, 'fix #%s' % number, 'verify #%s' % number,
+        }
+        if number is not None else set()
+    )
+    for w in workers or ():
+        if not isinstance(w, dict) or worker_terminal_released(w) or worker_freed_by_terminal_exit(w):
+            continue
+        if worker_inventory_status(w) in ('completed', 'succeeded', 'failed', 'released', 'cancelled', 'abandoned', 'stopped'):
+            continue
+        if repo:
+            w_repo = w.get('_repo') or (repo_for_worker(w, config) if config else None)
+            if w_repo and w_repo.lower() != repo.lower():
+                continue
+        proj = w.get('projection') or {}
+        if (number is not None and worker_pr_number(w) == number) or (branch and worker_branch_name(w) == branch):
+            return True
+        if number is not None and issue_has_live_dispatch([w], number):
+            return True
+        if any((w.get(k) or proj.get(k)) in names for k in ('name', 'title')):
+            return True
+    return False
+
+
+def classify_fix_round_pr(
+    open_pr, row, repo, workers, state, config,
+    needs_elon='needs-elon', needs_redesign='needs-redesign',
+):
+    """Return ``(open_pr, None, None)`` when a fix round is due, else ``(None, log_token, skip_reason)`` (#3239)."""
+    if not fix_round_ready_issue(row) or open_pr.get('isDraft') or not pr_has_unanswered_fail_at_head(open_pr):
+        return None, 'issue_open_pr', 'open_pr'
+    if pr_has_label(open_pr, needs_elon) or pr_has_label(open_pr, needs_redesign):
+        return None, 'issue_fix_round_held', 'fix_round_held'
+    if pr_has_live_worker(workers, open_pr, repo=repo, config=config):
+        return None, 'issue_fix_round_live', 'fix_round_live'
+    head = open_pr.get('headRefOid') or ''
+    if (state.get('issue_scan_rework', {}).get(repo, {}).get(head)
+            or state.get('issue_scan_rework_pending', {}).get(repo, {}).get(head)):
+        return None, 'issue_fix_round_seen', 'fix_round_seen'
+    if int(state.get('issue_scan_rework_rounds', {}).get(repo, {}).get(str(open_pr['number']), 0)) >= 2:
+        return None, 'issue_fix_round_cap', 'fix_round_cap'
+    return open_pr, None, None
+
+
 REWORK_EXCERPT_CAP = 20000  # head-checks.sh posts at most 20000 characters, so a receipt always fits whole
 REWORK_STEP_TAIL_LINES = 40
 
@@ -8909,6 +9004,8 @@ def cross_pass_overlap_blocker(repo, row, claimed_issues=None, pr_rows=None, con
             continue
         if own_pat and own_pat.search(str(pr_row.get('body') or '')):
             continue
+        if own_num is not None and open_pr_for_issue([pr_row], own_num):
+            continue
         files = pr_file_paths(pr_row)
         if files and _paths_overlap_ignoring_shared(mine, files, config):
             pr_num = pr_row.get('number')
@@ -8936,12 +9033,13 @@ def start_may_take_grok(command):
     return '--sensitive' not in command and not avoided
 
 
-def build_issue_start_command(config, repo, issue_row, placement=None, route=None, avoid_provider=None):
+def build_issue_start_command(config, repo, issue_row, placement=None, route=None, avoid_provider=None, pr_number=None):
     """placement is (host, repo_id) to start on a remote host instead of the local checkout.
 
     route is (title_role, agent, model[, tag]) for non-builder roles or an explicit override;
     for builders with no picked provider (route is None or agent is None), worker-startup.sh
-    picks the provider once after placement from the task-fit flags passed here (#2374)."""
+    picks the provider once after placement from the task-fit flags passed here (#2374).
+    pr_number adds ``--pr <n>`` for a due fix round (#3239)."""
     scan = config['issue_scan']
     root = _issue_scan_repo_root(config, repo)
     if not root:
@@ -8997,8 +9095,14 @@ def build_issue_start_command(config, repo, issue_row, placement=None, route=Non
     elif issue_scan_sensitive(issue_row):
         command.append('--sensitive')
     if placement:
-        command[command.index('--repo') + 1] = 'id:' + placement[1]
+        if pr_number is None:
+            command[command.index('--repo') + 1] = 'id:' + placement[1]
+        else:
+            # With --pr and --on, worker-startup.sh resolves --pr via owner/name before translating --repo (#3239).
+            command[command.index('--repo') + 1] = repo
         command += ['--on', placement[0]]
+    if pr_number is not None:
+        command += ['--pr', str(pr_number)]
     return [part for part in command if part]
 
 
@@ -9008,9 +9112,10 @@ def _allowed_file_lines(pr_row):
 
 
 @_guard_missing_kickoff(lambda _config, _repo, pr_row, *_a, **_kw: '#%d|fullstack-dev' % pr_row['number'])
-def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=None, strong=False):
+def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=None, strong=False, placement=None):
     """route or sensitive_pick is an explicit (agent, model, tag) pair; when omitted, worker-startup.sh picks once
-    after placement using --tier strong (when strong=True) and --sensitive (#2374)."""
+    after placement using --tier strong (when strong=True) and --sensitive (#2374).
+    placement is (host, repo_id) to start on a remote host instead of the local checkout (#3239)."""
     scan = config['issue_scan']
     root = _issue_scan_repo_root(config, repo)
     if not root:
@@ -9055,11 +9160,15 @@ def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=
         command += ['--model', model]
     command += [
         '--name', 'rework-%d' % pr_row['number'],
-        '--repo', local_repo_selector(root),
+        '--repo', repo if placement else local_repo_selector(root),
     ]
-    branch = pr_row.get('headRefName')
-    if branch:
-        command += ['--base-branch', pr_base_ref(root, branch)]
+    if placement:
+        # On another host, use --pr with --repo owner/name instead of --base-branch (#3239).
+        command += ['--on', placement[0], '--pr', str(pr_row['number'])]
+    else:
+        branch = pr_row.get('headRefName')
+        if branch:
+            command += ['--base-branch', pr_base_ref(root, branch)]
     if route:
         command += ['--route-override', 'Strong rework (#1396)']
     elif strong:
@@ -15406,7 +15515,7 @@ def unblock_issues(repos, list_blocked, issue_state, blocker_states, act, log_bi
                 log_bits.append('issue_unblock_comment_fail=%d' % number)
 
 
-IssueStart = collections.namedtuple('IssueStart', 'repo row command placement start_agent cost')
+IssueStart = collections.namedtuple('IssueStart', 'repo row command placement start_agent cost fix_pr', defaults=(None,))
 
 
 def _issue_scan_pass(
@@ -15479,15 +15588,123 @@ def _issue_scan_pass(
     reason = re.sub(r'[,;\s]+', ' ', str(admission.get('reason') or 'unknown')).strip()
     notices += failure_streak_notices(
         state, 'issue_scan_refused', refused, 'issue scan refused on %s: %s' % (host, reason))
-    # Hosts a ready issue may spill to when the local cap is full, even when local admission passed (#2012).
+    # Hosts a ready issue or rework may spill to when the local host is busy or full (#2012, #3239).
     spill_hosts = [h for h in (config.get('host_caps') or {}) if not _is_local_coordinator_host(h, config) and h != host]
     remote_hosts = []
+    local_refusal_counted = False
     if refused:
         log_bits = ['issue_scan_load', 'issue_scan_refused=%s' % reason]
-        count_refused(refusal_token(reason))
         remote_hosts = list(spill_hosts)
+
+    def count_local_refusal_once():
+        nonlocal local_refusal_counted
+        if refused and not local_refusal_counted:
+            count_refused(refusal_token(reason))
+            local_refusal_counted = True
+
     extra_starts = 0
+    lookup = repo_id_lookup or default_repo_id_lookup
+    # The workers inventory is a snapshot from before this pass, so count this pass's starts per host.
+    pass_starts = {}
+    host_key = _host_start_key(host, config)
+
+    def local_block_reason(local_waiting=0):
+        """None when the local host can take one more start, else the refusal reason token (#3239)."""
+        if refused:
+            return refusal_token(reason)
+        pending_local = max(extra_starts, pass_host_started(host, config)) + local_waiting
+        if isinstance(effective_loads, dict) and host_key in effective_loads:
+            local_hw = hardware_host_headroom(
+                host_key, config, effective_loads,
+                occupied=(admission.get('occupied') or 0), pending=pending_local,
+            )
+            if local_hw['breached'] or (local_hw['addable'] is not None and local_hw['addable'] <= 0):
+                return local_hw['reason'] or 'load_ceiling'
+        if not _issue_scan_has_slot(host, config, admission, pending_local):
+            return 'host_cap'
+        return None
+
+    def host_has_room(candidate, waiting_there=0, pending_refusals=None):
+        """True when a remote host admits one more start under its cap and hardware headroom. Logs why not."""
+        def record_refusal(tok):
+            if pending_refusals is not None:
+                pending_refusals.append(tok)
+            else:
+                count_refused(tok)
+
+        receipt = admit_fn(candidate, config, workers)
+        if not receipt.get('admitted'):
+            why = re.sub(r'[,;\s]+', ' ', str(receipt.get('reason') or 'unknown')).strip()
+            log_bits.append('issue_scan_refused_%s=%s' % (candidate, why))
+            record_refusal(refusal_token(why))
+            return False
+        base_occupied = receipt.get('occupied') or 0
+        pending_here = max(pass_starts.get(candidate, 0), pass_host_started(candidate, config)) + waiting_there
+        occupied_now = base_occupied + pending_here
+        candidate_key = _host_start_key(candidate, config)
+        if isinstance(effective_loads, dict) and candidate_key in effective_loads:
+            hw = hardware_host_headroom(candidate_key, config, effective_loads, occupied=base_occupied, pending=pending_here)
+            if hw['breached'] or (hw['addable'] is not None and hw['addable'] <= 0):
+                why = hw['reason'] or 'load_ceiling'
+                log_bits.append('issue_scan_refused_%s=%s' % (candidate, why))
+                record_refusal(why)
+                return False
+        host_cap = receipt.get('cap')
+        if host_cap is None:
+            host_cap = config.get('host_caps', {}).get(candidate, 4)
+        if occupied_now >= host_cap:
+            log_bits.append('issue_scan_full_%s' % candidate)
+            record_refusal('host_cap')
+            return False
+        return True
+
+    def place_on_remote(target_repo, start_agent=None, waiting_items=(), exclude_hosts=()):
+        """Pick the first remote host with room and a repo mapping. Returns (placement, unmapped, agy_out, refusals)."""
+        unmapped = agy_out = 0
+        pending_refusals = []
+        excluded = set(exclude_hosts or ())
+        for candidate in (remote_hosts or spill_hosts):
+            if candidate in excluded:
+                continue
+            waiting_there = sum(1 for item in waiting_items if item.placement and item.placement[0] == candidate)
+            if not host_has_room(candidate, waiting_there, pending_refusals=pending_refusals):
+                continue
+            if start_agent and not _agy_signin().usable(start_agent, candidate, config):
+                log_bits.append('issue_scan_agy_%s' % candidate)
+                agy_out += 1
+                continue
+            if not _host_maps_repo(config, candidate, target_repo):
+                log_bits.append('issue_scan_no_repo_%s' % candidate)
+                unmapped += 1
+                continue
+            repo_id = lookup(candidate, target_repo)
+            if not repo_id:
+                log_bits.append('issue_scan_no_repo_%s' % candidate)
+                unmapped += 1
+                continue
+            log_bits.append('issue_scan_placed=%s' % candidate)
+            return (candidate, repo_id), unmapped, agy_out, pending_refusals
+        return None, unmapped, agy_out, pending_refusals
+
     repos = scan.get('repos') or []
+    ready_issues_cache = {}
+
+    def ready_issues_for(target_repo):
+        if target_repo not in ready_issues_cache:
+            ready_issues_cache[target_repo] = (list_issues or fetch_ready_issues)(target_repo)
+        return ready_issues_cache[target_repo]
+
+    def pr_has_planned_fix_round(target_repo, pr_row):
+        """True when a ready-for-agent issue for ``pr_row`` already carries `## Fix round` (#3239)."""
+        if explicit_off or target_repo not in repos:
+            return False
+        rows = ready_issues_for(target_repo)
+        if not rows:
+            return False
+        return any(
+            fix_round_ready_issue(issue_row) and open_pr_for_issue([pr_row], issue_row['number']) is not None
+            for issue_row in rows
+        )
     if pr_fetch is None:
         pr_fetch = fetch_prs
     pr_repos = scan.get('pr_repos') or repos
@@ -15686,6 +15903,11 @@ def _issue_scan_pass(
                 log_bits.append('checks_rerun_only=%d' % pr_num)
                 continue
             if review_failed_at_head(pr_row):
+                # When architect-pm already wrote `## Fix round` and labeled the issue ready-for-agent,
+                # leave the fix-round builder start to the normal issue loop below (#3239).
+                if pr_has_planned_fix_round(repo, pr_row):
+                    log_bits.append('fix_round_planned=%d' % pr_num)
+                    continue
                 # Prefer waking the existing live or reopenable builder dispatch via orchestration send (#2742),
                 # falling back to terminal mail for an unsettled live builder (#2252).
                 # Only a builder in this repo: PR numbers repeat across repos, and an unknown repo falls to the digest.
@@ -15805,13 +16027,30 @@ def _issue_scan_pass(
                 log_bits.append('rework_max_workers=%d' % pr_num)
                 count_refused(MAX_WORKERS_REASON)
                 continue
-            if not _issue_scan_has_slot(host, config, admission, extra_starts):
-                count_refused('host_cap')
-                continue
+            rework_placement = None
+            local_why = local_block_reason()
+            if local_why is not None:
+                if spill_hosts:
+                    rework_placement, _rw_unmapped, _rw_agy, rw_refusals = place_on_remote(repo)
+                    if rework_placement is None:
+                        count_local_refusal_once()
+                        for tok in rw_refusals:
+                            count_refused(tok)
+                        if not refused and not rw_refusals:
+                            count_refused(local_why)
+                        continue
+                else:
+                    if refused:
+                        count_local_refusal_once()
+                    else:
+                        count_refused(local_why)
+                    continue
             strong_rework = rework_needs_strong(repo, pr_row, int(rounds.get(pr_key, 0)))
             if strong_rework:
                 log_bits.append('rework_strong=%d' % pr_num)
-            command = build_rework_start_command(config, repo, pr_row, strong=strong_rework)
+            command = build_rework_start_command(
+                config, repo, pr_row, strong=strong_rework, placement=rework_placement,
+            )
             if command is None:
                 log_bits.append('rework_skip=%d' % pr_num)
                 continue
@@ -15824,8 +16063,27 @@ def _issue_scan_pass(
             pending[head] = True
             if persist_state:
                 persist_state()
-            started_worker = start_worker(command)
-            code, reason = start_result_parts(started_worker)
+            tried_rework_hosts = set()
+            while True:
+                started_worker = start_worker(command)
+                code, reason = start_result_parts(started_worker)
+                if code != 0 and pr_branch_checked_out_refusal(reason) and spill_hosts:
+                    tried_rework_hosts.add(rework_placement[0] if rework_placement else host)
+                    next_placement, *_ = place_on_remote(repo, exclude_hosts=tried_rework_hosts)
+                    if next_placement is None:
+                        break
+                    next_cmd = _command_for_remote_pr_host(command, repo, next_placement[0])
+                    if '--pr' not in next_cmd:
+                        if '--base-branch' in next_cmd:
+                            idx = next_cmd.index('--base-branch')
+                            del next_cmd[idx:idx + 2]
+                        next_cmd += ['--pr', str(pr_num)]
+                    if not start_allowed(start_cost(next_cmd)):
+                        break
+                    rework_placement = next_placement
+                    command = next_cmd
+                    continue
+                break
             if code in BABYSIT_DEFERRED_EXITS or (code != 0 and (
                     refusal_token(reason) == 'usage_gate' or start_gate_refusal(reason)
                     or transient_overlap_refusal(reason))):
@@ -15847,8 +16105,12 @@ def _issue_scan_pass(
                 )
                 if not conflict_only:
                     rounds[pr_key] = rounds.get(pr_key, 0) + 1
-                extra_starts += 1
-                count_host_started(host, config)
+                if rework_placement:
+                    pass_starts[rework_placement[0]] = pass_starts.get(rework_placement[0], 0) + 1
+                    count_host_started(rework_placement[0], config)
+                else:
+                    extra_starts += 1
+                    count_host_started(host, config)
                 notices.append('rework %s #%d %s' % (repo, pr_num, head[:8]))
                 log_bits.append('rework_start=%s' % head[:8])
                 count_worker_started()
@@ -15885,7 +16147,10 @@ def _issue_scan_pass(
         # A Blocked by ref may be a PR, which `gh issue view` refuses (#2027).
         issue_state = fetch_ref_state
     blocker_states = {}
+    pre_unblock_len = len(log_bits)
     unblock_issues(repos, list_blocked, issue_state, blocker_states, act, log_bits, state, notices)
+    if any(bit.startswith('issue_unblocked=') for bit in log_bits[pre_unblock_len:]):
+        ready_issues_cache.clear()
 
     started = state.setdefault('issue_scan_started', {})
     issue_pending = state.setdefault('issue_scan_pending', {})
@@ -15971,6 +16236,7 @@ def _issue_scan_pass(
             persist_state()
 
     candidates = []
+    fix_round_prs = {}  # (repo, issue_number) -> open PR dict for a due fix round (#3239)
     ready_queue_count = 0
     list_failed = False
     body_lint = {}  # (repo, number) -> this pass's settle_body_lint outcome, read again by the start path (#2310)
@@ -15982,7 +16248,7 @@ def _issue_scan_pass(
         if deadline_hit(log_bits, 'issue_scan_deadline'):
             note_scan_stop(state, now, 'deadline')
             break
-        issues = list_issues(repo)
+        issues = ready_issues_cache.pop(repo) if repo in ready_issues_cache else list_issues(repo)
         if issues is None:
             log_bits.append('issue_scan_list_failed')
             list_failed = True
@@ -16033,11 +16299,17 @@ def _issue_scan_pass(
                 continue
             if repo not in listed:
                 listed[repo] = pr_fetch(repo)
-            if open_pr_for_issue(listed[repo], row['number']):
-                log_bits.append('issue_open_pr=%d' % row['number'])
-                note_issue_skip(state, now, repo, row['number'], 'open_pr')
-                continue
-            restart = row['number'] in started.get(repo, [])
+            open_pr = open_pr_for_issue(listed[repo], row['number'])
+            fix_round_pr = None
+            if open_pr is not None:
+                fix_round_pr, skip_token, skip_reason = classify_fix_round_pr(
+                    open_pr, row, repo, workers, state, config, needs_elon, needs_redesign,
+                )
+                if fix_round_pr is None:
+                    log_bits.append('%s=%d' % (skip_token, row['number']))
+                    note_issue_skip(state, now, repo, row['number'], skip_reason)
+                    continue
+            restart = (not fix_round_pr) and (row['number'] in started.get(repo, []))
             if restart and listed[repo] is None:
                 # An unreadable PR list could hide the PR this start opened, so it still blocks.
                 log_bits.append('issue_restart_skipped=%d:pr_list' % row['number'])
@@ -16079,6 +16351,8 @@ def _issue_scan_pass(
                 continue
             if restart:
                 restart_started(repo, row['number'], 'ready')
+            if fix_round_pr is not None:
+                fix_round_prs[(repo, row['number'])] = fix_round_pr
             candidates.append((repo, row))
         listed_numbers = ready_numbers[repo] = {r['number'] for r in issues}
         if started.get(repo):
@@ -16141,51 +16415,25 @@ def _issue_scan_pass(
 
     if refused and not remote_hosts:
         # Local admission refused and no other host exists: every ready issue is deferred, and elon hears the gap (#1778).
+        if candidates:
+            count_local_refusal_once()
         for repo, row in candidates:
             defer_issue(state, now, repo, row['number'], refusal_token(reason) or 'host_cap', deferred, notices, log_bits, persist_state)
         return notices, log_bits
 
-    lookup = repo_id_lookup or default_repo_id_lookup
-    # The workers inventory is a snapshot from before this pass, so count this pass's starts per host.
-    pass_starts = {}
     attempts = 0
 
-    def host_has_room(candidate, waiting_there=0):
-        """True when a remote host admits one more start under its cap and hardware headroom. Logs and counts why not."""
-        receipt = admit_fn(candidate, config, workers)
-        if not receipt.get('admitted'):
-            why = re.sub(r'[,;\s]+', ' ', str(receipt.get('reason') or 'unknown')).strip()
-            log_bits.append('issue_scan_refused_%s=%s' % (candidate, why))
-            count_refused(refusal_token(why))
-            return False
-        base_occupied = receipt.get('occupied') or 0
-        pending_here = max(pass_starts.get(candidate, 0), pass_host_started(candidate, config)) + waiting_there
-        occupied_now = base_occupied + pending_here
-        candidate_key = _host_start_key(candidate, config)
-        if isinstance(effective_loads, dict) and candidate_key in effective_loads:
-            hw = hardware_host_headroom(candidate_key, config, effective_loads, occupied=base_occupied, pending=pending_here)
-            if hw['breached'] or (hw['addable'] is not None and hw['addable'] <= 0):
-                why = hw['reason'] or 'load_ceiling'
-                log_bits.append('issue_scan_refused_%s=%s' % (candidate, why))
-                count_refused(why)
-                return False
-        host_cap = receipt.get('cap')
-        if host_cap is None:
-            host_cap = config.get('host_caps', {}).get(candidate, 4)
-        if occupied_now >= host_cap:
-            log_bits.append('issue_scan_full_%s' % candidate)
-            count_refused('host_cap')
-            return False
-        return True
-
     def place_refill(agent, rooted):
+        pending_refusals = []
         for candidate in spill_hosts:
-            if not host_has_room(candidate) or not _agy_signin().usable(agent, candidate, config):
+            if not host_has_room(candidate, pending_refusals=pending_refusals) or not _agy_signin().usable(agent, candidate, config):
                 continue
             for repo in rooted:
                 repo_id = lookup(candidate, repo) if _host_maps_repo(config, candidate, repo) else None
                 if repo_id:
                     return repo, (candidate, repo_id)
+        for tok in pending_refusals:
+            count_refused(tok)
         return None
 
     def try_refill(triage_started=False):
@@ -16238,7 +16486,6 @@ def _issue_scan_pass(
         for repo, row in candidates:
             defer_issue(state, now, repo, row['number'], 'host_cap', deferred, notices, log_bits, persist_state)
         return notices, log_bits
-    host_key = _host_start_key(host, config)
     if not spill_hosts and isinstance(effective_loads, dict) and host_key in effective_loads:
         local_hw = hardware_host_headroom(
             host_key, config, effective_loads,
@@ -16302,12 +16549,15 @@ def _issue_scan_pass(
     def settle(item, started_worker):
         # Record what one start did. Runs on the main thread, one start at a time.
         nonlocal extra_starts
-        repo, row, command, placement, start_agent, _cost = item
+        repo, row, command, placement, start_agent, _cost, fix_pr = item
         code, reason = start_result_parts(started_worker)
         pending_list = issue_pending.setdefault(repo, [])
         if row['number'] in pending_list:
             pending_list.remove(row['number'])
         pending_at.get(repo, {}).pop(str(row['number']), None)
+        fix_head = (fix_pr.get('headRefOid') or '') if fix_pr else ''
+        if fix_head:
+            rework_pending.get(repo, {}).pop(fix_head, None)
         suffix = ':%s' % reason if reason else ''
         if code == AGY_SIGNIN_HELD_EXIT:
             # The antigravity start was signed out and worker-startup undid it: the host is marked, the dispatch stopped and
@@ -16353,7 +16603,15 @@ def _issue_scan_pass(
             else:
                 extra_starts += 1
                 count_host_started(host, config)
-            started.setdefault(repo, []).append(row['number'])
+            if fix_pr:
+                if fix_head:
+                    rework_heads.setdefault(repo, {})[fix_head] = True
+                pr_key = str(fix_pr['number'])
+                repo_rounds = rework_rounds.setdefault(repo, {})
+                repo_rounds[pr_key] = repo_rounds.get(pr_key, 0) + 1
+            repo_started = started.setdefault(repo, [])
+            if row['number'] not in repo_started:
+                repo_started.append(row['number'])
             started_at.setdefault(repo, {})[str(row['number'])] = now
             act(['gh', 'issue', 'edit', str(row['number']), '--repo', repo, '--remove-label', 'ready-for-agent'])
             notices.append('issue %s #%d' % (repo, row['number']))
@@ -16393,16 +16651,41 @@ def _issue_scan_pass(
         for item in ready:
             issue_pending.setdefault(item.repo, []).append(item.row['number'])
             pending_at.setdefault(item.repo, {})[str(item.row['number'])] = now
+            if item.fix_pr:
+                fix_head = item.fix_pr.get('headRefOid') or ''
+                if fix_head:
+                    rework_pending.setdefault(item.repo, {})[fix_head] = True
         if persist_state:
             persist_state()
-        with agy_signin_exit_env(), coordinator_handle_env(config):
-            results = run_start_wave(lambda command: start_worker(command), [item.command for item in ready])
-        for item, (result, error) in zip(ready, results):
-            if error is None:
+        tried_by_issue = {}
+        batch = ready
+        while batch:
+            with agy_signin_exit_env(), coordinator_handle_env(config):
+                results = run_start_wave(lambda command: start_worker(command), [item.command for item in batch])
+            retry_batch = []
+            errors = []
+            for idx, (item, (result, error)) in enumerate(zip(batch, results)):
+                if error is not None:
+                    errors.append(error)
+                    continue
+                code, reason = start_result_parts(result)
+                if item.fix_pr and code != 0 and pr_branch_checked_out_refusal(reason) and spill_hosts:
+                    key = (item.repo, item.row['number'])
+                    tried = tried_by_issue.setdefault(key, set())
+                    tried.add(item.placement[0] if item.placement else host)
+                    next_placement, *_ = place_on_remote(
+                        item.repo, start_agent=item.start_agent,
+                        waiting_items=batch[idx + 1:] + retry_batch, exclude_hosts=tried,
+                    )
+                    if next_placement is not None:
+                        next_command = _command_for_remote_pr_host(item.command, item.repo, next_placement[0])
+                        if start_fits_pass(start_cost(next_command)):
+                            retry_batch.append(item._replace(command=next_command, placement=next_placement))
+                            continue
                 settle(item, result)
-        for _result, error in results:
-            if error is not None:
-                raise error
+            if errors:
+                raise errors[0]
+            batch = retry_batch
 
     for index, (repo, row) in enumerate(candidates):
         if waiting and must_run_first(repo, row):
@@ -16479,47 +16762,39 @@ def _issue_scan_pass(
             route = (labelled[0], chosen[0], chosen[1], chosen[2])
         start_agent = route[1] if route else None
         if remote_hosts or local_full:
-            placed = False
-            unmapped = agy_out = 0
-            for candidate in (remote_hosts or spill_hosts):
-                if not host_has_room(candidate, sum(1 for item in waiting if item.placement and item.placement[0] == candidate)):
-                    continue
-                if start_agent and not _agy_signin().usable(start_agent, candidate, config):
-                    log_bits.append('issue_scan_agy_%s' % candidate)
-                    agy_out += 1
-                    continue
-                if not _host_maps_repo(config, candidate, repo):
-                    log_bits.append('issue_scan_no_repo_%s' % candidate)
-                    unmapped += 1
-                    continue
-                repo_id = lookup(candidate, repo)
-                if not repo_id:
-                    log_bits.append('issue_scan_no_repo_%s' % candidate)
-                    unmapped += 1
-                    continue
-                placement = (candidate, repo_id)
-                log_bits.append('issue_scan_placed=%s' % candidate)
-                placed = True
-                break
-            if not placed:
+            placement, unmapped, agy_out, cand_refusals = place_on_remote(
+                repo, start_agent=start_agent, waiting_items=waiting,
+            )
+            if not placement:
+                count_local_refusal_once()
+                for tok in cand_refusals:
+                    count_refused(tok)
                 # A repo no free host maps defers only this issue: the rest of the queue still starts (#1778).
                 # When every host was refused or full, nothing else fits either.
                 if unmapped:
+                    if not refused and not cand_refusals:
+                        count_refused('placement')
                     defer_issue(state, now, repo, row['number'], 'placement', deferred, notices, log_bits, persist_state)
                     continue
                 # Hosts signed out of agy refuse only antigravity starts: a later issue on another agent may still start.
                 if agy_out:
+                    if not refused and not cand_refusals:
+                        count_refused('agy_signin')
                     defer_issue(state, now, repo, row['number'], 'agy_signin', deferred, notices, log_bits, persist_state)
                     continue
+                if not refused and not cand_refusals:
+                    count_refused('host_cap')
                 defer_rest('host_cap')
                 break
         builder_avoid_prov = None
         if is_builder_issue:
             builder_avoid_prov = 'grok' if 'grok' in refused_providers else None
+        fix_pr = fix_round_prs.get((repo, row['number']))
         try:
             command = build_issue_start_command(
                 config, repo, row, placement, route,
                 **({'avoid_provider': builder_avoid_prov} if builder_avoid_prov else {}),
+                **({'pr_number': fix_pr['number']} if fix_pr else {}),
             )
         except _missing_kickoff_error() as error:
             log_bits.append('issue_start_kickoff_missing=%d' % row['number'])
@@ -16567,7 +16842,7 @@ def _issue_scan_pass(
         if not start_fits_pass(cost, floor_wave=floor_wave):
             hold_for_budget(repo, row)
             continue
-        waiting.append(IssueStart(repo, row, command, placement, start_agent, cost))
+        waiting.append(IssueStart(repo, row, command, placement, start_agent, cost, fix_pr))
     if waiting:
         flush()
     if not any(bit.startswith('issue_scan_gate=') for bit in log_bits):
