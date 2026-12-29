@@ -54,8 +54,9 @@ PII_PHONE_RE = re.compile(
     r")(?![A-Za-z0-9-])"
 )
 RAW_TOKEN_RE = re.compile(
-    r"(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|"
-    r"sk-(?:proj-|live-|ant-)?[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]+|pk_live_[A-Za-z0-9]+|"
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|"
+    r"sk-(?:proj-|live-|ant-)?[A-Za-z0-9_]{20,}|sk_live_[A-Za-z0-9]{12,}|pk_live_[A-Za-z0-9]{12,}|"
     r"AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|"
     r"Bearer\s+[A-Za-z0-9._~+/=-]{16,}|"
     r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|"
@@ -63,9 +64,11 @@ RAW_TOKEN_RE = re.compile(
 )
 CONN_STR_RE = re.compile(
     r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver)"
-    r"://[^/\s:@]+:([^/\s@]+)@[^\s'\"]+",
+    r"://([^/\s:@]+):([^/\s@]+)@([^\s/'\":]+)",
     re.I,
 )
+LOCAL_DEV_HOSTS = {"localhost", "127.0.0.1", "::1"}
+LOCAL_DEV_DEFAULTS = {"postgres", "root", "admin", "dev", "local", "password", "test"}
 PLACEHOLDER_SECRET_RE = re.compile(
     r"^(?:<[^>]+>|\.\.\.|\[redacted\]|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|"
     r"password|pass|pwd|secret|token|changeme|example|dummy|test|xxx+|placeholder|\*+)$",
@@ -618,16 +621,22 @@ def check_markdown_credentials(data):
     if not text:
         return
     for m in CONN_STR_RE.finditer(text):
-        pwd = m.group(1).strip()
-        if pwd and not PLACEHOLDER_SECRET_RE.fullmatch(pwd):
-            deny(
-                f"{os.path.basename(path)} contains a raw connection string with embedded credentials (R21). "
-                'Replace the password with `<password>` or `[redacted]`, or inspect values via `python3 "$HOME/.claude/bin/env-peek.py"`.'
-            )
-            return
-    if RAW_TOKEN_RE.search(text):
+        pwd = m.group(2).strip()
+        host = m.group(3).strip().lower()
+        if not pwd or PLACEHOLDER_SECRET_RE.fullmatch(pwd):
+            continue
+        if host in LOCAL_DEV_HOSTS and pwd.lower() in LOCAL_DEV_DEFAULTS:
+            continue
         deny(
-            f"{os.path.basename(path)} contains a raw secret token or private key (R21). "
+            f"{os.path.basename(path)} contains a raw connection string with embedded credentials (R21). "
+            'Replace the password with `<password>` or `[redacted]`, or inspect values via `python3 "$HOME/.claude/bin/env-peek.py"`.'
+        )
+        return
+    tok = RAW_TOKEN_RE.search(text)
+    if tok:
+        prefix = tok.group(0)[:12]
+        deny(
+            f"{os.path.basename(path)} contains a raw secret token or private key starting with `{prefix}...` (R21). "
             'Remove the raw credential and use a placeholder or `python3 "$HOME/.claude/bin/env-peek.py"`.'
         )
 

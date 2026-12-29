@@ -36,7 +36,7 @@ QUOTA_LEAK_RE = re.compile(
     r"(?:配額|額度|用量上限)[^\n]{0,40}(?:claude|antigravity|grok|週上限|重置|%))"
 )
 FLEET_FULL_CLAIM_RE = re.compile(
-    r"(?i)(?:\b(?:fleet|slots?|capacity|workers?|lanes?)\b[^\n]{0,30}\b(?:is|are|at)?\s*full\b|"
+    r"(?i)(?:\b(?:fleet|slots?|capacity|workers?|lanes?)\s+(?:is|are|now|currently|all\s+are|are\s+all|are\s+now|is\s+now|at)?\s*full\b|"
     r"\bfull\s+(?:fleet|capacity|slots?)\b|"
     r"\b(?:at|reached|hit)\s+full\s+capacity\b|"
     r"(?:滿載|席位已滿|工人已滿|slot\s*全滿))"
