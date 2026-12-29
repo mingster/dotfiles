@@ -82,14 +82,13 @@ t "records the new sha" 'grep -q "^sha=$(git -C "$U" rev-parse HEAD)$" "$D/scrip
 t "auto-syncs pinned upstream sha into pstack-attribution.md" 'sha=$(git -C "$U" rev-parse HEAD); grep -q "cursor/plugins/tree/$sha" "$T/docs/agents/pstack-attribution.md" && grep -q "pinned at \`$sha\`" "$T/docs/agents/pstack-attribution.md" && ! grep -q "6b030021" "$T/docs/agents/pstack-attribution.md"'
 t "installs pstack docs/ and agents/ into target home so relative links resolve" '[ -f "$HOME/.agents/docs/harness/claude-code.md" ] && grep -qx "comment sicko" "$HOME/.agents/agents/comment-sicko.md"'
 t "protects unrelated local files in target home from accidental --delete" 'grep -qx "keep local doc" "$HOME/.agents/docs/local-note.md" && grep -qx "keep local agent" "$HOME/.agents/agents/local-agent.md" && grep -qx "keep home root" "$HOME/.agents/local-root.txt"'
-# Verify --target-home flag and template-level local file protection without disturbing earlier diff check.
+# Verify --target-home preserves unrelated local files while template mirror prunes upstream deletions.
 alt_home="$tmp/alt-home"
 mkdir -p "$alt_home/.agents/docs"
 printf 'alt local\n' >"$alt_home/.agents/docs/alt-local.md"
-printf 'keep template local\n' >"$T/.agents/local-template.txt"
+printf 'stale upstream file\n' >"$T/.agents/removed-upstream.txt"
 sync --target-home "$alt_home" >/dev/null
-t "--target-home installs docs/ and agents/ and preserves unrelated local files" '[ -f "$alt_home/.agents/docs/harness/claude-code.md" ] && [ -f "$alt_home/.agents/agents/comment-sicko.md" ] && grep -qx "alt local" "$alt_home/.agents/docs/alt-local.md" && grep -qx "keep template local" "$T/.agents/local-template.txt"'
-rm -f "$T/.agents/local-template.txt"
+t "--target-home installs docs/ and agents/ and preserves unrelated local files while template prunes stale upstream files" '[ -f "$alt_home/.agents/docs/harness/claude-code.md" ] && [ -f "$alt_home/.agents/agents/comment-sicko.md" ] && grep -qx "alt local" "$alt_home/.agents/docs/alt-local.md" && [ ! -e "$T/.agents/removed-upstream.txt" ]'
 # Dry-run does not modify a fresh target home.
 dry_home="$tmp/dry-home"
 sync --dry-run --target-home "$dry_home" >/dev/null

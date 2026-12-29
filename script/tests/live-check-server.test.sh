@@ -497,10 +497,10 @@ while [ $# -gt 0 ]; do
 done
 case "$dispatch" in
   ctx_settled)
-    printf '{"ok":true,"result":{"worker":{"dispatchId":"ctx_settled","state":"succeeded","liveness":"exited"}}}\n'
+    printf '{"ok":true,"result":{"dispatchId":"ctx_settled","state":"succeeded","stage":"released","liveness":"exited"}}\n'
     ;;
   ctx_active)
-    printf '{"ok":true,"result":{"worker":{"dispatchId":"ctx_active","state":"ready","liveness":"live"}}}\n'
+    printf '{"ok":true,"result":{"dispatchId":"ctx_active","state":"ready","liveness":"live"}}\n'
     ;;
   *)
     printf '{"ok":false,"error":"not found"}\n'

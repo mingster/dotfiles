@@ -86,6 +86,56 @@ is_project_owned_path() { # <repo-relative path>
     *) return 1 ;;
   esac
 }
+
+is_seedable_project_path() { # <repo-relative path>
+  case "$1" in
+    docs/agents/team-facts.md|\
+    docs/agents/deploy-facts.md|\
+    docs/agents/issue-tracker.md|\
+    docs/agents/triage-labels.md|\
+    docs/agents/domain.md)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Allow agent-team.sh's intentional additive append of new template ## headings to existing docs/agents/team-facts.md,
+# while rejecting any deletion, edit to existing lines, or non-template insertion.
+team_facts_change_is_additive_template_heading() { # <wt> <dot_wt>
+  python3 - "$1" "$2" <<'PY'
+import re, subprocess, sys
+from pathlib import Path
+
+wt, dot_wt = Path(sys.argv[1]), Path(sys.argv[2])
+rel = 'docs/agents/team-facts.md'
+try:
+    before = subprocess.check_output(['git', '-C', str(wt), 'show', f'HEAD:{rel}'], text=True)
+except subprocess.CalledProcessError:
+    sys.exit(1)
+after_path = wt / rel
+if not after_path.is_file():
+    sys.exit(1)
+after = after_path.read_text(encoding='utf-8')
+before_norm = before.rstrip('\n')
+if not after.startswith(before_norm):
+    sys.exit(1)
+added = after[len(before_norm):].strip()
+if not added:
+    sys.exit(0)
+tpl_path = dot_wt / 'templates' / 'agent-team' / rel
+if not tpl_path.is_file():
+    sys.exit(1)
+tpl_headings = set(re.findall(r'(?m)^## [^\n]+$', tpl_path.read_text(encoding='utf-8')))
+added_sections = [p.strip() for p in re.split(r'(?m)^(?=## )', added) if p.strip()]
+if not added_sections:
+    sys.exit(1)
+for sec in added_sections:
+    head = sec.splitlines()[0].strip()
+    if head not in tpl_headings:
+        sys.exit(1)
+sys.exit(0)
+PY
+}
 trap cleanup EXIT
 git -C "$dotfiles" worktree add -q --detach "$dot_wt" "$dot_sha" || { echo "template-sync: cannot check out dotfiles $dot_sha" >&2; exit 1; }
 
@@ -138,37 +188,54 @@ for proj in "${projects[@]}"; do
   if ! git -C "$proj" fetch -q origin || ! git -C "$proj" worktree add -q --detach "$wt" origin/main; then
     record "$slug" failed ""; status=1; continue
   fi
-  # Fail closed if any pack-managed file has local edits diverging from the last synced template pin.
-  pin_sha=$(head -n 1 "$wt/.claude/agent-team-pin" 2>/dev/null | tr -d '\r') || pin_sha=""
-  if [[ "$pin_sha" =~ ^[0-9a-f]{40}$ ]] && git -C "$dotfiles" cat-file -e "${pin_sha}^{commit}" 2>/dev/null; then
+  # Fail closed if any pack-managed file has local edits (or intentional deletions) diverging from the synced pin.
+  if [ -f "$wt/.claude/agent-team-pin" ]; then
+    pin_sha=$(head -n 1 "$wt/.claude/agent-team-pin" 2>/dev/null | tr -d '\r') || pin_sha=""
+    if ! [[ "$pin_sha" =~ ^[0-9a-f]{40}$ ]] || ! git -C "$dotfiles" cat-file -e "${pin_sha}^{commit}" 2>/dev/null; then
+      echo "template-sync: conflict check blocked in $slug: .claude/agent-team-pin (${pin_sha:-empty}) is not a valid commit in dotfiles history" >&2
+      git -C "$proj" worktree remove --force "$wt" >/dev/null 2>&1 || true
+      record "$slug" failed ""; status=1
+      continue
+    fi
     pin_df="$tmp/dot-pin-$n"
     pin_wt="$tmp/proj-pin-$n"
-    if git -C "$dotfiles" worktree add -q --detach "$pin_df" "$pin_sha" \
-      && git -C "$proj" worktree add -q --detach "$pin_wt" origin/main; then
-      if DOTFILES="$pin_df" bash "$pin_df/script/agent-team.sh" sync "$pin_wt" >"$tmp/pin-sync.log" 2>&1; then
-        conflicts=()
-        while IFS= read -r rel; do
-          [ -n "$rel" ] || continue
-          [ "$rel" = ".claude/agent-team-pin" ] && continue
-          is_project_owned_path "$rel" && continue
-          conflicts+=("$rel")
-        done < <(git -C "$pin_wt" diff --name-only | sort -u)
-        if [ "${#conflicts[@]}" -gt 0 ]; then
-          {
-            echo "template-sync: conflict in $slug: pack-managed file(s) have local edits diverging from pin ${pin_sha:0:12}:"
-            for rel in "${conflicts[@]}"; do
-              echo "  - $rel"
-            done
-          } >&2
-          git -C "$proj" worktree remove --force "$pin_wt" >/dev/null 2>&1 || true
-          git -C "$dotfiles" worktree remove --force "$pin_df" >/dev/null 2>&1 || true
-          git -C "$proj" worktree remove --force "$wt" >/dev/null 2>&1 || true
-          record "$slug" failed ""; status=1
-          continue
-        fi
-      fi
+    if ! git -C "$dotfiles" worktree add -q --detach "$pin_df" "$pin_sha" \
+      || ! git -C "$proj" worktree add -q --detach "$pin_wt" origin/main; then
+      echo "template-sync: conflict check failed in $slug: cannot create pin worktrees for ${pin_sha:0:12}" >&2
       git -C "$proj" worktree remove --force "$pin_wt" >/dev/null 2>&1 || true
       git -C "$dotfiles" worktree remove --force "$pin_df" >/dev/null 2>&1 || true
+      git -C "$proj" worktree remove --force "$wt" >/dev/null 2>&1 || true
+      record "$slug" failed ""; status=1
+      continue
+    fi
+    if ! DOTFILES="$pin_df" bash "$pin_df/script/agent-team.sh" sync "$pin_wt" >"$tmp/pin-sync.log" 2>&1; then
+      echo "template-sync: conflict check failed in $slug: pin sync at ${pin_sha:0:12} errored:" >&2
+      sed 's/^/  /' "$tmp/pin-sync.log" >&2
+      git -C "$proj" worktree remove --force "$pin_wt" >/dev/null 2>&1 || true
+      git -C "$dotfiles" worktree remove --force "$pin_df" >/dev/null 2>&1 || true
+      git -C "$proj" worktree remove --force "$wt" >/dev/null 2>&1 || true
+      record "$slug" failed ""; status=1
+      continue
+    fi
+    conflicts=()
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      [ "$rel" = ".claude/agent-team-pin" ] && continue
+      is_project_owned_path "$rel" && continue
+      conflicts+=("$rel")
+    done < <({ git -C "$pin_wt" diff --name-only; git -C "$pin_wt" ls-files --others --exclude-standard; } | sort -u)
+    git -C "$proj" worktree remove --force "$pin_wt" >/dev/null 2>&1 || true
+    git -C "$dotfiles" worktree remove --force "$pin_df" >/dev/null 2>&1 || true
+    if [ "${#conflicts[@]}" -gt 0 ]; then
+      {
+        echo "template-sync: conflict in $slug: pack-managed file(s) have local edits diverging from pin ${pin_sha:0:12}:"
+        for rel in "${conflicts[@]}"; do
+          echo "  - $rel"
+        done
+      } >&2
+      git -C "$proj" worktree remove --force "$wt" >/dev/null 2>&1 || true
+      record "$slug" failed ""; status=1
+      continue
     fi
   fi
   if ! DOTFILES="$dot_wt" bash "$dot_wt/script/agent-team.sh" sync "$wt" >"$tmp/sync.log" 2>&1; then
@@ -177,13 +244,20 @@ for proj in "${projects[@]}"; do
     git -C "$proj" worktree remove --force "$wt" >/dev/null 2>&1
     continue
   fi
-  # Enforce strict pack-vs-project-config boundary: never touch project-owned files.
+  # Enforce strict pack-vs-project-config boundary: never overwrite or delete project-owned files,
+  # while allowing intentional seeding of missing seed files and strictly additive template headings in team-facts.md.
   boundary_hits=()
   while IFS= read -r rel; do
     [ -n "$rel" ] || continue
-    if is_project_owned_path "$rel"; then
-      boundary_hits+=("$rel")
+    is_project_owned_path "$rel" || continue
+    if ! git -C "$wt" cat-file -e "HEAD:$rel" 2>/dev/null; then
+      # Newly created file: allow only intentional seedable docs, never bots/feature-map/project settings.
+      is_seedable_project_path "$rel" && continue
+    elif [ "$rel" = "docs/agents/team-facts.md" ] \
+      && team_facts_change_is_additive_template_heading "$wt" "$dot_wt"; then
+      continue
     fi
+    boundary_hits+=("$rel")
   done < <({ git -C "$wt" diff --name-only; git -C "$wt" ls-files --others --exclude-standard; } | sort -u)
   if [ "${#boundary_hits[@]}" -gt 0 ]; then
     {
