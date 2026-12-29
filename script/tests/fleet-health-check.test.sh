@@ -690,7 +690,7 @@ alerts | grep -Fxq "P1 sbhost support_bots" || fail "already-attempted support-b
 [ ! -s "$sb_home/sb.heal.log" ] || fail "already-attempted support-bot fault triggered heal again"
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert not [h for h in d["heals"] if h["check"]=="support_bots"], d["heals"]' "$tmp/out/fleet-health-daily.json" || fail "already-attempted support-bot fault entered heals"
 
-# --- Tiered checks (fast, medium, deep), 2-strike SSH debounce and team-audit schema invariants (#3081).
+# --- Tiered checks (fast, medium, deep), 3-strike SSH debounce and team-audit schema invariants (#3081, #3225).
 alert_bin="$tmp/bin/fleet-alert"
 alert_log="$tmp/fleet-alerts.jsonl"
 printf '#!/usr/bin/env bash\ncat >> "%s"\n' "$alert_log" > "$alert_bin"
@@ -710,23 +710,32 @@ FLEET_HEALTH_HOSTS=down_debounce FLEET_HEALTH_ALERT_CMD="$alert_bin" FLEET_HEALT
 [ "$rc" = 0 ] || fail "fast tick 1 transient SSH failure should not exit 1 (got $rc)"
 [ ! -s "$alert_log" ] || { cat "$alert_log" >&2; fail "tick 1 transient SSH failure fired P0 push"; }
 grep -Fq '"level": "P2"' "$tmp/out/fleet-health-fast.json" || fail "fast tick 1 should mark SSH as P2 debounced"
+grep -Fq 'strike 1/3' "$tmp/out/fleet-health-fast.json" || fail "fast tick 1 should record strike 1/3"
 
-# An intervening medium-tier SSH failure does NOT count as a second fast-tier strike.
+# An intervening medium-tier SSH failure does NOT count as a fast-tier strike.
 FLEET_HEALTH_HOSTS=down_debounce FLEET_HEALTH_ALERT_CMD="$alert_bin" FLEET_HEALTH_NOW="$now_ep" \
   run --tier medium --alert --state "$tier_state"
 [ ! -s "$alert_log" ] || { cat "$alert_log" >&2; fail "fast + medium SSH failures summed into a P0 push"; }
 
-# Tick 2: 2nd consecutive fast SSH failure fires 1 P0 push.
+# Tick 2: 2nd consecutive fast SSH failure is STILL debounced (strike 2/3, exit 0, no P0 push).
 FLEET_HEALTH_HOSTS=down_debounce FLEET_HEALTH_ALERT_CMD="$alert_bin" FLEET_HEALTH_NOW="$now_ep" \
   run --tier fast --alert --state "$tier_state"
-[ "$rc" = 1 ] || fail "fast tick 2 SSH failure should exit 1 (got $rc)"
-[ "$(wc -l < "$alert_log" | tr -d ' ')" = 1 ] || { cat "$alert_log" >&2; fail "tick 2 should fire 1 P0 push"; }
-grep -Fq '"level": "P0"' "$alert_log" || fail "tick 2 alert should be P0"
+[ "$rc" = 0 ] || fail "fast tick 2 SSH failure should still be debounced (got $rc)"
+[ ! -s "$alert_log" ] || { cat "$alert_log" >&2; fail "tick 2 SSH failure fired P0 push early"; }
+grep -Fq '"level": "P2"' "$tmp/out/fleet-health-fast.json" || fail "fast tick 2 should mark SSH as P2 debounced"
+grep -Fq 'strike 2/3' "$tmp/out/fleet-health-fast.json" || fail "fast tick 2 should record strike 2/3"
 
-# Tick 3: deduped (still 1 alert).
+# Tick 3: 3rd consecutive fast SSH failure fires 1 P0 push.
 FLEET_HEALTH_HOSTS=down_debounce FLEET_HEALTH_ALERT_CMD="$alert_bin" FLEET_HEALTH_NOW="$now_ep" \
   run --tier fast --alert --state "$tier_state"
-[ "$(wc -l < "$alert_log" | tr -d ' ')" = 1 ] || fail "tick 3 should dedupe P0 push"
+[ "$rc" = 1 ] || fail "fast tick 3 SSH failure should exit 1 (got $rc)"
+[ "$(wc -l < "$alert_log" | tr -d ' ')" = 1 ] || { cat "$alert_log" >&2; fail "tick 3 should fire 1 P0 push"; }
+grep -Fq '"level": "P0"' "$alert_log" || fail "tick 3 alert should be P0"
+
+# Tick 4: deduped (still 1 alert).
+FLEET_HEALTH_HOSTS=down_debounce FLEET_HEALTH_ALERT_CMD="$alert_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier fast --alert --state "$tier_state"
+[ "$(wc -l < "$alert_log" | tr -d ' ')" = 1 ] || fail "tick 4 should dedupe P0 push"
 
 # Regression (#3088): after fast alerts P0 ssh, medium/deep strike 1 on a down host must NOT emit false [RECOVERED] or close the active alert.
 healthy down_cross
@@ -742,7 +751,10 @@ FLEET_HEALTH_HOSTS=down_cross FLEET_HEALTH_ALERT_CMD="$cross_bin" FLEET_HEALTH_N
 [ ! -s "$cross_log" ] || fail "cross fast tick 1 fired early"
 FLEET_HEALTH_HOSTS=down_cross FLEET_HEALTH_ALERT_CMD="$cross_bin" FLEET_HEALTH_NOW="$now_ep" \
   run --tier fast --alert --state "$cross_state"
-[ "$(wc -l < "$cross_log" | tr -d ' ')" = 1 ] || fail "cross fast tick 2 should fire 1 P0"
+[ ! -s "$cross_log" ] || fail "cross fast tick 2 fired early"
+FLEET_HEALTH_HOSTS=down_cross FLEET_HEALTH_ALERT_CMD="$cross_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier fast --alert --state "$cross_state"
+[ "$(wc -l < "$cross_log" | tr -d ' ')" = 1 ] || fail "cross fast tick 3 should fire 1 P0"
 FLEET_HEALTH_HOSTS=down_cross FLEET_HEALTH_ALERT_CMD="$cross_bin" FLEET_HEALTH_NOW="$now_ep" \
   run --tier medium --alert --state "$cross_state"
 [ "$(wc -l < "$cross_log" | tr -d ' ')" = 1 ] || { cat "$cross_log" >&2; fail "medium strike 1 emitted false recovery or duplicate alert"; }
@@ -1873,6 +1885,181 @@ r = json.load(open(sys.argv[1]))
 by = {c["name"]: c for c in r["hosts"][0]["checks"]}
 assert by["disk"]["level"] == "P1" and "under 100 GB" in by["disk"]["detail"], by["disk"]
 PY
+
+# --- Issue #3225: paused Antigravity sub-pools (paused_handled) and com.dotfiles.fleet-health-* exit 1 LaunchAgents.
+p3225_now=1766800000
+p3225_iso=$(python3 -c 'import datetime,sys; print(datetime.datetime.fromtimestamp(float(sys.argv[1])-60, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$p3225_now")
+p3225_fut=$(python3 -c 'import datetime,sys; print(datetime.datetime.fromtimestamp(float(sys.argv[1])+86400, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$p3225_now")
+p3225_past=$(python3 -c 'import datetime,sys; print(datetime.datetime.fromtimestamp(float(sys.argv[1])-3600, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$p3225_now")
+
+write_p3225_tel() { # <host> <signed_in> <pools_json>
+  local dir="$FAKE_HOSTS/$1/.local/state/agent-team"
+  mkdir -p "$dir"
+  python3 - "$dir/host-telemetry.json" "$p3225_now" "$p3225_iso" "$2" "$3" <<'PY'
+import json, sys
+path, now_s, iso, signed, pools_json = sys.argv[1:]
+json.dump({
+    "schema": 1,
+    "generated_at": iso,
+    "generated_at_epoch": int(float(now_s) - 60),
+    "agy": {"installed": True, "signed_in": signed == "true", "pools": json.loads(pools_json), "usage_ok": True},
+    "claude": {"installed": True, "logged_in": True, "auth_method": "claude.ai", "expires_at": None},
+    "orca": {"alive": True, "version": "1.0.0", "checked_at": iso},
+}, open(path, "w"))
+PY
+}
+
+# 1a. Positive path via ai_quota paused_handled + host-telemetry: claude wk=0% paused, gemini healthy -> ok.
+healthy agypause_aiq
+cp "$root/script/support-bot-health.sh" "$f/agypause_aiq/dotfiles/script/"
+cp -R "$root/script/lib" "$f/agypause_aiq/dotfiles/script/"
+write_p3225_tel agypause_aiq true '{"gemini":{"weekly_remaining_pct":84,"five_hour_remaining_pct":62},"claude":{"weekly_remaining_pct":0}}'
+cat > "$tmp/p3225-usage-gate" <<EOF
+#!/usr/bin/env bash
+cat <<'JSON'
+[
+  {"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"accounts":1},
+  {"provider":"antigravity/claude","verdict":"blocked","paused":true,"reason":"paused until $p3225_fut"},
+  {"provider":"antigravity/gemini-pro","verdict":"allowed","weekly_used":16.0,"ceiling":95.0,"headroom":79.0}
+]
+JSON
+EOF
+chmod +x "$tmp/p3225-usage-gate"
+SUPPORT_BOT_HEALTH_USAGE_GATE="$tmp/p3225-usage-gate" USAGE_GATE_FLEET_PAUSES="" USAGE_GATE_RUNTIME_PAUSES="" \
+  FLEET_HEALTH_HOSTS=agypause_aiq FLEET_HEALTH_NOW="$p3225_now" run --check
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3225 agypause_aiq exits $rc"; }
+[ -z "$(alerts)" ] || fail "3225 agypause_aiq has alerts: $(alerts)"
+said "| ai_quota | ok |"
+said "| agy_auth | ok | signed in via host-telemetry, claude wk=0%, gemini wk=84%, gemini 5h=62%, paused_handled: claude wk |"
+if grep -Eq ' --? |–|—' "$tmp/out/fleet-health-daily.md"; then fail "3225 agypause_aiq used dash as punctuation"; fi
+
+# 1b. Positive path via usage-gate-pauses.json fleet pause: telemetry host + direct CLI host + fast tier.
+p3225_fleet="$tmp/p3225-fleet-pauses.json"
+printf '{"schema":1,"pauses":[{"provider":"antigravity/claude","until":"%s","reason":"claude pool exhausted"}]}\n' "$p3225_fut" > "$p3225_fleet"
+for h in agypause_tel agypause_cli agypause_out agypause_other_dep agypause_only; do healthy "$h"; done
+write_p3225_tel agypause_tel true '{"gemini":{"weekly_remaining_pct":80,"five_hour_remaining_pct":65},"claude":{"weekly_remaining_pct":0}}'
+printf 'Gemini Models\tWeekly Limit Remaining\t80%%\t%s\nClaude and GPT models\tWeekly Limit Remaining\t0%%\t%s\n' "$p3225_fut" "$p3225_fut" > "$f/agypause_cli/agy.usage.out"
+write_p3225_tel agypause_out false '{"gemini":{"weekly_remaining_pct":80},"claude":{"weekly_remaining_pct":0}}'
+write_p3225_tel agypause_other_dep true '{"gemini":{"weekly_remaining_pct":0},"claude":{"weekly_remaining_pct":0}}'
+write_p3225_tel agypause_only true '{"claude":{"weekly_remaining_pct":0}}'
+
+USAGE_GATE_FLEET_PAUSES="$p3225_fleet" USAGE_GATE_RUNTIME_PAUSES="" \
+  FLEET_HEALTH_HOSTS="agypause_tel agypause_cli" FLEET_HEALTH_NOW="$p3225_now" run --check
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3225 fleet-paused hosts exit $rc"; }
+[ -z "$(alerts)" ] || fail "3225 fleet-paused hosts have alerts: $(alerts)"
+said "paused_handled: claude wk"
+said "paused_handled: claude-gpt wk"
+
+USAGE_GATE_FLEET_PAUSES="$p3225_fleet" USAGE_GATE_RUNTIME_PAUSES="" \
+  FLEET_HEALTH_HOSTS="agypause_tel" FLEET_HEALTH_NOW="$p3225_now" run --tier fast --check
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3225 fast tier fleet-paused host exits $rc"; }
+grep -Fq "paused_handled: claude wk" "$tmp/out/fleet-health-fast.md" || fail "3225 fast tier missing paused_handled"
+
+# 1c. Negative paths with active fleet pause: signed out, missing binary, unpaused pool depleted, only pool depleted.
+healthy agypause_miss
+rm -rf "$f/agypause_miss/bin"; mkdir -p "$f/agypause_miss/bin"
+for t in uname uptime getconf vm_stat df ps gh claude node bun git orca; do ln -s "$tmp/bin/$t" "$f/agypause_miss/bin/$t"; done
+: > "$f/agypause_miss/isolated"
+USAGE_GATE_FLEET_PAUSES="$p3225_fleet" USAGE_GATE_RUNTIME_PAUSES="" \
+  FLEET_HEALTH_SSH="$tmp/ssh-isolated" FLEET_HEALTH_HOSTS="agypause_out agypause_miss agypause_other_dep agypause_only" \
+  FLEET_HEALTH_NOW="$p3225_now" run --check
+[ "$rc" = 1 ] || fail "3225 negative paths exited $rc"
+for h in agypause_out agypause_miss agypause_other_dep agypause_only; do
+  alerts | grep -Fxq "P1 $h agy_auth" || { alerts >&2; fail "3225 $h must raise P1 agy_auth"; }
+done
+
+# 1d. Negative paths for pause validity: unpaused, unrelated pause (claude/fable), expired pause, corrupt file.
+p3225_unrel="$tmp/p3225-unrelated.json"
+p3225_exp="$tmp/p3225-expired.json"
+p3225_bad="$tmp/p3225-corrupt.json"
+printf '{"schema":1,"pauses":[{"provider":"claude/fable","until":"%s","reason":"direct claude"}]}\n' "$p3225_fut" > "$p3225_unrel"
+printf '{"schema":1,"pauses":[{"provider":"antigravity/claude","until":"%s","reason":"expired"}]}\n' "$p3225_past" > "$p3225_exp"
+printf '{broken-json\n' > "$p3225_bad"
+for pcase in "none:" "unrelated:$p3225_unrel" "expired:$p3225_exp" "corrupt:$p3225_bad"; do
+  plabel=${pcase%%:*}
+  ppath=${pcase#*:}
+  USAGE_GATE_FLEET_PAUSES="$ppath" USAGE_GATE_RUNTIME_PAUSES="" \
+    FLEET_HEALTH_HOSTS="agypause_tel" FLEET_HEALTH_NOW="$p3225_now" run --check
+  [ "$rc" = 1 ] || fail "3225 pause case $plabel exited $rc (expected 1)"
+  alerts | grep -Fxq "P1 agypause_tel agy_auth" || { alerts >&2; fail "3225 pause case $plabel did not raise P1 agy_auth"; }
+done
+USAGE_GATE_FLEET_PAUSES="" USAGE_GATE_RUNTIME_PAUSES="" \
+  FLEET_HEALTH_HOSTS="agypause_tel" FLEET_HEALTH_NOW="$p3225_now" run --tier fast --check
+[ "$rc" = 1 ] || fail "3225 fast tier unpaused depleted pool exited $rc"
+grep -Fq "agy pool claude (wk) exhausted" "$tmp/out/fleet-health-fast.md" || fail "3225 fast tier missed unpaused depleted pool"
+USAGE_GATE_FLEET_PAUSES="$p3225_fleet" USAGE_GATE_RUNTIME_PAUSES="" \
+  FLEET_HEALTH_HOSTS="agypause_out agypause_only" FLEET_HEALTH_NOW="$p3225_now" run --tier fast --check
+[ "$rc" = 1 ] || fail "3225 fast tier signed-out/only-pool exited $rc"
+python3 - "$tmp/out/fleet-health-fast.json" <<'PY' || fail "3225 fast tier negative paths did not raise P1 telemetry"
+import json, sys
+r = json.load(open(sys.argv[1]))
+by = {h["host"]: {c["name"]: c for c in h["checks"]} for h in r["hosts"]}
+assert by["agypause_out"]["telemetry"]["level"] == "P1" and "agy signed out" in by["agypause_out"]["telemetry"]["detail"], by["agypause_out"]["telemetry"]
+assert by["agypause_only"]["telemetry"]["level"] == "P1" and "agy pool claude (wk) exhausted" in by["agypause_only"]["telemetry"]["detail"], by["agypause_only"]["telemetry"]
+PY
+
+# 1e. SSH probe uses ConnectTimeout >= 15s (#3225).
+p3225_ssh_log="$tmp/p3225-ssh.argv"
+cat > "$tmp/ssh-capture" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$p3225_ssh_log"
+exec "$tmp/ssh" "\$@"
+EOF
+chmod +x "$tmp/ssh-capture"
+: > "$p3225_ssh_log"
+FLEET_HEALTH_SSH="$tmp/ssh-capture" FLEET_HEALTH_HOSTS="hosta" FLEET_HEALTH_NOW="$p3225_now" run --tier fast --check
+[ "$rc" = 0 ] || fail "3225 ssh-capture fast run exited $rc"
+python3 - "$p3225_ssh_log" <<'PY' || fail "3225 SSH ConnectTimeout must be >= 15"
+import re, sys
+text = open(sys.argv[1]).read()
+m = re.search(r"ConnectTimeout=(\d+)", text)
+assert m and int(m.group(1)) >= 15, text
+PY
+
+# 2a. LaunchAgents positive path: com.dotfiles.fleet-health-* exit 1 with 400+ runs is NOT a crash loop.
+agent_home lafh_ok
+agent_job lafh_ok - 1 com.dotfiles.fleet-health-fast $'state = not running\nruns = 450\nlast exit code = 1'
+agent_job lafh_ok - 1 com.dotfiles.fleet-health-medium $'state = not running\nruns = 80\nlast exit code = 1'
+agent_job lafh_ok - 1 com.dotfiles.fleet-health-deep $'state = not running\nruns = 25\nlast exit code = 1'
+FLEET_HEALTH_HOSTS=lafh_ok run --check
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3225 fleet-health exit 1 LaunchAgents exited $rc"; }
+[ -z "$(alerts)" ] || fail "3225 fleet-health exit 1 LaunchAgents raised alerts: $(alerts)"
+said "| launchagents | ok | OK |"
+no_agent_mutate lafh_ok
+
+# 2b. LaunchAgents negative path: non-1 fatal exits (2, 127, signal), spawn scheduled, and other LaunchAgent exit 1 -> P1.
+agent_home lafh_bad
+agent_job lafh_bad - 2 com.dotfiles.fleet-health-fast $'state = not running\nruns = 25\nlast exit code = 2'
+agent_job lafh_bad - 127 com.dotfiles.fleet-health-medium $'state = not running\nruns = 20\nlast exit code = 127'
+agent_job lafh_bad - -9 com.dotfiles.fleet-health-deep $'state = not running\nruns = 25\nlast terminating signal = Killed: 9'
+agent_job lafh_bad - -15 com.dotfiles.fleet-health-sig $'state = not running\nruns = 25\nlast exit code = -15'
+agent_job lafh_bad - 1 com.dotfiles.fleet-health-sched $'state = spawn scheduled\nruns = 4\nlast exit code = 1'
+agent_job lafh_bad - 1 com.example.other $'state = not running\nruns = 25\nlast exit code = 1'
+FLEET_HEALTH_HOSTS=lafh_bad run --check
+[ "$rc" = 1 ] || fail "3225 fatal fleet-health/other LaunchAgents exited $rc"
+alerts | grep -Fxq "P1 lafh_bad launchagents" || { alerts >&2; fail "3225 fatal LaunchAgents not P1"; }
+for text in \
+  "com.dotfiles.fleet-health-fast: crash loop, exit 2 after 25 runs" \
+  "com.dotfiles.fleet-health-medium: crash loop, exit 127 after 20 runs" \
+  "com.dotfiles.fleet-health-deep: crash loop, signal Killed: 9 after 25 runs" \
+  "com.dotfiles.fleet-health-sig: crash loop, signal 15 after 25 runs" \
+  "com.dotfiles.fleet-health-sched: crash loop, state spawn scheduled" \
+  "com.example.other: crash loop, exit 1 after 25 runs"; do
+  said "$text"
+done
+if grep -Eq ' --? |–|—' "$tmp/out/fleet-health-daily.md"; then fail "3225 lafh_bad used dash as punctuation"; fi
+no_agent_mutate lafh_bad
+
+# 2c. LaunchAgents negative path P2: single non-1 fatal exit or signal on fleet-health LaunchAgent -> P2.
+agent_home lafh_p2
+agent_job lafh_p2 - 2 com.dotfiles.fleet-health-medium $'state = not running\nruns = 1\nlast exit code = 2'
+agent_job lafh_p2 - -15 com.dotfiles.fleet-health-deep $'state = not running\nruns = 1\nlast terminating signal = Terminated: 15'
+FLEET_HEALTH_HOSTS=lafh_p2 run
+[ "$rc" = 0 ] || fail "3225 single non-1 fleet-health LaunchAgent P2 exited $rc"
+alerts | grep -Fxq "P2 lafh_p2 launchagents" || { alerts >&2; fail "3225 single non-1 fleet-health LaunchAgent not P2"; }
+said "com.dotfiles.fleet-health-medium: exit 2"
+said "com.dotfiles.fleet-health-deep: signal Terminated: 15"
+no_agent_mutate lafh_p2
 
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>

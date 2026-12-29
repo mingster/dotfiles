@@ -620,18 +620,45 @@ launchagent_program_exists() {
   esac
 }
 
+launchagent_is_fleet_health() {
+  case "$1" in
+    com.dotfiles.fleet-health-*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # P1 is a crash loop. P2 is a failed job that is not running. A running job keeps an old non zero exit.
+# com.dotfiles.fleet-health-* exits 1 whenever fleet health is degraded (not a crash); non-1 exits and signals still alert.
 launchagent_classify() { # <label> <list status> <print text>
-  local label=$1 status=$2 text=$3 state runs exitc props nruns nexit
+  local label=$1 status=$2 text=$3 state runs exitc sig props nruns nexit fail_desc=""
   state=$(launchagent_field "$text" state)
   runs=$(launchagent_field "$text" runs)
   exitc=$(launchagent_field "$text" "last exit code")
   exitc=${exitc%%:*} # launchctl names some codes: "78: EX_CONFIG"
+  sig=$(launchagent_field "$text" "last terminating signal")
+  case $sig in '' | 0 | none | "(none)") sig="" ;; esac
   props=$(launchagent_field "$text" properties | tr '|' ' ')
   case $runs in '' | *[!0-9]*) nruns=0 ;; *) nruns=$runs ;; esac
-  case $exitc in '' | *[!0-9]*) nexit=-1 ;; *) nexit=$exitc ;; esac
+  nexit=0
+  case $exitc in
+    -[0-9]*)
+      case ${exitc#-} in *[!0-9]*) ;; *) nexit=$exitc ;; esac ;;
+    [0-9]*)
+      case $exitc in *[!0-9]*) ;; *) nexit=$exitc ;; esac ;;
+  esac
   if [ -z "$text" ]; then
-    case $status in '' | 0 | - | *[!0-9]*) return 0 ;; esac
+    case $status in
+      '' | 0 | -) return 0 ;;
+      1)
+        launchagent_is_fleet_health "$label" && return 0
+        echo "launchagent P2 $label: exit 1"
+        return 0 ;;
+      -[0-9]*)
+        case ${status#-} in *[!0-9]*) return 0 ;; esac
+        echo "launchagent P2 $label: signal ${status#-}"
+        return 0 ;;
+      *[!0-9]*) return 0 ;;
+    esac
     echo "launchagent P2 $label: exit $status"
     return 0
   fi
@@ -639,8 +666,22 @@ launchagent_classify() { # <label> <list status> <print text>
     echo "launchagent P1 $label: crash loop, state spawn scheduled"
     return 0
   fi
-  if [ "$nexit" -gt 0 ] && [ "$nruns" -ge 20 ]; then
-    echo "launchagent P1 $label: crash loop, exit $nexit after $nruns runs"
+  if [ -n "$sig" ]; then
+    fail_desc="signal $sig"
+  elif [ "$nexit" -lt 0 ]; then
+    fail_desc="signal ${nexit#-}"
+  elif [ "$nexit" -gt 0 ]; then
+    if [ "$nexit" -ne 1 ] || ! launchagent_is_fleet_health "$label"; then
+      fail_desc="exit $nexit"
+    fi
+  elif [ -z "$exitc" ]; then
+    case $status in
+      -[0-9]*)
+        case ${status#-} in *[!0-9]*) ;; *) fail_desc="signal ${status#-}" ;; esac ;;
+    esac
+  fi
+  if [ -n "$fail_desc" ] && [ "$nruns" -ge 20 ]; then
+    echo "launchagent P1 $label: crash loop, $fail_desc after $nruns runs"
     return 0
   fi
   case " $props " in
@@ -651,8 +692,8 @@ launchagent_classify() { # <label> <list status> <print text>
       fi
       ;;
   esac
-  if [ "$nexit" -gt 0 ] && [ "$state" != "running" ]; then
-    echo "launchagent P2 $label: exit $nexit"
+  if [ -n "$fail_desc" ] && [ "$state" != "running" ]; then
+    echo "launchagent P2 $label: $fail_desc"
   fi
 }
 
@@ -1206,7 +1247,7 @@ CLAUDE_CEILING, PUBLISH_TIMEOUT = 99, 35
 CLAUDE_AUTH_EXPIRY_WARN_DAYS, LOW_HEADROOM_PCT = 7, 10
 LOAD_PER_CORE, RAM_MIN_GB = 2, 1
 TELEMETRY_MAX_AGE_S = 900
-SSH_DEBOUNCE_TICKS = 2
+SSH_DEBOUNCE_TICKS = 3
 HISTORY_WINDOW_S = 7 * 86400
 HISTORY_MAX_ENTRIES = 50
 HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]*")
@@ -1354,7 +1395,7 @@ def run_on(host, name, args, timeout):
     if is_local(host):
         return run(cmd, timeout, script, {**ENV, "FLEET_HEALTH_DOTFILES": os.path.dirname(HERE)})
     remote = " ".join(shlex.quote(a) for a in cmd)
-    return run([ENV.get("FLEET_HEALTH_SSH") or "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, remote],
+    return run([ENV.get("FLEET_HEALTH_SSH") or "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, remote],
                timeout, script)
 
 
@@ -1710,7 +1751,194 @@ def login(got, tool, command):
 TELEMETRY_MAX_AGE_SEC = 15 * 60
 
 
-def check_telemetry(got, facts):
+def parse_agy_pools(got):
+    pools = []
+    for raw in got.get("agy_pool", []):
+        pieces = raw.split("|", 3)
+        if len(pieces) != 4:
+            continue
+        pname, win, pct_str, reset = pieces
+        try:
+            pct = float(pct_str)
+        except ValueError:
+            continue
+        if not math.isfinite(pct):
+            continue
+        pools.append({"pool": pname, "window": win, "remaining_pct": pct, "resets_at": reset or None})
+    return pools
+
+
+def agy_canonical_pool(pname):
+    low = (pname or "").strip().lower()
+    if not low:
+        return ""
+    if "claude" in low or "gpt" in low:
+        return "claude"
+    if "gemini" in low:
+        tokens = set(re.split(r"[\s_-]+", low))
+        if "flash" in tokens:
+            return "gemini-flash"
+        if tokens & {"pro", "neon", "helium"}:
+            return "gemini-pro"
+        return "gemini"
+    return low
+
+
+def pause_entry_active(entry, now_ts):
+    raw = entry.get("until")
+    if raw is None or isinstance(raw, bool):
+        return False
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return math.isfinite(val) and val > now_ts
+    if not isinstance(raw, str):
+        return False
+    text = raw.strip()
+    if not text:
+        return False
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        try:
+            until_date = datetime.strptime(text, "%Y-%m-%d").date()
+        except (ValueError, OverflowError, OSError):
+            return False
+        return datetime.fromtimestamp(now_ts).date() < until_date
+    try:
+        until_ts = datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+        return math.isfinite(until_ts) and until_ts > now_ts
+    except (ValueError, OverflowError, OSError):
+        pass
+    try:
+        val = float(text)
+        return math.isfinite(val) and val > now_ts
+    except ValueError:
+        return False
+
+
+def fleet_pauses_path():
+    if "USAGE_GATE_FLEET_PAUSES" in ENV:
+        raw = ENV["USAGE_GATE_FLEET_PAUSES"]
+        return os.path.expanduser(raw) if raw else ""
+    state_dir = ENV.get("AGENT_STATE_DIR") or os.path.expanduser("~/agent-state")
+    return os.path.join(state_dir, "usage-gate-pauses.json")
+
+
+def runtime_pauses_path():
+    if "USAGE_GATE_RUNTIME_PAUSES" in ENV:
+        raw = ENV["USAGE_GATE_RUNTIME_PAUSES"]
+        return os.path.expanduser(raw) if raw else ""
+    xdg = ENV.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(xdg, "agent-team", "usage-gate-runtime-pauses.json")
+
+
+def read_active_agy_pauses_file(path, now_ts, include_local):
+    """Return (active_antigravity_targets, ok). Missing file -> (set(), True); corrupt -> (set(), False)."""
+    if not path or not os.path.isfile(path):
+        return set(), True
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return set(), False
+    if isinstance(data, dict):
+        entries = data.get("pauses", [])
+    elif isinstance(data, list):
+        entries = data
+    else:
+        return set(), False
+    if not isinstance(entries, list):
+        return set(), False
+    out = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        scope = entry.get("scope")
+        is_fleet = isinstance(scope, str) and scope.strip().lower() == "fleet"
+        if not include_local and not is_fleet:
+            continue
+        if not pause_entry_active(entry, now_ts):
+            continue
+        provider = str(entry.get("provider") or "").strip().lower()
+        if provider == "antigravity":
+            pool = entry.get("pool")
+            if isinstance(pool, str) and pool.strip():
+                out.add(f"antigravity/{pool.strip().lower()}")
+            else:
+                out.add("antigravity")
+        elif provider.startswith("antigravity/"):
+            out.add(provider)
+    return out, True
+
+
+def paused_agy_pools(got, host=None):
+    """Active paused Antigravity targets from this host's ai_quota probe and active pause files."""
+    paused = set()
+    for raw in got.get("ai_quota_item", []):
+        parts = raw.split("|", 4)
+        if len(parts) != 5:
+            continue
+        _lvl, tgt, code, _hc, _detail = parts
+        if code == "runtime_pauses_corrupt":
+            return set()
+        if code == "provider_paused":
+            t = tgt.strip().lower()
+            if t == "antigravity" or t.startswith("antigravity/"):
+                paused.add(t)
+    now_ts = now_epoch()
+    fleet_set, fleet_ok = read_active_agy_pauses_file(fleet_pauses_path(), now_ts, include_local=True)
+    if not fleet_ok:
+        return set()
+    local_host = bool(host) and is_local(host)
+    rt_set, rt_ok = read_active_agy_pauses_file(runtime_pauses_path(), now_ts, include_local=local_host)
+    if not rt_ok and local_host:
+        return set()
+    paused |= fleet_set | rt_set
+    return paused
+
+
+def agy_pool_is_paused(cpool, paused_targets):
+    if not cpool or not paused_targets:
+        return False
+    if "antigravity" in paused_targets or f"antigravity/{cpool}" in paused_targets:
+        return True
+    if cpool in ("gemini-pro", "gemini-flash") and "antigravity/gemini" in paused_targets:
+        return True
+    if cpool == "gemini" and {"antigravity/gemini-pro", "antigravity/gemini-flash"} <= paused_targets:
+        return True
+    return False
+
+
+def classify_agy_pools(pools, paused_targets):
+    """Partition Antigravity pools into (unhandled_depleted, paused_handled_depleted, low_pools).
+    A depleted pool is paused_handled only when covered by an active pause AND another pool is healthy."""
+    by_cpool = {}
+    for p in pools:
+        by_cpool.setdefault(agy_canonical_pool(p["pool"]), []).append(p)
+    healthy_cpools = {
+        cpool for cpool, entries in by_cpool.items()
+        if cpool and not agy_pool_is_paused(cpool, paused_targets)
+        and all(e["remaining_pct"] > 0 for e in entries)
+    }
+    unhandled_depleted = []
+    paused_depleted = []
+    low = []
+    for p in pools:
+        cpool = agy_canonical_pool(p["pool"])
+        label = f"{p['pool']} {p['window']}"
+        pct = p["remaining_pct"]
+        other_healthy = bool(healthy_cpools - {cpool})
+        is_paused = agy_pool_is_paused(cpool, paused_targets)
+        if pct <= 0:
+            if is_paused and other_healthy:
+                paused_depleted.append(label)
+            else:
+                unhandled_depleted.append(label)
+        elif pct < LOW_HEADROOM_PCT:
+            if not (is_paused and other_healthy):
+                low.append(f"{label} ({pct:g}%)")
+    return unhandled_depleted, paused_depleted, low
+
+
+def check_telemetry(got, facts, host=None):
     """One telemetry row from ~/.local/state/agent-team/host-telemetry.json. Never raises on missing or corrupt data."""
     if "telemetry_read" not in got:
         return "P2", "telemetry_corrupt: telemetry probe did not finish"
@@ -1736,19 +1964,18 @@ def check_telemetry(got, facts):
             return "P2", f"telemetry_stale: host-telemetry.json is {age_text} (limit 15m)"
         level = "P2"
         issues.append(f"telemetry_stale: host-telemetry.json is {age_text} (limit 15m)")
+    paused_dep = []
     if TIER == "fast":
         if t_agy == "out":
             level = "P1"
             issues.append("agy signed out")
-        for line in got.get("agy_pool", []):
-            parts = line.split("|")
-            if len(parts) >= 3:
-                try:
-                    if float(parts[2]) <= 0:
-                        level = "P1"
-                        issues.append(f"agy pool {parts[0]} ({parts[1]}) exhausted")
-                except ValueError:
-                    pass
+        agy_pools = parse_agy_pools(got)
+        paused_targets = paused_agy_pools(got, host) if t_agy == "in" else set()
+        unhandled_dep, paused_dep, _ = classify_agy_pools(agy_pools, paused_targets)
+        for dep in unhandled_dep:
+            pname, _, win = dep.partition(" ")
+            level = "P1"
+            issues.append(f"agy pool {pname} ({win}) exhausted")
         if t_claude == "out":
             level = "P1"
             issues.append("claude logged out")
@@ -1762,7 +1989,8 @@ def check_telemetry(got, facts):
         if issues:
             return level, "; ".join(issues)
     age_text = f"{age_min:g}m old" if age_min is not None else "fresh"
-    return "ok", f"telemetry {age_text}, claude={t_claude}, agy={t_agy}, orca={t_orca}"
+    paused_note = f", paused_handled: {', '.join(paused_dep)}" if paused_dep else ""
+    return "ok", f"telemetry {age_text}, claude={t_claude}, agy={t_agy}, orca={t_orca}{paused_note}"
 
 
 def check_claude(got, host, agents):
@@ -2001,21 +2229,11 @@ def check_agy_auth(got, host, marked_unavailable, facts):
     usage_rc = got.get("agy_usage_rc", ["?"])[0]
     remote_mac = got.get("os") == ["Darwin"] and not is_local(host)
 
-    pools = []
-    for raw in got.get("agy_pool", []):
-        pieces = raw.split("|", 3)
-        if len(pieces) != 4:
-            continue
-        pname, win, pct_str, reset = pieces
-        try:
-            pct = float(pct_str)
-        except ValueError:
-            continue
-        pools.append({"pool": pname, "window": win, "remaining_pct": pct, "resets_at": reset or None})
-
+    pools = parse_agy_pools(got)
     summary = ", ".join(f"{p['pool']} {p['window']}={p['remaining_pct']:g}%" for p in pools)
-    depleted = [f"{p['pool']} {p['window']}" for p in pools if p["remaining_pct"] <= 0]
-    low = [f"{p['pool']} {p['window']} ({p['remaining_pct']:g}%)" for p in pools if 0 < p["remaining_pct"] < LOW_HEADROOM_PCT]
+    paused_targets = paused_agy_pools(got, host)
+    depleted, paused_depleted, low = classify_agy_pools(pools, paused_targets)
+    paused_note = f", paused_handled: {', '.join(paused_depleted)}" if paused_depleted else ""
 
     info = {
         "login_state": login_state or "unknown",
@@ -2025,6 +2243,8 @@ def check_agy_auth(got, host, marked_unavailable, facts):
         "usage_state": usage_state or "unknown",
         "pools": pools,
     }
+    if paused_depleted:
+        info["paused_handled"] = paused_depleted
     facts["agy_auth"] = info
 
     if t_status in ("ok", "stale", "corrupt"):
@@ -2046,8 +2266,8 @@ def check_agy_auth(got, host, marked_unavailable, facts):
         if depleted:
             return "P1", f"signed in via host-telemetry, pool depleted: {', '.join(depleted)}, {summary}"
         if low:
-            return "P2", f"warn: signed in via host-telemetry, low pool: {', '.join(low)}, {summary}"
-        return "ok", (f"signed in via host-telemetry, {summary}" if summary else "signed in via host-telemetry")
+            return "P2", f"warn: signed in via host-telemetry, low pool: {', '.join(low)}, {summary}{paused_note}"
+        return "ok", (f"signed in via host-telemetry, {summary}{paused_note}" if summary else "signed in via host-telemetry")
 
     if login_state == "missing":
         return "P1", "agy is not installed"
@@ -2063,8 +2283,8 @@ def check_agy_auth(got, host, marked_unavailable, facts):
             if depleted:
                 return "P1", f"pool depleted: {', '.join(depleted)}, {note}"
             if low:
-                return "P2", f"warn: low pool: {', '.join(low)}, {note}"
-            return "ok", (f"{note}, {summary}" if summary else note)
+                return "P2", f"warn: low pool: {', '.join(low)}, {note}{paused_note}"
+            return "ok", (f"{note}, {summary}{paused_note}" if summary else note)
         suffix = " (agy-signin check failed)" if marked_unavailable is None else ""
         extra = f", {summary}" if summary else ""
         return "P1", f"signed out{suffix}{extra}"
@@ -2076,9 +2296,9 @@ def check_agy_auth(got, host, marked_unavailable, facts):
     if depleted:
         return "P1", f"{signed}, pool depleted: {', '.join(depleted)}, {summary}"
     if low:
-        return "P2", f"warn: {signed}, low pool: {', '.join(low)}, {summary}"
+        return "P2", f"warn: {signed}, low pool: {', '.join(low)}, {summary}{paused_note}"
     if usage_state == "ok" and summary:
-        return "ok", f"{signed}, {summary}"
+        return "ok", f"{signed}, {summary}{paused_note}"
     if usage_state == "timeout":
         return "P2", f"warn: {signed}, agy usage hit its time limit"
     if usage_state == "out":
@@ -2290,7 +2510,7 @@ def check_all(host):
         rows.append(("ssh", "ok", "reachable"))
         rows += [r for r in check_resources(got, facts, host) if r[0] == "disk"]
         rows.append(("orca_liveness", *check_orca_liveness(got)))
-        rows.append(("telemetry", *check_telemetry(got, facts)))
+        rows.append(("telemetry", *check_telemetry(got, facts, host)))
         rows.append(("postgres", *check_postgres(got, facts, host)))
         rows.append(("systemd", *check_systemd(got, facts)))
         rows.append(("fleet_watch", *check_fleet_watch(got, facts)))
@@ -2313,7 +2533,7 @@ def check_all(host):
         rows.append(("launchagents", *check_launchagents(got)))
         rows.append(("support_bots", *check_support_bots(got)))
         rows.append(("ai_quota", *check_ai_quota(got)))
-        rows.append(("telemetry", *check_telemetry(got, facts)))
+        rows.append(("telemetry", *check_telemetry(got, facts, host)))
         rows.append(("postgres", *check_postgres(got, facts, host)))
         rows.append(("systemd", *check_systemd(got, facts)))
         rows.append(("orca_liveness", *check_orca_liveness(got)))
