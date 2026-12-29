@@ -1630,17 +1630,45 @@ def fetch_open_prs(repo):
     return _fetch_pr_list(repo, 'open')
 
 
+def _is_commit_not_found_422(stdout, stderr):
+    """True when `gh api repos/.../commits/SHA/pulls` answered HTTP 422 'No commit found for SHA' (#3241)."""
+    text = (stdout or '').strip()
+    if text.startswith('{'):
+        try:
+            body = json.loads(text)
+        except ValueError:
+            body = None
+        if isinstance(body, dict):
+            msg = str(body.get('message') or '')
+            status = str(body.get('status') or '')
+            if 'no commit found for sha' in msg.lower() and (status == '422' or '422' in (stderr or '')):
+                return True
+    err = (stderr or '').lower()
+    return 'no commit found for sha' in err and '422' in err
+
+
 def fetch_commit_prs(repo, sha, run=None):
-    """Pull requests linked to commit `sha` in `repo`, or None on failure (#3241)."""
+    """Pull requests linked to commit `sha` in `repo`, [] when GitHub returns 422 unknown SHA, or None on error (#3241)."""
     if not repo or not isinstance(sha, str) or not _COMMIT_SHA_RE.match(sha.strip()):
         return None
     if run is None:
         run = subprocess.run
     command = ['gh', 'api', 'repos/%s/commits/%s/pulls' % (repo, sha.strip())]
     try:
-        output = run(command, capture_output=True, text=True, timeout=30, check=True)
-        data = json.loads(output.stdout)
-    except (subprocess.SubprocessError, OSError, ValueError):
+        output = run(command, capture_output=True, text=True, timeout=30, check=False)
+    except subprocess.CalledProcessError as exc:
+        if _is_commit_not_found_422(getattr(exc, 'output', '') or getattr(exc, 'stdout', ''), getattr(exc, 'stderr', '')):
+            return []
+        return None
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if getattr(output, 'returncode', 1) != 0:
+        if _is_commit_not_found_422(getattr(output, 'stdout', ''), getattr(output, 'stderr', '')):
+            return []
+        return None
+    try:
+        data = json.loads(getattr(output, 'stdout', '') or '')
+    except ValueError:
         return None
     return data if isinstance(data, list) else None
 
@@ -5625,7 +5653,7 @@ def _local_worktree_git_safety(path, run=subprocess.run):
     def git_call(*args):
         try:
             return run(['git', '-C', norm, '--no-optional-locks', *args], capture_output=True, text=True, timeout=10)
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError, UnicodeError):
             return None
 
     st = git_call('status', '--porcelain', '-z', '--untracked-files=all')
@@ -5681,9 +5709,19 @@ def _local_clean_known_leftovers(path, safety, run=subprocess.run):
     try:
         hd = run(['git', '-C', norm, '--no-optional-locks', 'rev-parse', 'HEAD'],
                  capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
+        st = run(['git', '-C', norm, '--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=all'],
+                 capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return False
     if getattr(hd, 'returncode', 1) != 0 or (getattr(hd, 'stdout', '') or '').strip() != expected_head:
+        return False
+    if getattr(st, 'returncode', 1) != 0:
+        return False
+    live_tracked_dirty, live_untracked = _parse_git_status_porcelain_z(getattr(st, 'stdout', '') or '')
+    if live_tracked_dirty:
+        return False
+    live_known, live_other = _classify_untracked(live_untracked)
+    if live_other or not set(live_known).issubset(allowed_folders):
         return False
     root_real = os.path.realpath(norm)
     targets = []

@@ -1829,9 +1829,93 @@ class FinishedWorktreeSweep(_SweepBase):
         def fail_run(cmd, **_kw):
             raise subprocess.CalledProcessError(1, cmd)
 
+        def not_found_422_run(cmd, **_kw):
+            return subprocess.CompletedProcess(
+                cmd, 1,
+                stdout='{"message":"No commit found for SHA: %s","status":"422"}' % sha,
+                stderr='gh: No commit found for SHA: %s (HTTP 422)\n' % sha,
+            )
+
+        def server_500_run(cmd, **_kw):
+            return subprocess.CompletedProcess(cmd, 1, stdout='{"message":"Server Error","status":"500"}', stderr='gh: HTTP 500\n')
+
+        self.assertEqual(fw.fetch_commit_prs('o/r', sha, run=not_found_422_run), [])
+        self.assertIsNone(fw.fetch_commit_prs('o/r', sha, run=server_500_run))
         self.assertIsNone(fw.fetch_commit_prs('o/r', sha, run=fail_run))
         self.assertIsNone(fw.fetch_commit_prs('o/r', 'not-a-sha', run=ok_run))
         self.assertIsNone(fw.fetch_commit_prs('o/r', sha, run=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout='{}', stderr='')))
+
+    def test_unpushed_commit_422_logs_commit_not_merged_while_500_logs_unreadable(self):
+        """#3241 review blocker: HTTP 422 'No commit found for SHA' logs commit not merged, not unreadable."""
+        self._commit_pr_patcher.stop()
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        old_iso = fw.datetime.datetime.fromtimestamp(self.NOW - 600, tz=fw.datetime.timezone.utc).isoformat()
+        unpushed_sha = 'a' * 40
+        err_sha = 'b' * 40
+        wts = {'': [
+            self._wt('/w/unpushed', branch='refs/heads/u/m1', head=unpushed_sha, last_act=self.OLD_ACT),
+            self._wt('/w/gh-500', branch='refs/heads/u/m2', head=err_sha, last_act=self.OLD_ACT),
+        ]}
+        all_prs = [
+            {'number': 61, 'state': 'MERGED', 'headRefName': 'u/m1', 'headRefOid': self.MERGED_SHA, 'updatedAt': old_iso},
+            {'number': 62, 'state': 'MERGED', 'headRefName': 'u/m2', 'headRefOid': self.MERGED_SHA, 'updatedAt': old_iso},
+        ]
+        safety = {
+            '/w/unpushed': self._safe(head=unpushed_sha, in_main=False),
+            '/w/gh-500': self._safe(head=err_sha, in_main=False),
+        }
+
+        def fake_gh(cmd, **_kw):
+            endpoint = cmd[-1]
+            if unpushed_sha in endpoint:
+                return subprocess.CompletedProcess(
+                    cmd, 1,
+                    stdout='{"message":"No commit found for SHA: %s","status":"422"}' % unpushed_sha,
+                    stderr='gh: No commit found for SHA: %s (HTTP 422)\n' % unpushed_sha,
+                )
+            return subprocess.CompletedProcess(cmd, 1, stdout='{"message":"Server Error","status":"500"}', stderr='gh: HTTP 500\n')
+
+        orca = _SweepFakeOrca(terminals={'': []}, worktrees=wts)
+        logged = []
+        with unittest.mock.patch.object(fw.subprocess, 'run', side_effect=fake_gh), \
+                unittest.mock.patch.object(fw, 'log_fleet_watch', side_effect=logged.append):
+            removed = fw.finished_worktree_sweep(
+                cfg, {}, self.NOW, orca, [''], [],
+                pr_fetch=lambda _r: all_prs, open_pr_fetch=lambda _r: [],
+                git_safety=lambda _rpc, _env, paths, _wts: {p: safety.get(p) for p in paths},
+            )
+        self.assertEqual(removed, [])
+        self.assertTrue(any('/w/unpushed' in l and 'reason=commit not merged' in l for l in logged), logged)
+        self.assertTrue(any('/w/gh-500' in l and 'reason=unreadable' in l for l in logged), logged)
+
+    def test_local_clean_aborts_without_deleting_when_tracked_edit_appears_before_clean(self):
+        """#3241 review note: _local_clean_known_leftovers re-checks git status and deletes nothing on tracked edit."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / 'repo'
+            wt = Path(tmp) / 'wt-edit'
+            repo.mkdir()
+            def git(cwd, *args):
+                return subprocess.check_output(['git', '-C', str(cwd), *args], text=True).strip()
+            git(repo, 'init', '-q')
+            git(repo, 'config', 'user.name', 'Test')
+            git(repo, 'config', 'user.email', 'test@example.invalid')
+            (repo / 'a.txt').write_text('one\n', encoding='utf-8')
+            git(repo, 'add', '.')
+            git(repo, 'commit', '-qm', 'base')
+            base_sha = git(repo, 'rev-parse', 'HEAD')
+            git(repo, 'update-ref', 'refs/remotes/origin/main', base_sha)
+            git(repo, 'worktree', 'add', '-q', '-b', 'u/edit', str(wt), base_sha)
+            (wt / 'test-results').mkdir()
+            (wt / 'test-results' / 'a.png').write_text('png', encoding='utf-8')
+
+            safety1 = fw._local_worktree_git_safety(str(wt))
+            self.assertEqual(safety1['known_leftovers'], ['test-results'])
+
+            # Tracked file modified after Check 1 -> local clean aborts and deletes nothing.
+            (wt / 'a.txt').write_text('edited\n', encoding='utf-8')
+            self.assertFalse(fw._local_clean_known_leftovers(str(wt), safety1))
+            self.assertTrue((wt / 'test-results' / 'a.png').exists())
 
     def test_dirty_worktree_is_kept(self):
         """Fix round Defect 1: a merged worktree with uncommitted changes is kept and --force is never passed."""
