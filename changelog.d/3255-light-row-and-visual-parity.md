@@ -1,0 +1,1 @@
+Update `script/tests/agent-guide-doctor.test.sh` to validate the current Light provider chain (`gemini-helium-high` first, `haiku` second, no Grok) with negative-path checks on temp copies, and add the `visual-parity` Orca playbook overlay to reconcile owner-approved baseline updates with `team.md` (#3255).
