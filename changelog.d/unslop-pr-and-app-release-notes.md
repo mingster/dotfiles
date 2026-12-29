@@ -1,0 +1,1 @@
+- State the `deslop` (code diff) and `unslop` (PR description and `changelog.d/` fragment) split in `opening-a-pr.md`, require plain everyday muggle-readable App Store and Google Play release notes with `unslop` in `release-manager.md` and `sales-marketing.md`, and add positive and negative checks in `script/tests/role-word-budget.test.sh` (#3257).
