@@ -1033,7 +1033,11 @@ case "$1 ${2:-}" in
     printf '%s\n' '{"ok":true}'
     ;;
   "orchestration task-list"|"orchestration worker-list")
-    printf '%s\n' '{"ok":true,"result":{"tasks":[],"workers":[]}}'
+    if [ "$2" = worker-list ] && [ -n "${FO_LIVE_AFTER_START:-}" ] && grep -q 'orchestration worker-start' "$log"; then
+      printf '{"ok":true,"result":{"workers":[{"dispatchId":"%s","state":"running","liveness":"live","terminalState":"active","workspace":"repo::%s"}]}}\n' "$FO_LIVE_AFTER_START" "${FO_WT:?}"
+    else
+      printf '%s\n' '{"ok":true,"result":{"tasks":[],"workers":[]}}'
+    fi
     ;;
   "terminal list")
     printf '%s\n' '{"ok":true,"result":{"terminals":[]}}'
@@ -1071,6 +1075,7 @@ fo_run() { # <title> <extra worker-startup args...>
     ${FO_UG_CFG:+USAGE_GATE_CONFIG="$FO_UG_CFG"} \
     FO_PICK_LOG="$fo_pick_log" FO_PICK_MODE="${FO_PICK_MODE:-opus}" \
     FO_AGY_START="${FO_AGY_START:-ok}" FO_WT="$wt_proof" FO_SCREEN="${FO_SCREEN:-}" \
+    FO_LIVE_AFTER_START="${FO_LIVE_AFTER_START:-}" \
     WORKER_STARTUP_LOCK_DIR="$fo_lock_dir" WORKER_STARTUP_AGY_WAIT=0 \
     WORKER_STARTUP_READINESS_WAIT=1 AGY_UNAVAILABLE_STATE="$fo_agy_state" \
     bash --noprofile --norc "$script" --run run_fo --spec "$nofin_spec" --title "$1" \
@@ -1204,6 +1209,21 @@ FO_PICK_CLI="$fo_real_ug" FO_UG_STATE="$fo_ug_state" FO_UG_CFG="$fo_ug_cfg" fo_r
 ! grep -Fq 'orchestration worker-start' "$fo_orca_log" \
   && ok || bad "3218: real usage-gate.py never starts paused claude/fable, grok, or hard-coded sonnet ($(grep 'worker-start' "$fo_orca_log"))"
 [ -z "$(ls -A "$fo_lock_dir")" ] && ok || bad "3218: real usage-gate.py fail-closed releases startup lock ($(ls "$fo_lock_dir"))"
+
+# 3218-8: live dispatch created despite agent_not_in_foreground failure keeps the worktree and never starts a backup.
+for live_mode in opus exit3; do
+  rm -f "$fo_agy_state"
+  FO_PICK_MODE="$live_mode" FO_AGY_START=sync_fg FO_LIVE_AFTER_START=ctx_live_fg fo_run "#3218|fullstack-dev" --sensitive
+  [ "$fo_ec" = 0 ] && ok || bad "3218: live dispatch despite agent_not_in_foreground ($live_mode) exits 0 ($fo_ec) $(cat "$tmp/fo.err")"
+  grep -Fxq 'ctx_live_fg' "$tmp/fo.out" \
+    && ok || bad "3218: live dispatch despite agent_not_in_foreground ($live_mode) prints live dispatch ($(cat "$tmp/fo.out"))"
+  ! grep -Fq -- '--failed' "$fo_pick_log" \
+    && ok || bad "3218: live dispatch despite agent_not_in_foreground ($live_mode) skips backup pick ($(cat "$fo_pick_log"))"
+  [ "$(grep -c 'orchestration worker-start' "$fo_orca_log")" = 2 ] && ! grep -Fq -- '--agent claude' "$fo_orca_log" \
+    && ok || bad "3218: live dispatch despite agent_not_in_foreground ($live_mode) starts no second worker ($(grep 'worker-start' "$fo_orca_log"))"
+  ! grep -Fq 'worktree rm' "$fo_orca_log" \
+    && ok || bad "3218: live dispatch despite agent_not_in_foreground ($live_mode) does not remove worktree"
+done
 
 echo "worker-startup: $pass passed, $fail failed"
 [ "$fail" = 0 ]

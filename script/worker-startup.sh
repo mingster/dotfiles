@@ -4373,10 +4373,12 @@ run_mode() {
       claude_prompt_check "$agent" "$start_out" || claude_ec=$?
       [ "$claude_ec" -eq 0 ] || { claude_prompt_line '' >&2; exit "$claude_ec"; }
     }
+    local -a retry_pick_flags=()
+    [ "$agent/$model" != "$effort_for" ] || retry_pick_flags=(${effort_args[@]+"${effort_args[@]}"})
     retry_claude_ready
     run_captured pr_review_gates_orchestration_worker_start "$agent" "${model:-}" "$wt_retry" -- \
       --run "$run" --task "$task" --retry-of "$retry_of" \
-      --worktree "$worktree_sel" --agent "$agent" --from "$from" ${model:+--model "$model"} || exit $?
+      --worktree "$worktree_sel" --agent "$agent" --from "$from" ${model:+--model "$model"} ${retry_pick_flags[@]+"${retry_pick_flags[@]}"} || exit $?
     local agy_ec=0
     surface_antigravity_screen "$agent" "$start_out" || agy_ec=$?
     [ "$agy_ec" -ne 0 ] || { retry_claude_check; return 0; }
@@ -4385,7 +4387,7 @@ run_mode() {
     WORKER_STARTUP_AGY_SIGNIN= agy_host_rule after "$(agy_host_label '')" '' "$title" || exit $?
     usage_gate_check "$agent" "$model" "$title" "$environment" \
       || { echo "worker-startup: refused by the usage gate" >&2; exit 3; }
-    local -a retry_pick_flags=()
+    retry_pick_flags=()
     [ "$agent/$model" != "$effort_for" ] || retry_pick_flags=(${effort_args[@]+"${effort_args[@]}"})
     retry_claude_ready
     run_captured pr_review_gates_orchestration_worker_start "$agent" "$model" "$wt_retry" -- \
@@ -4889,6 +4891,7 @@ run_mode() {
     local ec=0 pick_rc=0 failed_pair=''
     run_agent_worker_once yes || ec=$?
     [ "$ec" -ne 0 ] || return 0
+    started_despite_failure "$ec" || true # never start a backup or remove the worktree when a live dispatch already exists
     if [ "$STARTUP_FAILURE_KIND" = agent_not_in_foreground ] && [ "$backup_attempted" -eq 0 ] && [ -z "$route_override" ]; then
       backup_attempted=1
       failed_pair="$agent:$model"
