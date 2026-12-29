@@ -760,7 +760,7 @@ for preset in fullstack-dev fullstack-dev-small fullstack-dev-strong fullstack-d
   role_stamp_start "preset $preset" "$preset" --run run_x --spec "$spec_file" --title "#1|$preset" --agent claude \
     --model claude-sonnet-5-5-medium --from term_coord --name n1 --repo "path:$clean"
 done
-role_stamp_start "sweep" architect-pm --run run_x --spec "$spec_file" --title "#0|architect-pm" --agent claude \
+COORDINATOR_FAMILY=gemini role_stamp_start "sweep" architect-pm --run run_x --spec "$spec_file" --title "#0|architect-pm" --agent claude \
   --model claude-sonnet-5-5-medium --from term_coord --name n1 --repo "path:$clean"
 
 # #2501: a non-builder start without --agent and --model names the reason instead of printing the usage block.
@@ -840,7 +840,7 @@ PY
 rm -rf "$wt_proof"
 git clone -q "$clean" "$wt_proof"
 while IFS=$'\t' read -r label want title cspec cagent cmodel; do
-  role_stamp_start "$label" "$want" --run run_x --spec "$cspec" --title "$title" --agent "$cagent" \
+  FLEET_WATCH=1 role_stamp_start "$label" "$want" --run run_x --spec "$cspec" --title "$title" --agent "$cagent" \
     --model "$cmodel" --from term_coord --name n1 --repo "path:$clean"
 done <"$fw_cmds"
 rm -rf "$wt_proof"

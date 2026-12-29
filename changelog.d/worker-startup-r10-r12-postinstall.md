@@ -1,0 +1,1 @@
+- Enforce retired `sales-marketing` refusal (R10), cross-family `architect-pm` model selection (R11), live verifier conflict, `Review: PASS` verifier gate, `/tmp/` spec refusal, and `df` disk-space preflight (R12), plus PR branch ancestry and `web/package.json` `postinstall` bootstrap in `script/worker-startup.sh` (#3181).
