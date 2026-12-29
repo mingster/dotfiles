@@ -1860,5 +1860,1591 @@ class FinishedWorktreeSweep(_SweepBase):
         ), logged)
 
 
+class ClaudeModelLimitFailover(unittest.TestCase):
+    """#3219: detect Claude per-model quota limits on failed/stopped workers, write fleet runtime pauses, and fail over once."""
+
+    NOW = 1_798_527_600.0  # 2026-12-29T07:00:00Z (15:00+08:00)
+
+    def _worker(
+        self, did='ctx_fable', task_id='task_1', status='failed', worker_state='failed',
+        agent='claude', model='claude-fable-5-2-high', title='#7|secops-finops', terminal='term_f1',
+    ):
+        return {
+            'dispatchId': did,
+            'taskId': task_id,
+            'runId': 'run_1',
+            'dispatchStatus': status,
+            'workerState': worker_state,
+            'terminal': terminal,
+            'terminalState': 'active',
+            '_task_title': title,
+            'resource': {'worktreeId': 'path:/tmp/wt-fable'},
+            'projection': {
+                'provider': {'id': agent, 'model': model},
+                'workspace': {'id': 'path:/tmp/wt-fable'},
+            },
+        }
+
+    def _config(self):
+        return {
+            'runs': [{'id': 'run_1', 'terminal': 'term_coord'}],
+            'issue_scan': {'startup': '/bin/true', 'from_terminal': 'term_coord'},
+        }
+
+    def _orca_screen(self, *lines):
+        return json.dumps({'ok': True, 'result': {'terminal': {'tail': list(lines)}}})
+
+    def _seed_usage_gate_env(self, tmp, pauses_path, claude_pct=62.0, pause_antigravity=False):
+        """Seed isolated usage-gate state with Claude headroom (e.g. 62% used) so real usage-gate.py pick runs cleanly."""
+        state_dir = Path(tmp) / 'ug-state'
+        state_dir.mkdir(parents=True, exist_ok=True)
+        now = fw.time.time()
+        reset_ts = now + 5 * 86400
+        (state_dir / 'claude-rate-limits.json').write_text(json.dumps({
+            'seven_day': {'used_percentage': claude_pct, 'resets_at': reset_ts},
+            '_written_at': now,
+        }), encoding='utf-8')
+        orca = Path(tmp) / 'orca'
+        orca.write_text(
+            '#!/bin/sh\n'
+            'if [ "$2" = run-list ]; then echo \'{"ok":true,"result":{"runs":[{"id":"r1"}]}}\'; '
+            'else echo \'{"ok":true,"result":{"workers":[]}}\'; fi\n',
+            encoding='utf-8',
+        )
+        orca.chmod(0o755)
+        cfg = json.loads((ROOT / 'usage-gate.config.json').read_text(encoding='utf-8'))
+        cfg.pop('pauses', None)
+        if pause_antigravity:
+            future_iso = fw.datetime.datetime.fromtimestamp(
+                int(now + 4 * 86400), tz=fw.datetime.timezone.utc
+            ).strftime('%Y-%m-%dT%H:%M:%SZ')
+            cfg['pauses'] = [{'provider': 'antigravity', 'until': future_iso, 'reason': 'test agy blocked'}]
+        cfg_path = Path(tmp) / 'usage-gate.config.json'
+        cfg_path.write_text(json.dumps(cfg), encoding='utf-8')
+        return {
+            'HOME': tmp,
+            'USAGE_GATE_PRESETS': str(ROOT.parent / '.orca' / 'presets.json'),
+            'USAGE_GATE_PROJECT_PRESETS': '',
+            'USAGE_GATE_STATE': str(state_dir),
+            'USAGE_GATE_ORCA': str(orca),
+            'USAGE_GATE_CONFIG': str(cfg_path),
+            'USAGE_GATE_RUNTIME_PAUSES': str(pauses_path),
+            'USAGE_GATE_FLEET_PAUSES': str(Path(tmp) / 'no-fleet-pauses.json'),
+            'USAGE_GATE_CLAUDE_POOLS': str(Path(tmp) / 'no-pools.json'),
+            'USAGE_GATE_SSH': '',
+            'HOST_TELEMETRY_FILE': str(Path(tmp) / 'no-host-telemetry.json'),
+            'FLEET_PULL_CONFIG': str(Path(tmp) / 'no-pull.json'),
+        }
+
+    def test_detect_claude_model_quota_limit_parses_markers_and_reset_formats(self):
+        hit = fw.detect_claude_model_quota_limit(
+            "\x1b[31mYou've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)\x1b[0m",
+            worker_model=None, now=self.NOW,
+        )
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit['provider'], 'claude/fable')
+        self.assertEqual(hit['model'], 'fable')
+        self.assertEqual(hit['until'], '2027-01-04T03:00:00+08:00')
+        self.assertTrue(hit['reset_parsed'])
+
+        hit_iso = fw.detect_claude_model_quota_limit(
+            '{"error":{"code":"usageLimitReached","resetsAt":"2027-01-04T03:00:00Z"}}',
+            worker_model='claude-fable-5-2-high', now=self.NOW,
+        )
+        self.assertIsNotNone(hit_iso)
+        self.assertEqual(hit_iso['provider'], 'claude/fable')
+        self.assertEqual(hit_iso['until'], '2027-01-04T03:00:00Z')
+        self.assertEqual(hit_iso['marker'], 'usageLimitReached')
+        self.assertTrue(hit_iso['reset_parsed'])
+
+        hit_api_json = fw.detect_claude_model_quota_limit(
+            'API Error: 429 {"type":"error","error":{"type":"usage_limit_reached","resets_at":"2027-01-04T03:00:00Z"}}',
+            worker_model='fable', now=self.NOW,
+        )
+        self.assertIsNotNone(hit_api_json)
+        self.assertEqual(hit_api_json['provider'], 'claude/fable')
+        self.assertEqual(hit_api_json['until'], '2027-01-04T03:00:00Z')
+
+        hit_unquoted = fw.detect_claude_model_quota_limit(
+            'Error: usageLimitReached resetsAt=2027-01-04T03:00:00+08:00',
+            worker_model='opus', now=self.NOW,
+        )
+        self.assertEqual(hit_unquoted['provider'], 'claude/opus')
+        self.assertEqual(hit_unquoted['until'], '2027-01-04T03:00:00+08:00')
+
+        hit_weekly = fw.detect_claude_model_quota_limit(
+            'Weekly limit reached\nResets in 4h 30m',
+            worker_model='sonnet', now=self.NOW,
+        )
+        self.assertEqual(hit_weekly['provider'], 'claude/sonnet')
+        self.assertEqual(hit_weekly['until'], '2026-12-29T11:30:00Z')
+        self.assertEqual(hit_weekly['marker'], 'Weekly limit')
+        self.assertTrue(hit_weekly['reset_parsed'])
+
+        hit_bullet = fw.detect_claude_model_quota_limit(
+            'Weekly limit \u2219 resets 5pm (Asia/Taipei)',
+            worker_model='fable', now=self.NOW,
+        )
+        self.assertIsNotNone(hit_bullet)
+        self.assertEqual(hit_bullet['provider'], 'claude/fable')
+        self.assertEqual(hit_bullet['until'], '2026-12-29T17:00:00+08:00')
+
+        hit_fallback = fw.detect_claude_model_quota_limit(
+            "You've hit your limit", worker_model='fable', now=self.NOW,
+        )
+        self.assertEqual(hit_fallback['provider'], 'claude/fable')
+        self.assertEqual(hit_fallback['until'], '2026-12-29T09:00:00Z')
+        self.assertFalse(hit_fallback['reset_parsed'])
+
+        hit_past = fw.detect_claude_model_quota_limit(
+            "You've hit your limit · resets Jan 1, 2020 at 3am (UTC)",
+            worker_model='fable', now=self.NOW,
+        )
+        self.assertEqual(hit_past['until'], '2026-12-29T09:00:00Z')
+        self.assertFalse(hit_past['reset_parsed'])
+
+        hit_later = fw.detect_claude_model_quota_limit(
+            "You've hit your limit · resets 5pm (Asia/Taipei)",
+            worker_model='fable', now=self.NOW,
+        )
+        self.assertEqual(hit_later['until'], '2026-12-29T17:00:00+08:00')
+        hit_tomorrow = fw.detect_claude_model_quota_limit(
+            "You've hit your limit · resets 1pm (Asia/Taipei)",
+            worker_model='fable', now=self.NOW,
+        )
+        self.assertEqual(hit_tomorrow['until'], '2026-12-30T13:00:00+08:00')
+
+    def test_detect_matches_worker_watch_claude_stop_phrases_and_rejects_quoted_assertions(self):
+        hit_weekly_phrase = fw.detect_claude_model_quota_limit(
+            'You have hit your weekly limit (1% left)',
+            worker_model='claude-fable-5-2-high', now=self.NOW,
+        )
+        self.assertIsNotNone(hit_weekly_phrase)
+        self.assertEqual(hit_weekly_phrase['provider'], 'claude/fable')
+        self.assertEqual(hit_weekly_phrase['marker'], 'Weekly limit')
+
+        hit_weekly_contraction = fw.detect_claude_model_quota_limit(
+            "You've hit your weekly limit · resets Jan 4, 2027 at 3am (Asia/Taipei)",
+            worker_model='opus', now=self.NOW,
+        )
+        self.assertIsNotNone(hit_weekly_contraction)
+        self.assertEqual(hit_weekly_contraction['provider'], 'claude/opus')
+        self.assertEqual(hit_weekly_contraction['until'], '2027-01-04T03:00:00+08:00')
+
+        hit_usage_no_colon = fw.detect_claude_model_quota_limit(
+            'Claude usage limit reached. Your limit will reset at 5pm (Asia/Taipei)',
+            worker_model='claude-opus-5-6', now=self.NOW,
+        )
+        self.assertIsNotNone(hit_usage_no_colon)
+        self.assertEqual(hit_usage_no_colon['provider'], 'claude/opus')
+        self.assertEqual(hit_usage_no_colon['marker'], 'usageLimitReached')
+        self.assertEqual(hit_usage_no_colon['until'], '2026-12-29T17:00:00+08:00')
+        self.assertTrue(hit_usage_no_colon['reset_parsed'])
+
+        hit_usage_colon = fw.detect_claude_model_quota_limit(
+            'Claude: usage limit reached. Resets in 3h',
+            worker_model='sonnet', now=self.NOW,
+        )
+        self.assertIsNotNone(hit_usage_colon)
+        self.assertEqual(hit_usage_colon['provider'], 'claude/sonnet')
+        self.assertEqual(hit_usage_colon['until'], '2026-12-29T10:00:00Z')
+
+        hit_your_usage = fw.detect_claude_model_quota_limit(
+            "You've hit your usage limit",
+            worker_model='fable', now=self.NOW,
+        )
+        self.assertIsNotNone(hit_your_usage)
+        self.assertEqual(hit_your_usage['provider'], 'claude/fable')
+
+        # Non-stop status warning and quoted assertions must never match
+        for rejected in (
+            'FAIL: banner should read "Weekly limit"',
+            'AssertionError: "Claude usage limit reached" not in out',
+            'expect(msg).toContain("You have hit your weekly limit")',
+            'expected = \'{"error":{"code":"usageLimitReached"}}\'',
+            '   ⚠ weekly limit: 25% left · resets at 1:03 PM on 20 Oct · /status',
+            '  12 | Claude usage limit reached',
+            '+ You have hit your weekly limit',
+        ):
+            with self.subTest(line=rejected):
+                self.assertIsNone(fw.detect_claude_model_quota_limit(rejected, worker_model='fable', now=self.NOW))
+
+    def test_runtime_pause_write_is_atomic_idempotent_locked_and_preserves_corrupt_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            pauses.write_text(json.dumps({
+                'schema': 1,
+                'pauses': [{'provider': 'grok', 'until': '2027-02-01T00:00:00Z', 'reason': 'existing'}],
+            }), encoding='utf-8')
+            res = fw.write_claude_model_runtime_pause(
+                'claude-fable-5-2-high', '2027-01-04T03:00:00+08:00', 'runtime test',
+                now=self.NOW, path=pauses,
+            )
+            self.assertTrue(res['ok'])
+            self.assertTrue(res['written'])
+            self.assertTrue(Path(str(pauses) + '.lock').exists())
+            doc = json.loads(pauses.read_text(encoding='utf-8'))
+            self.assertEqual(doc['schema'], 1)
+            by_prov = {p['provider']: p for p in doc['pauses']}
+            self.assertIn('grok', by_prov)
+            self.assertEqual(by_prov['claude/fable']['scope'], 'fleet')
+            self.assertEqual(by_prov['claude/fable']['until'], '2027-01-04T03:00:00+08:00')
+
+            res2 = fw.write_claude_model_runtime_pause(
+                'fable', '2027-01-02T00:00:00+08:00', 'shorter',
+                now=self.NOW, path=pauses,
+            )
+            self.assertTrue(res2['ok'])
+            self.assertFalse(res2['written'])
+            self.assertEqual(
+                {p['provider']: p for p in json.loads(pauses.read_text(encoding='utf-8'))['pauses']}['claude/fable']['until'],
+                '2027-01-04T03:00:00+08:00',
+            )
+
+            longer_iso = '2027-01-10T00:00:00Z'
+            local_longer = Path(tmp) / 'local-longer-pauses.json'
+            local_longer.write_text(json.dumps({
+                'schema': 1,
+                'pauses': [{'provider': 'claude/fable', 'until': longer_iso, 'reason': 'manual longer pause'}],
+            }), encoding='utf-8')
+            res_long = fw.write_claude_model_runtime_pause(
+                'fable', '2027-01-04T03:00:00+08:00', 'shorter runtime',
+                now=self.NOW, path=local_longer,
+            )
+            self.assertTrue(res_long['ok'])
+            self.assertTrue(res_long['written'])
+            upgraded = json.loads(local_longer.read_text(encoding='utf-8'))['pauses'][0]
+            self.assertEqual(upgraded['scope'], 'fleet')
+            self.assertEqual(upgraded['until'], longer_iso)
+
+            corrupt = Path(tmp) / 'corrupt-pauses.json'
+            corrupt.write_text('{corrupt', encoding='utf-8')
+            bad = fw.write_claude_model_runtime_pause(
+                'fable', '2027-01-04T03:00:00+08:00', 'runtime test',
+                now=self.NOW, path=corrupt,
+            )
+            self.assertFalse(bad['ok'])
+            self.assertEqual(corrupt.read_text(encoding='utf-8'), '{corrupt')
+
+    def test_runtime_pause_lock_oserror_fails_closed_and_emits_urgent_notice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Make parent path a regular file so entering _runtime_pauses_lock raises OSError (FileExistsError/NotADirectoryError)
+            blocker_file = Path(tmp) / 'not-a-dir'
+            blocker_file.write_text('x', encoding='utf-8')
+            pauses = blocker_file / 'usage-gate-runtime-pauses.json'
+
+            res = fw.write_claude_model_runtime_pause(
+                'fable', '2027-01-04T03:00:00+08:00', 'runtime test',
+                now=self.NOW, path=pauses,
+            )
+            self.assertFalse(res['ok'])
+            self.assertFalse(res['written'])
+            self.assertTrue(res['error'])
+
+            # Also test lock file open OSError (lock path is an existing directory)
+            pauses2 = Path(tmp) / 'pauses2.json'
+            (Path(tmp) / 'pauses2.json.lock').mkdir()
+            starts = []
+            screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+            state = {'own_dispatches': {'ctx_lock_err': {'kind': 'secops'}}}
+            summary = fw.claude_model_limit_watch(
+                self._config(), [self._worker(did='ctx_lock_err')], state=state, now=self.NOW,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_never'},
+                pauses_path=pauses2,
+            )
+            self.assertEqual(starts, [])
+            self.assertEqual(summary['paused'], [])
+            self.assertEqual(len(summary['blocked']), 1)
+            self.assertEqual(len(summary['notices']), 1)
+            self.assertIsInstance(summary['notices'][0], fw.Urgent)
+            self.assertIn('could not write runtime pause', summary['notices'][0])
+            self.assertTrue(state['own_dispatches']['ctx_lock_err']['startup_handled'])
+
+    def test_failed_fable_worker_writes_fleet_pause_and_restarts_once_on_real_usage_gate_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            env = self._seed_usage_gate_env(tmp, pauses, claude_pct=62.0)
+            env.pop('USAGE_GATE_CLI', None)
+            now = fw.time.time()
+            future_iso = fw.datetime.datetime.fromtimestamp(
+                int(now + 4 * 86400), tz=fw.datetime.timezone.utc
+            ).strftime('%Y-%m-%dT%H:%M:%SZ')
+            screen = self._orca_screen(
+                'Claude Code session ended',
+                "You've hit your Fable limit · resets %s" % future_iso,
+            )
+            worker = self._worker(
+                did='ctx_fable_1', task_id='task_sec_7', status='failed', worker_state='stopped',
+                agent='claude', model='claude-fable-5-2-high', title='#7|secops-finops',
+            )
+            state = {'own_dispatches': {'ctx_fable_1': {'kind': 'secops', 'repo': REPO, 'pr': 7, 'head': HEAD}}}
+            rpc_calls = []
+            starts = []
+
+            def fake_rpc(*args):
+                rpc_calls.append(args)
+                return {'ok': True}
+
+            def fake_start(cmd):
+                starts.append(cmd)
+                return {'dispatchId': 'ctx_opus_backup'}
+
+            with unittest.mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop('USAGE_GATE_CLI', None)
+                summary = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=now,
+                    read=lambda _t, _e: screen, rpc_call=fake_rpc, run_restart=fake_start,
+                    pauses_path=pauses,
+                )
+                summary2 = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=now + 60,
+                    read=lambda _t, _e: screen, rpc_call=fake_rpc, run_restart=fake_start,
+                    pauses_path=pauses,
+                )
+
+            self.assertEqual(len(summary['paused']), 1)
+            self.assertEqual(summary['paused'][0]['provider'], 'claude/fable')
+            self.assertEqual(summary['paused'][0]['until'], future_iso)
+            doc = json.loads(pauses.read_text(encoding='utf-8'))
+            self.assertEqual(len(doc['pauses']), 1)
+            self.assertEqual(doc['pauses'][0]['provider'], 'claude/fable')
+            self.assertEqual(doc['pauses'][0]['scope'], 'fleet')
+            self.assertEqual(doc['pauses'][0]['until'], future_iso)
+
+            self.assertEqual(len(starts), 1)
+            cmd = starts[0]
+            self.assertEqual(cmd[cmd.index('--retry-of') + 1], 'ctx_fable_1')
+            self.assertEqual(cmd[cmd.index('--agent') + 1], 'claude')
+            self.assertEqual(cmd[cmd.index('--model') + 1], 'opus')
+            self.assertNotEqual(cmd[cmd.index('--model') + 1], 'fable')
+            self.assertEqual(summary['restarted'][0]['newDispatchId'], 'ctx_opus_backup')
+            self.assertTrue(state['own_dispatches']['ctx_fable_1']['restarted'])
+            self.assertEqual(state['own_dispatches']['ctx_opus_backup']['retry_of'], 'ctx_fable_1')
+            self.assertEqual(state['own_dispatches']['ctx_opus_backup']['model'], 'opus')
+            self.assertEqual(summary2['restarted'], [])
+            self.assertTrue(any(c[:2] == ('orchestration', 'worker-release') for c in rpc_calls))
+
+    def test_non_quota_failures_never_write_pause_or_restart(self):
+        cases = (
+            ('test-failure', 'FAIL: test_checkout\nAssertionError: expected 200 got 500\nFAILED (failures=1)'),
+            ('quoted-weekly-limit', 'FAIL: banner should read "Weekly limit"\nFAILED (failures=1)'),
+            ('quoted-hit-limit', 'AssertionError: "You\'ve hit your limit" not found in output'),
+            ('quoted-usage-limit', 'E       assert "usageLimitReached" in response.text'),
+            ('quoted-json-fixture', 'expected = \'{"error":{"code":"usageLimitReached"}}\''),
+            ('diff-weekly-limit', '+    expected = "Weekly limit reached"'),
+            ('syntax-error', '  File "app.py", line 14\nSyntaxError: invalid syntax'),
+            ('auth-error', 'Error: 401 Unauthorized: authentication_error: invalid x-api-key'),
+            ('empty-output', ''),
+        )
+        for name, output in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+                starts = []
+                picks = []
+                state = {}
+                summary = fw.claude_model_limit_watch(
+                    self._config(), [self._worker()], state=state, now=self.NOW,
+                    read=lambda _t, _e, text=output: self._orca_screen(*text.splitlines()),
+                    rpc_call=lambda *_a: {'ok': True},
+                    pick=lambda *a, **kw: picks.append((a, kw)) or None,
+                    run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_bad'},
+                    pauses_path=pauses,
+                )
+                self.assertFalse(pauses.exists(), name)
+                self.assertEqual(starts, [], name)
+                self.assertEqual(picks, [], name)
+                self.assertEqual(
+                    summary, {'paused': [], 'restarted': [], 'blocked': [], 'deferred': [], 'notices': []}, name,
+                )
+
+    def test_live_succeeded_and_non_claude_workers_are_ignored(self):
+        screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+        ignored = (
+            self._worker(did='ctx_live', status='running', worker_state='ready'),
+            self._worker(did='ctx_ok', status='completed', worker_state='succeeded'),
+            self._worker(did='ctx_agy', agent='antigravity', model='claude-opus-4-6-thinking'),
+            self._worker(did='ctx_agy_slash', agent='antigravity/claude-opus-4-6-thinking', model=''),
+            self._worker(did='ctx_grok', agent='grok', model='grok-4.7'),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            reads = []
+            starts = []
+            summary = fw.claude_model_limit_watch(
+                self._config(), list(ignored), state={}, now=self.NOW,
+                read=lambda t, _e: reads.append(t) or screen,
+                rpc_call=lambda *_a: {'ok': True},
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_x'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(reads, [])
+            self.assertEqual(starts, [])
+            self.assertFalse(pauses.exists())
+            self.assertEqual(summary, {'paused': [], 'restarted': [], 'blocked': [], 'deferred': [], 'notices': []})
+
+    def test_claude_slash_model_agent_form_pauses_and_restarts_on_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            worker = {
+                'dispatchId': 'ctx_slash',
+                'taskId': 'task_slash',
+                'runId': 'run_1',
+                'dispatchStatus': 'failed',
+                'workerState': 'failed',
+                'agent': 'claude/claude-opus-5-6',
+                'terminal': 'term_slash',
+                'terminalState': 'active',
+                '_task_title': '#9|qa-sdet',
+                'resource': {'worktreeId': 'path:/tmp/wt-slash'},
+            }
+            self.assertEqual(fw._worker_claude_identity(worker), (True, 'claude-opus-5-6'))
+            rpc_calls = []
+            starts = []
+
+            def fake_rpc(*args):
+                rpc_calls.append(args)
+                if args[:2] == ('terminal', 'read'):
+                    return {'terminal': {'tail': ["You've hit your limit · resets Jan 4, 2027 at 3am (Asia/Taipei)"]}}
+                return {'ok': True}
+
+            summary = fw.claude_model_limit_watch(
+                self._config(), [worker], state={}, now=self.NOW,
+                rpc_call=fake_rpc,
+                pick=lambda _role, **_kw: {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}},
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_slash_backup'},
+                pauses_path=pauses,
+            )
+            self.assertIn(('terminal', 'read', '--terminal', 'term_slash', '--screen'), rpc_calls)
+            doc = json.loads(pauses.read_text(encoding='utf-8'))
+            self.assertEqual(doc['pauses'][0]['provider'], 'claude/opus')
+            self.assertEqual(doc['pauses'][0]['scope'], 'fleet')
+            self.assertEqual(len(starts), 1)
+            self.assertEqual(starts[0][starts[0].index('--agent') + 1], 'antigravity')
+            self.assertEqual(starts[0][starts[0].index('--model') + 1], 'gemini-4-neon-high')
+            self.assertEqual(summary['restarted'][0]['newDispatchId'], 'ctx_slash_backup')
+
+    def test_transient_start_refusal_defers_without_releasing_and_retries_next_pass(self):
+        for mode in ('return-code', 'raised-exception'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+                screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+                worker = self._worker(did='ctx_defer_' + mode, title='#7|secops-finops')
+                state = {'own_dispatches': {worker['dispatchId']: {'kind': 'secops'}}}
+                rpc_calls = []
+                attempts = []
+
+                def fake_restart(cmd, _mode=mode, _attempts=attempts):
+                    _attempts.append(cmd)
+                    if len(_attempts) == 1:
+                        if _mode == 'return-code':
+                            return 3
+                        err = fw.OrcaReadError('orca CLI failed')
+                        err.__cause__ = subprocess.CalledProcessError(4, cmd, '', 'host cap full')
+                        raise err
+                    return {'dispatchId': 'ctx_retry_ok'}
+
+                summary1 = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=self.NOW,
+                    read=lambda _t, _e: screen,
+                    rpc_call=lambda *a: rpc_calls.append(a) or {'ok': True},
+                    pick=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                    run_restart=fake_restart,
+                    pauses_path=pauses,
+                )
+                self.assertEqual(len(summary1['deferred']), 1)
+                self.assertEqual(summary1['restarted'], [])
+                self.assertEqual(summary1['notices'], [])
+                self.assertNotIn(worker['dispatchId'], state['claude_model_limit_handled'])
+                self.assertTrue(state['own_dispatches'][worker['dispatchId']]['startup_handled'])
+                self.assertFalse(any(c[:2] == ('orchestration', 'worker-release') for c in rpc_calls))
+
+                summary2 = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=self.NOW + 60,
+                    read=lambda _t, _e: screen,
+                    rpc_call=lambda *a: rpc_calls.append(a) or {'ok': True},
+                    pick=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                    run_restart=fake_restart,
+                    pauses_path=pauses,
+                )
+                self.assertEqual(len(summary2['restarted']), 1)
+                self.assertEqual(summary2['restarted'][0]['newDispatchId'], 'ctx_retry_ok')
+                self.assertTrue(any(c[:2] == ('orchestration', 'worker-release') for c in rpc_calls))
+
+    def test_missed_deadline_marks_startup_handled_and_defers_without_restarting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+            worker = self._worker(did='ctx_deadline', title='#7|secops-finops')
+            state = {'own_dispatches': {'ctx_deadline': {'kind': 'secops'}}}
+            starts = []
+            with unittest.mock.patch.object(fw, 'start_fits_pass', return_value=False):
+                summary = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=self.NOW,
+                    read=lambda _t, _e: screen,
+                    rpc_call=lambda *_a: {'ok': True},
+                    pick=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                    run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_never'},
+                    pauses_path=pauses,
+                )
+            self.assertEqual(starts, [])
+            self.assertEqual(len(summary['deferred']), 1)
+            self.assertEqual(summary['deferred'][0]['reason'], 'deadline')
+            self.assertTrue(state['own_dispatches']['ctx_deadline']['startup_handled'])
+            self.assertNotIn('ctx_deadline', state['claude_model_limit_handled'])
+
+    def test_all_backups_blocked_exit_3_fails_closed_without_restarting_or_crashing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            env = self._seed_usage_gate_env(tmp, pauses, claude_pct=62.0, pause_antigravity=True)
+            now = fw.time.time()
+            future_iso = fw.datetime.datetime.fromtimestamp(
+                int(now + 4 * 86400), tz=fw.datetime.timezone.utc
+            ).strftime('%Y-%m-%dT%H:%M:%SZ')
+            pauses.write_text(json.dumps({
+                'schema': 1,
+                'pauses': [{'provider': 'claude/opus', 'scope': 'fleet', 'until': future_iso, 'reason': 'opus out'}],
+            }), encoding='utf-8')
+            worker = self._worker(did='ctx_fable_blocked', title='#7|secops-finops')
+            state = {'own_dispatches': {'ctx_fable_blocked': {'kind': 'secops'}}}
+            starts = []
+            screen = self._orca_screen("You've hit your Fable limit · resets %s" % future_iso)
+
+            with unittest.mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop('USAGE_GATE_CLI', None)
+                summary = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=now,
+                    read=lambda _t, _e: screen,
+                    rpc_call=lambda *_a: {'ok': True},
+                    run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_never'},
+                    pauses_path=pauses,
+                )
+
+            self.assertEqual(starts, [])
+            self.assertEqual(len(summary['paused']), 1)
+            self.assertEqual(len(summary['blocked']), 1)
+            self.assertEqual(summary['blocked'][0]['reason'], 'no_backup')
+            self.assertEqual(len(summary['notices']), 1)
+            self.assertIsInstance(summary['notices'][0], fw.Urgent)
+            self.assertIn('no backup model available', summary['notices'][0])
+            self.assertTrue(state['own_dispatches']['ctx_fable_blocked']['startup_handled'])
+            by_prov = {p['provider']: p for p in json.loads(pauses.read_text(encoding='utf-8'))['pauses']}
+            self.assertIn('claude/fable', by_prov)
+            self.assertIn('claude/opus', by_prov)
+
+    def test_never_reuses_paused_model_even_if_pick_returns_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            starts = []
+            screen = self._orca_screen("You've hit your limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+            summary = fw.claude_model_limit_watch(
+                self._config(), [self._worker(did='ctx_same', model='fable')], state={}, now=self.NOW,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                pick=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'claude-fable-5-2-high', 'eligible': True}},
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_never'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(starts, [])
+            self.assertEqual(summary['restarted'], [])
+            self.assertEqual(summary['blocked'][0]['reason'], 'no_backup')
+
+    def test_pick_role_exit_3_fails_closed_and_passes_skip_model(self):
+        seen = []
+
+        def fake_run(command, **_kw):
+            seen.append(command)
+            return subprocess.CompletedProcess(
+                command, 3,
+                stdout=json.dumps({'selected': {'provider': 'claude', 'model': 'opus'}, 'candidates': []}),
+                stderr='queue',
+            )
+
+        data = fw.pick_role('secops-finops', run=fake_run, skip_model='fable')
+        self.assertIn('--skip-model', seen[0])
+        self.assertIn('fable', seen[0])
+        self.assertIsNone(data['selected'])
+        self.assertEqual(data['_returncode'], 3)
+
+    def test_deferred_restart_never_extends_pause_or_rereads_screen(self):
+        cases = (
+            ('no-reset-fallback', "You've hit your Fable limit", self.NOW + 2 * 3600, self.NOW + 900),
+            ('relative-reset', 'Weekly limit reached\nResets in 3h', self.NOW + 3 * 3600, self.NOW + 1800),
+            ('clock-time-past-reset', "You've hit your Fable limit · resets 5pm (Asia/Taipei)",
+             self.NOW + 2 * 3600, self.NOW + 3 * 3600),
+        )
+        for name, screen_text, expected_ts, later_now in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+                worker = self._worker(did='ctx_def_' + name, title='#7|secops-finops')
+                state = {'own_dispatches': {worker['dispatchId']: {'kind': 'secops'}}}
+                reads = []
+                attempts = []
+
+                def fake_read(term, env, _text=screen_text, _reads=reads):
+                    _reads.append((term, env))
+                    return self._orca_screen(*_text.splitlines())
+
+                def fake_restart(cmd, _attempts=attempts):
+                    _attempts.append(cmd)
+                    if len(_attempts) <= 2:
+                        return 3
+                    return {'dispatchId': 'ctx_ok_' + name}
+
+                s1 = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=self.NOW,
+                    read=fake_read, rpc_call=lambda *_a: {'ok': True},
+                    pick=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                    run_restart=fake_restart, pauses_path=pauses,
+                )
+                self.assertEqual(len(s1['paused']), 1)
+                self.assertEqual(len(s1['deferred']), 1)
+                first_until = json.loads(pauses.read_text(encoding='utf-8'))['pauses'][0]['until']
+                self.assertEqual(int(fw._sibling('usage_gate_family', 'usage-gate.py').epoch(first_until)), int(expected_ts))
+                self.assertEqual(len(reads), 1)
+
+                # Second deferred pass at later_now must NOT re-read screen or extend pause
+                s2 = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=later_now,
+                    read=fake_read, rpc_call=lambda *_a: {'ok': True},
+                    pick=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                    run_restart=fake_restart, pauses_path=pauses,
+                )
+                self.assertEqual(s2['paused'], [])
+                self.assertEqual(len(s2['deferred']), 1)
+                self.assertEqual(len(reads), 1)
+                self.assertEqual(
+                    json.loads(pauses.read_text(encoding='utf-8'))['pauses'][0]['until'],
+                    first_until,
+                )
+
+                # Third pass succeeds and clears deferred
+                s3 = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=later_now + 60,
+                    read=fake_read, rpc_call=lambda *_a: {'ok': True},
+                    pick=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                    run_restart=fake_restart, pauses_path=pauses,
+                )
+                self.assertEqual(len(s3['restarted']), 1)
+                self.assertEqual(len(reads), 1)
+                self.assertNotIn(worker['dispatchId'], state['claude_model_limit_deferred'])
+                self.assertEqual(
+                    json.loads(pauses.read_text(encoding='utf-8'))['pauses'][0]['until'],
+                    first_until,
+                )
+
+    def test_transient_pick_errors_defer_without_false_no_backup_notice_and_retry(self):
+        cases = (
+            ('pick-none-timeout', lambda _r, **_kw: None),
+            ('pick-exit-4-unknown', lambda _r, **_kw: {'selected': None, '_returncode': 4}),
+            ('pick-exception', lambda _r, **_kw: (_ for _ in ()).throw(RuntimeError('boom'))),
+        )
+        for name, bad_pick in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+                screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+                worker = self._worker(did='ctx_pick_' + name, title='#7|qa-sdet')
+                worker['_host'] = 'env_remote'
+                worker['projection']['host'] = {'kind': 'remote', 'id': 'env_remote'}
+                state = {'own_dispatches': {worker['dispatchId']: {'kind': 'verifier', 'avoid_family': 'gemini'}}}
+                rpc_calls = []
+                starts = []
+
+                s1 = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=self.NOW,
+                    read=lambda _t, _e: screen,
+                    rpc_call=lambda *a: rpc_calls.append(a) or {'ok': True},
+                    pick=bad_pick,
+                    run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_never'},
+                    pauses_path=pauses,
+                )
+                self.assertEqual(starts, [])
+                self.assertEqual(s1['blocked'], [])
+                self.assertEqual(s1['notices'], [])
+                self.assertEqual(len(s1['deferred']), 1)
+                self.assertNotIn(worker['dispatchId'], state['claude_model_limit_handled'])
+                self.assertIn(worker['dispatchId'], state['claude_model_limit_deferred'])
+                self.assertFalse(any(c[:2] == ('orchestration', 'worker-release') for c in rpc_calls))
+
+                # reconcile_remote_completions must NOT prematurely release a deferred remote worker
+                rec_notices = fw.reconcile_remote_completions(self._config(), state, [worker], [], lambda *a: rpc_calls.append(a) or {'ok': True})
+                self.assertEqual(rec_notices, [])
+                self.assertFalse(any(c[:2] == ('orchestration', 'worker-release') for c in rpc_calls))
+
+                # Next pass when pick recovers restarts on backup and clears deferred
+                s2 = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=self.NOW + 60,
+                    read=lambda _t, _e: screen,
+                    rpc_call=lambda *a: rpc_calls.append(a) or {'ok': True},
+                    pick=lambda _r, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                    run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_recovered'},
+                    pauses_path=pauses,
+                )
+                self.assertEqual(len(s2['restarted']), 1)
+                self.assertEqual(s2['restarted'][0]['newDispatchId'], 'ctx_recovered')
+                self.assertNotIn(worker['dispatchId'], state['claude_model_limit_deferred'])
+                self.assertIn(worker['dispatchId'], state['claude_model_limit_handled'])
+
+    def test_older_claude_ai_limit_same_task_dedup_and_pass_count(self):
+        hit = fw.detect_claude_model_quota_limit(
+            'Claude AI usage limit reached|1799031600',
+            worker_model='claude-fable-5-2-high', now=self.NOW,
+        )
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit['provider'], 'claude/fable')
+        self.assertEqual(hit['marker'], 'usageLimitReached')
+        self.assertEqual(hit['until'], '2027-01-04T03:00:00Z')
+        self.assertTrue(hit['reset_parsed'])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+            w1 = self._worker(did='ctx_dup_1', task_id='task_shared', title='#7|secops-finops')
+            w2 = self._worker(did='ctx_dup_2', task_id='task_shared', title='#7|secops-finops')
+            starts = []
+            fw.begin_pass_counts()
+            try:
+                summary = fw.claude_model_limit_watch(
+                    self._config(), [w1, w2], state={}, now=self.NOW,
+                    read=lambda _t, _e: screen,
+                    rpc_call=lambda *_a: {'ok': True},
+                    pick=lambda _r, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                    run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_only_one'},
+                    pauses_path=pauses,
+                )
+                self.assertEqual(len(starts), 1)
+                self.assertEqual(len(summary['restarted']), 1)
+                self.assertEqual(fw._PASS.worker_starts, 1)
+            finally:
+                fw._PASS = None
+
+    def test_main_runs_claude_model_limit_watch_before_reconcile_remote_completions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            cfg_path = Path(tmp) / 'config.json'
+            state_path = Path(tmp) / 'state.json'
+            cfg_data = {
+                'runs': [{'id': 'run_1', 'terminal': 'term_coord'}],
+                'issue_scan': {'startup': '/bin/true', 'from_terminal': 'term_coord'},
+                'host_caps': {'local': 2, 'remote1': 2},
+            }
+            cfg_path.write_text(json.dumps(cfg_data), encoding='utf-8')
+            remote_worker = {
+                'dispatchId': 'ctx_remote_fable',
+                'taskId': 'task_rem_1',
+                'runId': 'run_1',
+                'dispatchStatus': 'failed',
+                'workerState': 'failed',
+                'terminalState': 'active',
+                '_host': 'env_remote1',
+                '_host_terminal': 'term_rem_1',
+                '_task_title': '#7|secops-finops',
+                'resource': {'worktreeId': 'path:/tmp/wt-rem'},
+                'projection': {
+                    'provider': {'id': 'claude', 'model': 'claude-fable-5-2-high'},
+                    'host': {'kind': 'remote', 'id': 'env_remote1'},
+                    'workspace': {'id': 'path:/tmp/wt-rem'},
+                },
+            }
+            events = []
+            released = set()
+
+            def fake_rpc(*args):
+                events.append(args)
+                if args[:2] == ('terminal', 'read'):
+                    if 'ctx_remote_fable' in released:
+                        raise fw.OrcaReadError('terminal_not_found')
+                    return {'terminal': {'tail': ["You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)"]}}
+                if args[:2] == ('orchestration', 'worker-release'):
+                    released.add(args[args.index('--dispatch') + 1])
+                    return {'ok': True}
+                if args and args[0] == 'bash':
+                    return {'dispatchId': 'ctx_remote_backup'}
+                if args[:2] == ('terminal', 'list'):
+                    return {'terminals': []}
+                return {'ok': True}
+
+            def fake_reconcile(config, state, workers, messages, rpc_call):
+                events.append(('reconcile_remote_completions',))
+                return real_reconcile(config, state, workers, messages, rpc_call)
+
+            def fake_agy_probe(*_a, **_kw):
+                events.append(('agy_probe',))
+                return []
+
+            def fake_claude_probe(*_a, **_kw):
+                events.append(('claude_health_probe',))
+                return []
+
+            real_reconcile = fw.reconcile_remote_completions
+            env = dict(os.environ, USAGE_GATE_RUNTIME_PAUSES=str(pauses))
+            patches = [
+                unittest.mock.patch.dict(os.environ, env, clear=False),
+                unittest.mock.patch.object(sys, 'argv', ['fleet-watch.py', '--config', str(cfg_path), '--state', str(state_path)]),
+                unittest.mock.patch.object(fw, 'resolve_pass_config', return_value=(cfg_data, None)),
+                unittest.mock.patch.object(fw, 'coordinator_stage', return_value=([], False)),
+                unittest.mock.patch.object(fw, 'read_orca_inventory', return_value={
+                    'workers': [remote_worker], 'messages': [], 'alive': {'run_1': True}, 'leads': {},
+                }),
+                unittest.mock.patch.object(fw, 'fleet_rows', return_value=[remote_worker]),
+                unittest.mock.patch.object(fw, 'rpc', side_effect=fake_rpc),
+                unittest.mock.patch.object(fw, 'reconcile_remote_completions', side_effect=fake_reconcile),
+                unittest.mock.patch.object(fw, 'pick_role', return_value={
+                    'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True},
+                }),
+                unittest.mock.patch.object(fw, 'github_rate_limit_remaining', return_value=5000),
+                unittest.mock.patch.object(fw, 'deliver_notices', return_value=None),
+                unittest.mock.patch.object(fw, 'drain_notices', return_value=[]),
+                unittest.mock.patch.object(fw, 'usage_notices', return_value=[]),
+                unittest.mock.patch.object(fw, 'workflow_notices', return_value=[]),
+                unittest.mock.patch.object(fw, 'main_red_notices', return_value=[]),
+                unittest.mock.patch.object(fw, 'backup_notices', return_value=[]),
+                unittest.mock.patch.object(fw, 'heavy_gate_notices', return_value=([], [])),
+                unittest.mock.patch.object(fw, 'wrap_up_notices', return_value=([], [])),
+                unittest.mock.patch.object(fw, 'stale_board_notices', return_value=[]),
+                unittest.mock.patch.object(fw, 'fleet_pull_after_ship_notices', return_value=[]),
+                unittest.mock.patch.object(fw, 'template_pin_notices', return_value=[]),
+                unittest.mock.patch.object(fw, 'template_sync_reconcile', return_value=[]),
+                unittest.mock.patch.object(fw, 'changelog_fragment_notices', return_value=[]),
+                unittest.mock.patch.object(fw, 'stale_worktree_notices', return_value=[]),
+                unittest.mock.patch.object(fw, 'orphan_reaper_notices', return_value=[]),
+                unittest.mock.patch.object(fw, 'mailbox_alert_pass', return_value=[]),
+                unittest.mock.patch.object(fw, 'agy_probe_notices', side_effect=fake_agy_probe),
+                unittest.mock.patch.object(fw, 'claude_health_probe_notices', side_effect=fake_claude_probe),
+                unittest.mock.patch.object(fw, 'local_network_notices', return_value=[]),
+                unittest.mock.patch.object(fw, 'idle_seat_pass', return_value=([], [])),
+                unittest.mock.patch.object(fw, 'babysit_pass', return_value=([], [], [])),
+                unittest.mock.patch.object(fw, 'issue_scan_pass', return_value=([], [])),
+                unittest.mock.patch.object(fw, 'worker_stall_pass', return_value=([], [])),
+                unittest.mock.patch.object(fw, 'worker_budget_pass', return_value=([], [])),
+                unittest.mock.patch.object(fw, 'hung_child_pass', return_value=([], None)),
+                unittest.mock.patch.object(fw, 'worker_signal_pass', return_value=([], [])),
+                unittest.mock.patch.object(fw, 'worker_duration_pass', return_value=([], [])),
+                unittest.mock.patch.object(fw, 'ci_hang_pass', return_value=([], [])),
+                unittest.mock.patch.object(fw, 'unread_nudge_pass', return_value=[]),
+                unittest.mock.patch.object(fw, 'orphan_terminal_sweep', return_value=[]),
+                unittest.mock.patch.object(fw, 'start_unknown_reaper', return_value=[]),
+                unittest.mock.patch.object(fw, 'quiet_ready_reaper', return_value=[]),
+                unittest.mock.patch.object(fw, 'parked_unread_pass', return_value=[]),
+                unittest.mock.patch.object(fw, 'gone_remote_dispatch_notices', return_value=[]),
+                unittest.mock.patch.object(fw, 'unanswered_ask_notices', return_value=[]),
+                unittest.mock.patch.object(fw, 'write_open_work', return_value=None),
+                unittest.mock.patch.object(fw, 'update_done_holds', return_value=None),
+                unittest.mock.patch.object(fw, 'send_done_hold_notices', return_value=[]),
+                unittest.mock.patch.object(fw, 'enrich_failed_worker_show', return_value=None),
+                unittest.mock.patch.object(fw, 'pr_notices', return_value=[]),
+                unittest.mock.patch.object(fw, 'tier0_audit_pass', return_value=([], [])),
+                unittest.mock.patch.object(fw, 'tracking_epic_pass', return_value=[]),
+                unittest.mock.patch.object(fw, 'open_handoff_pass', return_value=[]),
+                unittest.mock.patch.object(fw, 'heavy_jobs_pass', return_value=None),
+                unittest.mock.patch.object(fw, 'sim_stall_pass', return_value=[]),
+                unittest.mock.patch.object(fw, 'agy_signin_notices', return_value=[]),
+                unittest.mock.patch.object(fw, 'grok_weekly_limit_watch', return_value=None),
+                unittest.mock.patch.object(fw, 'fleet_terminal_titles', return_value={}),
+            ]
+            with fw.contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                rc = fw._main()
+
+            self.assertEqual(rc, 0)
+            read_idx = next(i for i, e in enumerate(events) if e[:2] == ('terminal', 'read'))
+            reconcile_idx = next(i for i, e in enumerate(events) if e == ('reconcile_remote_completions',))
+            agy_idx = next(i for i, e in enumerate(events) if e == ('agy_probe',))
+            claude_idx = next(i for i, e in enumerate(events) if e == ('claude_health_probe',))
+            start_idx = next(i for i, e in enumerate(events) if e and e[0] == 'bash')
+            self.assertLess(read_idx, reconcile_idx)
+            self.assertLess(reconcile_idx, agy_idx)
+            self.assertLess(reconcile_idx, claude_idx)
+            self.assertLess(agy_idx, start_idx)
+            self.assertLess(claude_idx, start_idx)
+            self.assertTrue(events[start_idx][1].endswith('start-remote-worker.sh'), events[start_idx])
+            self.assertIn('--on', events[start_idx])
+            self.assertIn(('terminal', 'read', '--terminal', 'term_rem_1', '--screen', '--environment', 'env_remote1'), events)
+            doc = json.loads(pauses.read_text(encoding='utf-8'))
+            self.assertEqual(doc['pauses'][0]['provider'], 'claude/fable')
+            self.assertEqual(doc['pauses'][0]['scope'], 'fleet')
+            self.assertEqual(sum(1 for e in events if e and e[0] == 'bash'), 1)
+            self.assertEqual(sum(1 for e in events if e[:2] == ('orchestration', 'worker-release')), 1)
+
+    def test_gap_a_remote_restart_uses_start_remote_worker_with_on_host_and_local_uses_worker_startup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            cfg = {
+                'runs': [{'id': 'run_1', 'terminal': 'term_coord'}],
+                'issue_scan': {'from_terminal': 'term_coord'},
+                'host_caps': {'local': 2, 'host-b': 2},
+            }
+            screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+
+            remote_worker = self._worker(
+                did='ctx_rem_a', task_id='task_rem_a', title='#7|secops-finops', terminal='term_rem_a',
+            )
+            remote_worker['_host'] = 'host-b'
+            remote_worker['_host_workspace'] = '/remote/wt-fable'
+            remote_worker['projection']['host'] = {'kind': 'remote', 'id': 'host-b'}
+            remote_starts = []
+            local_starts = []
+            fw.begin_pass_counts()
+            try:
+                res_remote = fw.claude_model_limit_watch(
+                    cfg, [remote_worker], state={}, now=self.NOW,
+                    read=lambda _t, _e: screen,
+                    rpc_call=lambda *_a: {'ok': True},
+                    pick=lambda _r, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                    run_restart=lambda cmd: remote_starts.append(cmd) or {'dispatchId': 'ctx_rem_backup'},
+                    pauses_path=pauses,
+                )
+                self.assertEqual(len(res_remote['restarted']), 1)
+                self.assertEqual(len(remote_starts), 1)
+                self.assertEqual(fw.pass_host_started('host-b', cfg), 1)
+                rcmd = remote_starts[0]
+                self.assertEqual(rcmd[0], 'bash')
+                self.assertTrue(rcmd[1].endswith('start-remote-worker.sh'), rcmd)
+                self.assertIn('--on', rcmd)
+                self.assertEqual(rcmd[rcmd.index('--on') + 1], 'host-b')
+                self.assertEqual(rcmd[rcmd.index('--run') + 1], 'run_1')
+                self.assertEqual(rcmd[rcmd.index('--task') + 1], 'task_rem_a')
+                self.assertEqual(rcmd[rcmd.index('--retry-of') + 1], 'ctx_rem_a')
+                self.assertEqual(rcmd[rcmd.index('--worktree') + 1], 'path:/remote/wt-fable')
+                self.assertEqual(rcmd[rcmd.index('--agent') + 1], 'claude')
+                self.assertEqual(rcmd[rcmd.index('--model') + 1], 'opus')
+                self.assertEqual(rcmd[rcmd.index('--from') + 1], 'term_coord')
+
+                local_worker = self._worker(
+                    did='ctx_loc_a', task_id='task_loc_a', title='#7|secops-finops', terminal='term_loc_a',
+                )
+                res_local = fw.claude_model_limit_watch(
+                    cfg, [local_worker], state={}, now=self.NOW,
+                    read=lambda _t, _e: screen,
+                    rpc_call=lambda *_a: {'ok': True},
+                    pick=lambda _r, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                    run_restart=lambda cmd: local_starts.append(cmd) or {'dispatchId': 'ctx_loc_backup'},
+                    pauses_path=pauses,
+                )
+                self.assertEqual(len(res_local['restarted']), 1)
+                self.assertEqual(len(local_starts), 1)
+                self.assertEqual(fw.pass_host_started('', cfg), 1)
+                lcmd = local_starts[0]
+                self.assertEqual(lcmd[0], 'bash')
+                self.assertTrue(lcmd[1].endswith('worker-startup.sh'), lcmd)
+                self.assertNotIn('--on', lcmd)
+                self.assertEqual(lcmd[lcmd.index('--retry-of') + 1], 'ctx_loc_a')
+            finally:
+                fw._PASS = None
+
+    def test_gap_b_rejected_worker_done_missing_from_list_reads_before_close_pauses_and_restarts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            cfg = {
+                'runs': [{'id': 'run_1', 'terminal': 'term_coord'}],
+                'issue_scan': {'from_terminal': 'term_coord'},
+                'host_caps': {'local': 2, 'host-b': 2},
+            }
+            rejected_msg = {
+                'id': 'msg_rej_1',
+                'type': 'worker_done',
+                'body': 'Orca rejected this worker_done: worker_done references unknown dispatch',
+                'payload': {
+                    'dispatchId': 'ctx_rej_fable',
+                    'outcome': 'failed',
+                    '_orcaLifecycleRejection': {'code': 'unknown_dispatch'},
+                },
+            }
+            shown_row = {
+                'dispatchId': 'ctx_rej_fable',
+                'taskId': 'task_rej_1',
+                'runId': 'run_1',
+                'state': 'failed',
+                'status': 'failed',
+                'terminal': 'term_rej_1',
+                'terminalState': 'active',
+                '_task_title': '#7|secops-finops',
+                'server': {'name': 'host-b'},
+                'resource': {'worktreeId': 'path:/remote/wt-rej'},
+                'projection': {
+                    'provider': {'id': 'claude', 'model': 'claude-fable-5-2-high'},
+                    'host': {'kind': 'remote', 'id': 'host-b'},
+                    'workspace': {'id': 'path:/remote/wt-rej'},
+                },
+            }
+            events = []
+            released = set()
+            starts = []
+
+            def fake_rpc(*args):
+                events.append(args)
+                if args[:2] == ('orchestration', 'worker-show'):
+                    return {'worker': dict(shown_row)}
+                if args[:2] == ('terminal', 'read'):
+                    if 'ctx_rej_fable' in released:
+                        raise fw.OrcaReadError('terminal_not_found')
+                    return {'terminal': {'tail': ["You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)"]}}
+                if args[:2] == ('orchestration', 'worker-release'):
+                    released.add(args[args.index('--dispatch') + 1])
+                    return {'ok': True}
+                return {'ok': True}
+
+            state = {}
+            workers = []
+            with unittest.mock.patch.dict(os.environ, {'USAGE_GATE_RUNTIME_PAUSES': str(pauses)}, clear=False):
+                fw.reconcile_remote_completions(cfg, state, workers, [rejected_msg], fake_rpc)
+                self.assertTrue(pauses.exists(), 'expected claude/fable pause before remote close')
+                doc = json.loads(pauses.read_text(encoding='utf-8'))
+                self.assertEqual(doc['pauses'][0]['provider'], 'claude/fable')
+                self.assertEqual(doc['pauses'][0]['scope'], 'fleet')
+
+                summary = fw.claude_model_limit_watch(
+                    cfg, [], state=state, now=self.NOW + 60,
+                    rpc_call=fake_rpc,
+                    pick=lambda _r, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                    run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_rej_backup'},
+                    pauses_path=pauses,
+                )
+
+            read_indices = [i for i, e in enumerate(events) if e[:2] == ('terminal', 'read')]
+            release_indices = [i for i, e in enumerate(events) if e[:2] == ('orchestration', 'worker-release')]
+            self.assertTrue(read_indices, events)
+            self.assertTrue(release_indices, events)
+            self.assertLess(read_indices[0], release_indices[0], events)
+            self.assertEqual(len(starts), 1)
+            self.assertTrue(starts[0][1].endswith('start-remote-worker.sh'), starts[0])
+            self.assertEqual(starts[0][starts[0].index('--on') + 1], 'host-b')
+            self.assertEqual(len(summary['restarted']), 1)
+
+    def test_gap_d_three_deferrals_escalate_with_real_reason_and_unblock_verifier_and_remote_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            cfg = {
+                'runs': [{'id': 'run_1', 'terminal': 'term_coord'}],
+                'issue_scan': {'from_terminal': 'term_coord'},
+                'host_caps': {'local': 2, 'host-b': 2},
+            }
+            screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+            verifier = self._worker(
+                did='ctx_ver_d1', task_id='task_ver_d1', title='#7|qa-sdet', terminal='term_ver_d1',
+            )
+            verifier['_host'] = 'host-b'
+            verifier['projection']['host'] = {'kind': 'remote', 'id': 'host-b'}
+            state = {
+                'own_dispatches': {
+                    'ctx_ver_d1': {'kind': 'verifier', 'repo': REPO, 'pr': 7, 'head': HEAD},
+                },
+            }
+            starts = []
+
+            def fail_pick_via_subprocess(role, **kw):
+                return fw.pick_role(
+                    role,
+                    run=lambda cmd, **_k: subprocess.CompletedProcess(cmd, 4, stdout='{}', stderr='unknown'),
+                    **kw,
+                )
+
+            s1 = fw.claude_model_limit_watch(
+                cfg, [verifier], state=state, now=self.NOW,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                pick=fail_pick_via_subprocess,
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_never'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(len(s1['deferred']), 1)
+            self.assertEqual(s1['notices'], [])
+            self.assertEqual(fw.dead_verifier(state, [verifier], REPO, 7, HEAD), ('', None))
+
+            s2 = fw.claude_model_limit_watch(
+                cfg, [verifier], state=state, now=self.NOW + 60,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                pick=fail_pick_via_subprocess,
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_never'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(len(s2['deferred']), 1)
+            self.assertEqual(s2['notices'], [])
+
+            s3 = fw.claude_model_limit_watch(
+                cfg, [verifier], state=state, now=self.NOW + 120,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                pick=fail_pick_via_subprocess,
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_never'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(starts, [])
+            self.assertEqual(s3['deferred'], [])
+            self.assertEqual(len(s3['notices']), 1)
+            self.assertIsInstance(s3['notices'][0], fw.Urgent)
+            self.assertIn('pick_rc_4', s3['notices'][0])
+            self.assertNotIn('no backup model available', s3['notices'][0])
+            self.assertNotIn('ctx_ver_d1', state['claude_model_limit_deferred'])
+
+            # Pass 4 does nothing
+            s4 = fw.claude_model_limit_watch(
+                cfg, [verifier], state=state, now=self.NOW + 180,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                pick=fail_pick_via_subprocess,
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_never'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(s4, {'paused': [], 'restarted': [], 'blocked': [], 'deferred': [], 'notices': []})
+
+            # dead_verifier returns the verifier dispatch again, and reconcile_remote_completions releases it
+            self.assertEqual(fw.dead_verifier(state, [verifier], REPO, 7, HEAD), ('ctx_ver_d1', verifier))
+            rel_calls = []
+            rec_notices = fw.reconcile_remote_completions(
+                cfg, state, [verifier], [], lambda *a: rel_calls.append(a) or {'ok': True},
+            )
+            self.assertTrue(any(c[:2] == ('orchestration', 'worker-release') for c in rel_calls), rel_calls)
+            self.assertEqual(len(rec_notices), 1)
+
+    def test_gap_d_worker_leaves_list_after_first_deferral_escalates_on_third_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            cfg = {
+                'runs': [{'id': 'run_1', 'terminal': 'term_coord'}],
+                'issue_scan': {'from_terminal': 'term_coord'},
+                'host_caps': {'local': 2, 'host-b': 2},
+            }
+            screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+            worker = self._worker(
+                did='ctx_gone_d2', task_id='task_gone_d2', title='#7|secops-finops', terminal='term_gone_d2',
+            )
+            worker['_host'] = 'host-b'
+            worker['projection']['host'] = {'kind': 'remote', 'id': 'host-b'}
+            state = {'own_dispatches': {'ctx_gone_d2': {'kind': 'secops'}}}
+
+            def timeout_pick(role, **kw):
+                def _timeout(cmd, **_k):
+                    raise subprocess.TimeoutExpired(cmd, 60)
+                return fw.pick_role(role, run=_timeout, **kw)
+
+            s1 = fw.claude_model_limit_watch(
+                cfg, [worker], state=state, now=self.NOW,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                pick=timeout_pick,
+                run_restart=lambda _cmd: {'dispatchId': 'ctx_never'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(len(s1['deferred']), 1)
+            self.assertEqual(s1['notices'], [])
+
+            # Worker leaves the list on passes 2 and 3
+            s2 = fw.claude_model_limit_watch(
+                cfg, [], state=state, now=self.NOW + 60,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                pick=timeout_pick,
+                run_restart=lambda _cmd: {'dispatchId': 'ctx_never'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(len(s2['deferred']), 1)
+            self.assertEqual(s2['notices'], [])
+
+            s3 = fw.claude_model_limit_watch(
+                cfg, [], state=state, now=self.NOW + 120,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                pick=timeout_pick,
+                run_restart=lambda _cmd: {'dispatchId': 'ctx_never'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(s3['deferred'], [])
+            self.assertEqual(len(s3['notices']), 1)
+            self.assertIsInstance(s3['notices'][0], fw.Urgent)
+            self.assertIn('pick_unavailable', s3['notices'][0])
+            self.assertNotIn('no backup model available', s3['notices'][0])
+            self.assertNotIn('ctx_gone_d2', state['claude_model_limit_deferred'])
+            self.assertFalse(state['own_dispatches']['ctx_gone_d2'].get('startup_handled'))
+
+            # Pass 4 does nothing
+            s4 = fw.claude_model_limit_watch(
+                cfg, [], state=state, now=self.NOW + 180,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                pick=timeout_pick,
+                run_restart=lambda _cmd: {'dispatchId': 'ctx_never'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(s4, {'paused': [], 'restarted': [], 'blocked': [], 'deferred': [], 'notices': []})
+
+    def test_gap_d_worker_leaves_list_and_restarts_from_saved_record_plus_mixed_deferrals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            cfg = {
+                'runs': [{'id': 'run_1', 'terminal': 'term_coord'}],
+                'issue_scan': {'from_terminal': 'term_coord'},
+                'host_caps': {'local': 2, 'host-b': 2},
+            }
+            screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+            worker = self._worker(
+                did='ctx_gone_rec', task_id='task_gone_rec', title='#7|secops-finops', terminal='term_gone_rec',
+            )
+            worker['_host'] = 'host-b'
+            worker['_host_workspace'] = '/remote/wt-gone-rec'
+            worker['projection']['host'] = {'kind': 'remote', 'id': 'host-b'}
+            state = {}
+
+            def unreadable_pick(role, **kw):
+                return fw.pick_role(
+                    role,
+                    run=lambda cmd, **_k: subprocess.CompletedProcess(cmd, 0, stdout='not-json', stderr=''),
+                    **kw,
+                )
+
+            s1 = fw.claude_model_limit_watch(
+                cfg, [worker], state=state, now=self.NOW,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                pick=unreadable_pick,
+                run_restart=lambda _cmd: {'dispatchId': 'ctx_never'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(s1['deferred'][0]['reason'], 'pick_unavailable')
+
+            # Worker leaves the list, pick recovers on pass 2 -> restarts from saved record on host-b
+            starts = []
+            s2 = fw.claude_model_limit_watch(
+                cfg, [], state=state, now=self.NOW + 60,
+                rpc_call=lambda *_a: {'ok': True},
+                pick=lambda _r, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_gone_backup'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(len(s2['restarted']), 1)
+            self.assertEqual(len(starts), 1)
+            self.assertTrue(starts[0][1].endswith('start-remote-worker.sh'), starts[0])
+            self.assertEqual(starts[0][starts[0].index('--on') + 1], 'host-b')
+            self.assertEqual(starts[0][starts[0].index('--worktree') + 1], 'path:/remote/wt-gone-rec')
+
+            # Mixed deferrals (unreadable pick, start rc 3, deadline) escalate on pass 3 with last real reason
+            mixed_worker = self._worker(did='ctx_mixed', task_id='task_mixed', title='#7|qa-sdet')
+            mstate = {
+                'own_dispatches': {
+                    'ctx_mixed': {
+                        'kind': 'verifier', 'repo': REPO, 'pr': 8, 'head': HEAD,
+                        'avoid_family': 'gemini', 'builder_agent': 'antigravity', 'builder_model': 'gemini-4-neon-high',
+                    },
+                },
+            }
+            m1 = fw.claude_model_limit_watch(
+                cfg, [mixed_worker], state=mstate, now=self.NOW,
+                read=lambda _t, _e: screen, rpc_call=lambda *_a: {'ok': True},
+                pick=unreadable_pick, run_restart=lambda _c: 0, pauses_path=pauses,
+            )
+            self.assertEqual(m1['deferred'][0]['reason'], 'pick_unavailable')
+            m2 = fw.claude_model_limit_watch(
+                cfg, [mixed_worker], state=mstate, now=self.NOW + 60,
+                read=lambda _t, _e: screen, rpc_call=lambda *_a: {'ok': True},
+                pick=lambda _r, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                run_restart=lambda _c: 3, pauses_path=pauses,
+            )
+            self.assertEqual(m2['deferred'][0]['reason'], 'start_rc_3')
+            with unittest.mock.patch.object(fw, 'start_fits_pass', return_value=False):
+                m3 = fw.claude_model_limit_watch(
+                    cfg, [mixed_worker], state=mstate, now=self.NOW + 120,
+                    read=lambda _t, _e: screen, rpc_call=lambda *_a: {'ok': True},
+                    pick=lambda _r, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                    run_restart=lambda _c: {'dispatchId': 'ctx_never'}, pauses_path=pauses,
+                )
+            self.assertEqual(len(m3['notices']), 1)
+            self.assertIn('deadline', m3['notices'][0])
+            self.assertNotIn('no backup model available', m3['notices'][0])
+            self.assertEqual(fw.dead_verifier(mstate, [mixed_worker], REPO, 8, HEAD), ('ctx_mixed', mixed_worker))
+
+    def test_defect_1a_five_failover_endings_clear_startup_handled_for_verifier_only(self):
+        screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+        endings = (
+            'pause-write-failed',
+            'no-backup',
+            'no-start-args',
+            'start-exception-rc-1',
+            'start-rc-1',
+        )
+
+        def run_ending(ending, kind, tmp):
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            did = 'ctx_e_%s_%s' % (ending.replace('-', '_'), kind)
+            title = '#7|qa-sdet' if kind == 'verifier' else '#7|secops-finops'
+            task_id = '' if ending == 'no-start-args' else 'task_' + did
+            worker = self._worker(did=did, task_id=task_id, title=title, terminal='term_' + did)
+            if ending == 'no-start-args':
+                worker['resource'] = {}
+                worker['projection'].pop('workspace', None)
+            row = {'kind': kind, 'repo': REPO, 'pr': 7, 'head': HEAD}
+            if kind == 'verifier':
+                row.update(avoid_family='gemini', builder_agent='antigravity', builder_model='gemini-4-neon-high')
+            state = {'own_dispatches': {did: row}}
+            pick_fn = lambda _r, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}}
+            if ending == 'no-backup':
+                pick_fn = lambda _r, **_kw: {'selected': None, '_returncode': 3}
+
+            def restart_fn(cmd):
+                if ending == 'start-exception-rc-1':
+                    err = fw.OrcaReadError('orca CLI failed')
+                    err.__cause__ = subprocess.CalledProcessError(1, cmd, '', 'preflight failed')
+                    raise err
+                if ending == 'start-rc-1':
+                    return 1
+                return {'dispatchId': 'ctx_never'}
+
+            pause_ctx = (
+                unittest.mock.patch.object(fw, 'write_claude_model_runtime_pause', return_value={'ok': False, 'error': 'disk_full'})
+                if ending == 'pause-write-failed'
+                else fw.contextlib.nullcontext()
+            )
+            with pause_ctx:
+                summary = fw.claude_model_limit_watch(
+                    self._config(), [worker], state=state, now=self.NOW,
+                    read=lambda _t, _e: screen,
+                    rpc_call=lambda *_a: {'ok': True},
+                    pick=pick_fn,
+                    run_restart=restart_fn,
+                    pauses_path=pauses,
+                )
+            return did, worker, state, summary
+
+        for ending in endings:
+            with self.subTest(ending=ending, kind='verifier'), tempfile.TemporaryDirectory() as tmp:
+                did, worker, state, summary = run_ending(ending, 'verifier', tmp)
+                self.assertEqual(state['claude_model_limit_deferred'], {})
+                self.assertEqual(fw.dead_verifier(state, [worker], REPO, 7, HEAD), (did, worker))
+                self.assertEqual(len(summary['notices']), 1)
+                self.assertIsInstance(summary['notices'][0], fw.Urgent)
+                self.assertIn('%s#7' % REPO, summary['notices'][0])
+                self.assertIn('normal verifier replacement', summary['notices'][0])
+            with self.subTest(ending=ending, kind='secops'), tempfile.TemporaryDirectory() as tmp:
+                did, _worker, state, summary = run_ending(ending, 'secops', tmp)
+                self.assertEqual(state['claude_model_limit_deferred'], {})
+                self.assertTrue(state['own_dispatches'][did].get('startup_handled'))
+                self.assertEqual(len(summary['notices']), 1)
+                self.assertIsInstance(summary['notices'][0], fw.Urgent)
+                self.assertIn('%s#7' % REPO, summary['notices'][0])
+                self.assertNotIn('normal verifier replacement', summary['notices'][0])
+
+    def test_defect_1b_babysit_pass_replaces_verifier_after_no_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            pr = Sticky().pr(head=NEW)
+            pr['body'] = '## Self-check\n$ bash script/checks-local.sh\nexit 0\nBuilder: agent=antigravity model=gemini-4-neon-high'
+            config = {
+                'runs': [{'id': 'run_1', 'terminal': 'term_coord'}],
+                'issue_scan': {'run': 'run_1', 'startup': '/bin/true', 'from_terminal': 'term_coord', 'repo_roots': {REPO: tmp}},
+                'babysit': {'repos': [REPO], 'startup': '/bin/true'},
+            }
+            state = {}
+            started = []
+
+            def start_worker(cmd):
+                did = 'ctx_ver_%d' % (len(started) + 1)
+                started.append((did, cmd))
+                return fw.BabysitStartResult(0, '', did)
+
+            fw.babysit_pass(
+                config, state, [], pr_fetch=lambda _repo: [pr], start_worker=start_worker,
+                pick=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'fable', 'eligible': True}},
+                owner_check=lambda _pr: None, release_worker=lambda _row: 'closed',
+                pr_state_fetch=lambda _repo: [pr], now=self.NOW,
+            )
+            self.assertEqual(len(started), 1)
+            first_did = started[0][0]
+            self.assertEqual(state['own_dispatches'][first_did]['builder_agent'], 'antigravity')
+            self.assertEqual(state['own_dispatches'][first_did]['builder_model'], 'gemini-4-neon-high')
+
+            dead_first = self._worker(
+                did=first_did, task_id='task_ver_1', title='#7|qa-sdet',
+                agent='claude', model='claude-fable-5-2-high', terminal='term_ver_1',
+            )
+            screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+            failover = fw.claude_model_limit_watch(
+                config, [dead_first], state=state, now=self.NOW + 30,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                pick=lambda _r, **_kw: {'selected': None, '_returncode': 3},
+                run_restart=lambda _cmd: {'dispatchId': 'ctx_never'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(failover['blocked'][0]['reason'], 'no_backup')
+            self.assertEqual(state['claude_model_limit_deferred'], {})
+
+            _notices, lines, _bits = fw.babysit_pass(
+                config, state, [dead_first], pr_fetch=lambda _repo: [pr], start_worker=start_worker,
+                pick=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                owner_check=lambda _pr: None, release_worker=lambda _row: 'closed',
+                pr_state_fetch=lambda _repo: [pr], now=self.NOW + 90,
+            )
+            self.assertEqual(len(started), 2, lines)
+            fresh_did = started[1][0]
+            live_fresh = self._worker(
+                did=fresh_did, task_id='task_ver_2', status='running', worker_state='ready',
+                title='#7|qa-sdet', agent='claude', model='opus', terminal='term_ver_2',
+            )
+            fw.babysit_pass(
+                config, state, [dead_first, live_fresh], pr_fetch=lambda _repo: [pr], start_worker=start_worker,
+                pick=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                owner_check=lambda _pr: None, release_worker=lambda _row: 'closed',
+                pr_state_fetch=lambda _repo: [pr], now=self.NOW + 120,
+            )
+            self.assertEqual(len(started), 2)
+
+    def test_defect_2a_real_usage_gate_never_picks_builder_opus_or_paused_fable(self):
+        gate = fw._sibling('usage_gate_family', 'usage-gate.py')
+        for builder_model in ('opus', 'claude-opus-5-6'):
+            with self.subTest(builder_model=builder_model), tempfile.TemporaryDirectory() as tmp:
+                pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+                env = self._seed_usage_gate_env(tmp, pauses, claude_pct=62.0, pause_antigravity=True)
+                now = fw.time.time()
+                future_iso = fw.datetime.datetime.fromtimestamp(
+                    int(now + 4 * 86400), tz=fw.datetime.timezone.utc
+                ).strftime('%Y-%m-%dT%H:%M:%SZ')
+                screen = self._orca_screen("You've hit your Fable limit · resets %s" % future_iso)
+                did = 'ctx_2a_' + builder_model.replace('-', '_').replace('.', '_')
+                worker = self._worker(
+                    did=did, task_id='task_' + did, title='#7|qa-sdet',
+                    agent='claude', model='claude-fable-5-2-high',
+                )
+                state = {
+                    'own_dispatches': {
+                        did: {
+                            'kind': 'verifier', 'repo': REPO, 'pr': 7, 'head': HEAD,
+                            'avoid_family': 'claude', 'builder_agent': 'claude', 'builder_model': builder_model,
+                        },
+                    },
+                }
+                starts = []
+                with unittest.mock.patch.dict(os.environ, env, clear=False):
+                    os.environ.pop('USAGE_GATE_CLI', None)
+                    summary = fw.claude_model_limit_watch(
+                        self._config(), [worker], state=state, now=now,
+                        read=lambda _t, _e: screen,
+                        rpc_call=lambda *_a: {'ok': True},
+                        run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_2a_backup'},
+                        pauses_path=pauses,
+                    )
+                if starts:
+                    self.assertEqual(len(starts), 1)
+                    cmd = starts[0]
+                    started_agent = cmd[cmd.index('--agent') + 1]
+                    started_model = cmd[cmd.index('--model') + 1]
+                    if started_agent == 'claude':
+                        self.assertNotEqual(gate.claude_model(started_model), 'opus', started_model)
+                        self.assertNotEqual(gate.claude_model(started_model), 'fable', started_model)
+                    new_row = state['own_dispatches']['ctx_2a_backup']
+                    self.assertEqual(new_row['builder_agent'], 'claude')
+                    self.assertEqual(new_row['builder_model'], builder_model)
+                else:
+                    self.assertEqual(summary['restarted'], [])
+                    self.assertEqual(fw.dead_verifier(state, [worker], REPO, 7, HEAD), (did, worker))
+
+    def test_defect_2b_same_family_fallback_sonnet_starts_and_carries_builder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+            did = 'ctx_2b_fable'
+            worker = self._worker(did=did, task_id='task_2b', title='#7|qa-sdet', agent='claude', model='claude-fable-5-2-high')
+            state = {
+                'own_dispatches': {
+                    did: {
+                        'kind': 'verifier', 'repo': REPO, 'pr': 7, 'head': HEAD,
+                        'avoid_family': 'claude', 'builder_agent': 'claude', 'builder_model': 'opus',
+                    },
+                },
+            }
+            picker_data = {
+                'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True, 'verdict': 'allowed'},
+                'candidates': [
+                    {'provider': 'claude', 'model': 'opus', 'eligible': False, 'same_family_fallback': True, 'verdict': 'allowed'},
+                    {'provider': 'claude', 'model': 'sonnet', 'eligible': False, 'same_family_fallback': True, 'verdict': 'allowed'},
+                ],
+            }
+            starts = []
+            summary = fw.claude_model_limit_watch(
+                self._config(), [worker], state=state, now=self.NOW,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                pick=lambda _r, **_kw: picker_data,
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_2b_sonnet'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(len(summary['restarted']), 1)
+            self.assertEqual(len(starts), 1)
+            cmd = starts[0]
+            self.assertEqual(cmd[cmd.index('--agent') + 1], 'claude')
+            self.assertEqual(cmd[cmd.index('--model') + 1], 'sonnet')
+            new_row = state['own_dispatches']['ctx_2b_sonnet']
+            self.assertEqual(new_row['builder_agent'], 'claude')
+            self.assertEqual(new_row['builder_model'], 'opus')
+            self.assertEqual(new_row['avoid_family'], 'claude')
+
+            fw._record_stall_restart(state, 'ctx_2b_sonnet', {'dispatchId': 'ctx_2b_stall'}, self.NOW + 60, [], {})
+            stall_row = state['own_dispatches']['ctx_2b_stall']
+            self.assertEqual(stall_row['builder_agent'], 'claude')
+            self.assertEqual(stall_row['builder_model'], 'opus')
+            self.assertEqual(stall_row['avoid_family'], 'claude')
+
+    def test_defect_2c_verifier_without_builder_or_avoid_family_gives_up_without_starting(self):
+        screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+        with self.subTest(case='no-builder-no-avoid-family'), tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            did = 'ctx_2c_unknown'
+            worker = self._worker(did=did, task_id='task_2c', title='#7|qa-sdet', agent='claude', model='claude-fable-5-2-high')
+            state = {'own_dispatches': {did: {'kind': 'verifier', 'repo': REPO, 'pr': 7, 'head': HEAD}}}
+            starts = []
+            summary = fw.claude_model_limit_watch(
+                self._config(), [worker], state=state, now=self.NOW,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                pick=lambda _r, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_never'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(starts, [])
+            self.assertEqual(summary['restarted'], [])
+            self.assertEqual(state['claude_model_limit_deferred'], {})
+            self.assertEqual(fw.dead_verifier(state, [worker], REPO, 7, HEAD), (did, worker))
+            self.assertEqual(len(summary['notices']), 1)
+            self.assertIn('%s#7' % REPO, summary['notices'][0])
+            self.assertIn('builder is unknown', summary['notices'][0].lower())
+            self.assertIn('normal verifier replacement', summary['notices'][0])
+
+        with self.subTest(case='avoid-family-same-as-pick'), tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            did = 'ctx_2c_same_fam'
+            worker = self._worker(did=did, task_id='task_2c2', title='#7|qa-sdet', agent='claude', model='claude-fable-5-2-high')
+            state = {'own_dispatches': {did: {'kind': 'verifier', 'repo': REPO, 'pr': 7, 'head': HEAD, 'avoid_family': 'claude'}}}
+            starts = []
+            summary = fw.claude_model_limit_watch(
+                self._config(), [worker], state=state, now=self.NOW,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                pick=lambda _r, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': False, 'same_family_fallback': True, 'verdict': 'allowed'}},
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_never'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(starts, [])
+            self.assertEqual(fw.dead_verifier(state, [worker], REPO, 7, HEAD), (did, worker))
+            self.assertIn('builder is unknown', summary['notices'][0].lower())
+
+        with self.subTest(case='avoid-family-different-from-pick'), tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            did = 'ctx_2c_other_fam'
+            worker = self._worker(did=did, task_id='task_2c3', title='#7|qa-sdet', agent='claude', model='claude-fable-5-2-high')
+            state = {'own_dispatches': {did: {'kind': 'verifier', 'repo': REPO, 'pr': 7, 'head': HEAD, 'avoid_family': 'gemini'}}}
+            starts = []
+            summary = fw.claude_model_limit_watch(
+                self._config(), [worker], state=state, now=self.NOW,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *_a: {'ok': True},
+                pick=lambda _r, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_2c_ok'},
+                pauses_path=pauses,
+            )
+            self.assertEqual(len(starts), 1)
+            self.assertEqual(len(summary['restarted']), 1)
+
+
 if __name__ == '__main__':
     unittest.main()
