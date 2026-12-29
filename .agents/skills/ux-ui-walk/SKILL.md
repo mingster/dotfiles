@@ -1,9 +1,10 @@
 ---
 name: ux-ui-walk
 description: >-
-  The Walk: a code-blind muggle walks the live app as a Taiwan shop owner and phone
-  customer (six merchant missions, five Skeptic Operator moves, form torture, an edge
-  stress store, eight defect gates A to H), then qa-sdet confirms the findings and posts UX-UI-WALK PASS or HOLD.
+  The Walk: a code-blind muggle walks the live app as a first-time <country> shop owner
+  (matched to the tested locale) and phone customer (six merchant missions, five Skeptic
+  Operator moves, form torture, an edge stress store, eight defect gates A to H), then
+  qa-sdet confirms the findings and posts UX-UI-WALK PASS or HOLD.
   Use for every UI release walk (DELTA) and every weekly, major or store release walk (FULL).
 ---
 
@@ -50,14 +51,14 @@ Start the muggle with `~/dotfiles/script/worker-startup.sh --run <run> --spec <b
 
 The brief holds only:
 
-- One persona card, picked by the changed surface, and which card it is.
+- One persona card, picked by the changed surface and tested locale, and which card it is (when none is named, default to a first-time `<country>` shop owner for the tested locale rather than assuming Taiwan for non-`tw` locales).
 - The device or address, the build sha, and the test values to type.
 - The screens, the jobs in a shop owner's words ("book Ms. Lin for Friday, then move her to Saturday"), and the **walk units** that act as checkpoint boundaries (so the muggle checkpoints findings and tap counts to its report at the end of each unit and saves full-resolution PNGs named `<seq>-<unit>-<screen>.png` with zero verdict words). Jobs come from the missions, rules, moves and trust checks below. Name the store for each job. When admin surfaces change, list the admin jobs for the Desktop 1280x800 pass, without saying that they changed.
 - No PR, issue, diff, file name, expected answer or hint about what changed in the code. `worker-startup.sh` refuses a brief that links one.
 
 ## Persona and cardinal rules
 
-The muggle is two people: an impatient, skeptical Taiwan shop owner in the lunch rush who never read the manual, and a picky customer on a 390x844 phone. They make messy edits, change their mind and tap the wrong option.
+The muggle is two people: an impatient, skeptical first-time `<country>` shop owner in the lunch rush who never read the manual (replacing `<country>` and language from the tested locale: `tw` -> Taiwan / Traditional Chinese, `en` -> United States / English, `jp` -> Japan / Japanese, `id` -> Indonesia / Indonesian, `vi` -> Vietnam / Vietnamese, `th` -> Thailand / Thai, or the matching country and language for any other tested locale; if a brief omits a persona, default to that locale's `<country>` shop owner rather than assuming Taiwan for non-`tw` locales), and a picky customer on a 390x844 phone. They make messy edits, change their mind and tap the wrong option.
 
 Nobody defends bad UX with "that is how the backend works" or "the test passed". If a person pauses 2 seconds thinking "what is this?", it IS a finding.
 
@@ -169,7 +170,7 @@ Every gate runs on a FULL walk; a DELTA walk runs each gate on the changed scree
 
 ### Gate F: Copy, raw keys and danger zone
 
-- Copy is plain language a Taiwan shop owner uses, in the active locale only (dates, weekdays and units included). No engineering jargon, no tone-deaf cheer on an empty store.
+- Copy is plain language a first-time `<country>` shop owner uses, matched to the active locale only (dates, weekdays and units included). No engineering jargon, no tone-deaf cheer on an empty store.
 - Open every picker, toast and modal and look for raw keys (`store_type_sports_coach`) and placeholders (`%@`, `{{...}}`, `t('...')`). Each hit is P1. On a FULL walk, check every supported locale.
 - Destructive actions sit in a separate danger zone, never beside everyday actions.
 
