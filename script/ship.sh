@@ -1181,11 +1181,11 @@ docs|small)
       case "$verdict_status" in
         PASS|PASS+NOTES)
           [ -n "$v_agent" ] || refuse "Verdict on PR $pr does not record the verifier agent and model; post it with post-verdict.sh --agent <agent> --model <model>"
-          same_pair_gate "$pr_body" "$v_agent" "$v_model" "PR $pr" "$v_tag" "$diff"
-          [ "$verdict_status" != "PASS+NOTES" ] || check_pass_notes_addressed "$verdict_idx" "Verdict on PR $pr" ;;
+          same_pair_gate "$pr_body" "$v_agent" "$v_model" "PR $pr" "$v_tag" "$diff" ;;
         *) refuse "$([ "$lane" = small ] && echo "$lane_why" || echo docs only) PR $pr needs a cold 'Review: PASS head=$head model=<name>' comment or a Verdict: PASS at that head (no Verdict: PASS found there; Review: PASS model=none is not a cold review)" ;;
       esac ;;
   esac
+  [ "$verdict_status" != "PASS+NOTES" ] || check_pass_notes_addressed "$verdict_idx" "Verdict on PR $pr"
   ;;
 verdict)
   # Newest Verdict comment (exact post-verdict.sh first-line shape) is PASS or PASS+NOTES.

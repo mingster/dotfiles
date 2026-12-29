@@ -5,7 +5,7 @@ This reference covers the executable gates added for Batch 3 of the team guide c
 ## R19: Verdict unchecked paths and PASS+NOTES resolution
 
 * `script/post-verdict.sh` inspects the newest non-minimized `Checks:` comment at `--head` before posting a `PASS` or `PASS+NOTES` Verdict. When `Checks:` lists `Unchecked paths:`, every unchecked path must be explicitly named in `--notes`, or `post-verdict.sh` exits 1 and posts nothing. `FAIL` verdicts are not blocked.
-* `script/ship.sh` inspects any active `PASS+NOTES` Verdict (both the un-roled QA verdict and `role=secops-finops`). When the Verdict body carries note lines, later non-minimized, non-receipt PR comments must contain at least one `verified safe: <evidence>` or `#<issue>` disposition line per note line, or `ship.sh` refuses the merge. Bare `PASS+NOTES` headers with zero note lines remain accepted.
+* `script/ship.sh` checks `PASS+NOTES` notes on the newest un-roled Verdict at the head in the docs, small, and verdict lanes (even when a cold `Review: PASS` also exists), and on a required `role=secops-finops` Verdict; `--mechanical` never reads the un-roled Verdict and `--verdict-from` does not check notes on the source PR. When a checked Verdict body carries note lines, later non-minimized, non-receipt PR comments must contain at least one `verified safe: <evidence>` or `#<issue>` disposition line per note line, or `ship.sh` refuses the merge. Bare `PASS+NOTES` headers with zero note lines remain accepted.
 
 ## R22: Intent roots and UX scar test checks
 
