@@ -99,6 +99,18 @@ EOS
 chmod +x "$tmp/orca-agy"
 printf '%s\n' 'You are currently not signed in. Select login method' >"$tmp/agy-login.txt"
 printf '%s\n' 'Working on the assigned task' 'Running the checks' '>' >"$tmp/agy-ok.txt"
+# Pick stub for #3218: returns antigravity normally (with optional effort for Effort 8) and claude/sonnet when avoiding antigravity.
+cat >"$tmp/agy-pick-stub.py" <<'EOS'
+#!/usr/bin/env python3
+import json, os, sys
+if "--avoid-provider" in sys.argv and "antigravity" in sys.argv:
+    print(json.dumps({"selected": {"provider": "claude", "model": "sonnet", "cli_args": ["--model", "sonnet"]}}))
+    raise SystemExit(0)
+effort = os.environ.get("AGY_PICK_EFFORT", "")
+cli_args = ["--model", "gemini-4-neon-medium"] + (["--effort", effort] if effort else [])
+print(json.dumps({"selected": {"provider": "antigravity", "model": "gemini-4-neon-medium", "cli_args": cli_args}}))
+EOS
+chmod +x "$tmp/agy-pick-stub.py"
 agy_run() { # <screen file> <stderr>
   : >"$tmp/orca-agy.log"
   set +e
@@ -106,7 +118,8 @@ agy_run() { # <screen file> <stderr>
   env -u BASH_ENV \
     PATH="$run_path" ORCA_CLI_COMMAND="$tmp/orca-agy" ORCA_STUB_LOG="$tmp/orca-agy.log" \
     FLEET_PULL_CONFIG="$tmp/fleet.json" FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" \
-    PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+    PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" USAGE_GATE_PICK="${USAGE_GATE_PICK:-$tmp/agy-pick-stub.py}" \
+    AGY_PICK_EFFORT="${AGY_PICK_EFFORT:-}" \
     AGY_WT="$wt_proof" AGY_SCREEN="$1" WORKER_STARTUP_AGY_WAIT=0 AGY_UNAVAILABLE_STATE="$tmp/agy-unavailable.json" \
     bash --noprofile --norc "$script" --run run_agy --spec "$spec_file" --title "#1|fullstack-dev" \
     --agent antigravity --model gemini-4-neon-medium \
@@ -121,10 +134,9 @@ grep -q '^agy-signin: host=.* fell back to claude$' "$tmp/agy.out" && ok || bad 
 grep -q 'orchestration worker-stop --dispatch ctx_agy' "$tmp/orca-agy.log" && ok || bad "sign-in worker is stopped ($(cat "$tmp/orca-agy.log"))"
 [ "$(grep -c 'orchestration worker-start' "$tmp/orca-agy.log")" = 2 ] && ok || bad "sign-in start is repeated once ($(cat "$tmp/orca-agy.log"))"
 grep -q -- '--agent antigravity --model' "$tmp/orca-agy.log" && grep -q -- '--agent claude --model sonnet' "$tmp/orca-agy.log" && ok || bad "restart is on claude sonnet after an antigravity start"
-# Effort 8: the sign-in fallback writes claude sonnet by hand, so the antigravity pick's effort never follows it.
+# Effort 8: the sign-in fallback picks claude/sonnet with no effort, so the antigravity pick's effort never follows it.
 rm -f "$tmp/agy-unavailable.json"
-USAGE_GATE_PICK="$tmp/pick-stub.py" PICK_STUB_LOG="$tmp/pick-stub.log" PICK_STUB_MODE=raw \
-  PICK_STUB_FLAGS='--agent antigravity --model gemini-4-neon-medium --effort high' agy_run "$tmp/agy-login.txt" "$tmp/agy-effort.err"
+AGY_PICK_EFFORT=high agy_run "$tmp/agy-login.txt" "$tmp/agy-effort.err"
 [ "$agy_ec" = 0 ] && grep -Fq -- '--agent claude --model sonnet --worktree' "$tmp/orca-agy.log" && ok || bad "effort 8: the sign-in fallback start has no effort (ec=$agy_ec) $(grep -F -- '--agent ' "$tmp/orca-agy.log") $(cat "$tmp/agy-effort.err")"
 # 1966: the sign-in screen marks the host first, so the next pick skips it.
 FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" AGY_UNAVAILABLE_STATE="$tmp/agy-unavailable.json" "$PYTHON" "$here/../agy-signin.py" unavailable "$(hostname -s)" && ok || bad "1966: the sign-in screen marks the host"
@@ -197,7 +209,7 @@ agyx_local() { # <title> [state file] (env WORKER_STARTUP_AGY_SIGNIN=exit unless
   env -u BASH_ENV ${AGY_X_NOENV:-WORKER_STARTUP_AGY_SIGNIN=exit} \
     PATH="$agyx_gh:$run_path" ORCA_CLI_COMMAND="$tmp/orca-agyx" ORCA_STUB_LOG="$tmp/orca-agyx.log" \
     FLEET_PULL_CONFIG="$tmp/fleet.json" FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" \
-    PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" GH_LABELS="${GH_LABELS:-}" \
+    PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" USAGE_GATE_PICK="$tmp/agy-pick-stub.py" GH_LABELS="${GH_LABELS:-}" \
     AGY_WT="$wt_proof" AGY_SCREEN="$tmp/agy-login.txt" WORKER_STARTUP_AGY_WAIT=0 \
     AGY_UNAVAILABLE_STATE="${2:-$tmp/agyx-state.json}" \
     bash --noprofile --norc "$script" --run run_agy --spec "$agyx_spec" --title "$1" \
@@ -272,7 +284,7 @@ agyx_remote() {
   : >"$tmp/orca-agyx.log"; rm -f "$tmp/agyx-state.json" "$tmp/agyx-remote.args"
   set +e
   env -u BASH_ENV WORKER_STARTUP_AGY_SIGNIN=exit PATH="$agyx_gh:$run_path" ORCA_CLI_COMMAND="$tmp/orca-agyx" ORCA_STUB_LOG="$tmp/orca-agyx.log" \
-    FLEET_PULL_CONFIG="$tmp/fleet-agyx.json" FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+    FLEET_PULL_CONFIG="$tmp/fleet-agyx.json" FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" USAGE_GATE_PICK="$tmp/agy-pick-stub.py" \
     AGY_WT="$wt_proof" AGY_SCREEN="$tmp/agy-login.txt" WORKER_STARTUP_AGY_WAIT=0 AGY_UNAVAILABLE_STATE="$tmp/agyx-state.json" \
     AGY_REMOTE_RELEASE_FAIL="${AGY_REMOTE_RELEASE_FAIL:-}" GH_LABELS="$GH_LABELS" \
     bash --noprofile --norc "$helper_dir/worker-startup.sh" --run run_agy --spec "$agyx_spec" --title "#7952|fullstack-dev" --agent antigravity \
@@ -312,7 +324,7 @@ agyv_run() { # <title> <screen file> (env AGYV_PREMARK=1 marks agy-box first)
     "$PYTHON" "$here/../agy-signin.py" mark agy-box >/dev/null
   set +e
   env -u BASH_ENV PATH="$agyx_gh:$run_path" ORCA_CLI_COMMAND="$tmp/orca-agyx" ORCA_STUB_LOG="$tmp/orca-agyx.log" \
-    FLEET_PULL_CONFIG="$tmp/fleet-agyx.json" FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+    FLEET_PULL_CONFIG="$tmp/fleet-agyx.json" FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" USAGE_GATE_PICK="$tmp/agy-pick-stub.py" \
     AGY_WT="$wt_proof" AGY_SCREEN="$2" WORKER_STARTUP_AGY_WAIT=0 AGY_UNAVAILABLE_STATE="$tmp/agyv-state.json" GH_LABELS= \
     bash --noprofile --norc "$helper_dir/worker-startup.sh" --run run_agy --spec "$agyv_spec" --title "$1" --agent antigravity \
     --model gemini-4-neon-medium --from term_coord --on agy-box --worktree-path /abs/wt >"$tmp/agyv.out" 2>"$tmp/agyv.err"
