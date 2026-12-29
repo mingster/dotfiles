@@ -24,8 +24,9 @@ OTHER = 'acme/other'
 
 
 def issue(number, *labels, **extra):
-    """A ready-for-agent issue, plus any extra labels and fields."""
+    """A ready-for-agent issue with its own allowed file, plus any extra labels and fields."""
     out = row(number)
+    out['body'] = out['body'].replace('src/foo.sh', 'src/file_%d.sh' % number)
     out['labels'] = [{'name': name} for name in ('ready-for-agent',) + labels]
     out.update(extra)
     return out
@@ -105,7 +106,7 @@ class BacklogFloor(unittest.TestCase):
         self.assertEqual(self.low(ready(2) + bare), 2)
 
     def test_an_open_blocker_does_not_count_and_a_closed_one_does(self):
-        rows = [issue(n, body='Blocked by #99\n' + row(n)['body']) for n in range(1, 13)]
+        rows = [issue(n, body='Blocked by #99\n' + issue(n)['body']) for n in range(1, 13)]
         self.assertEqual(self.low(rows, issue_state=lambda _r, _n: 'OPEN'), 0)
         self.assertIsNone(self.low(rows, issue_state=lambda _r, _n: 'CLOSED'))
 
@@ -184,8 +185,8 @@ class Refill(unittest.TestCase):
                 self.state = {}
                 starts, log = self.run_pass(ready(11), refused=refused)
                 self.assertIn('backlog_floor_low=11', log)
-                self.assertEqual(len(starts), 11, log)  # 10 issues, the per pass limit, then the refill
-                self.assertEqual(self.refills(starts), starts[-1:])
+                self.assertEqual(len(starts), 11, log)  # 10 issues (the per pass limit) plus 1 refill
+                self.assertEqual(len(self.refills(starts)), 1, starts)
                 self.state = {}
                 starts, log = self.run_pass(ready(12), refused=refused)
                 self.assertEqual((self.refills(starts), [b for b in log if 'floor_low' in b]), ([], []))

@@ -466,8 +466,9 @@ supply() { # <repo file> <count> <extra labels json> [body] [first number]: appe
 import json, os, sys
 path, count, extra, body, first = sys.argv[1], int(sys.argv[2]), json.loads(sys.argv[3]), sys.argv[4], int(sys.argv[5])
 rows = json.load(open(path)) if os.path.exists(path) else []
-rows += [{'number': n, 'title': 'r', 'body': body, 'labels': [{'name': l} for l in ['ready-for-agent'] + extra]}
-         for n in range(first, first + count)]
+for n in range(first, first + count):
+    issue_body = body if '## Allowed files' in body else (body + ('\n\n' if body else '') + '## Allowed files\n- src/file_%d.sh\n' % n)
+    rows.append({'number': n, 'title': 'r', 'body': issue_body, 'labels': [{'name': l} for l in ['ready-for-agent'] + extra]})
 json.dump(rows, open(path, 'w'))
 PY
 }
@@ -475,6 +476,9 @@ floor_on; supply o_proj 7 '[]'; supply o_dot 5 '[]'
 tick
 [[ $out == "OK nothing to do" ]] || fail 'W3 twelve ready issues across two repos meet the floor'
 tests=$((tests + 1))
+# #3259: twelve ready issues sharing one allowed file count as 1 non-overlapping issue.
+floor_on; supply o_proj 12 '[]' $'## Allowed files\n- src/shared.sh\n'
+expect 'W3 twelve overlapping ready issues count as one' '[W3] backlog_floor_low: ready_supply=1 floor=12'
 floor_on; supply o_proj 7 '[]'; supply o_dot 4 '[]'
 expect 'W3 eleven ready issues are under the floor' '[W3] backlog_floor_low: ready_supply=11 floor=12'
 for label in blocked ready-for-human needs-triage status:進行中; do

@@ -110,6 +110,7 @@ class BacklogSweep(unittest.TestCase):
             self.assertIn(part, promote)
         for part in ('says Accepted', 'says Shipped', 'file nothing', 'Never invent work'):
             self.assertIn(part, file_new)
+        self.assertIn('Refill: nothing left', text)
 
     def test_the_brief_target_never_ends_under_a_raised_floor(self):  # #2943
         self.assertIn('at most 13 tickets', fw.backlog_sweep_brief({}, 11))
