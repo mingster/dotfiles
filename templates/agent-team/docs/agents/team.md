@@ -2,7 +2,7 @@
 
 {{PROJECT_NAME}} is run by its user through the coordinator, which delegates to `~/.claude/agents/` and asks only what it cannot decide. Canonical copy: `~/dotfiles/templates/agent-team/docs/agents/`. Project differences go in `docs/agents/team-facts.md` only (deploy: `deploy-facts.md`).
 
-Issues and PRs are the record. Worker contract, scope discipline, and PR conciseness (40 to 60 lines, long logs linked from comments): `.agents/skills/poteto-mode/worker.md` and `.agents/skills/poteto-mode/playbooks/opening-a-pr.md`. Shipping and automation: `.agents/skills/poteto-mode/playbooks/shipping.md`, `.agents/skills/poteto-mode/playbooks/autopilot-full.md`. Shared principles: `principle-never-block-on-the-human`, `principle-separate-before-serializing-shared-state`, `principle-sequence-verifiable-units`, `principle-encode-lessons-in-structure`, `principle-the-algorithm`.
+Issues and PRs are the record. Worker contract, scope discipline, and PR conciseness: `.agents/skills/poteto-mode/worker.md` and `.agents/skills/poteto-mode/playbooks/opening-a-pr.md`. Shipping and automation: `.agents/skills/poteto-mode/playbooks/shipping.md`, `.agents/skills/poteto-mode/playbooks/autopilot-full.md`. Shared principles: `principle-never-block-on-the-human`, `principle-separate-before-serializing-shared-state`, `principle-sequence-verifiable-units`, `principle-encode-lessons-in-structure`, `principle-the-algorithm`.
 
 ## Pack vs project config boundary
 
@@ -60,8 +60,10 @@ Issues are the shared board; no role depends on another host's files/terminals.
 
 - **UI mockup gate:** applies to new pages, redesigns, modals, forms, drawers, cards, and layout/copy changes on Web, iOS, and Android (only no-UI or 1-line layout fixes skip). Flow: (1) `ux-uat` blind review; (2) batched owner grill; (3) clickable HTML mockup (Dark/Light, iPad, 390x844, App Store 3.1.1, edge states) in `fileServer/sales/`, owner copied (stoppable, non-blocking; check `docs/agents/owner-taste.md`); (4) `ux-uat` blind sign-off until `UI-MOCKUP: PASS`; (5) `architect-pm` locks spec/brief.
 - **UX Scar Test Rule:** PRs fixing an owner, `ux-uat`, or `muggle` UI/UX defect MUST add/extend a permanent E2E/UI invariant (`web/e2e/regression/ux-invariants/` + native iOS/Android) calling the UX guard (`assertPageUxHealth`, `performAccessibilityAudit`, Compose semantics). Helper tests alone are rejected unless brief explains why.
-- **No Silent Spec Overwrite:** theme/cleanup/refactor approvals never weaken approved screen distinctions. Shared token PRs (`Theme.swift`, `OpsStatus`, theme colors, Web CSS tokens) list affected baselines/screens, attach before and after screenshots of hero screens, ask owner before collapsing distinctions, and replace/delete the superseded baseline in the same PR (`pr-review.sh` blocker kind 7).
+- **No Silent Spec Overwrite:** follow `.agents/skills/poteto-mode/playbooks/visual-parity.md`. Shared token PRs (`Theme.swift`, `OpsStatus`, theme colors, Web CSS tokens) list affected baselines/screens, attach before and after screenshots of hero screens, ask owner before collapsing distinctions, and replace/delete the superseded baseline in the same PR (`pr-review.sh` blocker kind 7).
 - **Testing standard (Gate, Walk, Audit):** **Gate:** `qa-sdet` scripts per PR/deploy + Area Gate. **Walk:** code-blind `muggle` runs `ux-ui-walk`, staged/confirmed by `qa-sdet` (DELTA per UI release, FULL weekly/major/store; waits only for `Smoke passed`; `qa-sdet` posts `UX-UI-WALK: PASS | HOLD` with `mode:`, `platform:`, `sha:`; HOLD on confirmed confusion on changed screen or stuck/lost). **Audit (`muggle-audit`):** two cross-family muggles after green Area Gate; owner decides.
+
+- **Blocking carelessness classes (`Verdict: FAIL`, never a note):** (1) **Duplicate producer:** a 2nd seed/import/cron/backfill/sync path for records another path produces without merge, exclusion or removal (normal user actions writing one table are not this); (2) **Dropped source field:** a mapped/imported/seeded record silently drops a field the source and target/screens hold (e.g. `phone`); (3) **Orphaned downstream reference:** a removed/renamed key, text or UI contract still used in tests, E2E, native app or locales, or an unused locale key.
 
 ## Rule table
 
@@ -69,6 +71,9 @@ Bare scripts: `~/dotfiles/script/`; bare docs: `~/dotfiles/docs/agents/` or cano
 
 | Rule | Enforcer |
 | --- | --- |
+| **Adopt existing first (pstack):** guide/workflow changes first adopt an existing pstack skill, principle or `poteto-mode` playbook; custom prose is only for a named Orca/project gap. | none |
+| **Human-facing prose (`unslop`):** roles writing human-facing text (owner, customer, merchant, partner) apply `unslop`. | none |
+| **Verify-existing-fix mode:** if an open PR or recent `main` commit targets the defect, run `verify-this` (no competing PR): `Confirmed`, `Insufficient fix`, or `Inconclusive`. | none |
 | **No bottleneck:** only Owner pauses wait (`principle-never-block-on-the-human`). Workers ask, name default, proceed; non-owner choices go under `Decisions:`. | `pr-body-gate.py` |
 | **One worker per issue:** one live worker per role class (`--allow-overlap REASON` to override). | `worker-startup.sh` |
 | **Owner pauses:** owner-reserved only: money/prices, spending/contracts, customer drafts, irreversible deletion, production deploy once a real store is live, one stoppable UI look. Role/hook/feature PRs need no approval unless loosening a safety limit. Never decline pricing/legal/prod/deletion; push back with evidence. | none |
@@ -96,7 +101,7 @@ Bare scripts: `~/dotfiles/script/`; bare docs: `~/dotfiles/docs/agents/` or cano
 | **Shared dev databases:** only release-manager pushes merged schema (HEAD in `origin/main`) to dev/regression shards; others use temp DBs. | `check-shared-db-write.py` |
 | **Straight to staging:** release-manager promotes trunk; prod follows Owner pauses; jp homepage copy needs native reader. | none |
 | **Heavy jobs:** Playwright/prod builds use `heavy-gate.sh --weight 2` (`HEAVY_GATE_CLASS=long`, `--measure` for `tsc`); only coordinator runs `hw-probe.sh --calibrate`. | `guard-bash.py`, `heavy-gate.sh` |
-| **Strikes:** `AGENTS.md` token budget and strike rule. | `strikes.py` and `worker-budget.py` in `$HOME/.claude/hooks` |
+| **Strikes:** `AGENTS.md` token budget and strike rule. Strike 2 on one premise (same test, CI, review or QA gate): stop editing, write the premise in one sentence, run one observation to test it before attempt 3 (`principle-attack-the-premise`). | `strikes.py` and `worker-budget.py` in `$HOME/.claude/hooks` |
 | **Zero secrets and owner files:** never print secrets/env files; messages naming owner files use Write tool then `--body-file`. | `guard-bash.py` |
 | **Git, browsers, tooling, docs:** push explicit branches (`git push origin HEAD:refs/heads/<branch>`), stop own debug browsers by PID, never substitute team mechanisms without approval, use `active_run.md`/`.agents/skills/poteto-mode/playbooks/pause-safely.md`, no dashes in docs, keep 22 labels (`docs/agents/triage-labels.md`), log findings via `team-audit.sh --log`. | `wrap-up.sh`, `team-audit.sh` |
 
