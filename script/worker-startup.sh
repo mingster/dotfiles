@@ -10,9 +10,9 @@
 #         [--allow-delivered REASON] [--allow-overlap REASON] [--allow-unreviewed REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON]
 #         [--force-pull] [--local-only] [--walk-id ID]
 #         (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF] | --name NAME --repo SELECTOR --pr N)
-# One start per "<repo>#<issue>|<role>" at a time: a mkdir lock under WORKER_STARTUP_LOCK_DIR (default
-# ~/.local/state/agent-team/startup-locks), taken before any other check and freed when Orca returns the dispatch id or on any
-# earlier exit. Held: exit 2 (#2452).
+# One start per "<repo>#<issue>" (across build/ops roles) and "<repo>#<issue>|<role>" at a time: mkdir locks under
+# WORKER_STARTUP_LOCK_DIR (default ~/.local/state/agent-team/startup-locks), taken before any other check and freed when
+# Orca returns the dispatch id or on any earlier exit. Held: exit 2 (#2452, #3185).
 # A --run start always strictly fast-forwards ~/dotfiles and the target project repo on the worker host under pull_lock,
 # never letting the TTL cache bypass them (#3097). Other secondary repos honor FLEET_PULL_TTL_SEC; --host-check always pulls.
 # Placed on another host it skips this host's pull and pin check: start-remote-worker.sh pulls that host or refuses the start (#2704).
@@ -37,8 +37,10 @@
 # An iOS release brief that skips placement onto a host outside ios_release_hosts exits 4; no flag lifts it (#2851).
 # A fullstack-dev brief whose title issue a merged PR already closed is refused unless --allow-delivered REASON is given (#1158, #1811).
 # A builder start for another repo is refused while a dotfiles issue labeled ready-for-agent (no hold label, with acceptance
-# criteria) waits, unless --skip-dotfiles-first REASON is given, which is logged (docs/agents/labels.md, Start order).
-# A start whose issue already has a live worker of the same role class in the run exits 2; --allow-overlap REASON overrides (#1839).
+# criteria) waits and zero dotfiles workers are active, unless at least one live dotfiles worker is running, FLEET_WATCH=1 is
+# running a multi-lane fill with the dotfiles lane scheduled/active, or --skip-dotfiles-first REASON is given (#3185).
+# A start whose issue already has a live worker or terminal of the same single-writer class (all build/ops roles share one
+# class) or overlapping Allowed files / open PR exits 2 before worktree creation; --allow-overlap REASON overrides (#1839, #3185).
 # A builder start whose issue's last closed PR has two FAILs exits 2 until ready-for-agent is added again. --close-after-fails
 # closes such a PR and relabels its issues needs-triage.
 # A start whose dispatch exists although a later step failed prints the dispatch id and exits 0.
@@ -94,7 +96,7 @@ die() { echo "worker-startup: $*" >&2; exit 1; }
 # Brief copies (finish block, refs line, preamble, role stamp) live in one folder that goes away when the start exits (#1631).
 WORKER_BRIEF_DIR=$(mktemp -d "${TMPDIR:-/tmp}/worker-startup.XXXXXX") || die "cannot make the brief folder"
 export WORKER_BRIEF_DIR
-STARTUP_LOCK_DIR=
+STARTUP_LOCK_DIRS=()
 # A start's lock goes with the start, on a normal exit, an error, INT or TERM (#2452).
 # A start that ends between its placement claim and its worker drops that claim (#2704, #2945).
 claim_at_risk=
@@ -760,19 +762,24 @@ host_check() { # [required_repo...]
   pull_unlock
 }
 
-# --- startup lock: one start per <repo>#<issue>|<role> at a time (#2452) ---
+# --- startup lock: one start per <repo>#<issue> (across build/ops roles) and <repo>#<issue>|<role> (#2452, #3185) ---
 
 lock_mtime() { # <path> -> epoch seconds of the last change
   stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0 # GNU first: its `stat -f` is a different command
 }
 
-# Remove the lock only when this process owns it, so a start never frees another holder's lock.
+# Remove every lock owned by this process (in reverse acquisition order), never freeing another holder's lock.
 release_startup_lock() {
-  [ -n "${STARTUP_LOCK_DIR:-}" ] || return 0
-  case "$(cat "$STARTUP_LOCK_DIR/pid" 2>/dev/null || true)" in
-    "$$"|'') rm -rf "$STARTUP_LOCK_DIR" ;; # no pid: this start ended between its mkdir and its pid write (#3051)
-  esac
-  STARTUP_LOCK_DIR=
+  local idx d
+  [ "${#STARTUP_LOCK_DIRS[@]}" -gt 0 ] || return 0
+  for ((idx = ${#STARTUP_LOCK_DIRS[@]} - 1; idx >= 0; idx--)); do
+    d=${STARTUP_LOCK_DIRS[$idx]}
+    [ -n "$d" ] || continue
+    case "$(cat "$d/pid" 2>/dev/null || true)" in
+      "$$"|'') rm -rf "$d" ;; # no pid: this start ended between its mkdir and its pid write (#3051)
+    esac
+  done
+  STARTUP_LOCK_DIRS=()
 }
 
 proc_started() { LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//' || true; } # <pid> -> its start time
@@ -850,26 +857,40 @@ reap_stale_startup_lock() { # <lock dir>: true when it was stale and is gone
   return "$ok"
 }
 
-acquire_startup_lock() { # <title> <repo selector> <worktree path or name>
-  local root key lock attempt
-  root=${WORKER_STARTUP_LOCK_DIR:-$HOME/.local/state/agent-team/startup-locks}
-  key="$(canonical_repo_identity "$2" "$3")#${1#\#}"
+acquire_one_startup_lock() { # <root> <key> [repo_slug]
+  local root=$1 key=$2 repo_slug=${3:-} lock attempt
   lock="$root/$(startup_lock_hash "$key")"
-  mkdir -p "$root" || die "cannot make the startup lock folder $root"
   for attempt in 1 2; do
     if mkdir "$lock" 2>/dev/null; then
-      STARTUP_LOCK_DIR=$lock # set first, so the exit trap frees it even when the pid write fails
+      STARTUP_LOCK_DIRS+=("$lock") # set first, so the exit trap frees it even when the pid write fails
       proc_started "$$" >"$lock/started" 2>/dev/null || true
-      printf '%s\n' "$$" >"$lock/pid" || { rm -rf "$lock"; STARTUP_LOCK_DIR=; echo "worker-startup: cannot write the startup lock pid" >&2; exit 1; }
+      [ -z "$repo_slug" ] || printf '%s\n' "$repo_slug" >"$lock/repo" 2>/dev/null || true
+      printf '%s\n' "$$" >"$lock/pid" || { release_startup_lock; echo "worker-startup: cannot write the startup lock pid" >&2; exit 1; }
       return 0
     fi
     # A lock gone since the mkdir failed was just reaped by another start: take it on the next attempt.
-    if [ ! -d "$lock" ]; then [ "$attempt" = 1 ] && continue; die "cannot make the startup lock $lock"; fi
+    if [ ! -d "$lock" ]; then [ "$attempt" = 1 ] && continue; release_startup_lock; die "cannot make the startup lock $lock"; fi
     [ "$attempt" = 1 ] && startup_lock_stale "$lock" && reap_stale_startup_lock "$lock" && continue
     break
   done
+  release_startup_lock
   echo "worker-startup: refused: $key startup lock already held" >&2
   exit 2
+}
+
+acquire_startup_lock() { # <title> <repo selector> <worktree path or name>
+  local root repo_id repo_slug role issue_num=''
+  root=${WORKER_STARTUP_LOCK_DIR:-$HOME/.local/state/agent-team/startup-locks}
+  repo_id=$(canonical_repo_identity "$2" "$3")
+  repo_slug=$(start_repo_slug "$2" "$3")
+  role=$(role_from_title "$1" || true)
+  case "$1" in "#"[0-9]*"|"*) issue_num=${1#\#}; issue_num=${issue_num%%|*} ;; esac
+  mkdir -p "$root" || die "cannot make the startup lock folder $root"
+  # Role-agnostic issue lock across all build/ops roles so two writer roles can never race on one issue (#3185).
+  if [ -n "$issue_num" ] && [ "$issue_num" -gt 0 ] 2>/dev/null && is_writer_role "$role"; then
+    acquire_one_startup_lock "$root" "$repo_id#$issue_num" "$repo_slug"
+  fi
+  acquire_one_startup_lock "$root" "$repo_id#${1#\#}" "$repo_slug"
 }
 
 # --- --run: optional worktree create (non-cursor), then delegate ---
@@ -934,16 +955,24 @@ with_finish_block() { # <spec_file> <run_id> <agent> <model>
 }
 
 # A title "#<issue>|<role>" already names the issue, so a brief without a Refs line gets "Refs #<issue>" in a copy (#1201).
-# Prints the spec path to use.
+# Keeps any leading worker.md kickoff line on line 1. Prints the spec path to use.
 with_refs_line() { # <spec_file> <title>
-  local spec_file=$1 issue out
+  local spec_file=$1 issue out first_line
   case "$2" in "#"[0-9]*"|"*) issue=${2#\#}; issue=${issue%%|*} ;; *) printf '%s\n' "$spec_file"; return 0 ;; esac
   if grep -qE '(Refs|Closes|Fixes|Resolves):?[[:space:]]+[A-Za-z0-9_./-]*#[0-9]+' "$spec_file"; then
     printf '%s\n' "$spec_file"
     return 0
   fi
   out=$(mktemp "$WORKER_BRIEF_DIR/spec.XXXXXX") || die "cannot write the spec copy"
-  { printf 'Refs #%s\n' "$issue"; cat "$spec_file"; } >"$out"
+  first_line=$(head -n 1 "$spec_file" 2>/dev/null || true)
+  if grep -qE '^Read (.+/)?poteto-mode/worker\.md before anything else\.$' <<<"$first_line"; then
+    {
+      printf '%s\n\nRefs #%s\n' "$first_line" "$issue"
+      tail -n +2 "$spec_file"
+    } >"$out"
+  else
+    { printf 'Refs #%s\n' "$issue"; cat "$spec_file"; } >"$out"
+  fi
   printf '%s\n' "$out"
 }
 
@@ -1379,25 +1408,120 @@ close_extra_terminals() { # <worker-start json> <worktree path> [environment]
   return 0
 }
 
-# Resolved poteto-mode, ORCA-ADAPTER, and role-file paths, ahead of the brief. Idempotent.
-prepend_role_preamble() { # <spec_file> <title>
-  local spec_file=$1 title=$2 role out
+# Resolve a local repo directory for worker-preamble.py --repo without dying on remote-only selectors (#3185).
+resolve_preamble_repo_dir() { # <repo_sel> <worktree_path> -> local repo directory or empty
+  local sel=${1:-} wt=${2:-} dir='' json id path origin slug
+  if [ -n "${PR_GIT_DIR:-}" ] && [ -d "$PR_GIT_DIR" ]; then
+    printf '%s\n' "$(expand_tilde "$PR_GIT_DIR")"
+    return 0
+  fi
+  if [ -n "$wt" ]; then
+    dir=$(expand_tilde "$wt")
+    if [ -d "$dir" ]; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+    dir=''
+  fi
+  case "$sel" in
+    id:*)
+      dir=$("$orca" repo list --json 2>/dev/null | jq -r --arg id "${sel#id:}" '.result.repos[]? | select(.id == $id) | .path // empty' 2>/dev/null | head -1 || true) ;;
+    path:*) dir=${sel#path:} ;;
+    /*|.*|~*) dir=$sel ;;
+    */*)
+      if [ -d "$sel" ]; then
+        dir=$sel
+      else
+        json=$("$orca" repo list --json 2>/dev/null) || json=
+        while IFS=$'\t' read -r id path; do
+          [ -n "$id" ] && [ -n "$path" ] && [ -d "$path" ] || continue
+          origin=$(git -C "$path" config --get remote.origin.url 2>/dev/null) || continue
+          slug=$(printf '%s' "$origin" | sed -nE 's#^(git@[^:/]+:|[A-Za-z+]+://[^/]+/)([^/]+/[^/]+)$#\2#p' | sed -E 's#\.git$##')
+          [ "$slug" = "$sel" ] || continue
+          dir=$path
+          break
+        done < <(jq -r '.result.repos[]? | select(.id != null and .path != null) | [.id, .path] | @tsv' <<<"$json" 2>/dev/null || true)
+      fi ;;
+    *)
+      if [[ "$sel" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+        dir=$("$orca" repo list --json 2>/dev/null | jq -r --arg id "$sel" '.result.repos[]? | select(.id == $id) | .path // empty' 2>/dev/null | head -1 || true)
+      elif [ -d "$sel" ]; then
+        dir=$sel
+      fi ;;
+  esac
+  if [ -n "$dir" ]; then
+    dir=$(expand_tilde "$dir")
+    [ -d "$dir" ] && printf '%s\n' "$dir"
+  fi
+  return 0
+}
+
+# Resolved poteto-mode worker.md (line 1), SKILL.md, ORCA-ADAPTER, and role-file paths ahead of the brief.
+# Fail-closed when worker-preamble.py exits non-zero; passes --repo so repo-relative .agents/skills/... paths resolve (#3185).
+prepend_role_preamble() { # <spec_file> <title> [repo_dir]
+  local spec_file=$1 title=$2 repo_dir=${3:-} role out preamble worker_line first_para
+  local has_worker_line=0 has_skill_header=0 preamble_args=()
   role=$(role_from_title "$title" || true)
   if [ -z "$role" ]; then
     role=$(sed -n 's/^Role:[[:space:]]*\([a-z0-9-]*\).*/\1/p' "$spec_file" | head -n 1)
   fi
   [ -n "$role" ] || role=fullstack-dev
-  if grep -q 'poteto-mode/SKILL.md' "$spec_file" && grep -q 'ORCA-ADAPTER.md' "$spec_file"; then
-    printf '%s\n' "$spec_file"
+  preamble_args=(--role "$role")
+  [ -z "$repo_dir" ] || [ ! -d "$repo_dir" ] || preamble_args+=(--repo "$repo_dir")
+  if [ -z "${DOTFILES:-}" ] && [ ! -d "$HOME/dotfiles/templates/agent-team" ] && [ -d "$here/../templates/agent-team" ]; then
+    preamble_args+=(--dotfiles "$here/..")
+  fi
+  preamble=$("$python3" "$here/worker-preamble.py" "${preamble_args[@]}") || return $?
+  worker_line=$(printf '%s\n' "$preamble" | head -n 1)
+  if head -n 1 "$spec_file" | grep -qE '^Read (.+/)?poteto-mode/worker\.md before anything else\.$'; then
+    has_worker_line=1
+  fi
+  first_para=$(awk 'NF == 0 { exit } { print }' "$spec_file")
+  if grep -qE '^-[[:space:]]+.*poteto-mode/SKILL\.md[[:space:]]*$' <<<"$first_para" \
+    && grep -qE '^-[[:space:]]+.*ORCA-ADAPTER\.md[[:space:]]*$' <<<"$first_para"; then
+    has_skill_header=1
+  fi
+  if [ "$has_worker_line" = 1 ]; then
+    local rest_para
+    rest_para=$(tail -n +2 "$spec_file" | awk 'NF == 0 && seen { exit } NF > 0 { seen = 1; print }')
+    if grep -qE '^-[[:space:]]+.*poteto-mode/SKILL\.md[[:space:]]*$' <<<"$rest_para" \
+      && grep -qE '^-[[:space:]]+.*ORCA-ADAPTER\.md[[:space:]]*$' <<<"$rest_para"; then
+      printf '%s\n' "$spec_file"
+      return 0
+    fi
+    out=$(mktemp "$WORKER_BRIEF_DIR/preamble.XXXXXX") || { echo "worker-startup: cannot write the spec copy" >&2; return 1; }
+    {
+      head -n 1 "$spec_file"
+      printf '%s\n\n' "$(printf '%s\n' "$preamble" | tail -n +2)"
+      tail -n +2 "$spec_file"
+    } >"$out" || return 1
+    printf '%s\n' "$out"
     return 0
   fi
-  out=$(mktemp "$WORKER_BRIEF_DIR/preamble.XXXXXX") || die "cannot write the spec copy"
-  {
-    "$python3" "$here/worker-preamble.py" --role "$role"
-    printf '\n'
-    cat "$spec_file"
-  } >"$out"
+  out=$(mktemp "$WORKER_BRIEF_DIR/preamble.XXXXXX") || { echo "worker-startup: cannot write the spec copy" >&2; return 1; }
+  if [ "$has_skill_header" = 1 ]; then
+    {
+      printf '%s\n\n' "$worker_line"
+      cat "$spec_file"
+    } >"$out" || return 1
+  else
+    {
+      printf '%s\n\n' "$preamble"
+      cat "$spec_file"
+    } >"$out" || return 1
+  fi
   printf '%s\n' "$out"
+}
+
+is_writer_role() { # <role>: true for build/ops implementation roles sharing single-writer issue/file ownership (#3185)
+  local role=${1:-} kind
+  [ -n "$role" ] || return 1
+  case "$role" in
+    release-manager|release-manager-*|role:dev|role:ops|dev|ops|devops|builder|fullstack-dev|fullstack-dev-*) return 0 ;;
+    qa-sdet|muggle|architect-pm|ux-uat) return 1 ;;
+  esac
+  kind=$(role_class "$role" 2>/dev/null) || return 1
+  [ "$kind" = builder ]
 }
 
 role_class() { # <role> -> builder|other; exit 2 when presets cannot be read
@@ -1498,6 +1622,12 @@ unrecord_placed_claim() { # drop the recent-start claim if placement recorded on
   WORKER_STARTUP_PLACED_HOST=
   WORKER_STARTUP_PLACED_CLAIM=
   claim_at_risk=
+}
+
+fail_after_claim() { # <exit_code>: unrecord placed claim while preserving the original non-zero exit code (#3185)
+  local rc=${1:-1}
+  unrecord_placed_claim
+  exit "$rc"
 }
 
 # The start line of the worker duration log (#1978). title and agent come from run_mode. Never fails a start.
@@ -1846,18 +1976,26 @@ with_owner_decisions() { # <spec_file> <title> <agent>
   printf '%s\n' "$out"
 }
 
-# First lines of a --pr brief: the builder is already on that pull request's branch.
+# PR branch notice for a --pr brief; keeps any leading worker.md kickoff line on line 1 (#3185).
 with_pr_branch_line() { # <spec_file> <pr number> <branch>
-  local spec_file=$1 out
+  local spec_file=$1 out first_line
   if grep -qF "You are on PR #$2's branch $3." "$spec_file"; then
     printf '%s\n' "$spec_file"
     return 0
   fi
   out=$(mktemp "$WORKER_BRIEF_DIR/spec.XXXXXX") || die "cannot write the spec copy"
-  {
-    printf 'You are on PR #%s'\''s branch %s. Push to that branch. Do not open a new PR.\n\n' "$2" "$3"
-    cat "$spec_file"
-  } >"$out"
+  first_line=$(head -n 1 "$spec_file" 2>/dev/null || true)
+  if grep -qE '^Read (.+/)?poteto-mode/worker\.md before anything else\.$' <<<"$first_line"; then
+    {
+      printf '%s\n\nYou are on PR #%s'\''s branch %s. Push to that branch. Do not open a new PR.\n' "$first_line" "$2" "$3"
+      tail -n +2 "$spec_file"
+    } >"$out"
+  else
+    {
+      printf 'You are on PR #%s'\''s branch %s. Push to that branch. Do not open a new PR.\n\n' "$2" "$3"
+      cat "$spec_file"
+    } >"$out"
+  fi
   printf '%s\n' "$out"
 }
 
@@ -2262,20 +2400,27 @@ muggle_scratch_setup() { # <scratch> <agent> <environment> <spec_file> <walk_id>
   [ "$agent_name" = claude ] || echo "worker-startup: WARNING: a $agent_name muggle is not held by the read hook (only Claude runs it, #1940)" >&2
 }
 
-build_brief_spec() { # <orig_spec> <run> <title> <agent> <model>
-  local s
+build_brief_spec() { # <orig_spec> <run> <title> <agent> <model> [repo_dir]
+  local s repo_dir=${6:-} lint_s
   if [ "$(role_from_title "$3" || true)" = muggle ]; then
     muggle_brief_spec "$1" "$3"
     return
   fi
-  s=$(with_finish_block "$1" "$2" "$4" "$5")
-  s=$(with_refs_line "$s" "$3")
-  s=$(with_owner_decisions "$s" "$3" "$4")
-  s=$(prepend_role_preamble "$s" "$3")
-  s=$(stamp_worker_role "$s" "$3")
+  [ -n "$repo_dir" ] || repo_dir=$(resolve_preamble_repo_dir "${claim_repo_sel:-${repo:-}}" "${wt:-}")
+  s=$(with_finish_block "$1" "$2" "$4" "$5") || return $?
+  s=$(with_refs_line "$s" "$3") || return $?
+  s=$(with_owner_decisions "$s" "$3" "$4") || return $?
   if [ -n "${PR_START_NUMBER:-}" ] && [ -n "${PR_START_BRANCH:-}" ]; then
-    s=$(with_pr_branch_line "$s" "$PR_START_NUMBER" "$PR_START_BRANCH")
+    s=$(with_pr_branch_line "$s" "$PR_START_NUMBER" "$PR_START_BRANCH") || return $?
   fi
+  # Save a pre-preamble stamped copy for brief-lint so system-injected $HOME/.agents paths under /tmp on CI
+  # never trigger R16 /tmp/ scratch directive false positives while author-written /tmp/ paths are still caught (#3185).
+  if [ -n "${LINT_SPEC_OUT:-}" ]; then
+    lint_s=$(stamp_worker_role "$s" "$3") || return $?
+    cp "$lint_s" "$LINT_SPEC_OUT" || return $?
+  fi
+  s=$(prepend_role_preamble "$s" "$3" "$repo_dir") || return $?
+  s=$(stamp_worker_role "$s" "$3") || return $?
   printf '%s\n' "$s"
 }
 
@@ -2346,16 +2491,80 @@ def worker_is_live(w):
     return True
 '
 
-# <run> is optional: with it, the issues that have a live worker in the run go to --live-issues (#2453) so a stale label
+# Read every page of fleet-wide workers (limit 100, following nextCursor up to 50 pages) with ORCA_TERMINAL_HANDLE cleared
+# so Orca does not scope results to the caller's run (#3185). Prints one {"ok":true,"result":{"workers":[...]}} on stdout;
+# returns non-zero with no partial output on any failure, bad JSON, ok:false, missing workers list, repeating cursor,
+# or cursor still remaining after page 50.
+fleet_worker_pages() {
+  "$python3" - "$orca" <<'PY'
+import json, os, subprocess, sys
+
+orca = sys.argv[1]
+env = dict(os.environ, ORCA_TERMINAL_HANDLE='')
+all_workers = []
+cursor = ''
+seen_cursors = set()
+max_pages = 50
+
+for page_num in range(1, max_pages + 1):
+    cmd = [orca, 'orchestration', 'worker-list', '--include-remote', '--limit', '100', '--json']
+    if cursor:
+        cmd.extend(['--cursor', cursor])
+    try:
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    except Exception as exc:
+        print(f'worker-startup: fleet worker-list page {page_num} failed: {exc}', file=sys.stderr)
+        sys.exit(1)
+    if proc.returncode != 0:
+        print(f'worker-startup: fleet worker-list page {page_num} exited {proc.returncode}', file=sys.stderr)
+        sys.exit(1)
+    try:
+        data = json.loads(proc.stdout)
+    except Exception:
+        print(f'worker-startup: fleet worker-list page {page_num} returned invalid JSON', file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(data, dict) or data.get('ok') is False:
+        print(f'worker-startup: fleet worker-list page {page_num} returned ok:false or non-object', file=sys.stderr)
+        sys.exit(1)
+    res = data.get('result') if isinstance(data.get('result'), dict) else data
+    workers = res.get('workers')
+    if not isinstance(workers, list):
+        print(f'worker-startup: fleet worker-list page {page_num} missing workers list', file=sys.stderr)
+        sys.exit(1)
+    all_workers.extend(workers)
+    page_obj = res.get('page') if isinstance(res.get('page'), dict) else {}
+    next_cursor = res.get('nextCursor')
+    if next_cursor is None or next_cursor == '':
+        next_cursor = page_obj.get('nextCursor')
+    if next_cursor is None or next_cursor == '':
+        print(json.dumps({'ok': True, 'result': {'workers': all_workers}}, separators=(',', ':')))
+        sys.exit(0)
+    if not isinstance(next_cursor, str):
+        print(f'worker-startup: fleet worker-list page {page_num} returned non-string nextCursor', file=sys.stderr)
+        sys.exit(1)
+    if next_cursor in seen_cursors:
+        print(f'worker-startup: fleet worker-list cursor repeated on page {page_num}', file=sys.stderr)
+        sys.exit(1)
+    if page_num == max_pages:
+        print(f'worker-startup: fleet worker-list exceeded {max_pages} pages', file=sys.stderr)
+        sys.exit(1)
+    seen_cursors.add(next_cursor)
+    cursor = next_cursor
+PY
+}
+
+# <run> is optional: with it, the issues that have a live worker or live terminal go to --live-issues (#2453, #3185) so a stale label
 # does not block. An unreadable task or worker list passes no flag, so every in-progress issue still counts.
-live_issue_numbers() { # <run>: comma list of issue numbers with a live worker; fails when the run cannot be read
-  local run=$1 tasks workers
+live_issue_numbers() { # <run>: comma list of issue numbers with a live worker or terminal; fails when the run cannot be read
+  local run=$1 tasks workers fleet_workers terminals
   tasks=$("$orca" orchestration task-list --run "$run" --full --json 2>/dev/null) || return 1
   workers=$("$orca" orchestration worker-list --run "$run" --include-remote --json 2>/dev/null) || return 1
-  WORKER_LIVENESS_PY=$worker_liveness_py "$python3" - 3<<<"$tasks" 4<<<"$workers" <<'PY'
+  fleet_workers=$(fleet_worker_pages 2>/dev/null) || return 1
+  terminals=$("$orca" terminal list --json 2>/dev/null) || terminals='{"ok":true,"result":{"terminals":[]}}'
+  WORKER_LIVENESS_PY=$worker_liveness_py "$python3" - 3<<<"$tasks" 4<<<"$workers" 5<<<"$fleet_workers" 6<<<"$terminals" <<'PY'
 import json, os, re, sys
 exec(os.environ['WORKER_LIVENESS_PY'])
-def load(fd, key):
+def load(fd, key, strict=True):
     try:
         with os.fdopen(fd) as f:
             d = json.load(f)
@@ -2366,19 +2575,56 @@ def load(fd, key):
             raise ValueError
         return v
     except Exception:
-        sys.exit(3)
-by_id = {t.get('id'): t for t in load(3, 'tasks')}
+        if strict:
+            sys.exit(3)
+        return []
+by_id = {t.get('id'): t for t in load(3, 'tasks', strict=True)}
+seen = set()
+workers = []
+for w in load(4, 'workers', strict=True) + load(5, 'workers', strict=True):
+    did = w.get('dispatchId')
+    if did and did in seen:
+        continue
+    if did:
+        seen.add(did)
+    workers.append(w)
 dead = re.compile(r'^(completed|succeeded|failed|stopped|cancelled|abandoned|released|rejected)$')
+def worker_term_handle(w):
+    res = w.get('resource') if isinstance(w.get('resource'), dict) else {}
+    proj = w.get('projection') if isinstance(w.get('projection'), dict) else {}
+    proj_term = proj.get('terminal') if isinstance(proj.get('terminal'), dict) else {}
+    for cand in (
+        w.get('agentTerminalHandle'),
+        res.get('terminalHandle'),
+        w.get('terminalHandle'),
+        proj_term.get('handle'),
+        proj_term.get('id'),
+        w.get('terminal'),
+    ):
+        if isinstance(cand, dict):
+            h = cand.get('handle') or cand.get('id') or ''
+            if h:
+                return str(h)
+        elif isinstance(cand, str) and cand.strip():
+            return cand.strip()
+    return ''
 nums = set()
-for w in load(4, 'workers'):
-    if dead.match(str(w.get('dispatchStatus') or w.get('workerState') or w.get('state') or '').lower()):
+live_handles, dead_handles = set(), set()
+for w in workers:
+    is_dead = (
+        bool(dead.match(str(w.get('dispatchStatus') or w.get('workerState') or w.get('state') or '').lower()))
+        or not worker_is_live(w)
+        or bool(re.match(r'^(released|release_unknown)$', str(w.get('terminalState') or 'active')))
+    )
+    th = worker_term_handle(w)
+    if is_dead:
+        if th:
+            dead_handles.add(th)
         continue
-    if not worker_is_live(w):
-        continue
-    if re.match(r'^(released|release_unknown)$', str(w.get('terminalState') or 'active')):
-        continue
+    if th:
+        live_handles.add(th)
     t = by_id.get(w.get('taskId')) or {}
-    title = t.get('title') or t.get('task_title') or t.get('display_name') or ''
+    title = t.get('title') or t.get('task_title') or t.get('display_name') or w.get('title') or ''
     m = re.match(r'^#([0-9]+)\|', title)
     if m:
         nums.add(m.group(1))
@@ -2393,28 +2639,222 @@ for w in load(4, 'workers'):
         if in_section or re.match(r'^(?:#{1,6}[ \t]*)?(Issues|Refs):?\s', line):
             nums.update(re.findall(r'#([0-9]+)', line))
     for name in (str(w.get('workspace') or '').split('::')[-1], str(w.get('branch') or '')):
-        b = re.search(r'(?:^|/)[bw]([0-9]+)$', name.rstrip('/'))
+        b = re.search(r'(?:^|/)(?:[bw]|issue-)([0-9]+)$', name.rstrip('/'))
         if b:
             nums.add(b.group(1))
+dead_handles -= live_handles
+dead_term = re.compile(r'^(exited|closed|stopped|terminated|dead)$')
+dead_live = re.compile(r'^(exited|sleep|settled|closed|dead|stopped)$')
+for term in load(6, 'terminals', strict=False):
+    if term.get('connected') is False:
+        continue
+    if dead_term.match(str(term.get('status') or '').lower()):
+        continue
+    if dead_live.match(str(term.get('liveness') or '').lower()):
+        continue
+    proj = (term.get('projection') or {}).get('liveness') or {}
+    if isinstance(proj, dict) and dead_live.match(str(proj.get('verdict') or '').lower()):
+        continue
+    th = term.get('handle') or term.get('id') or ''
+    if th and th in dead_handles:
+        continue
+    ttitle = term.get('title') or term.get('paneTitle') or term.get('name') or term.get('displayName') or ''
+    tm = re.search(r'#([0-9]+)\|', str(ttitle))
+    if tm:
+        nums.add(tm.group(1))
 print(','.join(sorted(nums, key=int)))
 PY
 }
 
-refuse_overlapping_issue() { # <spec_file> <title> <allow_reason> [<run>]
-  local spec_file=$1 title=$2 allow=$3 run=${4:-} role kind ref repo num btype out live live_args=()
+# Intersect candidate brief's Allowed files directly against every live writer worker's task spec Allowed files
+# in the same repo so file overlaps fail closed (exit 2) before GitHub labels even propagate (#3185).
+check_live_worker_file_overlap() { # <spec_file> <num> <repo> <run> -> prints overlap lines and returns 1 on hit
+  local spec_file=$1 num=$2 repo=$3 run=$4 tasks workers fleet_workers cfg
+  [ -n "$run" ] || return 0
+  tasks=$("$orca" orchestration task-list --run "$run" --full --json 2>/dev/null) || return 0
+  workers=$("$orca" orchestration worker-list --run "$run" --include-remote --json 2>/dev/null) || return 0
+  fleet_workers=$("$orca" orchestration worker-list --include-remote --terminal-state active --json --limit 100 2>/dev/null) || fleet_workers='{"ok":true,"result":{"workers":[]}}'
+  cfg=$(resolve_placement_config)
+  WORKER_LIVENESS_PY=$worker_liveness_py "$python3" - "$here/usage-gate.py" "$spec_file" "$num" "$repo" "$cfg" \
+    3<<<"$tasks" 4<<<"$workers" 5<<<"$fleet_workers" <<'PY'
+import fnmatch, importlib.util, json, os, re, sys
+exec(os.environ['WORKER_LIVENESS_PY'])
+gate, spec_file, cand_num, cand_repo, cfg_path = sys.argv[1:6]
+spec_mod = importlib.util.spec_from_file_location("usage_gate_ov", gate)
+mod = importlib.util.module_from_spec(spec_mod)
+spec_mod.loader.exec_module(mod)
+WRITER_ROLES = {"release-manager", "role:dev", "role:ops", "dev", "ops", "devops", "builder"}
+def is_writer(r):
+    if not r:
+        return True
+    if r in WRITER_ROLES or r.startswith("release-manager-"):
+        return True
+    try:
+        return bool(mod.is_builder_role(r))
+    except Exception:
+        return False
+
+def load(fd, key):
+    try:
+        with os.fdopen(fd) as f:
+            d = json.load(f)
+        if not isinstance(d, dict) or d.get('ok') is False:
+            return []
+        v = (d.get('result') if isinstance(d.get('result'), dict) else d).get(key)
+        return v if isinstance(v, list) else []
+    except Exception:
+        return []
+
+def allowed_files(text):
+    lines = []
+    sec = False
+    for raw in (text or '').splitlines():
+        line = raw.rstrip('\r')
+        if re.match(r'^## Allowed files', line):
+            sec = True
+            continue
+        m = re.match(r'^(?:\*\*Allowed files:\*\*|Allowed files:)(.*)', line)
+        if m:
+            sec = True
+            lines.append(m.group(1))
+            continue
+        if re.match(r'^#+ |^\*\*[^*]+:\*\*', line):
+            sec = False
+        if sec:
+            lines.append(line)
+    out, seen = [], set()
+    for l in lines:
+        l = re.sub(r'locales/\{[^}]*\}/translation\.json', 'locales/*/translation.json', l)
+        for tok in re.split(r'\s+', re.sub(r'[`",\'()]', ' ', l)):
+            tok = re.sub(r'[.;:)]+$', '', tok)
+            if tok.startswith('./'):
+                tok = tok[2:]
+            if not tok or '<issue>' in tok:
+                continue
+            if '/' in tok or re.search(r'\.[A-Za-z0-9]+$', tok):
+                if tok not in seen:
+                    seen.add(tok)
+                    out.append(tok)
+    return out
+
+shared = ['locales/*/translation.json', '*/locales/*/translation.json', 'changelog.d/', '*/changelog.d/']
+if cfg_path and os.path.isfile(cfg_path):
+    try:
+        shared.extend(p for p in (json.load(open(cfg_path)).get('overlap_shared_paths') or []) if isinstance(p, str))
+    except Exception:
+        pass
+
+def is_shared(path):
+    return any(fnmatch.fnmatchcase(path, g) for g in shared)
+
+def covers(a, b):
+    if a == b:
+        return True
+    if a.endswith('/') and b.startswith(a):
+        return True
+    if b.endswith('/') and a.startswith(b):
+        return True
+    return False
+
+REF = re.compile(r'([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#([0-9]+)')
+def spec_repo(text):
+    for line in (text or '').splitlines():
+        if re.match(r'^(Refs|Closes|Fixes|Resolves|Issues):?\s', line):
+            for r, _ in REF.findall(line):
+                if r:
+                    return r
+    return ''
+
+mine = allowed_files(open(spec_file, encoding='utf-8').read())
+if not mine:
+    sys.exit(0)
+tasks = load(3, 'tasks')
+by_id = {t.get('id'): t for t in tasks}
+seen = set()
+workers = []
+for w in load(4, 'workers') + load(5, 'workers'):
+    did = w.get('dispatchId')
+    if did and did in seen:
+        continue
+    if did:
+        seen.add(did)
+    workers.append(w)
+dead = re.compile(r'^(completed|succeeded|failed|stopped|cancelled|abandoned|released|rejected)$')
+hits = []
+for w in workers:
+    if dead.match(str(w.get('dispatchStatus') or w.get('workerState') or w.get('state') or '').lower()):
+        continue
+    if not worker_is_live(w):
+        continue
+    if re.match(r'^(released|release_unknown)$', str(w.get('terminalState') or 'active')):
+        continue
+    t = by_id.get(w.get('taskId')) or {}
+    ttitle = t.get('title') or t.get('task_title') or t.get('display_name') or w.get('title') or ''
+    tm = re.match(r'^#([0-9]+)\|([A-Za-z0-9_:-]+)', ttitle)
+    tnum = tm.group(1) if tm else ''
+    trole = tm.group(2) if tm else ''
+    if not is_writer(trole):
+        continue
+    if tnum and tnum == cand_num:
+        continue
+    tspec = t.get('spec') or ''
+    trepo = w.get('repo') or w.get('repoSlug') or t.get('repo') or spec_repo(tspec)
+    if cand_repo and trepo and cand_repo.lower() != trepo.lower():
+        continue
+    theirs = allowed_files(tspec)
+    if not theirs:
+        continue
+    for a in mine:
+        if is_shared(a):
+            continue
+        for b in theirs:
+            if is_shared(b):
+                continue
+            if covers(a, b):
+                who = '#%s|%s' % (tnum, trole) if tnum else (ttitle or 'live-worker')
+                did = w.get('dispatchId') or w.get('taskId') or '?'
+                hits.append('overlap: %s is also in the Allowed files of live worker %s (%s)' % (a, did, who))
+                break
+if hits:
+    for line in hits:
+        print(line)
+    sys.exit(10)
+PY
+}
+
+refuse_overlapping_issue() { # <spec_file> <title> <allow_reason> [<run> <repo_sel> <worktree>]
+  local spec_file=$1 title=$2 allow=$3 run=${4:-} start_repo=${5:-} start_wt=${6:-} role ref repo num btype out ov_rc=0 live live_args=()
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
-  kind=$(role_class "$role") || return 0
-  [ "$kind" = builder ] || return 0
+  is_writer_role "$role" || return 0
   btype=$(sed -n 's/^Type:[[:space:]]*//p' "$spec_file" | head -1)
   case "$btype" in rework|verify) return 0 ;; esac
   ref=$(started_issue_ref "$spec_file" "$title")
   [ -n "$ref" ] || return 0
   num=${ref##*#}
   repo=${ref%%#*}
+  [ -n "$repo" ] || repo=$(start_repo_slug "$start_repo" "$start_wt")
+  # 1. Direct live-worker Allowed files check (in-memory across live builder/ops workers in the same repo).
+  out=$(check_live_worker_file_overlap "$spec_file" "$num" "$repo" "$run" 2>&1) || ov_rc=$?
+  if [ "$ov_rc" -eq 10 ]; then
+    if [ -n "$allow" ]; then
+      printf '%s\n' "$out" >&2
+      echo "worker-startup: warning: --allow-overlap: $ref starts despite the overlap ($allow)" >&2
+    else
+      printf '%s\n' "$out" >&2
+      echo "worker-startup: refused: $ref overlaps other work in flight; bundle it into one issue, or pass --allow-overlap REASON" >&2
+      exit 2
+    fi
+  elif [ "$ov_rc" -ne 0 ]; then
+    echo "worker-startup: warning: live-worker file-overlap helper exited $ov_rc; falling back to GitHub overlap check" >&2
+    [ -z "$out" ] || printf '%s\n' "$out" >&2
+  fi
+  # 2. GitHub live status:進行中 issues + open PRs changed files check.
+  local overlap_cli=${ISSUE_OVERLAP_CLI:-$here/check-issue-overlap.sh}
+  [ -f "$overlap_cli" ] || return 0
   command -v gh >/dev/null 2>&1 || return 0
   if [ -n "$run" ] && live=$(live_issue_numbers "$run"); then live_args=(--live-issues "$live"); fi
-  if out=$(bash "${ISSUE_OVERLAP_CLI:-$here/check-issue-overlap.sh}" ${repo:+--repo "$repo"} ${live_args[@]+"${live_args[@]}"} --spec "$spec_file" "$num" 2>&1); then
+  if out=$(bash "$overlap_cli" ${repo:+--repo "$repo"} ${live_args[@]+"${live_args[@]}"} --spec "$spec_file" "$num" 2>&1); then
     return 0
   fi
   if [ -n "$allow" ]; then
@@ -2423,36 +2863,61 @@ refuse_overlapping_issue() { # <spec_file> <title> <allow_reason> [<run>]
     return 0
   fi
   printf '%s\n' "$out" >&2
-  die "refused: $ref overlaps other work in flight; bundle it into one issue, or pass --allow-overlap REASON"
+  echo "worker-startup: refused: $ref overlaps other work in flight; bundle it into one issue, or pass --allow-overlap REASON" >&2
+  exit 2
 }
 
-# One live worker per (repo, issue, role class) (#1839, owner Q4 A). A titled start covers its "#<n>|" title issue plus the #N on
-# its brief's Issues: line or under its ## Issues section; its Refs: lines only name the repo (#2104). An untitled hand start
-# covers every #N on its Issues: and Refs: lines (#1960). It is refused (exit 2) when a live task of the run
-# (worker-list joined to task-list by taskId) has the same role class and either side's title issue is in the other's set.
-# The role class is builder for every builder role, else the role name. Fails closed: an unreadable task or worker list
-# refuses; a hand start may pass --allow-overlap REASON, a FLEET_WATCH=1 start cannot. --allow-overlap also starts a duplicate.
+# Single-writer per (repo, issue) across all implementation roles (builder + ops: fullstack-dev, release-manager,
+# role:dev, role:ops) and per non-writer role (#1839, #3185). Also scans live Orca terminals (`#N|...`) and checks
+# whether the issue already carries status:進行中 with a live fleet dispatch atomically before worktree creation.
+# Fails closed (exit 2) on any hit or unreadable task/worker list. --allow-overlap REASON overrides on a hand start.
 # A muggle is never refused here (#2878): the Audit runs two on one issue and a Walk one per platform, each in its own folder.
-refuse_live_duplicate() { # <spec_file> <title> <run> <allow_reason>
-  local spec_file=$1 title=$2 run=$3 allow=$4 role kind tasks='' workers='' hit=''
+refuse_live_duplicate() { # <spec_file> <title> <run> <allow_reason> [<repo_sel> <worktree> <environment>]
+  local spec_file=$1 title=$2 run=$3 allow=$4 start_repo=${5:-} start_wt=${6:-} env_name=${7:-}
+  local role kind tasks='' workers='' fleet_workers='' terminals='' remote_terminals='' hit=''
+  local ref='' cand_repo=''
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
   [ "$role" != muggle ] || return 0
-  kind=$(role_class "$role") || kind=other
-  [ "$kind" = builder ] || kind=$role
+  if is_writer_role "$role"; then
+    kind=writer
+  else
+    kind=$role
+  fi
+  ref=$(started_issue_ref "$spec_file" "$title")
+  cand_repo=${ref%%#*}
+  [ -n "$cand_repo" ] || cand_repo=$(start_repo_slug "$start_repo" "$start_wt")
+  # Omit --terminal-state active so completed cross-run workers still expose their terminal handles for dead-pane filtering (#3185).
+  if ! fleet_workers=$(fleet_worker_pages); then
+    if [ -n "$allow" ] && [ "${FLEET_WATCH:-}" != 1 ]; then
+      echo "worker-startup: --allow-overlap: cannot read the fleet worker list, starting anyway ($allow)" >&2
+      return 0
+    fi
+    echo "worker-startup: refused: cannot read the fleet worker list; pass --allow-overlap REASON on a hand start" >&2
+    exit 2
+  fi
+  terminals=$("$orca" terminal list --json 2>/dev/null) || terminals='{"ok":true,"result":{"terminals":[]}}'
+  if [ -n "$env_name" ] && is_other_host "$env_name"; then
+    remote_terminals=$("$orca" terminal list --environment "$env_name" --json 2>/dev/null) || remote_terminals='{"ok":true,"result":{"terminals":[]}}'
+  else
+    remote_terminals='{"ok":true,"result":{"terminals":[]}}'
+  fi
   if ! tasks=$("$orca" orchestration task-list --run "$run" --full --json) \
     || ! workers=$("$orca" orchestration worker-list --run "$run" --include-remote --json) \
-    || ! hit=$(WORKER_LIVENESS_PY=$worker_liveness_py "$python3" - "$here/usage-gate.py" "$spec_file" "$title" "$kind" "$role" <<'PY' 3<<<"$tasks" 4<<<"$workers"
-import importlib.util, json, os, re, sys
+    || ! hit=$(WORKER_LIVENESS_PY=$worker_liveness_py "$python3" - "$here/usage-gate.py" "$spec_file" "$title" "$kind" "$role" "$cand_repo" <<'PY' 3<<<"$tasks" 4<<<"$workers" 5<<<"$fleet_workers" 6<<<"$terminals" 7<<<"$remote_terminals"
+import importlib.util, json, os, re, subprocess, sys
 exec(os.environ['WORKER_LIVENESS_PY'])
-gate, spec_file, title, kind, role = sys.argv[1:6]
+gate, spec_file, title, kind, role, cand_repo_arg = sys.argv[1:7]
 spec = importlib.util.spec_from_file_location("usage_gate_dup", gate)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 REF = re.compile(r'([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#([0-9]+)')
+WRITER_ROLES = {"release-manager", "role:dev", "role:ops", "dev", "ops", "devops", "builder"}
 def klass(r):
+    if r in WRITER_ROLES or r.startswith("release-manager-"):
+        return "writer"
     try:
-        return "builder" if r == "builder" or mod.is_builder_role(r) else r
+        return "writer" if mod.is_builder_role(r) else r
     except Exception:
         return r
 ISSUES_LINE = re.compile(r'^(?:#{1,6}[ \t]*)?Issues(?::|(?=[ \t]+#))(.*)$')
@@ -2490,8 +2955,8 @@ def parse(t, text):
     return n, repo, bundle | {(repo, n)}
 def covers(refs, repo, n):
     return any(x == n and (not r or not repo or r.lower() == repo.lower()) for r, x in refs)
-def load(fd, key):
-    """The list under result.<key>; anything else (bad JSON, ok false, no list) exits 3: unreadable."""
+def load(fd, key, strict=True):
+    """The list under result.<key>; anything else (bad JSON, ok false, no list) exits 3 when strict."""
     try:
         with os.fdopen(fd) as f:
             d = json.load(f)
@@ -2502,14 +2967,103 @@ def load(fd, key):
             raise ValueError
         return v
     except Exception:
-        print('worker-startup: the %s list is not readable JSON' % key, file=sys.stderr)
-        sys.exit(3)
-tasks = load(3, 'tasks')
-workers = load(4, 'workers')
+        if strict:
+            print('worker-startup: the %s list is not readable JSON' % key, file=sys.stderr)
+            sys.exit(3)
+        return []
+def dir_repo_slug(path):
+    if not path or not os.path.isdir(path):
+        return ''
+    try:
+        url = subprocess.check_output(
+            ['git', '-C', path, 'config', '--get', 'remote.origin.url'],
+            stderr=subprocess.DEVNULL, text=True
+        ).strip()
+    except Exception:
+        return ''
+    m = re.match(r'^(?:git@[^:/]+:|[A-Za-z+]+://[^/]+/)([^/]+/[^/]+?)(?:\.git)?$', url)
+    return m.group(1) if m else ''
+
+def ws_repo_hint(ws):
+    raw = str(ws or '').strip()
+    if not raw:
+        return '', ''
+    full = ''
+    if '::' in raw:
+        prefix, path = raw.split('::', 1)
+        if '/' in prefix and not prefix.startswith('/'):
+            full = prefix
+    else:
+        path = raw
+    m = re.search(r'(?:^|/)workspaces/([^/]+)/[^/]+/?$', path.rstrip('/'))
+    return full, (m.group(1) if m else '')
+
+def same_repo_compat(cand_repo, other_repo, other_ws, allow_unknown=True):
+    if not cand_repo:
+        return True
+    ws_full, ws_name = ws_repo_hint(other_ws)
+    eff_repo = other_repo or ws_full
+    if eff_repo:
+        return cand_repo.lower() == eff_repo.lower()
+    if ws_name:
+        cand_name = cand_repo.rsplit('/', 1)[-1]
+        return cand_name.lower() == ws_name.lower()
+    return allow_unknown
+
+def worker_term_handle(w):
+    res = w.get('resource') if isinstance(w.get('resource'), dict) else {}
+    proj = w.get('projection') if isinstance(w.get('projection'), dict) else {}
+    proj_term = proj.get('terminal') if isinstance(proj.get('terminal'), dict) else {}
+    for cand in (
+        w.get('agentTerminalHandle'),
+        res.get('terminalHandle'),
+        w.get('terminalHandle'),
+        proj_term.get('handle'),
+        proj_term.get('id'),
+        w.get('terminal'),
+    ):
+        if isinstance(cand, dict):
+            h = cand.get('handle') or cand.get('id') or ''
+            if h:
+                return str(h)
+        elif isinstance(cand, str) and cand.strip():
+            return cand.strip()
+    return ''
+
+tasks = load(3, 'tasks', strict=True)
+run_workers = load(4, 'workers', strict=True)
+fleet_workers = load(5, 'workers', strict=True)
+local_terminals = load(6, 'terminals', strict=False)
+remote_terminals = load(7, 'terminals', strict=False)
 by_id = {t.get('id'): t for t in tasks}
-num, repo, mine = parse(title, open(spec_file, encoding='utf-8').read())
+num, spec_repo, mine = parse(title, open(spec_file, encoding='utf-8').read())
+repo = spec_repo or cand_repo_arg
+if repo and not spec_repo:
+    mine = {(r or repo, n) for r, n in mine}
+seen_dispatches = set()
+workers = []
+for is_cross, lst in ((False, run_workers), (True, fleet_workers)):
+    for w in lst:
+        did = w.get('dispatchId')
+        if did and did in seen_dispatches:
+            continue
+        if did:
+            seen_dispatches.add(did)
+        workers.append((w, is_cross))
 dead_state = re.compile(r'^(completed|succeeded|failed|stopped|cancelled|abandoned|released|rejected)$')
-for w in workers:
+live_term_handles, dead_term_handles = set(), set()
+for w, _ in workers:
+    is_dead = (
+        bool(dead_state.match(str(w.get('dispatchStatus') or w.get('workerState') or w.get('state') or '').lower()))
+        or not worker_is_live(w)
+        or bool(re.match(r'^(released|release_unknown)$', str(w.get('terminalState') or 'active')))
+    )
+    th = worker_term_handle(w)
+    if th:
+        (dead_term_handles if is_dead else live_term_handles).add(th)
+dead_term_handles -= live_term_handles
+
+for w, is_cross in workers:
     if dead_state.match(str(w.get('dispatchStatus') or w.get('workerState') or w.get('state') or '').lower()):
         continue
     if not worker_is_live(w):
@@ -2517,30 +3071,82 @@ for w in workers:
     if re.match(r'^(released|release_unknown)$', str(w.get('terminalState') or 'active')):
         continue
     t = by_id.get(w.get('taskId')) or {}
-    ttitle = t.get('title') or t.get('task_title') or t.get('display_name') or ''
-    tm = re.match(r'^#[0-9]+\|([A-Za-z0-9_-]+)', ttitle)
+    ttitle = t.get('title') or t.get('task_title') or t.get('display_name') or w.get('title') or ''
+    tm = re.match(r'^#[0-9]+\|([A-Za-z0-9_:-]+)', ttitle)
+    ws_str = str(w.get('workspace') or '')
+    ws_path = ws_str.split('::')[-1]
+    w_repo = w.get('repo') or w.get('repoSlug') or w.get('repository') or t.get('repo') or dir_repo_slug(ws_path)
     if not tm:
-        # A hand start with no "#N|role" title counts as a builder and holds the issues its spec Refs
-        # and its branch (worktree folder b<N> or w<N>) name.
-        if kind != 'builder' or not num:
+        # A hand start or cross-run worker with no "#N|role" title counts as a writer only when its role is not a
+        # known non-writer role and its repo is compatible (cross-run untitled workers require a repo match so
+        # unrelated projects never block this one, #3185).
+        if kind != 'writer' or not num:
+            continue
+        w_role = str(w.get('role') or t.get('role') or '').strip()
+        if w_role and klass(w_role) != 'writer':
+            continue
+        base_wt = os.path.basename(ws_path.rstrip('/'))
+        if re.match(r'^(verify|vd|v)-?[0-9]+', base_wt, re.I):
+            continue
+        if not same_repo_compat(repo, w_repo, ws_str, allow_unknown=not is_cross):
             continue
         _, _, theirs = parse('', t.get('spec') or '')
-        for name in (str(w.get('workspace') or '').split('::')[-1], str(w.get('branch') or '')):
-            bm = re.search(r'(?:^|/)[bw]([0-9]+)$', name.rstrip('/'))
+        if w_repo:
+            theirs = {(r or w_repo, x) for r, x in theirs}
+        for name in (ws_path, str(w.get('branch') or '')):
+            bm = re.search(r'(?:^|/)(?:[bw]|issue-)([0-9]+)$', name.rstrip('/'))
             if bm:
-                theirs = theirs | {('', bm.group(1))}
+                theirs = theirs | {(w_repo, bm.group(1))}
         if covers(theirs, repo, num):
-            print('%s\tbuilder\t%s' % ((repo or '') + '#' + num, w.get('dispatchId') or w.get('taskId') or '?'))
-            break
+            print('%s\tbuilder\t%s\tuntitled\t' % ((repo or '') + '#' + num, w.get('dispatchId') or w.get('taskId') or '?'))
+            sys.exit(0)
         continue
     trole = tm.group(1)
     if klass(trole) != kind:
         continue
     tnum, trepo, theirs = parse(ttitle, t.get('spec') or '')
+    if not trepo and w_repo:
+        trepo = w_repo
+        theirs = {(r or trepo, x) for r, x in theirs}
+    if not same_repo_compat(repo, trepo, ws_str, allow_unknown=True):
+        continue
     if (num and covers(theirs, repo, num)) or (tnum and covers(mine, trepo, tnum)):
         label = (repo or trepo or '') + '#' + (num or tnum)
-        print('%s\t%s\t%s' % (label, trole, w.get('dispatchId') or w.get('taskId') or '?'))
-        break
+        print('%s\t%s\t%s\tworker\t' % (label, trole, w.get('dispatchId') or w.get('taskId') or '?'))
+        sys.exit(0)
+
+# Live terminal title scan (#<issue>|<role>) to prevent duplicates even before worker-list reflects a concurrent start (#3185).
+# Skip disconnected, exited/settled, or finished-worker terminals and terminals belonging to a different repo.
+dead_term = re.compile(r'^(exited|closed|stopped|terminated|dead)$')
+dead_live = re.compile(r'^(exited|sleep|settled|closed|dead|stopped)$')
+for term in local_terminals + remote_terminals:
+    if term.get('connected') is False:
+        continue
+    if dead_term.match(str(term.get('status') or '').lower()):
+        continue
+    if dead_live.match(str(term.get('liveness') or '').lower()):
+        continue
+    proj = (term.get('projection') or {}).get('liveness') or {}
+    if isinstance(proj, dict) and dead_live.match(str(proj.get('verdict') or '').lower()):
+        continue
+    handle = term.get('handle') or term.get('id') or ''
+    if handle and handle in dead_term_handles:
+        continue
+    ttitle = str(term.get('title') or term.get('paneTitle') or term.get('name') or term.get('displayName') or '').strip()
+    tm = re.search(r'#([0-9]+)\|([A-Za-z0-9_:-]+)', ttitle)
+    if not tm:
+        continue
+    tnum, trole = tm.group(1), tm.group(2)
+    if klass(trole) != kind:
+        continue
+    t_wt = term.get('worktreePath') or ''
+    term_repo = term.get('repo') or term.get('repoSlug') or term.get('repository') or dir_repo_slug(t_wt)
+    if not same_repo_compat(repo, term_repo, t_wt, allow_unknown=False):
+        continue
+    if (num and tnum == num) or covers(mine, term_repo, tnum):
+        label = (repo or term_repo or '') + '#' + tnum
+        print('%s\t%s\t%s\tterminal\t%s' % (label, trole, handle or '?', ttitle))
+        sys.exit(0)
 PY
   ); then
     [ -z "${workers:-$tasks}" ] || printf '%s\n' "${workers:-$tasks}" | head -5 >&2 # orca prints its error as JSON on stdout
@@ -2552,13 +3158,26 @@ PY
     exit 2
   fi
   [ -n "$hit" ] || return 0
-  local ref live_role dispatch
-  IFS=$'\t' read -r ref live_role dispatch <<<"$hit"
+  local hit_ref live_role dispatch hit_kind term_title
+  IFS=$'\t' read -r hit_ref live_role dispatch hit_kind term_title <<<"$hit"
+  if [ "$hit_kind" = untitled ] && [ "$kind" = writer ] && [ -n "$ref" ]; then
+    if read_issue_labels "$ref" "$start_repo" "$start_wt" && grep -qx 'status:進行中' <<<"$labels_text"; then
+      hit_kind=claimed
+    fi
+  fi
   if [ -n "$allow" ]; then
-    echo "worker-startup: --allow-overlap: $ref already has live $live_role worker $dispatch, starting anyway ($allow)" >&2
+    case "$hit_kind" in
+      terminal) echo "worker-startup: --allow-overlap: $hit_ref already has live terminal $dispatch ($term_title), starting anyway ($allow)" >&2 ;;
+      claimed) echo "worker-startup: --allow-overlap: $hit_ref carries status:進行中 and already has live $live_role dispatch $dispatch, starting anyway ($allow)" >&2 ;;
+      *) echo "worker-startup: --allow-overlap: $hit_ref already has live $live_role worker $dispatch, starting anyway ($allow)" >&2 ;;
+    esac
     return 0
   fi
-  echo "worker-startup: refused: $ref already has live $live_role worker $dispatch" >&2
+  case "$hit_kind" in
+    terminal) echo "worker-startup: refused: $hit_ref already has live terminal $dispatch ($term_title)" >&2 ;;
+    claimed) echo "worker-startup: refused: $hit_ref carries status:進行中 and already has live $live_role dispatch $dispatch" >&2 ;;
+    *) echo "worker-startup: refused: $hit_ref already has live $live_role worker $dispatch" >&2 ;;
+  esac
   exit 2
 }
 
@@ -2739,7 +3358,7 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
     agent=$want_agent
     model=$want_model
     effort_args=(${want_extra[@]+"${want_extra[@]}"}) effort_for="$agent/$model"
-    spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")
+    spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || fail_after_claim "$?"
     return 0
   fi
   # The swap before placement wrote claude/sonnet with no pick to ask (agy_host_rule). The pick now names the Claude model
@@ -2747,7 +3366,7 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
   if [ -n "$agy_swapped" ] && [ "$agent" = claude ] && [ "$want_agent" = claude ] && [ -n "$want_model" ]; then
     model=$want_model
     effort_args=(${want_extra[@]+"${want_extra[@]}"}) effort_for="$agent/$model"
-    spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")
+    spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || fail_after_claim "$?"
     return 0
   fi
   if [ -n "$strong" ]; then
@@ -2934,11 +3553,117 @@ print(json.dumps(keep))
   printf '%s' "$out"
 }
 
-# Owner rule 2026-11-20: every dotfiles issue starts before any other repo's. The hand dispatch path obeys it too.
-# A builder brief that Refs another repo is refused while a ready dotfiles issue waits. Rework and verify briefs, a brief
-# with no explicit repo, and a failed gh call go on. A start takes the free seat, so a ready issue plus a start request is the seat test.
-refuse_before_dotfiles() { # <spec_file> <title> <skip_reason>
-  local spec_file=$1 title=$2 skip=$3 role kind btype ref repo dot waiting
+# Returns a non-empty descriptor when at least one live worker for <dot_repo> is active in the fleet/run (#3185).
+live_dotfiles_worker() { # <dot_repo> [run]
+  local dot=$1 run=${2:-} tasks='{"ok":true,"result":{"tasks":[]}}' workers='{"ok":true,"result":{"workers":[]}}' fleet_workers='{"ok":true,"result":{"workers":[]}}'
+  if [ -n "$run" ]; then
+    tasks=$("$orca" orchestration task-list --run "$run" --full --json 2>/dev/null) || tasks='{"ok":true,"result":{"tasks":[]}}'
+    workers=$("$orca" orchestration worker-list --run "$run" --include-remote --json 2>/dev/null) || workers='{"ok":true,"result":{"workers":[]}}'
+  fi
+  fleet_workers=$("$orca" orchestration worker-list --include-remote --terminal-state active --json --limit 100 2>/dev/null) || fleet_workers='{"ok":true,"result":{"workers":[]}}'
+  WORKER_LIVENESS_PY=$worker_liveness_py "$python3" - "$dot" 3<<<"$tasks" 4<<<"$workers" 5<<<"$fleet_workers" <<'PY'
+import json, os, re, sys
+exec(os.environ['WORKER_LIVENESS_PY'])
+dot = sys.argv[1].strip().lower()
+dot_name = dot.rsplit('/', 1)[-1] if '/' in dot else dot
+def load(fd, key):
+    try:
+        with os.fdopen(fd) as f:
+            d = json.load(f)
+        if not isinstance(d, dict) or d.get('ok') is False:
+            return []
+        v = (d.get('result') if isinstance(d.get('result'), dict) else d).get(key)
+        return v if isinstance(v, list) else []
+    except Exception:
+        return []
+by_id = {t.get('id'): t for t in load(3, 'tasks')}
+seen = set()
+workers = []
+for w in load(4, 'workers') + load(5, 'workers'):
+    did = w.get('dispatchId')
+    if did and did in seen:
+        continue
+    if did:
+        seen.add(did)
+    workers.append(w)
+dead = re.compile(r'^(completed|succeeded|failed|stopped|cancelled|abandoned|released|rejected)$')
+ref_re = re.compile(r'^(?:Refs|Closes|Fixes|Resolves|Issues):?\s+' + re.escape(dot) + r'#[0-9]+', re.I | re.M)
+ws_re = re.compile(r'(?:^|/)' + re.escape(dot_name) + r'(?:/|$)', re.I)
+for w in workers:
+    if dead.match(str(w.get('dispatchStatus') or w.get('workerState') or w.get('state') or '').lower()):
+        continue
+    if not worker_is_live(w):
+        continue
+    if re.match(r'^(released|release_unknown)$', str(w.get('terminalState') or 'active')):
+        continue
+    t = by_id.get(w.get('taskId')) or {}
+    fields = [
+        str(w.get('repo') or ''),
+        str(w.get('repoSlug') or ''),
+        str(w.get('repository') or ''),
+        str(t.get('repo') or ''),
+        str(t.get('repository') or ''),
+    ]
+    ws = str(w.get('workspace') or '')
+    spec = str(t.get('spec') or '')
+    title = str(t.get('title') or t.get('task_title') or t.get('display_name') or w.get('title') or '')
+    explicit_repos = [f.strip().lower() for f in fields if f.strip()]
+    for m in re.finditer(r'^(?:Refs|Closes|Fixes|Resolves|Issues):?\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#[0-9]+', spec, re.M):
+        explicit_repos.append(m.group(1).lower())
+    if explicit_repos:
+        matched = dot in explicit_repos
+    else:
+        matched = (
+            (dot + '::') in ws.lower()
+            or bool(ref_re.search(spec))
+            or (dot + '#') in title.lower()
+            or (bool(dot_name) and bool(ws_re.search(ws.split('::')[-1])))
+        )
+    if matched:
+        did = w.get('dispatchId') or w.get('taskId') or 'live'
+        print('%s (%s)' % (did, title) if title else did)
+        break
+PY
+}
+
+# True when FLEET_WATCH=1 is running a multi-lane round-robin fill pass where <dot_repo>'s lane is already scheduled/active (#3185).
+fleet_watch_dotfiles_lane_active() { # <dot_repo> <state_file>
+  local dot=$1 state_file=$2 now lock_root lock lrepo
+  [ "${FLEET_WATCH:-}" = 1 ] || return 1
+  if [ "${FLEET_WATCH_MULTILANE:-}" = 1 ] \
+    || [ "${FLEET_WATCH_DOTFILES_ACTIVE:-}" = 1 ] \
+    || [ "${FLEET_WATCH_DOTFILES_LANE:-}" = active ] \
+    || [ "${FLEET_WATCH_DOTFILES_LANE:-}" = scheduled ]; then
+    return 0
+  fi
+  now=$(date +%s)
+  if [ -f "$state_file" ] && jq -e --argjson now "$now" '
+    (.dotfiles_lane_active == true)
+    or (.multilane_dotfiles_active == true)
+    or (((.dotfiles_lane_scheduled_at // 0) | type == "number") and (.dotfiles_lane_scheduled_at > ($now - 900)))
+  ' "$state_file" >/dev/null 2>&1; then
+    return 0
+  fi
+  lock_root=${WORKER_STARTUP_LOCK_DIR:-$HOME/.local/state/agent-team/startup-locks}
+  if [ -d "$lock_root" ]; then
+    for lock in "$lock_root"/*; do
+      [ -d "$lock" ] && [ -f "$lock/repo" ] || continue
+      startup_lock_stale "$lock" && continue
+      lrepo=$(tr '[:upper:]' '[:lower:]' <"$lock/repo" 2>/dev/null || true)
+      if [ "$lrepo" = "$(printf '%s' "$dot" | tr '[:upper:]' '[:lower:]')" ]; then
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+# Multi-lane non-starvation dotfiles-first guard (owner 2026-11-20, updated 2026-12-29, #3185):
+# A non-dotfiles builder start is allowed automatically when either (a) at least one live dotfiles worker is already
+# active in the fleet/run, or (b) FLEET_WATCH=1 is running a multi-lane fill pass with the dotfiles lane scheduled/active.
+# Still fails closed when ready dotfiles issues wait, zero dotfiles workers are active, and neither (b) nor --skip-dotfiles-first is set.
+refuse_before_dotfiles() { # <spec_file> <title> <skip_reason> [<run>]
+  local spec_file=$1 title=$2 skip=$3 run=${4:-} role kind btype ref repo dot waiting active_dot=''
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
   [ "$role" = qa-sdet ] && return 0 # a verifier start never edits the issue labels (#1271)
@@ -2977,11 +3702,20 @@ refuse_before_dotfiles() { # <spec_file> <title> <skip_reason>
     [ -n "$ref_tier" ] || return 0
     [ "$ref_tier" -ge "$dot_tier" ] || return 0
   fi
+  active_dot=$(live_dotfiles_worker "$dot" "$run" || true)
+  if [ -n "$active_dot" ]; then
+    echo "worker-startup: multi-lane: allowing $ref in parallel while $dot lane is active ($active_dot; waiting: $waiting)" >&2
+    return 0
+  fi
+  if fleet_watch_dotfiles_lane_active "$dot" "$state_file"; then
+    echo "worker-startup: multi-lane: allowing $ref during FLEET_WATCH multi-lane fill while $dot lane is scheduled/active (waiting: $waiting)" >&2
+    return 0
+  fi
   if [ -n "$skip" ]; then
     echo "worker-startup: --skip-dotfiles-first: $ref starts while dotfiles $waiting wait ($skip)" >&2
     return 0
   fi
-  die "refused: dotfiles issue $waiting is ready and not started; start it first, or pass --skip-dotfiles-first REASON"
+  die "refused: dotfiles issue $waiting is ready and not started (0 active $dot workers); start it first, or pass --skip-dotfiles-first REASON"
 }
 
 # Keep every open issue of the host repo carrying a state and a P label. Best effort.
@@ -3497,8 +4231,8 @@ run_mode() {
   acquire_startup_lock "$title" "$repo" "${wt:-$name}"
   refuse_merged_backlog_line "$spec" "$title"
   refuse_delivered_issue "$spec" "$title" "$allow_delivered" "$repo" "$wt"
-  refuse_overlapping_issue "$spec" "$title" "$allow_overlap" "$run"
-  refuse_live_duplicate "$spec" "$title" "$run" "$allow_overlap"
+  refuse_live_duplicate "$spec" "$title" "$run" "$allow_overlap" "$repo" "$wt" "$environment"
+  refuse_overlapping_issue "$spec" "$title" "$allow_overlap" "$run" "$repo" "$wt"
   if [ -n "${PR_START_NUMBER:-}" ] && [ "$start_role" != qa-sdet ]; then
     refuse_pr_held_by_live_verifier "$run" "$PR_START_NUMBER" "${PR_START_BRANCH:-}"
   fi
@@ -3506,10 +4240,12 @@ run_mode() {
   refuse_after_two_fails "$spec" "$title"
   run_label_gate
   refuse_large_issue "$spec" "$title" "$allow_large" "$repo" "$wt" # after the gate: claim_issue reuses this read
-  refuse_before_dotfiles "$spec" "$title" "$skip_dotfiles"
+  refuse_before_dotfiles "$spec" "$title" "$skip_dotfiles" "$run"
   claim_repo_sel=$repo # the caller's own selector, before a remote placement rewrites it (#1778)
   warn_live_verifier "$spec" "$title" "$name" "$run" "$allow_overlap"
-  spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")
+  local lint_spec="$WORKER_BRIEF_DIR/lint-spec"
+  rm -f "$lint_spec"
+  spec=$(LINT_SPEC_OUT="$lint_spec" build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || exit "$?"
   lint_dir=${wt:-}
   if [ -z "$lint_dir" ] && [ "$agent" != cursor ]; then
     case "$repo" in
@@ -3521,7 +4257,8 @@ run_mode() {
   if [ "$start_role" = muggle ]; then
     lint_out=$(muggle_brief_lint "$orig_spec") || die "$lint_out"
   else
-    lint_out=$(bash "$here/brief-lint.sh" "$spec" "$lint_dir" 2>&1) || die "$lint_out"
+    [ -f "$lint_spec" ] || lint_spec=$spec
+    lint_out=$(bash "$here/brief-lint.sh" "$lint_spec" "$lint_dir" 2>&1) || die "$lint_out"
   fi
   [ -z "$lint_out" ] || printf '%s\n' "$lint_out" >&2
   [ -n "$from" ] || die "need --from or ORCA_TERMINAL_HANDLE"
@@ -3594,7 +4331,7 @@ run_mode() {
       # No eligible host is signed in to agy: a verifier exits 4, any other start swaps and picks again (#1966).
       agy_host_rule before all "$orig_spec" "$title"
       agy_swapped=1
-      spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")
+      spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || fail_after_claim "$?"
       apply_worker_placement "$spec" "$repo" --record "$agent"
     fi
     [ -n "${WORKER_STARTUP_PLACED_ENV:-}" ] && environment=$WORKER_STARTUP_PLACED_ENV
@@ -3625,7 +4362,7 @@ run_mode() {
   # A host marked agy-unavailable (signed out): --on, a --force-host reason or a local start (#1240, #1966).
   if [ "$agent" = antigravity ] && ! agy_usable "$(agy_host_label "$environment")"; then
     agy_host_rule before "$(agy_host_label "$environment")" "$orig_spec" "$title"
-    spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")
+    spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || fail_after_claim "$?"
   fi
 
   if is_other_host "$environment"; then
@@ -3924,7 +4661,8 @@ run_mode() {
     agy_stop_dispatch "$(jq -r '.result.dispatchId // empty' <<<"$start_out" 2>/dev/null || true)" "$environment"
     usage_gate_check "$agent" "$model" "$title" "$environment" \
       || { echo "worker-startup: refused by the usage gate" >&2; start_failed 3; }
-    brief=$(cat "$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")")
+    spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || start_failed "$?"
+    brief=$(cat "$spec")
     pr_review_gates_launch_record_worktree "$wt" "$agent" "$model"
     start_agent_worker
     release_startup_lock
