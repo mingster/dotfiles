@@ -1488,7 +1488,6 @@ class FinishedWorktreeSweep(_SweepBase):
             ('', '/w/issue-merged'),
             ('', '/w/issue-closed-in-main'),
             ('', '/w/issue-detached-merged'),
-            ('', '/srv/orca-rh/job-old-clean'),
             ('host-b', '/rw/issue-remote-merged'),
             ('host-b', '/rw/verify-77'),
         ])
@@ -1695,6 +1694,170 @@ class FinishedWorktreeSweep(_SweepBase):
 
         # Missing PROBE-END fails closed with empty result.
         self.assertEqual(fw._parse_remote_worktree_safety(tail[:-1], paths), {})
+
+    def test_dirty_worktree_is_kept(self):
+        """Fix round Defect 1: a merged worktree with uncommitted changes is kept and --force is never passed."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        wt_path = '/w/issue-dirty-merged'
+        wts = {'': [self._wt(wt_path, branch='refs/heads/u/merged', head=self.MERGED_SHA, last_act=self.OLD_ACT)]}
+        all_prs = [{'number': 2, 'state': 'MERGED', 'headRefName': 'u/merged', 'headRefOid': self.MERGED_SHA}]
+
+        class _DirtyRejectOrca(_SweepFakeOrca):
+            def __call__(self, *args):
+                if args[:2] == ('worktree', 'rm') and '--force' not in args:
+                    self.calls.append(tuple(args))
+                    raise fw.OrcaReadError('dirty worktree')
+                return super().__call__(*args)
+
+        orca = _DirtyRejectOrca(terminals={'': []}, worktrees=wts)
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca, [''], [],
+            pr_fetch=lambda _r: all_prs,
+            open_pr_fetch=lambda _r: [],
+            git_safety=lambda _rpc, _env, paths, _wts: {p: self._safe(head=self.MERGED_SHA, in_main=True, dirty=True) for p in paths},
+        )
+        self.assertEqual(removed, [])
+        self.assertTrue(any(w['path'] == wt_path for w in orca.worktrees['']))
+        rm_calls = [c for c in orca.calls if c[:2] == ('worktree', 'rm')]
+        self.assertFalse(any('--force' in c for c in rm_calls))
+
+        # Even if git_safety somehow saw clean right before a dirty write, Orca without --force refuses and keeps it.
+        orca2 = _DirtyRejectOrca(terminals={'': []}, worktrees=wts)
+        removed2 = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca2, [''], [],
+            pr_fetch=lambda _r: all_prs,
+            open_pr_fetch=lambda _r: [],
+            git_safety=lambda _rpc, _env, paths, _wts: {p: self._safe(head=self.MERGED_SHA, in_main=True, dirty=False) for p in paths},
+        )
+        self.assertEqual(removed2, [])
+        self.assertTrue(any(w['path'] == wt_path for w in orca2.worktrees['']))
+        rm_calls2 = [c for c in orca2.calls if c[:2] == ('worktree', 'rm')]
+        self.assertEqual(len(rm_calls2), 1)
+        self.assertNotIn('--force', rm_calls2[0])
+
+    def test_completed_without_pr_keeps_unmerged_commit(self):
+        """Fix round Defect 2a: completed card with no PR and a local unmerged commit is kept."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        orca = _SweepFakeOrca(
+            terminals={'': []},
+            worktrees={'': [self._wt('/w/local-done', branch='refs/heads/u/local-done', status='completed',
+                                     head=self.EXTRA_SHA, last_act=self.OLD_ACT)]},
+        )
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca, [''], [],
+            pr_fetch=lambda _r: [],
+            open_pr_fetch=lambda _r: [],
+            git_safety=lambda _rpc, _env, paths, _wts: {p: self._safe(head=self.EXTRA_SHA, in_main=False) for p in paths},
+        )
+        self.assertEqual(removed, [])
+
+    def test_commit_after_merge_is_kept(self):
+        """Fix round Defect 2b: merged PR branch with a newer post-merge commit is kept."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        orca = _SweepFakeOrca(
+            terminals={'': []},
+            worktrees={'': [self._wt('/w/post-merge', branch='refs/heads/u/merged',
+                                     head=self.EXTRA_SHA, last_act=self.OLD_ACT)]},
+        )
+        all_prs = [{'number': 2, 'state': 'MERGED', 'headRefName': 'u/merged', 'headRefOid': self.MERGED_SHA}]
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca, [''], [],
+            pr_fetch=lambda _r: all_prs,
+            open_pr_fetch=lambda _r: [],
+            git_safety=lambda _rpc, _env, paths, _wts: {p: self._safe(head=self.EXTRA_SHA, in_main=False) for p in paths},
+        )
+        self.assertEqual(removed, [])
+
+    def test_detached_unmerged_commit_is_kept(self):
+        """Fix round Defect 2c: detached HEAD with its own unmerged commit is kept."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        orca = _SweepFakeOrca(
+            terminals={'': []},
+            worktrees={'': [self._wt('/w/detached-wip', branch='', head=self.EXTRA_SHA, last_act=self.OLD_ACT)]},
+        )
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca, [''], [],
+            pr_fetch=lambda _r: [],
+            open_pr_fetch=lambda _r: [],
+            git_safety=lambda _rpc, _env, paths, _wts: {p: self._safe(head=self.EXTRA_SHA, in_main=False) for p in paths},
+        )
+        self.assertEqual(removed, [])
+
+    def test_unreadable_commit_proof_is_kept(self):
+        """Fix round Defect 2d: unreadable commit proof keeps worktree; in_main and merged PR head proofs remove."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        wts = {'': [
+            self._wt('/w/unreadable', branch='refs/heads/u/merged', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/in-main', branch='refs/heads/u/in-main', status='completed', head=self.DETACHED_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/squash-merged', branch='refs/heads/u/squash', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+        ]}
+        all_prs = [
+            {'number': 2, 'state': 'MERGED', 'headRefName': 'u/merged', 'headRefOid': self.MERGED_SHA},
+            {'number': 5, 'state': 'MERGED', 'headRefName': 'u/squash', 'headRefOid': self.MERGED_SHA},
+        ]
+        safety = {
+            '/w/unreadable': None,
+            '/w/in-main': self._safe(head=self.DETACHED_SHA, in_main=True),
+            '/w/squash-merged': self._safe(head=self.MERGED_SHA, in_main=False),
+        }
+        orca = _SweepFakeOrca(terminals={'': []}, worktrees=wts)
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca, [''], [],
+            pr_fetch=lambda _r: all_prs,
+            open_pr_fetch=lambda _r: [],
+            git_safety=lambda _rpc, _env, paths, _wts: {p: safety.get(p) for p in paths},
+        )
+        self.assertEqual(removed, [('', '/w/in-main'), ('', '/w/squash-merged')])
+
+    def test_lead_remote_heavy_and_archive_are_kept(self):
+        """Fix round Defect 3: orca-rh, lead-*, and archive/* stay even with a commit proven merged."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        wts = {'': [
+            self._wt('/home/u/orca-rh/lead-train', branch='', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+            self._wt('/home/u/orca-rh/job-1', branch='', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/lead-x', branch='refs/heads/u/merged', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/issue-arch', branch='refs/heads/archive/x', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+        ]}
+        all_prs = [{'number': 2, 'state': 'MERGED', 'headRefName': 'u/merged', 'headRefOid': self.MERGED_SHA}]
+        orca = _SweepFakeOrca(terminals={'': []}, worktrees=wts)
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca, [''], [],
+            pr_fetch=lambda _r: all_prs,
+            open_pr_fetch=lambda _r: [],
+            git_safety=lambda _rpc, _env, paths, _wts: {p: self._safe(head=self.MERGED_SHA, in_main=True) for p in paths},
+        )
+        self.assertEqual(removed, [])
+
+    def test_removal_log_names_commit_and_reason(self):
+        """Fix round Defect 4: removal log names path, host, branch, full commit SHA, and reason."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        orca = _SweepFakeOrca(
+            terminals={'host-b': []},
+            worktrees={'host-b': [self._wt('/rw/issue-log', branch='refs/heads/u/merged',
+                                           head=self.MERGED_SHA, last_act=self.OLD_ACT)]},
+        )
+        all_prs = [{'number': 42, 'state': 'MERGED', 'headRefName': 'u/merged', 'headRefOid': self.MERGED_SHA}]
+        logged = []
+        with unittest.mock.patch.object(fw, 'log_fleet_watch', side_effect=logged.append):
+            removed = fw.finished_worktree_sweep(
+                cfg, {}, self.NOW, orca, ['host-b'], [],
+                pr_fetch=lambda _r: all_prs,
+                open_pr_fetch=lambda _r: [],
+                git_safety=lambda _rpc, _env, paths, _wts: {p: self._safe(head=self.MERGED_SHA, in_main=False) for p in paths},
+            )
+        self.assertEqual(removed, [('host-b', '/rw/issue-log')])
+        self.assertTrue(any(
+            '/rw/issue-log' in line and 'host-b' in line and 'branch=u/merged' in line
+            and ('commit=' + self.MERGED_SHA) in line and 'reason=PR #42 MERGED' in line
+            for line in logged
+        ), logged)
 
 
 if __name__ == '__main__':

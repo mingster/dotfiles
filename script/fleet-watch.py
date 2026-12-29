@@ -5177,7 +5177,6 @@ def host_workers(rpc_call, on):
 
 ORPHAN_IDLE_SECONDS = 15 * 60
 WORKTREE_SWEEP_GRACE_SECONDS = 5 * 60
-REMOTE_HEAVY_GRACE_SECONDS = 24 * 60 * 60
 _PR_OPEN_TRUNCATION_LIMIT = 50
 _WORKER_TITLE_RE = re.compile(r'^#\d+\|[\w-]+')
 _RUN_TITLE_RE = re.compile(r'^([\w.-]+) run \d+\b')
@@ -5185,7 +5184,7 @@ _RUN_WORKTREE_RE = re.compile(r'^auto-([\w.-]+)-run-\d+')
 RUN_ENDED_STATUSES = frozenset({'completed'})  # automation run records; other statuses are not known to end a run
 _PROTECTED_WORKTREE_NAMES = frozenset({
     'spookfish', 'sailfish', 'muggle-scratch', 'muggle-live',
-    '_live-check', 'evidence', 'shots', 'wt',
+    '_live-check', 'evidence', 'shots', 'wt', 'orca-rh',
 })
 _PROTECTED_WORKTREE_PREFIXES = ('_checks', 'walk-', 'slot-', 'muggle-', '_live-check', 'lead-')
 _PROTECTED_WORKTREE_BRANCHES = frozenset({'main', 'master', 'staging', 'production', 'head'})
@@ -5243,11 +5242,6 @@ def _is_idle_ms(last, now, threshold):
             and now - last / 1000.0 >= threshold)
 
 
-def _is_remote_heavy_path(path):
-    norm = _norm_worktree_path(path)
-    return 'orca-rh' in [p for p in norm.split('/') if p][:-1]
-
-
 def _is_protected_worktree_path(path):
     """True when `path` is empty, root, or matches a protected workspace name or prefix (#3230)."""
     norm = _norm_worktree_path(path)
@@ -5260,7 +5254,7 @@ def _is_protected_worktree_path(path):
     if base in _PROTECTED_WORKTREE_NAMES or any(base.startswith(p) for p in _PROTECTED_WORKTREE_PREFIXES):
         return True
     for seg in parts[:-1]:
-        if (seg in ('spookfish', 'sailfish', 'muggle-scratch', 'muggle-live')
+        if (seg in ('spookfish', 'sailfish', 'muggle-scratch', 'muggle-live', 'orca-rh')
                 or seg.startswith(('muggle-', 'walk-', 'slot-', '_checks', 'lead-'))):
             return True
     return False
@@ -5625,13 +5619,13 @@ def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
     """Remove settled linked worker worktrees across fleet hosts via `orca worktree rm --delete-branch` (#3230).
 
     Removes a worktree only when all hold: it is a linked non-main worker worktree (not protected, not `lead-*`,
-    not pinned, not on a protected or `archive/*` branch), no live dispatch or live agent/guarded terminal holds
-    it, GitHub open PRs for its repo were read cleanly and none matches its branch or head, it is past grace
-    (5 min, or 24 hours under `orca-rh`), and the host git+lock check confirms no `.lock` file, a clean working
-    tree (including untracked files), and no unmerged local commits (on-disk HEAD is an ancestor of `origin/main`
-    or `origin/master`, OR matches a `MERGED` PR's `headRefOid`). Runs without `--force` so Orca also fails safe.
-    Fails closed with zero deletions when any worker, terminal, worktree, git probe, or GitHub PR list cannot be
-    read. Returns `[(env, path), ...]` removed (empty under `dry_run`)."""
+    not under `orca-rh`, not pinned, not on a protected or `archive/*` branch), no live dispatch or live
+    agent/guarded terminal holds it, GitHub open PRs for its repo were read cleanly and none matches its branch
+    or head, it is past WORKTREE_SWEEP_GRACE_SECONDS (5 min), and the host git+lock check confirms no `.lock`
+    file, a clean working tree (including untracked files), and no unmerged local commits (on-disk HEAD is an
+    ancestor of `origin/main` or `origin/master`, OR matches a `MERGED` PR's `headRefOid`). Runs without
+    `--force` so Orca also fails safe. Fails closed with zero deletions when any worker, terminal, worktree, git
+    probe, or GitHub PR list cannot be read. Returns `[(env, path), ...]` removed (empty under `dry_run`)."""
     pr_fetch = pr_fetch or fetch_prs
     open_pr_fetch = open_pr_fetch or fetch_open_prs
     git_safety = git_safety or _worktrees_git_safety
@@ -5694,7 +5688,7 @@ def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
             path = _norm_worktree_path(wt.get('path') or '')
             if _path_overlaps(path, live_paths):
                 continue
-            grace = REMOTE_HEAVY_GRACE_SECONDS if _is_remote_heavy_path(path) else WORKTREE_SWEEP_GRACE_SECONDS
+            grace = WORKTREE_SWEEP_GRACE_SECONDS
             held = False
             for t in terms:
                 if not isinstance(t, dict):
@@ -5800,8 +5794,8 @@ def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
                     log_fleet_watch('worktree sweep: failed to remove %s on %s: %r' % (
                         path, env or 'this host', error))
                     continue
-                log_fleet_watch('worktree sweep: removed %s (%s, head=%s) on %s' % (
-                    path, reason, disk_head[:12], env or 'this host'))
+                log_fleet_watch('worktree sweep: removed %s on %s branch=%s commit=%s reason=%s' % (
+                    path, env or 'local', branch or '(detached)', disk_head, reason))
                 if seen is not None:
                     seen.pop('%s::%s' % (env, path), None)
                 removed.append((env, path))
