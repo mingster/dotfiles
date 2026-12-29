@@ -1,0 +1,652 @@
+"""Fail-first tests for /no-prose Batch 2 runtime hooks: R1-R9, R20, R21, and session-start.md (#3179).
+
+Run: python3 -m unittest script/tests/test_no_prose_hooks.py
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", ".."))
+HOOKS_DIR = os.path.join(ROOT, "templates", "agent-team", ".claude", "hooks")
+GUARD_BASH = os.path.join(HOOKS_DIR, "guard-bash.py")
+WORKER_BUDGET = os.path.join(HOOKS_DIR, "worker-budget.py")
+RULE_CHECKS = os.path.join(HOOKS_DIR, "rule-checks.py")
+OWNER_STOP = os.path.join(HOOKS_DIR, "owner-decisions-stop.py")
+SESSION_START = os.path.join(HOOKS_DIR, "session-start.md")
+
+BRIEF_VALID = (
+    "Refs #100\n"
+    "## Acceptance\n- [ ] works\n"
+    "## Out of scope\nother files\n"
+    "## Allowed files\n- src/allowed.ts\n\n"
+    "Grill approved: fixture\n\n"
+    "## Verify\nbash script/checks-local.sh\n"
+    "## Finish\nopen PR and send worker_done\n"
+)
+
+
+class HookTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="no-prose-hooks-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.home = os.path.join(self.tmp, "home")
+        self.bin = os.path.join(self.tmp, "bin")
+        self.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(self.home)
+        os.makedirs(self.bin)
+        os.makedirs(self.repo)
+        subprocess.run(["git", "init", "-q", "-b", "mingster/issue-3179", self.repo], check=True)
+        subprocess.run(["git", "-C", self.repo, "config", "user.email", "dev@example.com"], check=True)
+        subprocess.run(["git", "-C", self.repo, "config", "user.name", "Dev"], check=True)
+        with open(os.path.join(self.repo, "README.md"), "w", encoding="utf-8") as fh:
+            fh.write("init\n")
+        subprocess.run(["git", "-C", self.repo, "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", self.repo, "commit", "-qm", "init"], check=True)
+
+    def make_transcript(self, content, name="transcript.jsonl", extra_records=None):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n")
+            for rec in (extra_records or []):
+                fh.write(json.dumps(rec) + "\n")
+        return path
+
+    def worker_transcript(self, role, extra_brief="", name=None):
+        body = (
+            "You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\n"
+            "orca orchestration send --from term_17aebd38-8f95-4753-9ca7-ebb5a41c6cd2 "
+            "--type worker_done --task-id task_1 --dispatch-id ctx_abc123\n"
+            "=== TASK ===\n"
+            f"Worker role: {role}\n"
+            f"{extra_brief}"
+        )
+        return self.make_transcript(body, name=name or f"worker-{role}.jsonl")
+
+    def coord_transcript(self, name="coord.jsonl"):
+        return self.make_transcript(
+            "Session role. Otherwise you are the coordinator (`elon`). Follow `.claude/agents/elon.md`.\n/elon watch",
+            name=name,
+        )
+
+    def write_fake_bin(self, name, script_body):
+        path = os.path.join(self.bin, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env bash\n" + script_body + "\n")
+        os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+        return path
+
+    def run_guard(self, tool_name, tool_input, cwd=None, transcript=None, extra_env=None):
+        payload = {"tool_name": tool_name, "tool_input": tool_input, "cwd": cwd or self.repo}
+        if transcript:
+            payload["transcript_path"] = transcript
+        env = dict(os.environ)
+        env["HOME"] = self.home
+        env["PATH"] = self.bin + os.pathsep + env.get("PATH", "")
+        env["GUARD_APPROVAL_ROOT"] = os.path.join(self.tmp, "no-approval-root")
+        for k in ("WORKER_ROLE", "ORCA_DISPATCH_ID", "ORCA_TERMINAL_HANDLE", "RELEASE_MANAGER_MODE"):
+            env.pop(k, None)
+        if extra_env:
+            env.update(extra_env)
+        res = subprocess.run(
+            [sys.executable, GUARD_BASH],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            env=env,
+            cwd=cwd or self.repo,
+            timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        if not res.stdout.strip():
+            return "allow", ""
+        out = json.loads(res.stdout)["hookSpecificOutput"]
+        return out.get("permissionDecision", "allow"), out.get("permissionDecisionReason", "")
+
+    def assertGuardDenied(self, tool_name, tool_input, needle="", **kwargs):
+        dec, reason = self.run_guard(tool_name, tool_input, **kwargs)
+        self.assertEqual(dec, "deny", f"expected deny for {tool_name} {tool_input}, got {dec} ({reason})")
+        if needle:
+            self.assertIn(needle, reason)
+        return reason
+
+    def assertGuardAllowed(self, tool_name, tool_input, **kwargs):
+        dec, reason = self.run_guard(tool_name, tool_input, **kwargs)
+        self.assertEqual(dec, "allow", f"expected allow for {tool_name} {tool_input}, got {dec}: {reason}")
+
+
+class TestGuardBashR1ToR9(HookTestBase):
+    # R1: refuse direct orca orchestration worker-start (including --no-parent)
+    def test_r1_direct_worker_start_denied_and_wrapper_allowed(self):
+        self.assertGuardDenied(
+            "Bash",
+            {"command": 'orca orchestration worker-start --agent claude --worktree new-child --spec "do x"'},
+            needle="worker-startup.sh",
+        )
+        self.assertGuardDenied(
+            "Bash",
+            {"command": 'orca orchestration worker-start --no-parent --agent claude --spec "do x"'},
+            needle="worker-startup.sh",
+        )
+        brief_path = os.path.join(self.tmp, "brief.md")
+        with open(brief_path, "w", encoding="utf-8") as fh:
+            fh.write("Refs #100. You are qa-sdet.\n" + BRIEF_VALID)
+        self.assertGuardDenied(
+            "Bash",
+            {"command": f"~/dotfiles/script/worker-startup.sh --no-parent --run r1 --spec {brief_path} --title '#100|qa-sdet'"},
+            needle="--no-parent",
+        )
+        self.assertGuardAllowed(
+            "Bash",
+            {"command": f"~/dotfiles/script/worker-startup.sh --run r1 --spec {brief_path} --title '#100|qa-sdet' --from term_1 --name qa1"},
+        )
+
+    # R2: refuse bare orca orchestration reply, --on to regular workers, invalid --type
+    def test_r2_orca_reply_on_and_type_checks(self):
+        self.assertGuardDenied(
+            "Bash",
+            {"command": 'orca orchestration reply --id msg_123 --body "go ahead"'},
+            needle="orca-reply.sh",
+        )
+        self.assertGuardDenied(
+            "Bash",
+            {"command": 'orca orchestration send --on blueDevil --to term_abc --subject hi --body ok'},
+            needle="orca terminal send",
+        )
+        self.assertGuardDenied(
+            "Bash",
+            {"command": 'orca orchestration send --to dispatch:ctx_1 --type directive --subject s --body b'},
+            needle="directive",
+        )
+        self.assertGuardAllowed(
+            "Bash",
+            {"command": '~/dotfiles/script/orca-reply.sh --to term_abc --id msg_123 --body "go ahead"'},
+        )
+        self.assertGuardAllowed(
+            "Bash",
+            {"command": 'orca orchestration send --on blueDevil --to bot:sales-agent --type handoff --subject "copy" --body "draft"'},
+        )
+        self.assertGuardAllowed(
+            "Bash",
+            {"command": 'orca orchestration send --to dispatch:ctx_1 --type status --subject s --body b'},
+        )
+
+    # R3: refuse polling loops calling orca worker-list/check/terminal read
+    def test_r3_polling_loops_denied_and_single_calls_allowed(self):
+        for cmd in (
+            "while true; do orca orchestration worker-list --json; sleep 5; done",
+            "while true; do orca orchestration check --terminal term_1; sleep 10; done",
+            "sleep 15 && orca terminal read --terminal term_1 --screen",
+            "until orca orchestration check --run r1; do sleep 5; done",
+            "watch -n 5 orca orchestration worker-list",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertGuardDenied("Bash", {"command": cmd}, needle="--wait")
+        for cmd in (
+            "orca orchestration worker-list --json",
+            "orca orchestration check --run r1 --wait --types worker_done,escalation --timeout-ms 900000",
+            "orca terminal read --terminal term_1 --screen",
+            "sleep 2 && echo done",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertGuardAllowed("Bash", {"command": cmd})
+
+    # R4: bare git push, worker git rebase, git commit --allow-empty, direct gh pr merge, qa-sdet xcodebuild test
+    def test_r4_git_push_rebase_empty_merge_and_xcodebuild(self):
+        for cmd in ("git push", "git push origin", "git push -u origin"):
+            with self.subTest(cmd=cmd):
+                self.assertGuardDenied("Bash", {"command": cmd}, needle="HEAD:refs/heads/")
+        self.assertGuardAllowed("Bash", {"command": "git push origin HEAD:refs/heads/mingster/issue-3179"})
+        self.assertGuardAllowed("Bash", {"command": "git push origin feat/ok"})
+
+        dev_t = self.worker_transcript("fullstack-dev")
+        self.assertGuardDenied("Bash", {"command": "git rebase origin/main"}, transcript=dev_t, needle="git merge origin/main")
+        self.assertGuardAllowed("Bash", {"command": "git merge origin/main"}, transcript=dev_t)
+        self.assertGuardAllowed("Bash", {"command": "git rebase origin/main"})
+
+        self.assertGuardDenied("Bash", {"command": 'git commit --allow-empty -m "retrigger"'}, needle="gh run rerun")
+        self.assertGuardAllowed("Bash", {"command": 'git commit -m "real fix"'})
+
+        for cmd in ("gh pr merge 42 --squash", "gh pr merge 42 --merge", "gh pr merge 42 --auto --squash"):
+            with self.subTest(cmd=cmd):
+                self.assertGuardDenied("Bash", {"command": cmd}, needle="ship.sh")
+        self.assertGuardAllowed("Bash", {"command": "~/dotfiles/script/ship.sh 42"})
+
+        qa_t = self.worker_transcript("qa-sdet")
+        self.assertGuardDenied("Bash", {"command": "xcodebuild test -scheme App"}, transcript=qa_t, needle="-only-testing:")
+        self.assertGuardDenied(
+            "Bash",
+            {"command": "~/dotfiles/script/heavy-gate.sh --weight 2 -- xcodebuild test -scheme App"},
+            transcript=qa_t,
+            needle="-only-testing:",
+        )
+        self.assertGuardAllowed("Bash", {"command": "xcodebuild test -scheme App -only-testing:AppTests/LoginTests"}, transcript=qa_t)
+        self.assertGuardAllowed("Bash", {"command": "xcodebuild build -scheme App"}, transcript=qa_t)
+        self.assertGuardAllowed("Bash", {"command": "xcodebuild test -scheme App"}, transcript=dev_t)
+
+    # R5: per-role write/command boundaries
+    def test_r5_coordinator_state_brief_paths_only(self):
+        coord_t = self.coord_transcript()
+        self.assertGuardDenied("Write", {"file_path": os.path.join(self.repo, "src/app.ts"), "content": "x"}, transcript=coord_t, needle="worker-startup.sh")
+        self.assertGuardAllowed("Write", {"file_path": os.path.join(self.home, ".claude/state/elon-owner-asks.md"), "content": "x"}, transcript=coord_t)
+        self.assertGuardAllowed("Write", {"file_path": os.path.join(self.home, "agent-state/briefs/1.md"), "content": "x"}, transcript=coord_t)
+        self.assertGuardAllowed("Write", {"file_path": os.path.join(self.home, ".cache/agent-team/tmp/note.md"), "content": "x"}, transcript=coord_t)
+
+    def test_r5_architect_pm_no_code_and_no_intent_acceptance(self):
+        pm_t = self.worker_transcript("architect-pm")
+        self.assertGuardDenied("Write", {"file_path": os.path.join(self.repo, "web/src/app.ts"), "content": "x"}, transcript=pm_t)
+        self.assertGuardDenied("Edit", {"file_path": os.path.join(self.repo, "script/foo.sh"), "old_string": "a", "new_string": "b"}, transcript=pm_t)
+        intent_path = os.path.join(self.repo, "docs/intent/demo/intent.md")
+        self.assertGuardDenied(
+            "Write",
+            {"file_path": intent_path, "content": "# Demo\nStatus: Accepted 2026-12-29\n"},
+            transcript=pm_t,
+            needle="Proposed",
+        )
+        self.assertGuardDenied(
+            "Edit",
+            {"file_path": intent_path, "old_string": "Status: Proposed 2026-12-29", "new_string": "Status: Rejected 2026-12-29"},
+            transcript=pm_t,
+            needle="Proposed",
+        )
+        self.assertGuardAllowed(
+            "Write",
+            {"file_path": intent_path, "content": "# Demo\nStatus: Proposed 2026-12-29\n"},
+            transcript=pm_t,
+        )
+
+    def test_r5_qa_sdet_no_git_push(self):
+        qa_t = self.worker_transcript("qa-sdet")
+        self.assertGuardDenied("Bash", {"command": "git push origin feat/x"}, transcript=qa_t, needle="post-verdict.sh")
+        self.assertGuardAllowed("Bash", {"command": "git diff origin/main"}, transcript=qa_t)
+
+    def test_r5_ux_uat_sales_and_cache_only(self):
+        ux_t = self.worker_transcript("ux-uat")
+        self.assertGuardDenied("Write", {"file_path": os.path.join(self.repo, "web/src/Button.tsx"), "content": "x"}, transcript=ux_t, needle="fileServer/sales")
+        self.assertGuardAllowed("Write", {"file_path": os.path.join(self.repo, "fileServer/sales/mockup.html"), "content": "x"}, transcript=ux_t)
+        self.assertGuardAllowed("Write", {"file_path": os.path.join(self.home, ".cache/agent-team/screenshots/a.png"), "content": "x"}, transcript=ux_t)
+
+    def test_r5_release_manager_deploy_mode_vs_ops_mode(self):
+        deploy_t = self.worker_transcript("release-manager", extra_brief="Run /deploy staging for latest main.\n", name="rm-deploy.jsonl")
+        self.assertGuardDenied("Bash", {"command": 'git commit -m "hotfix"'}, transcript=deploy_t, needle="deploy")
+        self.assertGuardDenied("Bash", {"command": 'gh pr create --title x --body y'}, transcript=deploy_t, needle="deploy")
+        self.assertGuardDenied("Write", {"file_path": os.path.join(self.repo, "web/src/app.ts"), "content": "x"}, transcript=deploy_t, needle="deploy")
+        self.assertGuardAllowed("Bash", {"command": "git status"}, transcript=deploy_t)
+
+        ops_t = self.worker_transcript("release-manager", extra_brief="Refs mingster/dotfiles#3179\nrole:ops ticket\n## Allowed files\n- script/foo.sh\n", name="rm-ops.jsonl")
+        self.assertGuardAllowed("Bash", {"command": 'git commit -m "ops fix"'}, transcript=ops_t)
+        self.assertGuardAllowed("Bash", {"command": 'gh pr create --title x --body y'}, transcript=ops_t)
+        self.assertGuardAllowed("Write", {"file_path": os.path.join(self.repo, "script/foo.sh"), "content": "x"}, transcript=ops_t)
+
+    def test_r5_secops_finops_readonly_and_workers_no_run_use(self):
+        sec_t = self.worker_transcript("secops-finops")
+        self.assertGuardDenied("Write", {"file_path": os.path.join(self.repo, "web/src/pay.ts"), "content": "x"}, transcript=sec_t, needle="read-only")
+        self.assertGuardDenied("Bash", {"command": 'git commit -m "edit"'}, transcript=sec_t, needle="read-only")
+        self.assertGuardAllowed("Bash", {"command": "git log -n 3"}, transcript=sec_t)
+        self.assertGuardAllowed("Write", {"file_path": os.path.join(self.home, ".cache/agent-team/tmp/audit.md"), "content": "x"}, transcript=sec_t)
+
+        dev_t = self.worker_transcript("fullstack-dev")
+        coord_t = self.coord_transcript()
+        self.assertGuardDenied("Bash", {"command": "orca orchestration run-use --id run_123"}, transcript=dev_t, needle="coordinator")
+        self.assertGuardAllowed("Bash", {"command": "orca orchestration run-use --id run_123"}, transcript=coord_t)
+
+    # R6: refuse fullstack-dev and qa-sdet running builds/simulators/tests over ssh
+    def test_r6_remote_ssh_build_sim_test_denied_for_dev_and_qa(self):
+        for role in ("fullstack-dev", "qa-sdet"):
+            t = self.worker_transcript(role, name=f"r6-{role}.jsonl")
+            for cmd in (
+                'ssh blueDevil "cd ~/app && bun test"',
+                'ssh mac-mini "xcodebuild test -scheme App -only-testing:T/S"',
+                'ssh mac-mini "xcrun simctl boot UDID"',
+                'ssh linux1 "bun run build"',
+                'ssh linux1 "npx playwright test"',
+            ):
+                with self.subTest(role=role, cmd=cmd):
+                    self.assertGuardDenied("Bash", {"command": cmd}, transcript=t, needle="coordinator")
+            self.assertGuardAllowed("Bash", {"command": 'ssh blueDevil "uptime"'}, transcript=t)
+        rm_t = self.worker_transcript("release-manager", extra_brief="role:ops\n", name="r6-rm.jsonl")
+        self.assertGuardAllowed("Bash", {"command": 'ssh staging-box "bun run build"'}, transcript=rm_t)
+
+    # R7: block pass show, security find-*-password -w, and release-manager escalations without Checked stores:
+    def test_r7_secret_readers_and_rm_checked_stores(self):
+        self.assertGuardDenied("Bash", {"command": "pass show prod/smtp-password"}, needle="pass ls")
+        self.assertGuardAllowed("Bash", {"command": "pass ls"})
+
+        self.assertGuardDenied("Bash", {"command": "security find-generic-password -s smtp -w"}, needle="-w")
+        self.assertGuardDenied("Bash", {"command": "security find-internet-password -s example.com -gw"}, needle="-w")
+        self.assertGuardAllowed("Bash", {"command": "security find-generic-password -s smtp"})
+        self.assertGuardAllowed("Bash", {"command": "security dump-keychain"})
+
+        rm_t = self.worker_transcript("release-manager", extra_brief="Run /deploy staging\n", name="r7-rm.jsonl")
+        self.assertGuardDenied(
+            "Bash",
+            {"command": 'orca orchestration send --from term_1 --type escalation --subject "Missing SMTP secret" --body "Need SMTP token from owner"'},
+            transcript=rm_t,
+            needle="Checked stores:",
+        )
+        self.assertGuardDenied(
+            "Bash",
+            {"command": 'orca orchestration ask --from term_1 --question "Can owner provide missing API credential?"'},
+            transcript=rm_t,
+            needle="Checked stores:",
+        )
+        self.assertGuardAllowed(
+            "Bash",
+            {
+                "command": (
+                    'orca orchestration send --from term_1 --type escalation '
+                    '--subject "Missing SMTP secret" '
+                    '--body "Checked stores: hosts=blueDevil; ~/.config=none; /opt/secrets-gate=none; '
+                    'pass=none; keychain=none; sibling=none; reason=new external credential"'
+                )
+            },
+            transcript=rm_t,
+        )
+        self.assertGuardAllowed(
+            "Bash",
+            {"command": 'orca orchestration send --from term_1 --type escalation --subject "Build failed" --body "Compile error on main"'},
+            transcript=rm_t,
+        )
+
+    # R8: issue close completed without PR, removing status:進行中 while active worker holds issue, /tmp/ scratch writes & mv node_modules
+    def test_r8_issue_close_in_progress_and_tmp_scratch(self):
+        self.assertGuardDenied("Bash", {"command": "gh issue close 123"}, needle="PR")
+        self.assertGuardDenied("Bash", {"command": 'gh issue close 123 --comment "all done"'}, needle="PR")
+        self.assertGuardAllowed("Bash", {"command": 'gh issue close 123 --comment "Fixed in merged PR #456"'})
+        self.assertGuardAllowed("Bash", {"command": 'gh issue close 123 --comment "Merged https://github.com/mingster/dotfiles/pull/456"'})
+        self.assertGuardAllowed("Bash", {"command": 'gh issue close 123 --reason "not planned" --comment "duplicate"'})
+
+        self.write_fake_bin(
+            "orca",
+            'cat <<\'JSON\'\n{"ok":true,"result":{"workers":[{"dispatchId":"ctx_live","state":"running","terminalState":"active","title":"#123|fullstack-dev"}]}}\nJSON',
+        )
+        self.assertGuardDenied(
+            "Bash",
+            {"command": "gh issue edit 123 --remove-label status:進行中"},
+            needle="active worker",
+        )
+        self.assertGuardAllowed("Bash", {"command": "gh issue edit 999 --remove-label status:進行中"})
+
+        self.write_fake_bin(
+            "orca",
+            'cat <<\'JSON\'\n{"ok":true,"result":{"workers":[{"dispatchId":"ctx_done","state":"succeeded","terminalState":"released","title":"#123|fullstack-dev"}]}}\nJSON',
+        )
+        self.assertGuardAllowed("Bash", {"command": "gh issue edit 123 --remove-label status:進行中"})
+
+        for cmd in (
+            "echo hi > /tmp/adhoc.txt",
+            "mkdir -p /tmp/my-scratch",
+            "touch /tmp/foo.log",
+            "mv web/node_modules /tmp/nm-old",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertGuardDenied("Bash", {"command": cmd}, needle="~/.cache/agent-team/")
+        self.assertGuardDenied("Write", {"file_path": "/tmp/adhoc.md", "content": "hi"}, needle="~/.cache/agent-team/")
+
+        # _live-check exemption and central cache happy path
+        self.assertGuardAllowed("Bash", {"command": "mkdir -p /tmp/app_live-check && echo ok > /tmp/app_live-check/run.log"})
+        self.assertGuardAllowed("Write", {"file_path": "/tmp/app_live-check/state.json", "content": "{}"})
+        self.assertGuardAllowed("Bash", {"command": "echo hi > ~/.cache/agent-team/tmp/notes.txt"})
+        self.assertGuardAllowed("Bash", {"command": "cat /tmp/existing.log"})
+
+    # R9: builder edits outside brief Allowed files when scope is known
+    def test_r9_builder_allowed_files_scope(self):
+        scoped_t = self.worker_transcript("fullstack-dev", extra_brief="## Allowed files\n- src/allowed.ts\n- src/pkg/\n- tests/*.test.ts\n", name="r9-scoped.jsonl")
+        self.assertGuardDenied("Edit", {"file_path": os.path.join(self.repo, "src/other.ts"), "old_string": "a", "new_string": "b"}, transcript=scoped_t, needle="Allowed files")
+        self.assertGuardAllowed("Edit", {"file_path": os.path.join(self.repo, "src/allowed.ts"), "old_string": "a", "new_string": "b"}, transcript=scoped_t)
+        self.assertGuardAllowed("Write", {"file_path": os.path.join(self.repo, "src/pkg/sub.ts"), "content": "x"}, transcript=scoped_t)
+        self.assertGuardAllowed("Write", {"file_path": os.path.join(self.repo, "tests/foo.test.ts"), "content": "x"}, transcript=scoped_t)
+
+        unscoped_t = self.worker_transcript("fullstack-dev", extra_brief="Fix the bug.\n", name="r9-unscoped.jsonl")
+        self.assertGuardAllowed("Edit", {"file_path": os.path.join(self.repo, "src/any.ts"), "old_string": "a", "new_string": "b"}, transcript=unscoped_t)
+
+
+class TestWorkerBudgetR20(HookTestBase):
+    def setUp(self):
+        super().setUp()
+        self.worktree = os.path.join(self.home, "orca", "workspaces", "proj", "issue-3179")
+        os.makedirs(self.worktree, exist_ok=True)
+        self.transcript = self.worker_transcript("qa-sdet", name="wb-qa.jsonl")
+
+    def run_budget(self, cmd, extra_env=None):
+        payload = {
+            "cwd": self.worktree,
+            "session_id": "s-r20",
+            "transcript_path": self.transcript,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": cmd},
+        }
+        env = dict(os.environ)
+        env["HOME"] = self.home
+        env["PATH"] = self.bin + os.pathsep + env.get("PATH", "")
+        env.pop("ORCA_TERMINAL_HANDLE", None)
+        if extra_env:
+            env.update(extra_env)
+        res = subprocess.run(
+            [sys.executable, WORKER_BUDGET],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        if not res.stdout.strip():
+            return "allow", ""
+        out = json.loads(res.stdout)["hookSpecificOutput"]
+        return out.get("permissionDecision", "allow"), out.get("permissionDecisionReason", "")
+
+    def test_r20_blocks_worker_done_with_running_worktree_dev_server_or_browser(self):
+        wt_real = os.path.realpath(self.worktree)
+        self.write_fake_bin(
+            "ps",
+            f'printf "  42421 next dev --dir {wt_real}\\n  42422 /Applications/Google Chrome --remote-debugging-port=9224 --user-data-dir={wt_real}/.browser\\n"',
+        )
+        wd = (
+            "orca orchestration send --from term_17aebd38-8f95-4753-9ca7-ebb5a41c6cd2 "
+            "--type worker_done --subject done --body 'All checks passed' "
+            "--task-id task_1 --dispatch-id ctx_abc123 --outcome succeeded"
+        )
+        dec, reason = self.run_budget(wd)
+        self.assertEqual(dec, "deny", reason)
+        self.assertIn("42421", reason)
+        self.assertIn("kill", reason)
+
+        # Unrelated worktree process does not block
+        self.write_fake_bin(
+            "ps",
+            'printf "  42421 next dev --dir /other/worktree\\n"',
+        )
+        dec2, reason2 = self.run_budget(wd)
+        self.assertEqual(dec2, "allow", reason2)
+
+    def test_r20_agent_state_citation_requires_host_or_sha(self):
+        self.write_fake_bin("ps", 'printf ""')
+        base = (
+            "orca orchestration send --from term_17aebd38-8f95-4753-9ca7-ebb5a41c6cd2 "
+            "--type worker_done --subject done --task-id task_1 --dispatch-id ctx_abc123 --outcome succeeded "
+        )
+        # UUID in --from must NOT falsely count as a commit SHA!
+        dec, reason = self.run_budget(base + "--body 'Saved report at ~/agent-state/briefs/x.md'")
+        self.assertEqual(dec, "deny", reason)
+        self.assertIn("agent-state", reason)
+
+        for good_body in (
+            "Saved report at niteking:~/agent-state/briefs/x.md",
+            "Saved report at ~/agent-state/briefs/x.md (host=blueDevil)",
+            "Saved report at ~/agent-state/briefs/x.md commit a1b2c3d",
+        ):
+            with self.subTest(good_body=good_body):
+                dec2, reason2 = self.run_budget(base + f"--body '{good_body}'")
+                self.assertEqual(dec2, "allow", reason2)
+
+
+class TestRuleChecksAndOwnerStopR21(HookTestBase):
+    def run_rule_checks(self, event, tool, tool_input, transcript=None):
+        payload = {
+            "hook_event_name": event,
+            "tool_name": tool,
+            "tool_input": tool_input,
+            "cwd": self.repo,
+        }
+        if transcript:
+            payload["transcript_path"] = transcript
+        env = dict(os.environ, HOME=self.home)
+        env.pop("WORKER_ROLE", None)
+        res = subprocess.run(
+            [sys.executable, RULE_CHECKS],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        if not res.stdout.strip():
+            return "allow", ""
+        out = json.loads(res.stdout)["hookSpecificOutput"]
+        return out.get("permissionDecision", "allow"), out.get("permissionDecisionReason", "")
+
+    def test_r21_verdict_review_walk_only_qa_sdet(self):
+        dev_t = self.worker_transcript("fullstack-dev")
+        qa_t = self.worker_transcript("qa-sdet")
+        coord_t = self.coord_transcript()
+        for t in (dev_t, coord_t):
+            for body in ("Verdict: PASS head=abc", "Review: PASS head=abc", "UX-UI-WALK: PASS mode=delta"):
+                dec, reason = self.run_rule_checks(
+                    "PreToolUse", "Bash", {"command": f'gh pr comment 10 --body "{body}"'}, transcript=t
+                )
+                self.assertEqual(dec, "deny", f"expected deny for {body}: {reason}")
+                self.assertIn("qa-sdet", reason)
+        dec_qa, reason_qa = self.run_rule_checks(
+            "PreToolUse", "Bash", {"command": 'gh pr comment 10 --body "Verdict: PASS head=abc"'}, transcript=qa_t
+        )
+        self.assertEqual(dec_qa, "allow", reason_qa)
+        dec_plain, reason_plain = self.run_rule_checks(
+            "PreToolUse", "Bash", {"command": 'gh pr comment 10 --body "Addressed comments"'}, transcript=dev_t
+        )
+        self.assertEqual(dec_plain, "allow", reason_plain)
+
+    def test_r21_gh_issue_create_requires_priority_and_status_labels(self):
+        for cmd in (
+            'gh issue create --title "bug" --body "broken"',
+            'gh issue create --title "bug" --body "broken" --label P1',
+            'gh issue create --title "bug" --body "broken" --label needs-triage',
+        ):
+            with self.subTest(cmd=cmd):
+                dec, reason = self.run_rule_checks("PreToolUse", "Bash", {"command": cmd})
+                self.assertEqual(dec, "deny", reason)
+                self.assertIn("--label", reason)
+        for cmd in (
+            'gh issue create --title "bug" --body "broken" --label P1 --label needs-triage',
+            'gh issue create --title "bug" --body "broken" -l "P2,ready-for-agent"',
+        ):
+            with self.subTest(cmd=cmd):
+                dec, reason = self.run_rule_checks("PreToolUse", "Bash", {"command": cmd})
+                self.assertEqual(dec, "allow", reason)
+
+    def test_r21_support_csm_pii_scan(self):
+        csm_t = self.worker_transcript("support-csm")
+        for body in (
+            "Customer email alice@gmail.com needs help",
+            "Call back 0912-345-678 for order",
+            "User token ghp_1234567890abcdefghij123456 failed",
+        ):
+            with self.subTest(body=body):
+                dec, reason = self.run_rule_checks(
+                    "PreToolUse", "Bash", {"command": f'gh issue comment 5 --body "{body}"'}, transcript=csm_t
+                )
+                self.assertEqual(dec, "deny", reason)
+                self.assertIn("[redacted]", reason)
+        dec_ok, reason_ok = self.run_rule_checks(
+            "PreToolUse",
+            "Bash",
+            {"command": 'gh issue comment 5 --body "Customer [redacted] phone [redacted] reported login issue"'},
+            transcript=csm_t,
+        )
+        self.assertEqual(dec_ok, "allow", reason_ok)
+
+    def test_r21_markdown_writes_block_raw_credentials_and_connection_strings(self):
+        md_path = os.path.join(self.repo, "docs/notes.md")
+        for bad in (
+            "DB: postgresql://admin:Sup3rS3cret99@db.prod.local:5432/app\n",
+            "Token: ghp_1234567890abcdefghij123456\n",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n",
+        ):
+            with self.subTest(bad=bad):
+                dec, reason = self.run_rule_checks("PreToolUse", "Write", {"file_path": md_path, "content": bad})
+                self.assertEqual(dec, "deny", reason)
+                self.assertIn("env-peek", reason)
+        for good in (
+            "DB: postgresql://admin:<password>@localhost:5432/app\n",
+            "DB: postgres://user:${DB_PASS}@localhost:5432/app\n",
+            "DB: postgres://user:[redacted]@localhost:5432/app\n",
+        ):
+            with self.subTest(good=good):
+                dec, reason = self.run_rule_checks("PreToolUse", "Write", {"file_path": md_path, "content": good})
+                self.assertEqual(dec, "allow", reason)
+
+    def run_owner_stop(self, reply, first_user="hello", repo="o/r", stop_hook_active=False):
+        script = os.path.join(self.tmp, "owner-decisions.sh")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write('#!/usr/bin/env bash\ncase "$2" in 7) echo "#7: Owner decision: A"; exit 0;; *) exit 1;; esac\n')
+        os.chmod(script, os.stat(script).st_mode | stat.S_IXUSR)
+        tpath = self.make_transcript(
+            first_user,
+            name="stop.jsonl",
+            extra_records=[{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}}],
+        )
+        payload = {"transcript_path": tpath, "stop_hook_active": stop_hook_active}
+        env = dict(os.environ, HOME=self.home, OWNER_DECISIONS_SCRIPT=script, OWNER_DECISIONS_REPO=repo)
+        res = subprocess.run([sys.executable, OWNER_STOP], input=json.dumps(payload), text=True, capture_output=True, env=env, timeout=20)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return json.loads(res.stdout) if res.stdout.strip() else None
+
+    def test_r21_owner_stop_quota_leak_fleet_full_and_architect_pm(self):
+        # Quota / usage-gate leak blocked
+        res1 = self.run_owner_stop("Ran usage-gate.py and Claude quota is at 95% weekly limit.")
+        self.assertIsNotNone(res1)
+        self.assertEqual(res1["decision"], "block")
+        self.assertIn("quota", res1["reason"].lower())
+
+        # Claiming full without fleet-workers.py counts blocked
+        res2 = self.run_owner_stop("The fleet is full right now so new work will wait.")
+        self.assertIsNotNone(res2)
+        self.assertEqual(res2["decision"], "block")
+        self.assertIn("fleet-workers.py", res2["reason"])
+
+        # Claiming full WITH fleet-workers.py counts allowed
+        res3 = self.run_owner_stop("Fleet is full per fleet-workers.py (18/18, min_active=12, max_workers=18).")
+        self.assertIsNone(res3)
+
+        # architect-pm dispatched worker is checked for answered owner decisions
+        pm_first = "You are a dispatched worker.\nWorker role: architect-pm\nTriage #7."
+        res4 = self.run_owner_stop("Should we take A or B on #7?", first_user=pm_first)
+        self.assertIsNotNone(res4)
+        self.assertEqual(res4["decision"], "block")
+        self.assertIn("already answered on #7", res4["reason"])
+
+        # Regular non-PM dispatched worker stays exempt
+        dev_first = "You are a dispatched worker.\nWorker role: fullstack-dev\nBuild #7."
+        self.assertIsNone(self.run_owner_stop("Should we take A or B on #7?", first_user=dev_first))
+
+
+class TestSessionStartMd(unittest.TestCase):
+    def test_session_start_has_no_dead_orchestrate_reference(self):
+        with open(SESSION_START, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("{{PROJECT_NAME}}", text)
+        self.assertNotIn("pstack Orchestrate", text)
+        self.assertNotIn("poteto-mode/playbooks/orchestrate.md", text)
+        self.assertIn("multi-phase-plan", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
