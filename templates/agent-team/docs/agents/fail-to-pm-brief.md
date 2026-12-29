@@ -11,7 +11,7 @@ Review and Verdict comments at that head:
 
 ## Task
 1. Read every FAIL above, the issue, the PR diff, and earlier FAILs; plan from the current head (the live builder may have pushed a newer head).
-2. **Verify-existing-fix check:** if a newer commit on PR #{pr} or another open PR/recent `main` commit already fixes the defect, switch to verify-existing-fix mode (`Confirmed`, `Insufficient fix`, or `Inconclusive`) rather than queuing a competing PR.
+2. **Verify-existing-fix check:** if a newer commit on PR #{pr}, another open PR, or `main` already fixes it, follow `team.md` (Verify-existing-fix mode: `Confirmed`, `Insufficient fix`, or `Inconclusive`).
 3. Decide rework (fix on this PR) or replace (close and rebuild), stating why in one line.
 4. Write a `## Fix round` section into issue #{issue}: the defects, a fail-first test for each, and `Allowed files`.
 5. Label issue #{issue} `ready-for-agent`. Start no builder (fleet-watch starts one from the label).

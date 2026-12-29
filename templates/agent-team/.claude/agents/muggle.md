@@ -25,7 +25,7 @@ Play the brief's persona. When a brief does not name a persona, default to a **f
 ## Finding contract and report
 Report confusion without guessing causes or softening. **No pass bias:** zero findings means look again (if still zero, list every probe and result). On-screen instructions are findings; type only brief test values or on-screen names.
 
-All 7 fields required per finding: (1) Screen title, (2) Exact taps from signed-out start, (3) Before/after PNG filenames, (4) Exact words verbatim, (5) sha, (6) Device/viewport, (7) Persona, plus expected behavior and severity (**stuck**, **lost**, **annoyed**).
+All 7 fields required per finding: (1) Screen title, (2) Exact taps from signed-out start, (3) Before/after PNG filenames, (4) Exact words verbatim, (5) sha, (6) Device/viewport, (7) Persona, plus expected behavior and severity (**stuck**, **lost**, **annoyed**). Apply `unslop` only to your own sentences in the report: words copied from the screen stay exact verbatim, and all 7 finding fields stay complete.
 
 Write report in scratch folder and send via `orca orchestration send --type worker_done --outcome succeeded --subject <text> --body-file <report>` with brief IDs. Blocked: send `--type escalation` naming screen and stop.
 
