@@ -519,6 +519,60 @@ printf '# Walk Report\n\n## Findings\nNo findings.\n' > "$w_zero/report.md"
 out=$(python3 "$here/check-muggle-report.py" "$w_zero" 2>&1); rc=$?
 expect_pass "R23: check-muggle-report passes zero-findings report" "" "$rc" "$out"
 
+# F1. heading missing Persona fails closed
+f1_missing="$work/walk-f1-missing"
+mkdir -p "$f1_missing/screenshots"
+: > "$f1_missing/screenshots/01-u1-shop.png"
+: > "$f1_missing/screenshots/02-u1-line.png"
+printf '%s\n' \
+  '## Findings' \
+  '' \
+  '#### F1. Login wall' \
+  '- **Screen**: LINE' \
+  '- **Exact taps**: 1 open the link' \
+  '- **Before/after PNG**: 01-u1-shop.png / 02-u1-line.png' \
+  '- **Exact words**: Log in' \
+  '- **sha**: 0123456' \
+  '- **Device**: Chrome 390x844' > "$f1_missing/report.md"
+out=$(python3 "$here/check-muggle-report.py" "$f1_missing" 2>&1); rc=$?
+expect_fail "R23: check-muggle-report rejects #### F1. finding missing Persona" "Persona" "$rc" "$out"
+
+# F1. heading with Device / Viewport and Before and after PNG label variants passes
+f1_variants="$work/walk-f1-variants"
+mkdir -p "$f1_variants/screenshots"
+: > "$f1_variants/screenshots/01-u1-shop.png"
+: > "$f1_variants/screenshots/02-u1-line.png"
+printf '%s\n' \
+  '## Findings' \
+  '' \
+  '#### F1. Login wall' \
+  '- **Screen**: LINE' \
+  '- **Exact taps**: 1 open the link' \
+  '- **Before and after PNG**: 01-u1-shop.png / 02-u1-line.png' \
+  '- **Exact words**: Log in' \
+  '- **sha**: 0123456' \
+  '- **Device / Viewport**: Chrome 390x844' \
+  '- **Persona**: Taiwan shop owner, 50, iPhone' > "$f1_variants/report.md"
+out=$(python3 "$here/check-muggle-report.py" "$f1_variants" 2>&1); rc=$?
+expect_pass "R23: check-muggle-report accepts #### F1. with Device / Viewport and Before and after PNG" "" "$rc" "$out"
+
+# F2. heading with label variants still fails closed when Exact taps is missing
+f2_missing="$work/walk-f2-missing"
+mkdir -p "$f2_missing/screenshots"
+: > "$f2_missing/screenshots/01-u1-shop.png"
+printf '%s\n' \
+  '## Findings' \
+  '' \
+  '### F2. Save confusion' \
+  '- **Screen**: Settings' \
+  '- **Before and after PNG**: 01-u1-shop.png / 02-u1-shop.png' \
+  '- **Exact words**: Error' \
+  '- **sha**: 0123456' \
+  '- **Device / Viewport**: Chrome 390x844' \
+  '- **Persona**: Taiwan shop owner, 50, iPhone' > "$f2_missing/report.md"
+out=$(python3 "$here/check-muggle-report.py" "$f2_missing" 2>&1); rc=$?
+expect_fail "R23: check-muggle-report rejects ### F2. with label variants when Exact taps is missing" "Exact taps" "$rc" "$out"
+
 # muggle-walk-close.sh refuses to archive/delete when check-muggle-report.py fails
 bad_close="$muggle_walks/slot-1/2026-12-29-bad"
 mkdir -p "$bad_close/screenshots" "$bad_close/shared-screenshots"
@@ -576,6 +630,29 @@ jq -n --arg s "$rel_sha" '[
 ]' > "$c_hold_after"
 out=$(bash "$here/check-store-release-walk.sh" --platform ios --sha "$rel_sha" --comments-file "$c_hold_after" 2>&1); rc=$?
 expect_fail "R24a: store walk check fails when later HOLD supersedes PASS" "HOLD" "$rc" "$out"
+
+c_hold_short7="$work/walk-hold-short7.json"
+jq -n --arg s "$rel_sha" --arg short "${rel_sha:0:7}" '[
+  {"body": ("UX-UI-WALK: PASS\n\nmode: full\nplatform: ios\nsha: " + $s), "isMinimized": false},
+  {"body": ("UX-UI-WALK: HOLD\n\nmode: full\nplatform: ios\nsha: " + $short), "isMinimized": false}
+]' > "$c_hold_short7"
+out=$(bash "$here/check-store-release-walk.sh" --platform ios --sha "$rel_sha" --comments-file "$c_hold_short7" 2>&1); rc=$?
+expect_fail "R24a: store walk check fails when later 7-char short-SHA HOLD supersedes PASS" "HOLD" "$rc" "$out"
+
+c_hold_short10="$work/walk-hold-short10.json"
+jq -n --arg s "$rel_sha" --arg short "${rel_sha:0:10}" '[
+  {"body": ("UX-UI-WALK: PASS\n\nmode: full\nplatform: ios\nsha: " + $s), "isMinimized": false},
+  {"body": ("UX-UI-WALK: HOLD\n\nmode: full\nplatform: ios\nsha: " + $short), "isMinimized": false}
+]' > "$c_hold_short10"
+out=$(bash "$here/check-store-release-walk.sh" --platform ios --sha "$rel_sha" --comments-file "$c_hold_short10" 2>&1); rc=$?
+expect_fail "R24a: store walk check fails when later 10-char short-SHA HOLD supersedes PASS" "HOLD" "$rc" "$out"
+
+c_pass_short="$work/walk-pass-short.json"
+jq -n --arg short "${rel_sha:0:7}" '[
+  {"body": ("UX-UI-WALK: PASS\n\nmode: full\nplatform: ios\nsha: " + $short), "isMinimized": false}
+]' > "$c_pass_short"
+out=$(bash "$here/check-store-release-walk.sh" --platform ios --sha "$rel_sha" --comments-file "$c_pass_short" 2>&1); rc=$?
+expect_fail "R24a: store walk check still rejects short-SHA PASS" "no matching UX-UI-WALK: PASS" "$rc" "$out"
 
 c_min="$work/walk-minimized.json"
 jq -n --arg s "$rel_sha" '[{"body": ("UX-UI-WALK: PASS\nmode: full\nplatform: ios\nsha: " + $s), "isMinimized": true}]' > "$c_min"
