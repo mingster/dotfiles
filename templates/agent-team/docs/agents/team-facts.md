@@ -1,6 +1,6 @@
 # Team facts
 
-Product facts read by the generated team skills, which hold none themselves. This project owns this file, and project differences from `~/dotfiles/templates/agent-team/docs/agents/team.md` go in `docs/agents/team-facts.md` only. Keep the headings: the skills look values up by heading.
+Project-owned facts read by generated team skills. Project differences from `~/dotfiles/templates/agent-team/docs/agents/team.md` go in `docs/agents/team-facts.md` only. Keep headings intact.
 
 ## Repository
 
@@ -10,38 +10,40 @@ Product facts read by the generated team skills, which hold none themselves. Thi
 ## Worker start
 
 * Extra `orca orchestration worker-start` flags: none.
-* Shared role files: `~/.claude/agents/<role>.md` on every host, not in the worktree. `AGENTS.md` is in the worktree, so its relative path works.
+* Shared role files live in `~/.claude/agents/<role>.md` on every host, not in the worktree (`AGENTS.md` lives in the worktree).
 
 ## Checks
 
-* Fast (first check before a PR): `<lint command>` and `<single test command> <file>`.
-* App change (workers and integration): `<lint command>` and `<test command>`, run in `<app folder>`.
-* Documentation only: links, role and branch references, `git diff --check`.
+* Fast (pre-PR): `<edited-file lint command>` and `<single test command> <file>`.
+* App change: `<edited-file lint command>` and `<test command>` in `<app folder>`.
+* Docs only: links, role/branch refs, `git diff --check`.
 
 ## Review
 
-* Standards checklist: `<project rules the Standards axis checks, beyond AGENTS.md>`.
+* Standards checklist: `<project rules beyond AGENTS.md>`.
 * Extra verifiers: none.
 
 ## Changelog
 
-* Fragments: `changelog.d/<issue>-<slug>.md` at the repo root.
+* Fragments: `changelog.d/<issue>-<slug>.md` at repo root.
 
 ## Role facts
 
-Project specific schemas, wrapper scripts, and domain rules per role. Keep the `### <role>` headings so roles and `agent-team.sh` find them.
+Keep `### <role>` headings so roles and `agent-team.sh` find them.
 
 ### sales-marketing
 
-* Read only data access: `<read only database variable or wrapper script, plus order and subscription tables>`.
+* Sales bot host: `<host running bot:sales-agent>`.
+* Sales file server host: `<host serving ~/projects/{{PROJECT_NAME}}/fileServer/sales/>`.
+* Read-only data access: `<read-only DB var/wrapper, order and subscription tables>`.
 
 ### secops-finops
 
-* Read only reconciliation access: `<read only database variable or wrapper script, plus ledger, order, and fee tables>`.
+* Read-only reconciliation access: `<read-only DB var/wrapper, ledger, order, and fee tables>`.
 
 ### support-csm
 
-* Support thread reader and intake wrappers: `<wrapper commands, queue reader, and intake or draft contracts>`.
+* Support thread reader and intake wrappers: `<wrapper commands, queue reader, intake/draft contracts>`.
 
 ## Terminal shortcut
 

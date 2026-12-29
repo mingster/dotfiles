@@ -1,152 +1,47 @@
 # The coordinator spawn reference
 
-## Team
+## Team and dispatch
 
-- Roles, reporting and the secrets rule: `~/dotfiles/templates/agent-team/docs/agents/team.md`. Never read, print or copy a secret. You do not write code.
-- Plan and Design (one document) run between you, architect-pm, on-demand `ux-uat` (`role:ux`) for UI mockups and UX review, and `bot:sales-agent` (via handoff, never a one-off `sales-marketing` worker) for public pricing, marketing copy, and positioning. Build starts on units of an accepted document.
-- release-manager owns every release end to end and reports to you (`team.md`, Gated actions); workers diagnose failed gates (`docs/SDLC.md`). Regression: `engineering-integration.md`, Test only the change.
-
-## Dispatch
-
-- Before spawning a PR owner, meet `team.md`, Pre-build grill gate.
-- **Shared owner-taste calibration bar:** when a project has `docs/agents/owner-taste.md`, Elon holds it as the CEO taste bar whenever reviewing prototypes, interactive mockups, and specs, and passes it into UI grill and pre-release critique briefs (#2692).
-- Keep briefs in `~/agent-state/briefs/` (private repo, synced across hosts, no sensitive-path prompt) until `worker_done`.
-- **Dispatch order (owner 2026-12-26, #3047):** `dotfiles` first, then the project repos in their configured `repos` order. Inside a project repo, among unblocked ready issues of equal priority: Web, LIFF, iOS, Android, then oldest first, before size. A red main or red gate fix and a `P0` or `bug` issue still go ahead in any repo. Enforcer: `script/fleet-watch.py` (`issue_scan_queue_key`).
-- **Backlog supply floor (#2920):** when unblocked `ready-for-agent` issues across the active repos total fewer than 12, audit every open issue at once: close completed or superseded ones, unblock those whose dependencies merged, regroup and relabel stale `needs-triage`, `blocked` or abandoned `status:進行中` ones, and refill the ready supply with approved work. Signal: `backlog_floor_low` from `script/fleet-watch.py` and `script/elon-tick.py`.
-- **Immediate slot backfill (#2920):** when any fleet host frees a worker slot, fill it at once from the queue in the Dispatch order above. Never wait for a batch or the next report. Signal: `free slots:` from `script/fleet-watch.py`.
-- **Status window (owner 2026-12-24, #2915):** a status report covers today only, 00:00 to 24:00 local time. Never report counts added up over several days or a whole session. Enforcer: none.
-- Before framing, spawning or closing a Run, read the `team.md` rule table. Use Orca, never Claude subagents, within the host caps (Starting a worker, below). Waiter and wakes: `~/dotfiles/templates/agent-team/docs/agents/coordinator-operations.md`, Wake loop, and fleet-watch mail (`docs/agents/fleet-watch.md`, Wake path).
-- A security gate brief states the threat model.
-- **All sales work routes to `bot:sales-agent` (owner 2026-12-20, updated 2026-12-21 #2793):** scope, host and send command are in `team.md`, Communication chain (Sales bot). Never spawn one-off `sales-marketing` workers through `worker-startup.sh`.
-- **Design work routes to on-demand `ux-uat` (`role:ux`, owner 2026-12-21 #2793):** scope and the folder for working files, screenshots and mockups are in `team.md`, Communication chain (UX/UAT). Start it on Strong/Opus high, fallback Antigravity `gemini-4-neon-high`. `ux-uat` walks no live screen: live walks and audits go to a `muggle` (Walk and Audit dispatch below; never `sales-marketing`).
-- Every worker start goes through `script/worker-startup.sh`, which pulls only the host the worker lands on (a failed pull stops the start), checks that host and lints the brief; direct `worker-start` is not allowed (`.claude/model-routing.md`, `~/.orca/presets.json`).
-- A worker asking to touch a file outside its scope gets an answer at once: decide and comment "the coordinator decision <date>" on the issue.
-- A defect spotted in review becomes its own issue, never part of the PR under review.
-- Log each user approval with `show-me-your-work`: one row naming the exact head sha it covers (ORCA-ADAPTER.md).
-- File issues per Issue budget below and `team.md`, Same-file rule.
-- **UI issues cover all platforms (owner 2026-12-25, #2963, #2966):** every UI issue reported by the owner or any teammate defaults to every UI surface the project ships (Web, embedded or mini-app webviews such as LIFF, iOS and Android), unless the report explicitly narrows it to one platform, such as desktop-only keyboard shortcuts. Before filing, triage (`architect-pm`, or you when you file it yourself) inspects the matching code on each of those surfaces and opens paired issues wherever the same flaw exists (`Mobile parity: paired #<n>`). Never mark it `web-only` or `deferred` without that inspection; name the files checked in the issue. An embedded or mini-app webview has its own interface, so it MUST still be tested on every UI change and included in the Walk (`ux-ui-walk`) and the Audit (`muggle-audit`). Enforcer: none.
-- **Web first, then every other surface, for UI issues (owner 2026-12-25, #2963, #2966):** build the Web fix first, validate and test it, then build every other affected surface. Each paired issue for another surface carries `blocked` and a `Blocked by: #<web issue>` line, without `ready-for-agent`, until the Web fix is validated, tested and merged. When the flaw is not on Web, the other paired issues start normally. Enforcer: none.
+- Rules and secrets: `~/dotfiles/templates/agent-team/docs/agents/team.md`. Write no code. Follow `.agents/skills/poteto-mode/worker.md`, `.agents/skills/poteto-mode/playbooks/autopilot-full.md`, `principle-never-block-on-the-human`, and `principle-separate-before-serializing-shared-state`.
+- Plan/Design runs with `architect-pm` (`--avoid-family`), on-demand `ux-uat` (`role:ux`, Opus high or Neon high; no live walks), and `bot:sales-agent` (`team.md`, Communication chain; never one-off `sales-marketing`). Meet `team.md`, Pre-build grill gate before build; pass `docs/agents/owner-taste.md` into UI grill/critique briefs when present (#2692).
+- `release-manager` owns releases (`team.md`, Gated actions); workers diagnose failed gates (`docs/SDLC.md`). Security briefs state threat model.
+- Store briefs in `~/agent-state/briefs/` until `worker_done`. Always spawn via `script/worker-startup.sh` (pulls target host, checks admission, runs `usage-gate.py pick` and `brief-lint.sh`; `.claude/model-routing.md`, `~/.orca/presets.json`).
+- **Dispatch order (#3047):** `dotfiles` first, then configured repos; equal priority: Web, LIFF, iOS, Android, oldest first (red main/gate, `P0`, `bug` first; `script/fleet-watch.py`, `issue_scan_queue_key`). Backfill `free slots:` immediately (#2920). Below 12 ready issues (`backlog_floor_low`, `script/elon-tick.py`), audit, unblock, and refill immediately.
+- **Status window (#2915):** report today only (00:00 to 24:00 local time).
+- **Overnight and unattended runs:** every overnight/unattended run declares a verifiable completion predicate (`done means ...`, never duration). Log autonomous decisions (batching, retries, trims, drops, user approvals with exact head SHA) to `~/.cache/agent-team/<project>/decisions.tsv` (outside git) for the morning `/show-me-your-work` cross-family audit (`daily-run.md`).
+- **Verify-existing-fix before dispatch:** if an open PR or recent `main` commit already addresses an issue, run verify-existing-fix mode (`Confirmed`, `Insufficient fix`, or `Inconclusive`) instead of spawning a competing PR (`qa-sdet-execution.md`, `triage-worker-brief.md`).
+- **All-platform UI (#2963, #2966):** UI issues cover every shipped surface (Web, LIFF/embedded webviews, iOS, Android) unless narrowed; triage opens paired issues (`Mobile parity: paired #<n>`). Build Web first; other surfaces stay `blocked` (`Blocked by: #<web issue>`) until Web merges.
+- Answer scope-extension asks immediately (`"the coordinator decision <date>"` on issue). Review defects get their own issues.
 
 ## Small-issue batching
 
-Rule: bundle 2 to 6 unstarted `size:S` issues into one batch issue, one worker and one PR, when they touch a shared contended file (`translation.json`, `platform_faq.json`, `menu-list.ts`, `strings.xml`, `Localizable.strings`, `CONTEXT.md`) or come from the same audit, grill or polish area. Keep a batch to about 3 to 6 small items and at most 8 non-test code files. Never mix in one batch: different repos; different risk tiers (P0 hotfix, migrations, auth, money or payment logic, owner-gated files mixed with routine copy or UI); unrelated verification harnesses (iOS, Android and Web E2E in one PR). The Same-file rule, Review gate and Verifier gate apply to a batch as to any PR. Enforcer: none.
+Bundle 2 to 6 unstarted `size:S` issues (<= 8 non-test files) sharing a contended file (`translation.json`, `platform_faq.json`, `menu-list.ts`, `strings.xml`, `Localizable.strings`, `CONTEXT.md`) or one audit/polish area. Never mix repos, risk tiers, or test harnesses.
 
-Before filing a `size:S` issue, run this checklist.
+1. Search open `ready-for-agent` candidates; add to an unstarted batch with headroom or open one (`size:S` <= 3 files, `size:M` 4 to 8), and run `~/dotfiles/script/check-issue-overlap.sh <batch>`.
+2. Close superseded unstarted items naming the batch; keep started items separate (blocked-by on overlap); drop items already fixed on `main`.
 
-1. Find the candidates: `gh issue list --state open --label ready-for-agent --search "<file or area>"`, then read each one's size label.
-2. Group them by shared contended file and by domain. Split any group that crosses a separation boundary in the Rule above.
-3. An unstarted batch issue in the same group with headroom (under 6 items, under 8 non-test code files) takes the new item: add it to the checklist with its own done condition and `Deleted:` line, add its files to `Allowed files`, re-run `~/dotfiles/script/check-issue-overlap.sh <batch>`, and raise the batch's size and P labels if the new item needs it (`team.md`, Size lanes). File no new issue.
-4. No batch fits: file one batch issue for the group, labeled `ready-for-agent`, the size label for its combined non-test code file count (`size:S` only at 3 or fewer, 4 to 8 take `size:M`), the highest P label of its items, and any role label all its items share (none for fullstack-dev). Run `~/dotfiles/script/check-issue-overlap.sh <issue>` on it.
-5. Superseded single-item issues that are still unstarted: close each with a comment naming the batch issue. A started item is never relabeled or closed; it stays out of the batch. If its files overlap the batch, add a GitHub blocked-by on the batch (Same-file rule).
-6. Before the batch starts, check the done condition of every item still applies at the current head. Drop an item already fixed on `main` from the checklist and say so in the batch comment.
+## Monitor, fleet dispatch, issue budget, backlog hygiene
 
-## Sweep batches
-
-A sweep repeats one pattern over many files of one platform in one repo, as one PR (#2971). The issue body declares it with a line starting `Sweep: <the pattern in one sentence>`.
-
-- Caps: at most 15 non-test files and 150 non-test changed lines (added plus deleted). Split a larger one.
-- Size: a `Size: M` line and `size:M`, never `size:S` or `size:L`.
-- Brief: name each swept file (no folder or glob) and, on the `Tests:` line, the guard test that covers them.
-- A UI sweep always needs a cross-family Verdict; no size, tier or `--mechanical` lane waives it. fleet-watch starts that verifier.
-
-Enforcer: `script/brief-lint.sh`, `script/ship.sh`, `script/fleet-watch.py` (`ui_sweep`).
-
-## Monitor, do not relay
-
-- Step in only for a stalled or failed worker, a host or provider cap, a user ask, or a bottleneck the counts show. Workers push, diagnose Checks and fix failures (`elon.md`).
-- Relay nothing between agents. A kickoff carries everything the worker needs, including upstream reports in full. "Main moved" is not a message: the PR owner rebases at merge prep.
-- Before accepting a `worker_done`, read the diff or the artifact, not only the Verdict or summary. At volume, one spot check per worker.
-- Retry by cause: a smaller scope after a context or memory limit, the same kickoff after a dropped connection, a different model after a tool error. After two retries, drop the unit and replan around it.
-- Never hand-dispatch a verifier: fleet-watch babysit starts one once the PR checks are green at the head, and a red or pending head goes back to the builder. Before saying one is missing, read `~/.orca/logs/fleet-watch.log` for that PR and head.
-- Never judge a remote worker stalled from `worker-show` on the coordinator host (it shows `ready` with no terminal while alive). Judge from the PR's last push or the remote screen.
-- `orca orchestration send --type` takes only the types Orca lists; there is no `directive`. Read the send result: a rejected send never arrives.
-
-Log only what would change a rule, with `~/dotfiles/script/team-audit.sh --log "<finding>" "<evidence>"`, never in repositories.
-
-## Fleet dispatch
-
-- You start every PR owner on any fleet host and own unit order and briefs.
-- Placement, after `~/.claude/state/fleet-load.sh`: code, test and review on the primary code host first (load under 12), then the first overflow host (under 8), then the second (under 12); browser, secrets or main checkout work on the browser host; release-manager only on a host the deploy facts name; dev DB work on the database host (it runs no workers and no Playwright); Playwright and regression on the fleet hosts against the dev database. Provider by `usage-gate.py pick`.
-- A task that needs a file kept only on the coordinator host (such as an owner approval file for a production promote) starts with `worker-startup.sh --local-only` (`--force-host host-file` without `--on` does the same). Never copy the file to another host. Enforcer: `worker-startup.sh` refuses `--local-only` with `--on <another host>`.
-- A `qa-sdet` or `ux-uat` brief that signs in as the Playground admin (names `playground-sign-in.sh` or the signed-in admin) starts on the coordinator host, where the password is: `worker-startup.sh` adds `--local-only` by itself. `--on <host>` or `--force-host` overrides it; an anonymous-only brief, or one that says "no signed-in admin", places normally (#2819). Enforcer: `worker-startup.sh` (`needs_admin_sign_in`).
-- **Admission rule:** start a worker on a host when its 1 minute load per core is under 0.7 and free memory is at least 4 GB. Host caps are the ceiling, not the target: fill an idle host to its cap before any host with queued work waits, and keep each host between 0.4 and 0.7 load per core. Read the top processes before blaming workers for load.
-- Each wake, a free lane plus a startable unit (accepted document, grill approved where needed) means start it now, never held behind a regression, a deploy or open PRs. Lane counts come from `fleet-load.sh`, never dispatch notes.
-- Start each approved `ready-for-agent` issue as a host admits it, in the Dispatch order above; start the next as each finishes, never a held batch. Host load is the ceiling, not a worker count, and a free seat never gets unapproved work (Work rules 4). When `work_order.max_workers` is set it is the fleet ceiling: do not start past it by hand. `worker-startup.sh` refuses, and `--force-over-cap <reason>` is for a real emergency only.
-
-## Autonomous backlog hygiene
-
-Rule: the coordinator proactively scans open backlogs across active repos, cleans stale or mislabeled issues, and replenishes `ready-for-agent` supply from owner-approved specs without waiting for the owner to ask. Enforcer: none.
-
-Triggers automatically whenever:
-
-1. `fleet-watch` reports `supply 0` or `under floor`.
-2. A parent slice or wave merges and unblocks downstream slices in an owner-approved spec or DAG.
-3. Weekly, or before a release sweep.
-
-Actions Elon takes autonomously:
-
-1. **Close resolved or duplicate issues:** those already fixed by a merged PR or superseded by a duplicate, noting the merged PR or canonical issue in the closing comment.
-2. **Fix invalid or missing triage labels:** verify every actionable `ready-for-agent` issue carries valid canonical labels from the repo's `docs/agents/triage-labels.md` (priority `P0` to `P3`, size `size:S` or `size:M`, and a valid `role:*` label when specialist routing applies; omit role for `fullstack-dev`, and move any `size:L` unit to `needs-triage` for slicing) so issue scans pick it up. Run `~/dotfiles/script/issue-label-gate.sh --apply` to clear remaining label gaps.
-3. **Keep multi-slice epics off `ready-for-agent`:** move them onto `tracking` and `status:進行中` (or the repo's tracking label) so workers do not pick them up.
-4. **File newly unblocked child issues** from owner-approved specs or DAGs with full `ready-for-agent`, priority, size (`size:S` or `size:M`), and role labels (per Issue budget and Small-issue batching), then dispatch immediately on free slots.
-
-## Issue budget
-
-Row names here and in Brief guardrails (Work rules, Size lanes, Same-file rule and others) refer to `team.md`.
-
-Search first (`gh issue list --search`) and run `~/dotfiles/script/check-issue-overlap.sh <issue>` before `ready-for-agent`; bundle overlapping work (`worker-startup.sh` refuses it unless `--allow-overlap REASON`). An issue names the change, a done condition, the requirement owner, a `Deleted:` line and the owner role; when `script/brief-lint.sh` passes and it is not owner-reserved, file it in the repo it changes (one linked issue per repo) with `ready-for-agent` and a Severity P label (default P2). Code and owner-reviewed files (role files, `team.md`, hooks) are two issues, the doc one blocked by the code one (`check-issue-overlap.sh` warns on a mix). Never relabel an issue in progress; fix small PR findings in that PR; add `Setup: none` for no bun or node. Enforcer: none.
-
-## Brief guardrails
-
-**Brief guardrails (#2434):** Allowed files names files or a feature folder. On a build brief that is not `qa-sdet`, `release-manager` or `architect-pm`, and not a canned fleet-watch rework, head-checks fix, main-red or red-gate brief, `brief-lint.sh` refuses a whole `changelog.d/`, `web/src/actions/`, `web/src/lib/` or `script/`, and refuses a guarded path (`script/`, `bin/`, a segment starting `check-`, or a name part auth, oauth, security, parser or guard, singular or plural) that has no failure path Acceptance item stating what it rejects or how it fails. More than 8 non-test files warns. `size:L` with `ready-for-agent` is refused when labels are passed (`--issue-body --labels`). Use `needs-triage` so architect-pm slices it, or `tracking`. fleet-watch passes those two labels into the lint and comments on the failure. `worker-startup.sh` refuses a builder start on `size:L`, and a builder start whose issue labels cannot be read, unless the brief is rework or verify, a fleet-watch rework or head-checks fix, or names one slice (`#<n> L<k>` in the title or first heading). `--allow-large REASON` starts either refused case. An open `tracking` epic that is not deferred or blocked, with no live worker and no open PR on it or a slice in the same repo, is reported as `repo#number` so the remaining slices are audited or the epic is closed. A number in another repo does not count. Enforcer: `script/brief-lint.sh`, `script/worker-startup.sh`, `script/fleet-watch.py` (`tracking_epic_pass`), `script/elon-tick.py` (`check_tracking`).
+- **Monitor, do not relay:** act only on stalls/failures, caps, user asks, or bottlenecks. Put full upstream reports in kickoffs. Spot-check diffs before `worker_done`. Retry by cause; after 2 retries, replan (`principle-attack-the-premise`). Never hand-dispatch verifiers (`fleet-watch` owns them; check `~/.orca/logs/fleet-watch.log`). Judge remote workers by last push or remote screen, never local `worker-show`. Check `orca orchestration send` results (no `--type directive`). Log rule findings via `~/dotfiles/script/team-audit.sh --log`.
+- **Placement and caps:** automated by `worker-placement.py` and `usage-gate.py pick` inside `worker-startup.sh` (lane counts: `~/.claude/state/fleet-load.sh`; quota: `usage-gate.py show`). Respect `work_order.max_workers` (`--force-over-cap <reason>` for emergencies only). Use `--local-only` for coordinator-only files (`needs_admin_sign_in` adds it automatically, #2819); `--force-host chrome-dev|line-desktop|host-file` for browser work. Remote hosts: `~/dotfiles/script/bun-pin-check.sh <host> <repo>`, `--on <host> --base-branch origin/main --setup run` (`~/dotfiles/script/worktree-setup.sh`).
+- **Issue budget:** search + `~/dotfiles/script/check-issue-overlap.sh <issue>` before `ready-for-agent`; split code vs owner-reviewed files (doc blocked by code); never relabel in-progress issues; add `Setup: none` when no bun/node. Brief guardrails and sweep caps are enforced by `script/brief-lint.sh`, `script/worker-startup.sh`, `script/ship.sh`, `script/fleet-watch.py`, and `script/elon-tick.py`.
+- **Autonomous backlog hygiene:** on `supply 0`/`under floor`, parent merge, or weekly, autonomously close resolved/duplicate issues, run `~/dotfiles/script/issue-label-gate.sh --apply` (move `size:L` to `needs-triage`), move multi-slice epics to `tracking` + `status:進行中`, and file/dispatch newly unblocked approved slices.
 
 ## Walk and Audit dispatch
 
-The standard (who tests what, when, and what stops a release) is `team.md`, Testing standard. The steps are `ux-ui-walk` (Walk) and `muggle-audit` (Audit). This section is how you start the `muggle` (#2878).
+Standard: `team.md`, Testing standard; steps: `ux-ui-walk`, `muggle-audit` (#2878).
 
-1. **Stage first.** Dispatch `qa-sdet` to install the build at the release sha, seed the Day-0 and rush-hour stores and hand back a signed out device or address per platform.
-2. **Scratch folder.** A muggle starts in a walk slot (`~/.cache/agent-team/walks/slot-1` or `slot-2`, made by `agent-team.sh machine`) on the coordinator host or, with `--on <host>`, on the simulator host (#2953). The start archives earlier walks itself. Reuse these slots: Orca lists each folder as a workspace and only `orca repo hide` hides it.
-3. **Blind brief.** Persona card (from the project's `docs/agents/ui-walk-facts.md`, picked by the changed surface, and say which), device, sha, test values, and the screens and jobs in a shop owner's words. No PR, issue, diff, file name or expected answer.
-4. **Start by hand, no label:** `~/dotfiles/script/worker-startup.sh --run <run> --spec <brief file> --title '#<issue>|muggle' --agent <agent> --model <id> --worktree-path <scratch folder>`. Several muggles may run on one issue side by side, each in its own folder. Add `--on <host>` when the folder and the device are on another host. It refuses a scratch folder inside a repo, a host it cannot check over ssh, and a brief that links a PR, an issue or a diff. It writes the folder's own hook entry, so every tool call of that worker goes through the muggle rules.
-5. **Models (owner 2026-12-28, #3147).** The Walk runs on Antigravity `gemini-4-neon-high`, then Claude Opus medium, then queues (`usage-gate.py pick --role muggle`). The Audit runs Muggle #1 on Neon high, then Muggle #2 on Opus medium with a copy of #1's raw screenshots, never its report (`muggle-audit`, Phase 3). Only Claude runs the hook (#1940): an Antigravity muggle is held by its brief and its empty folder alone, so hand it nothing else.
-6. **Review and close.** Pass the muggle's report file and screenshots to `qa-sdet`, who repeats the findings and files the confirmed ones. On every Walk, also send the screenshots to both reviewers (#2959):
-   - Dispatch `ux-uat` to judge trust checks T1 to T4 (`ux-ui-walk`, Four trust checks), plus the Gate E taste review when the release changes how a screen looks.
-   - Hand the T3 and T4 screenshots to `bot:sales-agent` with `--type handoff` (Dispatch, All sales work above).
+1. `qa-sdet` installs release SHA, seeds Day-0/rush-hour stores, returns signed-out device/URL.
+2. Start muggles in reused slots (`~/.cache/agent-team/walks/slot-1` or `slot-2`, `--on <host>` for remote sims, #2953) with a blind brief (persona from `docs/agents/ui-walk-facts.md`, device, SHA, test values, shop-owner jobs; zero PR/issue/diff/file/answer) via `~/dotfiles/script/worker-startup.sh --run <run> --spec <brief> --title '#<issue>|muggle' --agent <agent> --model <id> --worktree-path <slot>`.
+3. **Models (#3147):** Walk on Neon high then Opus medium (`usage-gate.py pick --role muggle`); Audit runs #1 on Neon high and #2 on Opus medium with #1's raw screenshots only. Only Claude runs the blind hook (#1940).
+4. **Close (#2959):** send report/screenshots to `qa-sdet`; dispatch `ux-uat` (T1 to T4 + Gate E if visuals changed) and hand T3/T4 screenshots to `bot:sales-agent` (`--type handoff`). `qa-sdet` posts `UX-UI-WALK: PASS | HOLD` only after both arrive.
+5. **Store releases (#2669, #2679):** App/Play Store submissions need `UX-UI-WALK: PASS` (`mode: full`, `platform: ios|android`) at release SHA across shipped simulators (`orca-emulator`, `orca-emulator-android`).
 
-   Pass both the UX and the Sales verdicts to `qa-sdet`, who posts `UX-UI-WALK: PASS | HOLD` only after both arrive. A missing verdict is NOT RUN, so the Walk is a HOLD.
+## Starting and watching a worker
 
-**Store releases (#2669, #2679):** an App Store or Google Play submission needs `UX-UI-WALK: PASS` with `mode: full` and `platform: ios` or `platform: android` at the release sha. Each project walks only the phone and tablet platforms it ships: iPhone and iPad in the iOS Simulator (`orca-emulator`), phone and tablet in the Android Emulator (`orca-emulator-android`). A TV or other non-phone store app follows its own project release gate instead. release-manager submits only with a PASS on file. Physical device push, lock screen, watch and biometric checks stay the owner's TestFlight or internal track check.
-
-**PM on another model family:** whenever you work or grill with `architect-pm`, start it with `--avoid-family <your family>` so the two of you never share one model's blind spot (`team.md` rule table).
-
-## Starting a worker
-
-Host ssh work routes to a Claude worker. **Usage gate (never run out of AI usage)**, before every `worker-start`:
-
-- Pick: `~/dotfiles/script/usage-gate.py pick --role <role>` takes the chain's first allowed entry; pace only ranks builder picks (a pool under 5 points per day goes last). An entry with fewer weekly points left than `low_headroom_pct` (`usage-gate.config.json`, default 10) is skipped while a measured healthy entry is allowed; with none, the pick stays and its JSON says `low_headroom`. Grok has no usage reading, so this never skips Grok (#2819). Strong roles other than `qa-sdet` never receive Grok. `worker-startup.sh` runs `pick` after placement with `--host <placed host>` and the task-fit flags. A verifier adds `--avoid-family <author family>`, a grill or analysis worker `--avoid-family <coordinator family>`.
-- Check: `python3 ~/dotfiles/script/usage-gate.py check --provider <claude|antigravity|grok>`. Exit 0 allows (the daily spread is a hint: `pacing: prefer a lighter model`). Exit 3 blocks only when fresh real usage plus the running-worker reserve reaches the weekly ceiling: Claude 99%, Antigravity pool 95% for `--role elon`, 90% otherwise (`worker_ceilings` in `usage-gate.config.json`, #2515). Take the next provider that passes; only the usage gate on real readings may stop spawning.
-- Pause: `pauses` in `~/dotfiles/script/usage-gate.config.json` lists `{"provider", "until", "reason"}`; `check` and `pick` block it until local midnight starting the `until` date.
-- Readings older than five minutes, missing or expired are re-read (Claude OAuth usage, Antigravity quota); a failed read exits 4 `unknown` with reason and source: continue and report it. On a provider stop message, check fresh usage and move the queue to a provider with headroom.
-- `usage-gate.py show` lists each reading's source, age and reset time (and Antigravity points per day left). The gate never stops a running worker. Never raise a ceiling without Mingster.
-- The `usage-gate-hook.py` PreToolUse hook denies only a start over the real ceiling and warns on unknown readings. `USAGE_GATE_OVERRIDE='<reason>'` records a routing choice and never bypasses the ceiling. It never reuses its 30 second cached allow for Antigravity (#2515).
-- Record each unavailable provider's reset time in the status report.
-- Write a brief in its own Bash call, then spawn in the next: `guard-bash.py` reads the whole command, so one combined call can be denied before the brief is written.
-- Browser work starts only on a host with the browser: `--force-host chrome-dev|line-desktop|host-file` on `worker-startup.sh` (no `--on`).
-- Another host: run `~/dotfiles/script/bun-pin-check.sh <host> <repo>` first (warns only; many init-time `ReferenceError` failures usually mean an old bun). With `--on <host>` pass `--base-branch origin/main --setup run`; the repo's setup hook (Orca settings or `orca.yaml`) is `~/dotfiles/script/worktree-setup.sh` (fetch, fast-forward, `bun install` when `node_modules` is missing), and `wait-for-setup` holds the start. A `new-top-level` worktree has no dependencies.
-
-1. Title every worker `#<issue>|<role>`, with an optional `|free text` suffix (a verifier uses its PR number), passed with `--task-title`; `worker-startup.sh` refuses any other `--title`. Start with `--worktree new-child --name <role>-<short-job> --base-branch origin/main` (never `--no-parent`), from a project worktree that has `.claude/agents` (`--agent` fails without them); cross-project work names the other worktree in the spec. Confirm the status bar matches the pick flags.
-2. **Delivery check** within 2 minutes: `~/.claude/skills/orca-team/worker-start-check.sh <dispatch>` (exit 1: not accepted; no worker panes), then `worker-show` and `worker-read --source auto`; record requested and effective model, Dispatch ID and host. On `outcome_unknown` or failure, inspect `failedStage` and `residualResources` per Orca's `orchestration` recovery-and-cleanup reference (unknown is not failed); retry only on positive process-state evidence.
-3. Status reports name each worker's worktree (under `~/orca/workspaces/<project>`).
-4. **Close:** after a settled report, `~/.claude/skills/orca-team/worker-pane-close.sh --release <dispatch_id>` (native `worker-release`), then confirm its terminals left `orca terminal list`. Shared worktree paths, task completion and shell exit alone never authorize closing terminals or deleting source. Remove a worktree only after merge; keep unknown or live resources and unmerged work. Listen with `check --run <run> --wait` and `orca-reply.sh`.
-
-## Watching a worker
-
-1. Heartbeats do not prove progress. Wait in slices of at most 15 minutes (`orca orchestration check --run <child> --wait --types worker_done,escalation,status,question,decision_gate --timeout-ms 900000`; never poll `worker-list`, `check --terminal`, grep or sleep loops); after each wake or empty slice run `~/.claude/skills/orca-team/worker-watch.sh <run_id>`. Exit 4 names a worker that is STOPPED (provider limit, "Context limit reached", network), IDLE, BLOCKED_DIALOG (trust prompt), BLOCKED_APPROVAL (approve or deny at once) or LOW_CONTEXT (ctx 80% or more). On IDLE or network STOPPED send the `orca-team` resume line at once: `orca terminal send --terminal <handle> --text "Resume the assigned task and report its outcome." --enter`.
-2. Heartbeats and "Setup succeeded" need only an ack. Report to the user only `worker_done`, an escalation, a question or a stopped worker. A completed dispatch rejects messages (`dispatch_inactive`): send a new dispatch.
-3. On a provider limit, keep the worktree, check fresh usage and process state, and move the same Task to a provider with headroom only after positive exit evidence; a notice or `stop_unknown` alone never authorizes abandon or a duplicate launch.
-4. Every spec says: at about 80% context or the worker budget warning (120 turns), commit (never push) and send `worker_done --outcome failed` with "context exhausted" and a "what is left" list written with the `handoff` skill (`~/.agents/skills/handoff/SKILL.md`), and never start a big step past that point. On LOW_CONTEXT, request it; start a successor only after settlement or proven exit.
-5. A deploy or release-manager worker gets 10 minute slices and steps, except the development pass regression suite (up to 20 minutes; the Ten minute limit in the deploy skill). No new screen output means stuck: stop the hung process, restart or report; never keep waiting on a deploy.
-6. **Superseded dispatch:** inspect both dispatches and their exact resources; settle the old attempt natively only on positive process-state and settlement evidence; preserve resources still used by the replacement; record it before the next status report. A shipped replacement does not prove the old one exited.
-7. When the provider that gives the verifier a different family is out, wait for its reset if it lands before the deadline. Never review with the author's family.
-8. **Bounded runtime:** dev servers and long suites run in the background (log path and owned PID recorded), each wait bounded (`timeout 600` or the tool timeout), never bare `tail -f` or an unbounded loop. On timeout inspect progress and stop only processes the worker owns, never shared servers.
-9. **Reaching a running worker:** `~/dotfiles/script/orca-reply.sh --to <handle> --id <msg id> --body "<text>"` (`--subject "<s>"` in place of `--id` for a new message; a bare `orca orchestration reply` leaves an idle session asleep), or send to `dispatch:<id>`; a plain `send` to a terminal handle can land in a mailbox nobody reads. Within 2 minutes `orca terminal read --terminal <handle> --screen` must show it acting; if not, resend with `orca terminal send --terminal <handle> --text "<message>" --enter`.
+- Write brief in one Bash call, spawn in the next. Title `#<issue>|<role>` (`--worktree new-child --name <role>-<short-job> --base-branch origin/main`, never `--no-parent`).
+- Verify delivery within 2m: `~/.claude/skills/orca-team/worker-start-check.sh <dispatch>`, `worker-show`, `worker-read --source auto`. Retry only on positive exit evidence.
+- Wait in <= 15m slices (`orca orchestration check --run <child> --wait --types worker_done,escalation,status,question,decision_gate --timeout-ms 900000`, no poll loops), then run `~/.claude/skills/orca-team/worker-watch.sh <run_id>` (10m slices for deploys, 20m for regression). Resume IDLE/network STOPPED with `orca terminal send --terminal <handle> --text "Resume the assigned task and report its outcome." --enter`.
+- Reach workers via `~/dotfiles/script/orca-reply.sh --to <handle> --id <msg id> --body "<text>"` (or `--subject` / `dispatch:<id>`); confirm on screen within 2m.
+- At ~80% context or 120 turns, worker commits (no push) and sends `worker_done --outcome failed` using `.agents/skills/poteto-mode/playbooks/pause-safely.md`. Move tasks on provider limit only after positive exit evidence; never review with author's family.
+- Close settled workers via `~/.claude/skills/orca-team/worker-pane-close.sh --release <dispatch_id>`; remove worktrees only after merge. Bound dev servers/suites with saved PIDs and `timeout 600`.
