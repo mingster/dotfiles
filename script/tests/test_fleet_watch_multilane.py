@@ -763,6 +763,48 @@ class HardwareDrivenConcurrency(unittest.TestCase):
         self.assertFalse(at_max_ok)
         self.assertEqual(env_mock.call_count, 1)
 
+    def test_local_headroom_resolves_local_host_name(self):
+        # Review blocker: with local_host='primary-code-host' and issue_scan.host='local',
+        # local headroom checks must resolve 'local' via _host_start_key before indexing loads/ceilings/caps.
+        issues = {APP_A: [make_issue(i, files=('src/f%d.ts' % i,)) for i in range(1, 5)]}
+        for label, load_1m, expected_starts in (
+            ('at_ceiling', 12.0, 0),
+            ('room_for_one', 11.0, 1),
+        ):
+            with self.subTest(case=label):
+                cfg = base_config(
+                    repos=[APP_A],
+                    # Explicit max_workers=8 ensures at_max_workers does not mask the local headroom guards.
+                    work_order={'min_active': 4, 'target_workers': 8, 'max_workers': 8},
+                    host_caps={'primary-code-host': 8},
+                    host_load_ceilings={'primary-code-host': 12},
+                )
+                cfg['local_host'] = 'primary-code-host'
+                cfg['issue_scan']['host'] = 'local'
+                loads = {'primary-code-host': (load_1m, 24, load_1m, 32.0)}
+                starts = []
+                fleet_watch_test_env.guard_gh_writes(self)
+                with patch.object(fw, 'run_gh', return_value=0), \
+                        patch.object(fw, 'brief_lint_missing', return_value=[]), \
+                        patch.object(fw, 'local_repo_selector', return_value='id:repo-1'):
+                    fw.begin_pass_counts()
+                    fw.set_pass_host_loads(loads)
+                    _n, bits = fw.issue_scan_pass(
+                        cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, [],
+                        list_issues=lambda repo: issues.get(repo, []),
+                        pr_fetch=lambda _r: [],
+                        list_claimed=lambda _r: [],
+                        gate_check=lambda _c: True,
+                        admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0, 'cap': 8},
+                        start_worker=lambda cmd: (starts.append(cmd), 0)[1],
+                        host_loads=loads,
+                    )
+                    fw._PASS = None
+                self.assertEqual(len(starts), expected_starts, bits)
+                if expected_starts == 0:
+                    self.assertIn('issue_scan_refused_local=load_ceiling', bits)
+                self.assertEqual(fw.hardware_host_headroom('local', cfg, loads, occupied=0)['load_1m'], load_1m)
+
 
 class CrossPassOverlapAndTerminalTitle(unittest.TestCase):
     def test_cross_pass_overlap_against_claimed_issue_and_open_pr(self):

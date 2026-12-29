@@ -9065,6 +9065,7 @@ def hardware_host_headroom(host, config, host_loads=None, occupied=0, pending=0)
     already made or queued on ``host`` during this pass since the snapshot and is subtracted from remaining
     CPU, memory, and cap headroom so a single pass never overloads one host (#3184)."""
     config = config or {}
+    host = _host_start_key(host, config)
     pending = max(0, int(pending or 0))
     loads = read_fleet_host_loads(config, host_loads)
     if not isinstance(loads, dict) or host not in loads:
@@ -14519,8 +14520,9 @@ def free_slots_line(config, workers, log_bits, host_loads=None):
         cap = receipt.get('cap')
         occupied = receipt.get('occupied') or 0
         room = (config['host_caps'][host] if cap is None else cap) - occupied
-        if isinstance(loads, dict) and host in loads:
-            hw = hardware_host_headroom(host, config, loads, occupied=occupied, pending=pass_host_started(host, config))
+        host_key = _host_start_key(host, config)
+        if isinstance(loads, dict) and host_key in loads:
+            hw = hardware_host_headroom(host_key, config, loads, occupied=occupied, pending=pass_host_started(host_key, config))
             if hw['breached']:
                 room = 0
             elif hw['addable'] is not None:
@@ -15384,8 +15386,9 @@ def _issue_scan_pass(
         base_occupied = receipt.get('occupied') or 0
         pending_here = max(pass_starts.get(candidate, 0), pass_host_started(candidate, config)) + waiting_there
         occupied_now = base_occupied + pending_here
-        if isinstance(effective_loads, dict) and candidate in effective_loads:
-            hw = hardware_host_headroom(candidate, config, effective_loads, occupied=base_occupied, pending=pending_here)
+        candidate_key = _host_start_key(candidate, config)
+        if isinstance(effective_loads, dict) and candidate_key in effective_loads:
+            hw = hardware_host_headroom(candidate_key, config, effective_loads, occupied=base_occupied, pending=pending_here)
             if hw['breached'] or (hw['addable'] is not None and hw['addable'] <= 0):
                 why = hw['reason'] or 'load_ceiling'
                 log_bits.append('issue_scan_refused_%s=%s' % (candidate, why))
@@ -15460,10 +15463,11 @@ def _issue_scan_pass(
         for repo, row in candidates:
             defer_issue(state, now, repo, row['number'], 'host_cap', deferred, notices, log_bits, persist_state)
         return notices, log_bits
-    if not spill_hosts and isinstance(effective_loads, dict) and host in effective_loads:
+    host_key = _host_start_key(host, config)
+    if not spill_hosts and isinstance(effective_loads, dict) and host_key in effective_loads:
         local_hw = hardware_host_headroom(
-            host, config, effective_loads,
-            occupied=(admission.get('occupied') or 0), pending=max(extra_starts, pass_host_started(host, config)),
+            host_key, config, effective_loads,
+            occupied=(admission.get('occupied') or 0), pending=max(extra_starts, pass_host_started(host_key, config)),
         )
         if local_hw['breached'] or (local_hw['addable'] is not None and local_hw['addable'] <= 0):
             why = local_hw['reason'] or 'load_ceiling'
@@ -15498,9 +15502,10 @@ def _issue_scan_pass(
     def local_is_full():
         local_waiting = sum(1 for item in waiting if not item.placement)
         pending_local = max(extra_starts, pass_host_started(host, config)) + local_waiting
-        if not remote_hosts and isinstance(effective_loads, dict) and host in effective_loads:
+        local_key = _host_start_key(host, config)
+        if not remote_hosts and isinstance(effective_loads, dict) and local_key in effective_loads:
             local_hw = hardware_host_headroom(
-                host, config, effective_loads,
+                local_key, config, effective_loads,
                 occupied=(admission.get('occupied') or 0), pending=pending_local,
             )
             if local_hw['breached'] or (local_hw['addable'] is not None and local_hw['addable'] <= 0):
