@@ -168,7 +168,7 @@ class RoleRouting(unittest.TestCase):
             ('ready-for-agent', 'role:ops'): ('release-manager', 'release-manager', None),
             ('ready-for-agent', 'role:ops', 'size:L'): ('release-manager', 'release-manager', 'strong'),
             ('ready-for-agent', 'role:secops'): ('secops-finops', 'secops-finops', None),
-            ('ready-for-agent', 'role:growth'): ('sales-marketing', 'sales-marketing', None),
+            ('ready-for-agent', 'role:growth'): ('bot:sales-agent', 'bot:sales-agent', None),
             ('ready-for-agent', 'role:support'): ('support-csm', 'support-csm', None),
         }
         for labels, want in cases.items():
