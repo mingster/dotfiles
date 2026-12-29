@@ -15687,14 +15687,19 @@ def _issue_scan_pass(
 
     repos = scan.get('repos') or []
     ready_issues_cache = {}
+    ready_issues_pr_failed = set()
 
     def ready_issues_for(target_repo):
-        if target_repo not in ready_issues_cache:
-            fetched = (list_issues or fetch_ready_issues)(target_repo)
-            if fetched is not None:
-                ready_issues_cache[target_repo] = fetched
-            return fetched
-        return ready_issues_cache[target_repo]
+        if target_repo in ready_issues_cache:
+            return ready_issues_cache[target_repo]
+        if target_repo in ready_issues_pr_failed:
+            return None
+        fetched = (list_issues or fetch_ready_issues)(target_repo)
+        if fetched is None:
+            ready_issues_pr_failed.add(target_repo)
+            return None
+        ready_issues_cache[target_repo] = fetched
+        return fetched
 
     def pr_has_planned_fix_round(target_repo, pr_row):
         """True when a ready-for-agent issue for ``pr_row`` already carries `## Fix round` (#3239)."""
@@ -16662,10 +16667,6 @@ def _issue_scan_pass(
             errors = []
             for idx, (item, (result, error)) in enumerate(zip(batch, results)):
                 if error is not None:
-                    pending_list = issue_pending.get(item.repo, [])
-                    if item.row['number'] in pending_list:
-                        pending_list.remove(item.row['number'])
-                    pending_at.get(item.repo, {}).pop(str(item.row['number']), None)
                     errors.append(error)
                     continue
                 code, reason = start_result_parts(result)
@@ -16684,13 +16685,6 @@ def _issue_scan_pass(
                             continue
                 settle(item, result)
             if errors:
-                for queued in retry_batch:
-                    pending_list = issue_pending.get(queued.repo, [])
-                    if queued.row['number'] in pending_list:
-                        pending_list.remove(queued.row['number'])
-                    pending_at.get(queued.repo, {}).pop(str(queued.row['number']), None)
-                if persist_state:
-                    persist_state()
                 raise errors[0]
             batch = retry_batch
 

@@ -617,13 +617,10 @@ class RefusedStartRules(FleetWatch3239Base):
 
         with self.assertRaises(RuntimeError):
             self.run_pass(issues=[make_issue()], prs=[pr], state=state, start_result=crash_mid_start)
-        # No permanent rework_pending mark was written, and error cleanup cleared issue_scan_pending.
+        # Only expiring issue_scan_pending remains (no permanent rework_pending mark).
+        self.assertEqual(state['issue_scan_pending'][REPO], [5])
         self.assertNotIn(HEAD, state.get('issue_scan_rework_pending', {}).get(REPO, {}))
         self.assertEqual(state.get('issue_scan_rework_rounds', {}).get(REPO, {}).get('9', 0), 0)
-
-        # Simulate a hard SIGTERM kill that persisted issue_scan_pending before exit without running cleanup.
-        state['issue_scan_pending'] = {REPO: [5]}
-        state['issue_scan_pending_at'] = {REPO: {'5': NOW}}
 
         # Within the 600s pending window, the issue is held as claimed.
         starts_during, _n1, bits1, _st1, _a1 = self.run_pass(
