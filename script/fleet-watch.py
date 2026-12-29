@@ -11370,8 +11370,11 @@ def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_prov
         return None
     if not isinstance(data, dict):
         return None
-    if getattr(proc, 'returncode', 0) != 0 and data.get('selected'):
-        data = dict(data, selected=None)
+    rc = getattr(proc, 'returncode', 0)
+    if rc != 0:
+        data = dict(data, _returncode=rc)
+        if data.get('selected'):
+            data = dict(data, selected=None)
     if not data.get('selected'):
         for candidate in data.get('candidates') or []:
             if isinstance(candidate, dict) and candidate.get('verdict') in ('blocked', 'unknown'):
@@ -16982,6 +16985,13 @@ def reconcile_remote_completions(config, state, workers, messages, rpc_call):
         dispatch = worker.get('dispatchId')
         if not isinstance(dispatch, str) or not dispatch or release_held(state, dispatch):
             continue
+        limit_deferred = state.get('claude_model_limit_deferred')
+        if isinstance(limit_deferred, dict) and dispatch in limit_deferred:
+            continue
+        limit_handled = state.get('claude_model_limit_handled')
+        if (isinstance(limit_handled, dict) and isinstance(limit_handled.get(dispatch), dict)
+                and limit_handled[dispatch].get('restarted')):
+            continue
         outcome = 'succeeded' if settled in (None, 'succeeded') else 'failed'
         synthesized = {
             'id': 'remote-reconciled:' + dispatch,
@@ -17483,20 +17493,21 @@ def grok_weekly_limit_watch(config, workers, read=None, now=None, state=None):
 
 CLAUDE_MODEL_LIMIT_FALLBACK_SECONDS = 2 * 3600
 _CLAUDE_ANSI_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
-_CLAUDE_LIMIT_PREFIX = r'(?:[^\w"\'`+\-|│]{0,6}|(?:api\s+)?error(?:\s+\d+)?:\s*(?:\d{3}\s+)?|claude(?:\s+code)?:\s*)'
+_CLAUDE_LIMIT_PREFIX = r'(?:[^\w"\'`+\-|│]{0,6}|(?:api\s+)?error(?:\s+\d+)?:\s*(?:\d{3}\s+)?|claude(?:\s+(?:code|ai))?:\s*)'
 _CLAUDE_MODEL_LIMIT_RE = re.compile(
     r'^' + _CLAUDE_LIMIT_PREFIX
     + r"you(?:'ve|\u2019ve| have)?\s+hit\s+your\s+"
     + r'(?:(?:claude\s+)?(?:(?P<model>fable|opus|sonnet|haiku)\s+)?(?:weekly\s+|usage\s+)?'
     + r'|(?:weekly\s+|usage\s+)(?:claude\s+)?(?P<model_after>fable|opus|sonnet|haiku)\s+)?limit\b'
-    + r'|^' + _CLAUDE_LIMIT_PREFIX + r'(?:claude(?:\s+code)?\s+)?usage[_\s-]?limit[_\s-]?reached\b'
+    + r'|^' + _CLAUDE_LIMIT_PREFIX + r'(?:claude(?:\s+(?:code|ai))?\s+)?usage[_\s-]?limit[_\s-]?reached\b'
     + r'|^(?:(?:api\s+)?error(?:\s+\d+)?:\s*(?:\d{3}\s+)?|api\s+error\s+\d{3}\s+)?'
     + r'\{[^\n]*"(?:code|type|error|reason)"\s*:\s*"usage[_\s-]?limit[_\s-]?reached"'
-    + r'|^' + _CLAUDE_LIMIT_PREFIX + r'(?:claude(?:\s+code)?\s+)?'
+    + r'|^' + _CLAUDE_LIMIT_PREFIX + r'(?:claude(?:\s+(?:code|ai))?\s+)?'
     + r'(?:(?P<weekly_model>fable|opus|sonnet|haiku)\s+)?weekly\s+limit'
     + r'(?:\s+(?:reached|exceeded|hit))?(?:\s*[·•\u2219.,:;!\-\u2013\u2014]|\s+resets?\b|\s*$)',
     re.I,
 )
+_CLAUDE_PIPE_EPOCH_RE = re.compile(r'usage[_\s-]?limit[_\s-]?reached\s*\|\s*(\d{10,13})\b', re.I)
 _CLAUDE_WEEKLY_WARNING_RE = re.compile(
     r'^\s*[^\w"\'`+\-|│]{0,6}(?:claude(?:\s+code)?\s+)?'
     r'(?:(?:fable|opus|sonnet|haiku)\s+)?weekly\s+limit\s*[:\-]\s*[1-9]\d*\s*%\s*left\b',
@@ -17685,6 +17696,18 @@ def _parse_reset_in_text(text, now):
         parsed = _parse_iso_future(iso_match.group(1), now)
         if parsed is not None:
             return parsed
+
+    pipe_match = _CLAUDE_PIPE_EPOCH_RE.search(text)
+    if pipe_match:
+        try:
+            val = float(pipe_match.group(1))
+        except ValueError:
+            val = None
+        if val is not None and math.isfinite(val):
+            if val > 1e12:
+                val /= 1000.0
+            if val > now:
+                return _utc_iso(val), val
 
     in_match = _CLAUDE_RESET_IN_RE.search(text)
     if in_match and any(in_match.groups()):
@@ -17995,7 +18018,8 @@ def _worker_pick_role(w, own_row=None):
 def _pick_backup_for_claude_limit(paused_model, role, pick_fn, avoid_family=None, host=None):
     """Pick a backup (agent, model) via usage-gate.py pick, never reusing claude/<paused_model>.
 
-    Fails closed (returns None) when all backup models are blocked/paused (exit 3) or pick fails.
+    Returns ('ok', (agent, model)), ('blocked', None) when all backups are genuinely blocked/paused
+    (usage-gate.py pick exit 3), or ('transient', reason) on timeout/unreadable output/exit 4/exception.
     """
     gate = _sibling('usage_gate_family', 'usage-gate.py')
     norm_paused = gate.claude_model(paused_model)
@@ -18011,23 +18035,26 @@ def _pick_backup_for_claude_limit(paused_model, role, pick_fn, avoid_family=None
             fallback_kw = {k: v for k, v in kwargs.items() if k != 'skip_model'}
             data = pick_fn(role, **fallback_kw) if fallback_kw else pick_fn(role)
         except Exception:
-            return None
+            return 'transient', 'pick_error'
     except Exception:
-        return None
+        return 'transient', 'pick_error'
     if not isinstance(data, dict):
-        return None
+        return 'transient', 'pick_unavailable'
+    rc = data.get('_returncode', 0)
+    if isinstance(rc, int) and rc not in (0, 3):
+        return 'transient', 'pick_rc_%d' % rc
     selected = data.get('selected')
     if not isinstance(selected, dict):
-        return None
+        return 'blocked', None
     if selected.get('eligible') is False or selected.get('verdict') == 'blocked':
-        return None
+        return 'blocked', None
     agent = selected.get('provider') or selected.get('agent')
     model = selected.get('model')
     if not isinstance(agent, str) or not agent or not isinstance(model, str) or not model:
-        return None
+        return 'blocked', None
     if agent.lower() == 'claude' and norm_paused and gate.claude_model(model) == norm_paused:
-        return None
-    return agent, model
+        return 'blocked', None
+    return 'ok', (agent, model)
 
 
 def _claude_limit_restart_args(w, old_dispatch_id, run_id, config, agent, model):
@@ -18066,11 +18093,11 @@ def _claude_limit_restart_args(w, old_dispatch_id, run_id, config, agent, model)
 
 def _read_claude_worker_output(w, config, read, rpc_call):
     """Read terminal output (or remote transcript) for a failed/stopped worker; returns '' on read error."""
-    terminal = worker_terminal_handle(w)
-    remote = worker_is_remote(w, config)
-    env = remote_environment(w) if remote else ''
-    try:
-        if terminal:
+    terminal = w.get('_host_terminal') or worker_terminal_handle(w)
+    remote = worker_is_remote(w, config) or bool(w.get('_host'))
+    env = (w.get('_host') or (remote_environment(w) if remote else ''))
+    if terminal:
+        try:
             if read is not None:
                 raw = read(terminal, env)
             else:
@@ -18078,11 +18105,15 @@ def _read_claude_worker_output(w, config, read, rpc_call):
                     'terminal', 'read', '--terminal', terminal, '--screen',
                     *(['--environment', env] if env else []),
                 ))
-            return raw if isinstance(raw, str) else ''
-        if read is None and env and w.get('dispatchId'):
+            if isinstance(raw, str) and raw:
+                return raw
+        except SEND_ERRORS:
+            pass
+    if read is None and env and w.get('dispatchId'):
+        try:
             return '\n'.join(remote_grok_lines(w.get('dispatchId'), env))
-    except SEND_ERRORS:
-        return ''
+        except SEND_ERRORS:
+            return ''
     return ''
 
 
@@ -18095,6 +18126,7 @@ def claude_model_limit_watch(
 
     Non-quota failures (test failures, syntax errors, auth errors) write no pause and trigger no restart.
     When all backup models are blocked/paused (usage-gate.py pick exit 3), fails closed without restarting or crashing.
+    Deferred restarts reuse the first pass's recorded pause without re-reading the screen or extending the expiry.
     """
     now = time.time() if now is None else float(now)
     state = state if isinstance(state, dict) else {}
@@ -18104,48 +18136,65 @@ def claude_model_limit_watch(
     if not isinstance(handled, dict):
         handled = {}
         state['claude_model_limit_handled'] = handled
+    deferred = state.setdefault('claude_model_limit_deferred', {})
+    if not isinstance(deferred, dict):
+        deferred = {}
+        state['claude_model_limit_deferred'] = deferred
     summary = {'paused': [], 'restarted': [], 'blocked': [], 'deferred': [], 'notices': []}
+    restarted_tasks = set()
     for w in workers or []:
         if not _worker_failed_or_stopped(w):
             continue
         did = w.get('dispatchId')
         if not isinstance(did, str) or not did or did in handled:
             continue
-        is_claude, worker_model = _worker_claude_identity(w, state=state)
-        if not is_claude:
-            continue
-        raw_output = _read_claude_worker_output(w, config, read, rpc_call)
-        if not raw_output:
-            continue
-        hit = detect_claude_model_quota_limit(raw_output, worker_model=worker_model, now=now)
-        if hit is None:
-            continue
-
-        model = hit['model']
-        until_iso = hit['until']
-        pause_reason = 'runtime Claude %s quota limit (%s)' % (model, hit['marker'])
-        pause_res = write_claude_model_runtime_pause(model, until_iso, pause_reason, now=now, path=pauses_path)
         own = _own_row(state, did)
-        if not pause_res['ok']:
-            err = pause_res.get('error') or 'unknown'
-            if own is not None:
-                own['startup_handled'] = True
-            handled[did] = {'model': model, 'until': until_iso, 'restarted': False, 'reason': err, 'at': now}
-            log_fleet_watch('claude_model_limit_pause_failed dispatch=%s provider=%s err=%s' % (did, hit['provider'], err))
-            summary['blocked'].append({'dispatchId': did, 'provider': hit['provider'], 'model': model, 'reason': err})
-            summary['notices'].append(Urgent(
-                'claude model limit on %s (%s): could not write runtime pause (%s); failover restart skipped'
-                % (did, hit['provider'], err)
-            ))
-            continue
+        prior_deferred = deferred.get(did) if isinstance(deferred.get(did), dict) else None
+        if prior_deferred is not None and prior_deferred.get('model') and prior_deferred.get('provider'):
+            model = prior_deferred['model']
+            provider = prior_deferred['provider']
+            effective_until = prior_deferred.get('until') or ''
+            deferred_entry = prior_deferred
+        else:
+            is_claude, worker_model = _worker_claude_identity(w, state=state)
+            if not is_claude:
+                continue
+            raw_output = _read_claude_worker_output(w, config, read, rpc_call)
+            if not raw_output:
+                continue
+            hit = detect_claude_model_quota_limit(raw_output, worker_model=worker_model, now=now)
+            if hit is None:
+                continue
 
-        effective_until = (pause_res.get('entry') or {}).get('until') or until_iso
-        log_fleet_watch('claude_model_limit_pause=%s until=%s dispatch=%s written=%s' % (
-            hit['provider'], effective_until, did, '1' if pause_res['written'] else '0'))
-        summary['paused'].append({
-            'dispatchId': did, 'provider': hit['provider'], 'model': model,
-            'until': effective_until, 'written': pause_res['written'],
-        })
+            model = hit['model']
+            provider = hit['provider']
+            until_iso = hit['until']
+            pause_reason = 'runtime Claude %s quota limit (%s)' % (model, hit['marker'])
+            pause_res = write_claude_model_runtime_pause(model, until_iso, pause_reason, now=now, path=pauses_path)
+            if not pause_res['ok']:
+                err = pause_res.get('error') or 'unknown'
+                if own is not None:
+                    own['startup_handled'] = True
+                handled[did] = {'model': model, 'until': until_iso, 'restarted': False, 'reason': err, 'at': now}
+                log_fleet_watch('claude_model_limit_pause_failed dispatch=%s provider=%s err=%s' % (did, provider, err))
+                summary['blocked'].append({'dispatchId': did, 'provider': provider, 'model': model, 'reason': err})
+                summary['notices'].append(Urgent(
+                    'claude model limit on %s (%s): could not write runtime pause (%s); failover restart skipped'
+                    % (did, provider, err)
+                ))
+                continue
+
+            effective_until = (pause_res.get('entry') or {}).get('until') or until_iso
+            log_fleet_watch('claude_model_limit_pause=%s until=%s dispatch=%s written=%s' % (
+                provider, effective_until, did, '1' if pause_res['written'] else '0'))
+            summary['paused'].append({
+                'dispatchId': did, 'provider': provider, 'model': model,
+                'until': effective_until, 'written': pause_res['written'],
+            })
+            deferred_entry = {
+                'provider': provider, 'model': model, 'until': effective_until,
+                'marker': hit['marker'], 'at': now,
+            }
 
         tid = worker_task_id(w)
         other_active = bool(tid) and any(
@@ -18154,49 +18203,68 @@ def claude_model_limit_watch(
             for other in (workers or [])
         )
         already_retried = (
-            _retry_recorded(state, did)
+            (bool(tid) and tid in restarted_tasks)
+            or _retry_recorded(state, did)
             or (own is not None and (own.get('restarted') or own.get('retry_of') or own.get('quota_retry_of')))
             or other_active
         )
         if already_retried:
+            deferred.pop(did, None)
             handled[did] = {'model': model, 'until': effective_until, 'restarted': False, 'reason': 'already_retried', 'at': now}
             continue
 
         role = _worker_pick_role(w, own)
         avoid_family = (own or {}).get('avoid_family')
-        host = host_cap_name(remote_environment(w), config, None) if worker_is_remote(w, config) else None
-        backup = _pick_backup_for_claude_limit(model, role, pick_fn, avoid_family=avoid_family, host=host)
-        if backup is None:
+        host = host_cap_name(w.get('_host') or remote_environment(w), config, None) if (worker_is_remote(w, config) or w.get('_host')) else None
+        pick_status, backup = _pick_backup_for_claude_limit(model, role, pick_fn, avoid_family=avoid_family, host=host)
+        if pick_status == 'transient':
+            deferred[did] = deferred_entry
+            if own is not None:
+                own['startup_handled'] = True
+            if tid:
+                restarted_tasks.add(tid)
+            log_fleet_watch('claude_model_limit_pick_deferred=%s provider=%s role=%s reason=%s' % (
+                did, provider, role, backup))
+            summary['deferred'].append({
+                'dispatchId': did, 'provider': provider, 'model': model, 'reason': str(backup or 'pick_transient'),
+            })
+            continue
+        if pick_status != 'ok' or backup is None:
+            deferred.pop(did, None)
             if own is not None:
                 own['startup_handled'] = True
             handled[did] = {'model': model, 'until': effective_until, 'restarted': False, 'reason': 'no_backup', 'at': now}
-            log_fleet_watch('claude_model_limit_no_backup=%s provider=%s role=%s' % (did, hit['provider'], role))
-            summary['blocked'].append({'dispatchId': did, 'provider': hit['provider'], 'model': model, 'reason': 'no_backup'})
+            log_fleet_watch('claude_model_limit_no_backup=%s provider=%s role=%s' % (did, provider, role))
+            summary['blocked'].append({'dispatchId': did, 'provider': provider, 'model': model, 'reason': 'no_backup'})
             summary['notices'].append(Urgent(
                 'claude model limit on %s (%s paused until %s): no backup model available for %s; failover restart skipped'
-                % (did, hit['provider'], effective_until, role)
+                % (did, provider, effective_until, role)
             ))
             continue
 
         backup_agent, backup_model = backup
         start_args = _claude_limit_restart_args(w, did, '', config, backup_agent, backup_model)
         if not start_args:
+            deferred.pop(did, None)
             if own is not None:
                 own['startup_handled'] = True
             handled[did] = {'model': model, 'until': effective_until, 'restarted': False, 'reason': 'no_start_args', 'at': now}
-            log_fleet_watch('claude_model_limit_no_start_args=%s provider=%s' % (did, hit['provider']))
-            summary['blocked'].append({'dispatchId': did, 'provider': hit['provider'], 'model': model, 'reason': 'no_start_args'})
+            log_fleet_watch('claude_model_limit_no_start_args=%s provider=%s' % (did, provider))
+            summary['blocked'].append({'dispatchId': did, 'provider': provider, 'model': model, 'reason': 'no_start_args'})
             summary['notices'].append(Urgent(
                 'claude model limit on %s (%s paused until %s): missing restart metadata; failover restart skipped'
-                % (did, hit['provider'], effective_until)
+                % (did, provider, effective_until)
             ))
             continue
 
         if not start_fits_pass(agent_start_cost(backup_agent)):
+            deferred[did] = deferred_entry
             if own is not None:
                 own['startup_handled'] = True
+            if tid:
+                restarted_tasks.add(tid)
             log_fleet_watch('claude_model_limit_deadline=%s backup=%s/%s' % (did, backup_agent, backup_model))
-            summary['deferred'].append({'dispatchId': did, 'provider': hit['provider'], 'model': model, 'reason': 'deadline'})
+            summary['deferred'].append({'dispatchId': did, 'provider': provider, 'model': model, 'reason': 'deadline'})
             continue
 
         try:
@@ -18204,54 +18272,66 @@ def claude_model_limit_watch(
         except SEND_ERRORS as exc:
             reason, exit_code = exception_start_failure(exc)
             if exit_code in BABYSIT_DEFERRED_EXITS:
+                deferred[did] = deferred_entry
                 if own is not None:
                     own['startup_handled'] = True
+                if tid:
+                    restarted_tasks.add(tid)
                 log_fleet_watch('claude_model_limit_restart_deferred=%s backup=%s/%s rc=%s' % (
                     did, backup_agent, backup_model, reason or exit_code))
                 summary['deferred'].append({
-                    'dispatchId': did, 'provider': hit['provider'], 'model': model,
+                    'dispatchId': did, 'provider': provider, 'model': model,
                     'reason': reason or ('exit_%d' % exit_code),
                 })
                 continue
             code = orchestration_failure_log_code(exc)
+            deferred.pop(did, None)
             if own is not None:
                 own['startup_handled'] = True
             handled[did] = {'model': model, 'until': effective_until, 'restarted': False, 'reason': 'start_failed', 'at': now}
             log_fleet_watch('claude_model_limit_restart_failed=%s backup=%s/%s err=%s' % (
                 did, backup_agent, backup_model, code))
-            summary['blocked'].append({'dispatchId': did, 'provider': hit['provider'], 'model': model, 'reason': 'start_failed'})
+            summary['blocked'].append({'dispatchId': did, 'provider': provider, 'model': model, 'reason': 'start_failed'})
             summary['notices'].append(Urgent(
                 'claude model limit on %s (%s paused until %s): backup restart on %s/%s failed (%s)'
-                % (did, hit['provider'], effective_until, backup_agent, backup_model, reason or code)
+                % (did, provider, effective_until, backup_agent, backup_model, reason or code)
             ))
             continue
 
         if isinstance(result, int) and result != 0:
             if result in BABYSIT_DEFERRED_EXITS:
+                deferred[did] = deferred_entry
                 if own is not None:
                     own['startup_handled'] = True
+                if tid:
+                    restarted_tasks.add(tid)
                 log_fleet_watch('claude_model_limit_restart_deferred=%s backup=%s/%s rc=%d' % (
                     did, backup_agent, backup_model, result))
                 summary['deferred'].append({
-                    'dispatchId': did, 'provider': hit['provider'], 'model': model,
+                    'dispatchId': did, 'provider': provider, 'model': model,
                     'reason': 'start_rc_%d' % result,
                 })
                 continue
+            deferred.pop(did, None)
             if own is not None:
                 own['startup_handled'] = True
             handled[did] = {'model': model, 'until': effective_until, 'restarted': False, 'reason': 'start_rc_%d' % result, 'at': now}
             log_fleet_watch('claude_model_limit_restart_failed=%s backup=%s/%s rc=%d' % (
                 did, backup_agent, backup_model, result))
-            summary['blocked'].append({'dispatchId': did, 'provider': hit['provider'], 'model': model, 'reason': 'start_rc_%d' % result})
+            summary['blocked'].append({'dispatchId': did, 'provider': provider, 'model': model, 'reason': 'start_rc_%d' % result})
             summary['notices'].append(Urgent(
                 'claude model limit on %s (%s paused until %s): backup restart on %s/%s failed (exit %d)'
-                % (did, hit['provider'], effective_until, backup_agent, backup_model, result)
+                % (did, provider, effective_until, backup_agent, backup_model, result)
             ))
             continue
 
+        deferred.pop(did, None)
+        if tid:
+            restarted_tasks.add(tid)
         if not worker_terminal_released(w):
             try:
-                rpc_call('orchestration', 'worker-release', '--dispatch', did, *_env_args(w.get('_host') or ''))
+                rel_env = w.get('_host') or (remote_environment(w) if worker_is_remote(w, config) else '')
+                rpc_call('orchestration', 'worker-release', '--dispatch', did, *_env_args(rel_env))
             except SEND_ERRORS:
                 pass
 
@@ -18274,6 +18354,7 @@ def claude_model_limit_watch(
                     new_row.update({k: old_row[k] for k in ('repo', 'pr', 'head', 'avoid_family') if k in old_row})
             if _PASS is not None:
                 _PASS.restarted_dispatches.add(new_id)
+        count_worker_started()
         handled[did] = {
             'model': model, 'until': effective_until, 'restarted': True,
             'backup': '%s/%s' % (backup_agent, backup_model), 'new_dispatch': new_id, 'at': now,
@@ -18583,6 +18664,13 @@ def _main():
             holds_ok = False
             print('fleet-watch: done hold check skipped: %s' % (repr(error),), file=sys.stderr)
         try:
+            # Inspect failed/stopped Claude workers before reconcile_remote_completions closes remote terminals (#3219).
+            limit_res = claude_model_limit_watch(config, workers, state=state, now=now)
+            if isinstance(limit_res, dict):
+                notices += limit_res.get('notices') or []
+        except Exception as error:
+            print('fleet-watch: claude model limit check skipped: %s' % (repr(error),), file=sys.stderr)
+        try:
             if holds_ok:
                 notices += reconcile_remote_completions(config, state, workers, inv['messages'], rpc)
                 notices += send_done_hold_notices(state, workers, config, now, rpc)
@@ -18778,14 +18866,6 @@ def _main():
     idle_extra, idle_log = run_phase('idle_seat', idle_seat, ([], []))
     notices += idle_extra
     if inventory_ok:
-        # Pause any Claude sub-model that hit its runtime limit before reap/babysit/issue_scan pick models (#3219).
-        limit_res = run_phase(
-            'claude_model_limit',
-            lambda: claude_model_limit_watch(config, workers, state=state, now=now),
-            None, catch=True,
-        )
-        if isinstance(limit_res, dict):
-            notices += limit_res.get('notices') or []
         # Without the pass rows every worker looks gone: no reap, no sweep, and the reaper book is kept.
         notices += run_phase('reap', lambda: start_unknown_reaper(config, state, now, workers, rpc, _release_row), [])
         notices += run_phase('quiet_ready', lambda: quiet_ready_reaper(config, state, now, workers, rpc, _release_row, messages=inv['messages'], holds_ok=holds_ok), [], catch=True)
