@@ -670,6 +670,99 @@ class HardwareDrivenConcurrency(unittest.TestCase):
         self.assertIsNotNone(slots)
         self.assertIn('8 under target 28', slots)
 
+    def test_auto_capacity_counts_remote_environment_ids(self):
+        # Redesign #3184: remote rows carry an environment id, not a host name.
+        loads = {
+            'host-a': (10.0, 18, 9.0, 32.0),  # room for 8 more on top of 20 live => 28
+            'host-b': (18.0, 18, 18.0, 32.0),  # at ceiling => 0
+        }
+        workers = [
+            {
+                'dispatchId': 'dr%d' % i,
+                'dispatchStatus': 'ready',
+                'terminalState': 'active',
+                '_task_title': '#%d|fullstack-dev' % (900 + i),
+                'projection': {
+                    'liveness': {'verdict': 'unverifiable'},
+                    'host': {'kind': 'remote', 'id': 'env-host-a'},
+                },
+            }
+            for i in range(20)
+        ]
+        for label, work_order in (
+            ('omitted', {'min_active': 12}),
+            ('auto', {'min_active': 12, 'target_workers': 'auto', 'max_workers': 'auto'}),
+        ):
+            with self.subTest(work_order=label):
+                cfg = base_config(
+                    repos=[APP_A],
+                    work_order=work_order,
+                    host_caps={'host-a': 30, 'host-b': 30},
+                    host_load_ceilings={'host-a': 18, 'host-b': 18},
+                )
+                with patch.object(fw, '_environment_names', return_value={'env-host-a': 'host-a'}) as env_mock:
+                    fw.begin_pass_counts()
+                    fw.set_pass_host_loads(loads)
+                    try:
+                        limits = fw.work_order_limits(cfg, workers=workers)
+                        at_max = fw.at_max_workers(cfg, workers)
+                    finally:
+                        fw._PASS = None
+                self.assertEqual(limits, (12, 28, 28))
+                self.assertFalse(at_max)
+                self.assertEqual(env_mock.call_count, 1)
+
+    def test_unreadable_environment_list_holds_starts(self):
+        # Redesign #3184 failure path: unreadable env list leaves ids unmatched so capacity reads 8 and holds starts.
+        cfg = base_config(
+            repos=[APP_A],
+            work_order={'min_active': 12, 'target_workers': 'auto', 'max_workers': 'auto'},
+            host_caps={'host-a': 30, 'host-b': 30},
+            host_load_ceilings={'host-a': 18, 'host-b': 18},
+        )
+        loads = {
+            'host-a': (10.0, 18, 9.0, 32.0),
+            'host-b': (18.0, 18, 18.0, 32.0),
+        }
+        workers = [
+            {
+                'dispatchId': 'dr%d' % i,
+                'dispatchStatus': 'ready',
+                'terminalState': 'active',
+                '_task_title': '#%d|fullstack-dev' % (900 + i),
+                'projection': {
+                    'liveness': {'verdict': 'unverifiable'},
+                    'host': {'kind': 'remote', 'id': 'env-host-a'},
+                },
+            }
+            for i in range(20)
+        ]
+        # Pass 1: environment list returns nothing -> fails closed (cap=8, at_max_workers=True).
+        with patch.object(fw, '_environment_names', return_value={}) as env_mock:
+            fw.begin_pass_counts()
+            fw.set_pass_host_loads(loads)
+            try:
+                limits_fail = fw.work_order_limits(cfg, workers=workers)
+                at_max_fail = fw.at_max_workers(cfg, workers)
+            finally:
+                fw._PASS = None
+        self.assertEqual(limits_fail, (12, 8, 8))
+        self.assertTrue(at_max_fail)
+        self.assertEqual(env_mock.call_count, 1)
+
+        # Pass 2: readable list -> reads full capacity 28 and allows starts again.
+        with patch.object(fw, '_environment_names', return_value={'env-host-a': 'host-a'}) as env_mock:
+            fw.begin_pass_counts()
+            fw.set_pass_host_loads(loads)
+            try:
+                limits_ok = fw.work_order_limits(cfg, workers=workers)
+                at_max_ok = fw.at_max_workers(cfg, workers)
+            finally:
+                fw._PASS = None
+        self.assertEqual(limits_ok, (12, 28, 28))
+        self.assertFalse(at_max_ok)
+        self.assertEqual(env_mock.call_count, 1)
+
 
 class CrossPassOverlapAndTerminalTitle(unittest.TestCase):
     def test_cross_pass_overlap_against_claimed_issue_and_open_pr(self):

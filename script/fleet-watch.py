@@ -9022,9 +9022,10 @@ def _parse_host_load_sample(sample):
     return None
 
 
-def _host_occupied_count(host, config, workers):
+def _host_occupied_count(host, config, workers, env_names=None):
     if not workers:
         return 0
+    env_names = _resolve_env_names(workers, config, env_names)
     local_host = (config or {}).get('local_host')
     is_local = _is_local_coordinator_host(host, config)
     local_names = {'local', host}
@@ -9035,7 +9036,7 @@ def _host_occupied_count(host, config, workers):
         if not isinstance(w, dict) or not worker_row_is_live(w):
             continue
         raw_host = projection_host_id(w)
-        mapped = host_cap_name(raw_host, config, {})
+        mapped = host_cap_name(raw_host, config, env_names)
         if (mapped in local_names) if is_local else (mapped == host):
             count += 1
     return count
@@ -9114,11 +9115,12 @@ def hardware_fleet_capacity(config, host_loads=None, workers=None):
     loads = read_fleet_host_loads(config, host_loads)
     if not isinstance(loads, dict) or not loads:
         return None
+    env_names = _resolve_env_names(workers, config, None)
     hosts = list(loads.keys())
     total = 0
     seen_data = False
     for host in hosts:
-        occupied = _host_occupied_count(host, config, workers)
+        occupied = _host_occupied_count(host, config, workers, env_names=env_names)
         info = hardware_host_headroom(host, config, loads, occupied=occupied)
         if info['total_cap'] is not None:
             total += info['total_cap']
