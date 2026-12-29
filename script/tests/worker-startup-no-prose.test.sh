@@ -271,7 +271,7 @@ expect_started
 # ==============================================================================
 bad_tmp_spec="/tmp/ws-r12-bad-spec-$$.md"
 cp "$good_spec" "$bad_tmp_spec"
-trap 'rm -f "$bad_tmp_spec"; chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
+trap 'rm -f "$bad_tmp_spec"; rm -rf "${r16_tmp_home:-}"; chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 
 np_run "R12(3): --spec under /tmp/ refused" "$orca_stub" "" \
   --run run_r12_3a --spec "$bad_tmp_spec" --title "#12|fullstack-dev" \
@@ -538,6 +538,35 @@ NP_ENV_DISK_MODE=ok NP_ENV_GIT_ONLY_TRIES=1 NP_ENV_LOAD_SCRIPT="$tmp/load-np-dis
   --run run_r12_r4 --spec "$good_spec" --title "#14|fullstack-dev" \
   --agent claude --model claude-sonnet-5-5-medium --from term_coord --on rem-env --name n_r12_r4 --repo "path:$rem_app"
 expect_started
+
+# ==============================================================================
+# R16(4) #3203 / main 52455210200: real worker-preamble.py kickoff lines under /tmp/ HOME pass brief-lint.sh
+# ==============================================================================
+r16_tmp_home=$(mktemp -d /tmp/ws-r16-home.XXXXXX)
+mkdir -p "$r16_tmp_home/.agents/skills/poteto-mode" "$r16_tmp_home/.agents/skills/orca-adapter" "$r16_tmp_home/.claude/agents"
+printf 'worker\n' >"$r16_tmp_home/.agents/skills/poteto-mode/worker.md"
+printf 'skill\n' >"$r16_tmp_home/.agents/skills/poteto-mode/SKILL.md"
+printf 'adapter\n' >"$r16_tmp_home/.agents/skills/orca-adapter/ORCA-ADAPTER.md"
+printf 'role\n' >"$r16_tmp_home/.claude/agents/release-manager.md"
+r16_brief="$tmp/r16-real-preamble.md"
+{
+  "$PYTHON" "$root/script/worker-preamble.py" --role release-manager --home "$r16_tmp_home"
+  printf '\n'
+  cat "$good_spec"
+} >"$r16_brief"
+set +e
+r16_out=$(HOME="$r16_tmp_home" bash "$root/script/brief-lint.sh" "$r16_brief" 2>"$tmp/r16.err")
+r16_ec=$?
+set -e
+if [ "$r16_ec" = 0 ] && [ -z "$r16_out" ] \
+  && grep -qF "$r16_tmp_home/.agents/skills/poteto-mode/worker.md" "$r16_brief" \
+  && grep -qF "$r16_tmp_home/.claude/agents/release-manager.md" "$r16_brief"; then
+  ok
+else
+  bad "R16(4) #3203: real worker-preamble.py kickoff under /tmp/ HOME should pass brief-lint.sh (ec=$r16_ec, out=$r16_out, err=$(cat "$tmp/r16.err"))"
+fi
+rm -rf "$r16_tmp_home"
+r16_tmp_home=""
 
 echo "worker-startup-no-prose: $pass passed, $fail failed"
 [ "$fail" = 0 ]

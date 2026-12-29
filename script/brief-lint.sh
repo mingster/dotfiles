@@ -297,6 +297,11 @@ esac
 # Bytes, not characters: BSD awk in a UTF-8 locale dies with "towc: multibyte conversion failure" when match()
 # and substr() split a multibyte character (#1886). Every pattern below is ASCII, so byte mode matches the same.
 LC_ALL=C awk -v need_checks_local="$need_checks_local" -v verify_cmd="$verify_cmd" -v dotfiles_ok="$dotfiles_ok" -v need_refs="$need_refs" -v repo_root="${repo_dir:-$lint_here/..}" -v labels="$labels" '
+BEGIN {
+  home_tmp = ENVIRON["HOME"]
+  sub(/\/+$/, "", home_tmp)
+  if (home_tmp !~ /^\/tmp\//) home_tmp = ""
+}
 # The script path when cmd runs an installer (interpreter, arguments, or a ./ or ~/ path), else "".
 # A bare name such as `install.sh` is a mention, not a run.
 function installer_run(cmd,    c, interp, path, rest, base) {
@@ -591,6 +596,21 @@ function missing_sa_registry(    reg, nreg, k, miss) {
   return miss
 }
 
+# #3203: allow worker-preamble.py injected kickoff lines referencing /.agents/skills/
+# (or /.claude/agents/<role>.md under a temp HOME) without exempting real /tmp/ scratch directives.
+function is_kickoff_tmp_line(line, tok) {
+  if (index(tok, "/../") > 0) return 0
+  if (line ~ /^Read \/tmp\/[^[:space:]]+\/\.agents\/skills\/[^[:space:]]+[[:space:]]+before anything else\.$/ ||
+      line ~ /^-[[:space:]]+\/tmp\/[^[:space:]]+\/\.agents\/skills\/[^[:space:]]+$/) {
+    return 1
+  }
+  if (home_tmp != "" && index(tok, home_tmp "/") == 1 &&
+      line ~ /^-[[:space:]]+\/tmp\/[^[:space:]]+\/\.claude\/agents\/[A-Za-z0-9_-]+\.md$/) {
+    return 1
+  }
+  return 0
+}
+
 # #3182 (R16) Refuse unresolved template placeholders (<issue>, <pr>, <sha>) and /tmp/ scratch directives outside Context/Out of scope.
 function harvest_r16_hygiene(line,    rest, clean, tok, rstart, rlen) {
   if (sec == "Out of scope" || sec == "Context") return
@@ -622,7 +642,7 @@ function harvest_r16_hygiene(line,    rest, clean, tok, rstart, rlen) {
     rest = substr(rest, rstart + rlen)
     sub(/^[^\/]+/, "", tok)
     while (tok != "" && index(".,;:)]*", substr(tok, length(tok), 1)) > 0) tok = substr(tok, 1, length(tok) - 1)
-    if (tok != "" && !(tok in tmp_scratch)) {
+    if (tok != "" && !is_kickoff_tmp_line(line, tok) && !(tok in tmp_scratch)) {
       tmp_scratch[tok] = 1
       tmp_scratch_order[++n_tmp_scratch] = tok
     }
