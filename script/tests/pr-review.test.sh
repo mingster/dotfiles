@@ -320,8 +320,10 @@ for phrase in 'data loss or corruption' 'a security or permission hole' 'a main 
   "'Class: mechanical'" "'Class: repeat'" "'Class: design'" 'When unsure, design.' \
   "'Class: lazy-test'" 'unit test of a pure helper' 'mocks away the screen' 'empty or invalid state' \
   'collapses distinct failure causes' 'except blocker kind (6)' \
-  'silent spec overwrite' 'shared design token' 'superseded baseline' 'blocker kind (6) or (7)' \
+  'silent spec overwrite' 'shared design token' 'superseded baseline' 'blocker kind (6), (7) or (8)' \
   'a broad theme, cleanup or refactor approval is not owner sign-off' \
+  'careless ripple' 'duplicate producer' 'two normal user actions that write the same table are never kind (8)' \
+  'dropped source field' 'unmigrated consumer' 'even when the broken file is untouched' \
   'friction alone is never a FAIL' \
   'When unsure whether data or money can be lost, FAIL.' 'A note must never hide a blocker.'; do
   grep -Fq -- "$phrase" "$tmp/claude-args" || fail "prompt names: $phrase"
@@ -1159,6 +1161,15 @@ grep -q '^## Earlier FAIL 1 (recorded class: lazy-test)' "$tmp/seen-prior-fails"
 grep -q 'Third patch allowed' "$tmp/posted" || fail "a mechanical FAIL after a lazy-test FAIL allows a third patch"
 grep -q 'or the earlier finding was blocker kind (6)' "$tmp/claude-args" || fail "a fix round never waives the missing real UI test"
 
+# #3248: a kind (8) careless ripple finding with Class: design posts Review: FAIL with Class: design.
+issue_comments_set
+printf 'Review: FAIL\nClass: design\nKind (8) duplicate producer: scripts/seed-customers.ts duplicates prisma/seed.ts.\n' > "$tmp/answer"
+run
+grep -qE "^Review: FAIL head=$sha model=sonnet( patch=[^ ]+)?\$" "$tmp/posted" || fail "kind (8) finding posts Review: FAIL"
+[ "$(line2)" = "Class: design agent=claude" ] || fail "kind (8) finding posts Class: design on line 2: $(line2)"
+[ "$(grep -c 'Class:' "$tmp/posted")" -eq 1 ] || fail "kind (8) finding keeps only the script Class line"
+grep -q 'Kind (8) duplicate producer: scripts/seed-customers.ts duplicates prisma/seed.ts.' "$tmp/posted" || fail "kind (8) finding text is preserved"
+
 # A second FAIL with Class: mechanical gets one more patch, and a later head still reviews.
 issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: design agent=claude\nfirst defect' "$h1")"
 printf 'Review: FAIL\n**Class: mechanical**\nNew miss.\n' > "$tmp/answer"
@@ -1406,6 +1417,53 @@ run
 one_file web/src/a.ts
 run
 used_sparse || fail "an ordinary 1-file code PR keeps the sparse checkout"
+# #3248: producer/wording paths, removed i18n/error contracts in non-test/non-doc files, and empty/unreadable diffs
+# get the full head checkout so kind (8) can Grep sibling producers and untouched consumers.
+one_file scripts/seed-customers.ts
+run
+used_sparse && fail "a 1-file seeder PR must use the full head checkout"
+grep -q '/tarball/' "$tmp/calls" || fail "a 1-file seeder PR fetches the tarball"
+for wording_path in web/src/app/i18n/locales/en/translation.json ios/App/Localizable.strings android/app/src/main/res/values/strings.xml; do
+  one_file "$wording_path"
+  run
+  used_sparse && fail "a 1-file locale/strings PR ($wording_path) must use the full head checkout"
+  grep -q '/tarball/' "$tmp/calls" || fail "a 1-file locale/strings PR ($wording_path) fetches the tarball"
+done
+one_file web/src/a.ts
+printf 'diff --git a/web/src/a.ts b/web/src/a.ts\n--- a/web/src/a.ts\n+++ b/web/src/a.ts\n@@ -1 +1 @@\n-  return t("checkout.empty");\n+  return t("checkout.none");\n' > "$tmp/diff-patch"
+run
+used_sparse && fail "a 1-file code PR removing an i18n key must use the full head checkout"
+grep -q '/tarball/' "$tmp/calls" || fail "a 1-file code PR removing an i18n key fetches the tarball"
+one_file web/src/a.ts
+printf 'diff --git a/web/src/a.ts b/web/src/a.ts\n--- a/web/src/a.ts\n+++ b/web/src/a.ts\n@@ -1 +1 @@\n-  throw new SafeError("Invalid phone number");\n+  throw new SafeError("Bad phone");\n' > "$tmp/diff-patch"
+run
+used_sparse && fail "a 1-file code PR removing error text must use the full head checkout"
+grep -q '/tarball/' "$tmp/calls" || fail "a 1-file code PR removing error text fetches the tarball"
+# Test files removing i18n keys or error text and ordinary code diffs keep the sparse checkout.
+one_file web/src/a.test.ts
+printf 'diff --git a/web/src/a.test.ts b/web/src/a.test.ts\n--- a/web/src/a.test.ts\n+++ b/web/src/a.test.ts\n@@ -1 +1 @@\n-  expect(msg).toBe("checkout.empty");\n+  expect(msg).toBe("checkout.none");\n' > "$tmp/diff-patch"
+run
+used_sparse || fail "a 1-file test PR removing an i18n key keeps the sparse checkout"
+one_file web/src/a.ts
+printf 'diff --git a/web/src/a.ts b/web/src/a.ts\n--- a/web/src/a.ts\n+++ b/web/src/a.ts\n@@ -1 +1 @@\n-const count = 1;\n+const count = 2;\n' > "$tmp/diff-patch"
+run
+used_sparse || fail "an ordinary 1-file code PR with non-contract removal keeps the sparse checkout"
+# Failure path: empty or unreadable diff falls back to the full tree.
+one_file web/src/a.ts
+: > "$tmp/diff-patch"
+run
+used_sparse && fail "an empty diff must fall back to the full head checkout"
+grep -q '/tarball/' "$tmp/calls" || fail "an empty diff fetches the tarball"
+printf 'diff --git a/web/src/a.ts b/web/src/a.ts\n--- a/web/src/a.ts\n+++ b/web/src/a.ts\n@@ -1 +1 @@\n-const count = 1;\n+const count = 2;\n' > "$tmp/unreadable.patch"
+chmod 000 "$tmp/unreadable.patch"
+awk '/^REVIEW_REMOVED_CONTRACT=/{print} /^review_diff_removes_contract\(\) \{/,/^\}/{print}' \
+  "$root/script/pr-review.sh" > "$tmp/diff-helper.sh"
+if ! ( . "$tmp/diff-helper.sh" && review_diff_removes_contract "$tmp/unreadable.patch" ); then
+  chmod 600 "$tmp/unreadable.patch"
+  fail "an unreadable diff must fail closed to the full tree"
+fi
+chmod 600 "$tmp/unreadable.patch"
+rm -f "$tmp/diff-patch" "$tmp/unreadable.patch" "$tmp/diff-helper.sh"
 one_file docs/a.md
 run
 [ ! -e "$tmp/claude-args" ] || fail "an ordinary 1-file docs PR stays docs_only"

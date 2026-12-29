@@ -21,6 +21,37 @@ patch_changed_lines() {
   awk '/^(\+\+\+|---) (a\/|b\/|\/dev\/null)/ { next } /^[+-]/ { n++ } END { print n + 0 }' "$f"
 }
 
+# #3248: true when <diff_file> is missing, empty or unreadable (fail closed to full tree), or removes a line matching
+# REVIEW_REMOVED_CONTRACT in a file that is not a test or doc.
+review_diff_removes_contract() {
+  local diff_file=$1 removed
+  [ -f "$diff_file" ] && [ -r "$diff_file" ] && [ -s "$diff_file" ] || return 0
+  removed=$(awk '
+    /^diff --git / { skip = 0; next }
+    /^--- \/dev\/null/ { skip = 1; next }
+    /^--- / {
+      p = $0
+      sub(/^--- /, "", p)
+      sub(/\t.*$/, "", p)
+      gsub(/^"|"$/, "", p)
+      if (p ~ /^a\//) sub(/^a\//, "", p)
+      if (p ~ /^docs\/|^changelog\.d\/|\.mdx?$/ ||
+          p ~ /\.(test|spec)\.(sh|py|ts|tsx|js|jsx|mjs|cjs|swift|kt)$/ ||
+          p ~ /(^|\/)test_[^\/]*\.py$|_test\.(py|go)$|Tests?\.(php|swift|kt|java)$/ ||
+          p ~ /(^|\/)(__tests__|e2e|tests)\//) {
+        skip = 1
+      } else {
+        skip = 0
+      }
+      next
+    }
+    /^\+\+\+ / { next }
+    /^-/ { if (!skip) print substr($0, 2) }
+  ' "$diff_file") || return 0
+  [ -n "$removed" ] || return 1
+  LC_ALL=C grep -aqE "$REVIEW_REMOVED_CONTRACT" <<<"$removed"
+}
+
 # True when any changed path (one per line) is protected by pr-tier.py is_protected or the Strong/money/extra regexes.
 review_has_protected_path() {
   local names=$1
@@ -1006,12 +1037,18 @@ names=$(review_extract_names "$pr_diff_file" "$pr_files_raw")
 
 # #2858: a visual baseline or shared design token change needs the untouched sibling baselines, specs and token
 # consumers in head/ for the Kind (7) No Silent Spec Overwrite check, so it gets a full checkout and never docs_only.
+# #3248: a producer/wording path or a removed i18n key, error text or UI contract in non-test, non-doc code needs
+# the full tree in head/ so the Kind (8) careless ripple check can Grep sibling producers and untouched consumers.
 REVIEW_VISUAL_BASELINE='stitch-baseline|^docs/MOBILE/|^docs/.*\.(png|jpe?g|webp|svg)$'
 REVIEW_DESIGN_TOKEN='Theme\.swift$|Theme\.kt$|Colors?\.kt$|[Tt]heme.*\.ts$|tokens|(^|/)globals\.css$'
+REVIEW_PRODUCER_OR_WORDING='(^|/|[-_.])(seed|import|backfill|cron|sync)(s|er|ers|ing|ed)?([/._-]|[A-Z]|$)|(Seed|Import|Backfill|Cron|Sync)(s|er|ers|ing|ed)?([/._-]|[A-Z]|$)|(^|/)(locales?|i18n|translations?)(/|\.)|\.(strings|xcstrings|stringsdict)$|(^|/)strings[^/]*\.xml$'
+REVIEW_REMOVED_CONTRACT='(^|[^A-Za-z0-9_])(t|getT|translate|NSLocalizedString|LocalizedStringKey|setError|toast(\.[a-z]+)?|alert|Text)[[:space:]]*\([[:space:]]*["'\''`]|(^|[^A-Za-z0-9_])i18nKey[[:space:]]*[:=][[:space:]]*["'\''`]|String\(localized:|R\.string\.[A-Za-z0-9_]+|([A-Za-z0-9_]*Error|\.error)[[:space:]]*\([[:space:]]*["'\''`]|(^|[^A-Za-z0-9_])(error|errorMessage|message|placeholder|aria-label|data-testid|accessibilityIdentifier|contentDescription|label|title)[[:space:]]*[:=][[:space:]]*["'\''`]|["'\''][a-z][a-z0-9_-]*([.:][a-z][a-z0-9_-]+)+["'\'']'
 visual_baseline=0
 if [ -n "$names" ] && grep -qE "$REVIEW_VISUAL_BASELINE" <<<"$names"; then visual_baseline=1; fi
 needs_full_head=$visual_baseline
 if [ -n "$names" ] && grep -qE "$REVIEW_DESIGN_TOKEN" <<<"$names"; then needs_full_head=1; fi
+if [ -n "$names" ] && grep -qE "$REVIEW_PRODUCER_OR_WORDING" <<<"$names"; then needs_full_head=1; fi
+if [ "$needs_full_head" -eq 0 ] && review_diff_removes_contract "$pr_diff_file"; then needs_full_head=1; fi
 
 # Fail closed when names is empty: docs_only is 0 unless at least one changed file exists and all are docs/changelog.d.
 docs_only=0
