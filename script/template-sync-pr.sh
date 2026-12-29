@@ -62,8 +62,29 @@ cleanup() {
     [ -d "$w" ] || continue
     git -C "$w" worktree remove --force "$w" >/dev/null 2>&1 || true
   done
+  for w in "$tmp"/dot-pin-*; do
+    [ -d "$w" ] || continue
+    git -C "$dotfiles" worktree remove --force "$w" >/dev/null 2>&1 || true
+  done
   git -C "$dotfiles" worktree remove --force "$dot_wt" >/dev/null 2>&1 || true
   rm -rf "$tmp"
+}
+
+is_project_owned_path() { # <repo-relative path>
+  case "$1" in
+    docs/agents/team-facts.md|\
+    docs/agents/deploy-facts.md|\
+    docs/agents/feature-map.md|\
+    docs/agents/issue-tracker.md|\
+    docs/agents/triage-labels.md|\
+    docs/agents/domain.md|\
+    docs/agents/owner-taste.md|\
+    .claude/settings.project.json|\
+    .claude/bots/*|\
+    .orca/presets.project.json)
+      return 0 ;;
+    *) return 1 ;;
+  esac
 }
 trap cleanup EXIT
 git -C "$dotfiles" worktree add -q --detach "$dot_wt" "$dot_sha" || { echo "template-sync: cannot check out dotfiles $dot_sha" >&2; exit 1; }
@@ -117,8 +138,60 @@ for proj in "${projects[@]}"; do
   if ! git -C "$proj" fetch -q origin || ! git -C "$proj" worktree add -q --detach "$wt" origin/main; then
     record "$slug" failed ""; status=1; continue
   fi
+  # Fail closed if any pack-managed file has local edits diverging from the last synced template pin.
+  pin_sha=$(head -n 1 "$wt/.claude/agent-team-pin" 2>/dev/null | tr -d '\r') || pin_sha=""
+  if [[ "$pin_sha" =~ ^[0-9a-f]{40}$ ]] && git -C "$dotfiles" cat-file -e "${pin_sha}^{commit}" 2>/dev/null; then
+    pin_df="$tmp/dot-pin-$n"
+    pin_wt="$tmp/proj-pin-$n"
+    if git -C "$dotfiles" worktree add -q --detach "$pin_df" "$pin_sha" \
+      && git -C "$proj" worktree add -q --detach "$pin_wt" origin/main; then
+      if DOTFILES="$pin_df" bash "$pin_df/script/agent-team.sh" sync "$pin_wt" >"$tmp/pin-sync.log" 2>&1; then
+        conflicts=()
+        while IFS= read -r rel; do
+          [ -n "$rel" ] || continue
+          [ "$rel" = ".claude/agent-team-pin" ] && continue
+          is_project_owned_path "$rel" && continue
+          conflicts+=("$rel")
+        done < <(git -C "$pin_wt" diff --name-only | sort -u)
+        if [ "${#conflicts[@]}" -gt 0 ]; then
+          {
+            echo "template-sync: conflict in $slug: pack-managed file(s) have local edits diverging from pin ${pin_sha:0:12}:"
+            for rel in "${conflicts[@]}"; do
+              echo "  - $rel"
+            done
+          } >&2
+          git -C "$proj" worktree remove --force "$pin_wt" >/dev/null 2>&1 || true
+          git -C "$dotfiles" worktree remove --force "$pin_df" >/dev/null 2>&1 || true
+          git -C "$proj" worktree remove --force "$wt" >/dev/null 2>&1 || true
+          record "$slug" failed ""; status=1
+          continue
+        fi
+      fi
+      git -C "$proj" worktree remove --force "$pin_wt" >/dev/null 2>&1 || true
+      git -C "$dotfiles" worktree remove --force "$pin_df" >/dev/null 2>&1 || true
+    fi
+  fi
   if ! DOTFILES="$dot_wt" bash "$dot_wt/script/agent-team.sh" sync "$wt" >"$tmp/sync.log" 2>&1; then
     sed 's/^/  /' "$tmp/sync.log" >&2
+    record "$slug" failed ""; status=1
+    git -C "$proj" worktree remove --force "$wt" >/dev/null 2>&1
+    continue
+  fi
+  # Enforce strict pack-vs-project-config boundary: never touch project-owned files.
+  boundary_hits=()
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    if is_project_owned_path "$rel"; then
+      boundary_hits+=("$rel")
+    fi
+  done < <({ git -C "$wt" diff --name-only; git -C "$wt" ls-files --others --exclude-standard; } | sort -u)
+  if [ "${#boundary_hits[@]}" -gt 0 ]; then
+    {
+      echo "template-sync: refused in $slug: sync attempted to touch project-owned file(s):"
+      for rel in "${boundary_hits[@]}"; do
+        echo "  - $rel"
+      done
+    } >&2
     record "$slug" failed ""; status=1
     git -C "$proj" worktree remove --force "$wt" >/dev/null 2>&1
     continue
