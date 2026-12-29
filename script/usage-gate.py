@@ -17,11 +17,14 @@ show [--json] includes the exact source and reading age; pick --role ROLE retain
 its existing flags. Owner decision 2026-12-27 (#3106): builder and work roles (fullstack-dev, fullstack-dev-medium,
 fullstack-dev-strong, fullstack-dev-sensitive, light, fullstack-dev-small, sales-marketing, ux-uat,
 muggle, release-manager, support-csm) walk Antigravity Gemini FIRST (gemini-helium-high for
-standard/bounded/light builds; gemini-4-neon-high for strong/sensitive/sales/ux-uat/muggle), falling
-back to Claude only when Antigravity Gemini is blocked or unavailable, and never Grok. Verifier and
-reviewer roles (reviewer, reviewer_light, qa-sdet, architect-pm, secops-finops) keep Claude/GPT
-cross-family Strong FIRST (direct Claude or Antigravity claude-opus-5-5-high / claude-sonnet-5-5-high
-as last resort for --avoid-family gemini). Fleet-wide untracked pauses in ~/agent-state/usage-gate-pauses.json
+standard/bounded/light builds; gemini-4-neon-high for strong/sensitive/sales/ux-uat/muggle), falling back to Claude only when Antigravity Gemini is blocked or unavailable, and never Grok.
+Owner decision 2026-12-29 (#3216): routine architect-pm walks Antigravity gemini-4-neon-high first,
+then Claude opus high, never fable; architect-pm --tier strong walks Claude opus high first, then
+Antigravity gemini-4-neon-high, never fable. qa-sdet and reviewer_strong default to Claude opus high
+ahead of fable high for non-Claude authors (keeping Antigravity gemini-4-neon-high first for Claude
+authors); --sensitive escalates Claude fable high ahead of opus high. secops-finops keeps Claude
+fable high first. Verifier and reviewer roles keep cross-family Strong first (direct Claude or
+Antigravity claude-opus-5-5-high / claude-sonnet-5-5-high as last resort for --avoid-family gemini). Fleet-wide untracked pauses in ~/agent-state/usage-gate-pauses.json
 or entries with "scope": "fleet" in ~/.local/state/agent-team/usage-gate-runtime-pauses.json apply across
 all hosts including remote --host queries, while host-local runtime pauses remain scoped to the local host.
 Model-scoped Claude pauses ("provider": "claude/fable", "claude/opus", "claude/sonnet", "claude/haiku")
@@ -40,9 +43,10 @@ family stays eligible. A malformed value exits 2. pick --json gives every candid
 flags its own CLI takes, so callers never rewrite them. A preset entry's max_per_host sets the Grok live limit.
 When all eligible providers are blocked, pick reports queue (exit 3).
 pick --bounded (kept for caller compatibility): ignored for Grok selection since 2026-12-26 (#3055);
-builders walk Claude, then Antigravity. --sensitive and Strong units ignore it.
-pick --tier strong (size:L) is Claude Fable, Opus, then Antigravity gemini-helium-high, and wins over --sensitive.
-pick --tier medium (size:M) is Claude Opus, then Sonnet; --sensitive wins over it.
+builders walk Antigravity Gemini, then Claude. --sensitive and Strong units ignore it.
+pick --tier strong (size:L) on builders is Antigravity gemini-4-neon-high, then Claude Fable, Opus, and wins over --sensitive;
+on architect-pm it is Claude Opus high, then Antigravity gemini-4-neon-high, never Fable (#3216).
+pick --tier medium (size:M) is Antigravity gemini-helium-high, then Claude Opus, Sonnet; --sensitive wins over it.
 pick --no-ui (kept for caller compatibility): ignored for Grok selection since 2026-12-26 (#3055);
 qa-sdet and reviewer keep the standard VERIFIERS order.
 The verifier of a PR (qa-sdet, reviewer) comes from VERIFIERS, one table of builder family to
@@ -116,8 +120,8 @@ SALES_ROLE = "sales-marketing"
 UX_UAT_ROLE = "ux-uat"
 MUGGLE_ROLE = "muggle"  # the blind walker; an Audit's two muggles take one model each (#2878)
 SALES_ROLES = (SALES_ROLE, UX_UAT_ROLE, MUGGLE_ROLE)
-# Sales and ux-uat take only these, so no preset or project override starts them on Sonnet or Light (owner 2026-12-19, #2672; 2026-12-21, #2794)
-SALES_MODELS = (("claude", "opus", "high"), ("antigravity", "gemini-4-neon-high", None))
+# Sales and ux-uat take only these, so no preset or project override starts them on Sonnet or Light (owner 2026-12-19, #2672; 2026-12-21, #2794; 2026-12-27, #3106)
+SALES_MODELS = (("antigravity", "gemini-4-neon-high", None), ("claude", "opus", "high"))
 # A muggle takes only these: long screenshot walks burn too much Claude quota at Opus high (owner 2026-12-28, #3147)
 MUGGLE_CHAIN = ({"provider": "antigravity", "model": "gemini-4-neon-high"},
                 {"provider": "claude", "model": "opus", "effort": "medium"})
@@ -3035,9 +3039,32 @@ def model_family(agent, model):
     return family({"provider": agent, "model": model})
 
 
+def _order_architect_chain(chain, strong=False):
+    """Routine architect-pm walks Antigravity Gemini first, then Claude Opus, never Fable (#3216).
+    With --tier strong, architect-pm walks Claude Opus first, then Antigravity Gemini, never Fable."""
+    cleaned = [entry for entry in chain
+               if not (entry.get("provider") == "claude" and claude_model(entry.get("model")) == "fable")]
+    agy_gemini = [entry for entry in cleaned if entry.get("provider") == "antigravity" and not is_agy_claude(entry)]
+    claude = [entry for entry in cleaned if entry.get("provider") == "claude"]
+    other = [entry for entry in cleaned if entry not in agy_gemini and entry not in claude]
+    return [*claude, *agy_gemini, *other] if strong else [*agy_gemini, *claude, *other]
+
+
+def _order_verifier_claude(chain, prefer_fable=False):
+    """Order Claude entries in qa-sdet and reviewer_strong: Opus ahead of Fable by default,
+    Fable ahead of Opus only on explicit --sensitive escalation (#3216)."""
+    claude_entries = [entry for entry in chain if entry.get("provider") == "claude"]
+    if len(claude_entries) < 2:
+        return chain
+    target = "fable" if prefer_fable else "opus"
+    ordered_claude = sorted(claude_entries, key=lambda e: 0 if claude_model(e.get("model")) == target else 1)
+    it = iter(ordered_claude)
+    return [next(it) if entry.get("provider") == "claude" else entry for entry in chain]
+
+
 _CLAUDE_FALLBACK = (
-    {"provider": "claude", "model": "fable", "effort": "high"},
     {"provider": "claude", "model": "opus", "effort": "high"},
+    {"provider": "claude", "model": "fable", "effort": "high"},
     {"provider": "claude", "model": "sonnet", "effort": "medium"},
 )
 
@@ -3168,10 +3195,12 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
          bounded=False, no_ui=False, skip_model=None, failed=()):
     reported = role
     target = hosts[0] if len(hosts) == 1 else None  # one named host: its grok slot, not this host's (#2136)
-    if tier == "strong":
+    if tier == "strong" and role == "architect-pm":
+        pass  # architect-pm --tier strong walks Claude Opus high first, then Antigravity Neon high, never Fable (#3216)
+    elif tier == "strong":
         role = STRONG_TIER_ROLE  # size:L wins over --sensitive (owner 2026-12-13, #2509)
     elif sensitive and role == "fullstack-dev" and SENSITIVE_ROLE in load_presets().get("roles", {}):
-        role = SENSITIVE_ROLE  # Opus high, then Antigravity Helium high, never Grok (owner 2026-12-13, #2509; #2727)
+        role = SENSITIVE_ROLE  # Antigravity Neon high, then Claude Opus high, never Grok (owner 2026-12-27, #3106)
     chain, _pinned = role_chain(role)
     builder = is_builder_role(role)
     if tier == "medium" and builder and role not in (SENSITIVE_ROLE, *SALES_ROLES):
@@ -3188,6 +3217,10 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         promote_helium = role in (STRONG_TIER_ROLE, SENSITIVE_ROLE) or (sensitive and role == "fullstack-dev")
         chain = order_builder_chain(chain, sensitive=sensitive, bounded=bounded, grok_last=False,
                                     gemini_model=gemini_first, promote_helium=promote_helium)
+    elif role == "architect-pm":
+        chain = _order_architect_chain(chain, strong=(tier == "strong"))
+    elif role in ("qa-sdet", REVIEWER_STRONG_ROLE):
+        chain = _order_verifier_claude(chain, prefer_fable=sensitive)
     if role == REVIEWER_STRONG_ROLE and avoid == "gemini":
         # Append Strong Antigravity Claude after direct Claude so it is used only as last resort
         # when direct Claude CLI is unavailable (#2750, #2790, #3055).
@@ -3311,9 +3344,9 @@ def main(argv=None):
     ap.add_argument("--model", help="Antigravity model id (pool), Claude model (for model-scoped pauses), or Cursor model checked against included usage")
     ap.add_argument("--role")
     ap.add_argument("--tier", choices=["strong", "medium"],
-                    help="medium: a size:M builder unit, Claude opus then sonnet (ignored with --sensitive). strong: a complex (size:L) unit: walk the Strong chain, fable high, opus high, then gemini-helium-high, never Grok; wins over --sensitive")
+                    help="medium: a size:M builder unit, Antigravity gemini-helium-high then Claude opus then sonnet (ignored with --sensitive). strong: for architect-pm, Claude opus high then Antigravity gemini-4-neon-high (never fable); for builders, walk the Strong chain, Antigravity gemini-4-neon-high, Claude fable high, then opus high, never Grok; wins over --sensitive")
     ap.add_argument("--sensitive", action="store_true",
-                    help="a sensitive fullstack-dev unit (payments, wallet, ledger, auth, permissions, schema, Chinese UI, or two Antigravity failures): Claude opus high, then Antigravity gemini-helium-high, never Grok")
+                    help="a sensitive fullstack-dev unit (Antigravity gemini-4-neon-high, then Claude opus high, never Grok) or high-stakes qa-sdet/reviewer_strong escalation (Claude fable high ahead of opus high)")
     ap.add_argument("--bounded", action="store_true",
                     help="kept for caller compatibility; ignored for Grok selection since 2026-12-26 (#3055)")
     ap.add_argument("--no-ui", action="store_true",

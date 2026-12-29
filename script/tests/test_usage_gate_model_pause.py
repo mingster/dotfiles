@@ -134,14 +134,15 @@ class ClaudeModelPauseTest(unittest.TestCase):
             "schema": 1,
             "pauses": [{"provider": "claude/fable", "until": FUTURE_ISO, "reason": FABLE_REASON}],
         })
-        # Roles where Claude Fable is first in chain: must skip fable and pick opus.
+        # Roles where Claude Fable is in the chain: must skip paused fable and pick opus.
         for role, extra_args in (
-            ("architect-pm", []),
+            ("secops-finops", []),
             ("qa-sdet", []),
             ("qa-sdet", ["--avoid-family", "gemini"]),
-            ("secops-finops", []),
+            ("qa-sdet", ["--sensitive"]),
             ("reviewer_strong", []),
             ("reviewer_strong", ["--avoid-family", "gemini"]),
+            ("reviewer_strong", ["--sensitive"]),
         ):
             with self.subTest(role=role, extra=extra_args):
                 rc, out, _ = self._run_cli(["pick", "--role", role, "--json", *extra_args])
@@ -152,6 +153,21 @@ class ClaudeModelPauseTest(unittest.TestCase):
                 self.assertEqual(by_model[("claude", "fable")]["verdict"], "blocked")
                 self.assertIn(FABLE_REASON, by_model[("claude", "fable")]["reason"])
                 self.assertEqual(by_model[("claude", "opus")]["verdict"], "allowed")
+
+        # architect-pm never includes fable (#3216): routine picks Neon high (or Opus when agy blocked),
+        # --tier strong picks Opus high directly.
+        rc_a, out_a, _ = self._run_cli(["pick", "--role", "architect-pm", "--json"])
+        self.assertEqual(rc_a, 0)
+        res_a = json.loads(out_a)
+        self.assertEqual((res_a["selected"]["provider"], res_a["selected"]["model"]),
+                         ("antigravity", "gemini-4-neon-high"))
+        self.assertNotIn("fable", [c["model"] for c in res_a["candidates"]])
+
+        rc_as, out_as, _ = self._run_cli(["pick", "--role", "architect-pm", "--tier", "strong", "--json"])
+        self.assertEqual(rc_as, 0)
+        res_as = json.loads(out_as)
+        self.assertEqual((res_as["selected"]["provider"], res_as["selected"]["model"]), ("claude", "opus"))
+        self.assertNotIn("fable", [c["model"] for c in res_as["candidates"]])
 
         # Roles that prefer Antigravity Gemini first (elon, --tier strong): when Antigravity is
         # blocked, they fall through to Claude, skip paused fable, and select opus.
@@ -171,7 +187,7 @@ class ClaudeModelPauseTest(unittest.TestCase):
         custom_presets = os.path.join(self.tmp.name, "presets.json")
         self._write_json(custom_presets, {
             "roles": {
-                "architect-pm": {
+                "secops-finops": {
                     "tier": "strong",
                     "chain": [
                         {"provider": "claude", "model": "fable", "effort": "high"},
@@ -197,7 +213,7 @@ class ClaudeModelPauseTest(unittest.TestCase):
                 {"provider": "claude/opus", "until": FUTURE_ISO, "reason": "opus out"},
             ],
         })
-        rc, out, _ = self._run_cli(["pick", "--role", "architect-pm", "--json"], presets=custom_presets)
+        rc, out, _ = self._run_cli(["pick", "--role", "secops-finops", "--json"], presets=custom_presets)
         self.assertEqual(rc, 0)
         res = json.loads(out)
         self.assertEqual((res["selected"]["provider"], res["selected"]["model"]), ("claude", "sonnet"))
@@ -211,7 +227,7 @@ class ClaudeModelPauseTest(unittest.TestCase):
                 {"provider": "claude/sonnet", "until": FUTURE_ISO, "reason": "sonnet out"},
             ],
         })
-        rc, out, _ = self._run_cli(["pick", "--role", "architect-pm", "--json"], presets=custom_presets)
+        rc, out, _ = self._run_cli(["pick", "--role", "secops-finops", "--json"], presets=custom_presets)
         self.assertEqual(rc, 0)
         res = json.loads(out)
         self.assertEqual((res["selected"]["provider"], res["selected"]["model"]),
@@ -297,7 +313,7 @@ class ClaudeModelPauseTest(unittest.TestCase):
                 self.assertEqual((rc_o, json.loads(out_o)["verdict"]), (0, "allowed"))
 
                 rc_p, out_p, _ = self._run_cli(
-                    ["pick", "--role", "architect-pm", "--host", "worker-2", "--json"]
+                    ["pick", "--role", "secops-finops", "--host", "worker-2", "--json"]
                 )
                 res_p = json.loads(out_p)
                 self.assertEqual(rc_p, 0)
@@ -377,7 +393,7 @@ class ClaudeModelPauseTest(unittest.TestCase):
         rc_c, out_c, _ = self._run_cli(["check", "--provider", "claude", "--model", "fable"])
         self.assertEqual((rc_c, json.loads(out_c)["verdict"]), (0, "allowed"))
 
-        rc_p, out_p, _ = self._run_cli(["pick", "--role", "architect-pm", "--json"])
+        rc_p, out_p, _ = self._run_cli(["pick", "--role", "secops-finops", "--json"])
         res_p = json.loads(out_p)
         self.assertEqual(rc_p, 0)
         self.assertEqual((res_p["selected"]["provider"], res_p["selected"]["model"]), ("claude", "fable"))
@@ -406,6 +422,26 @@ class ClaudeModelPauseTest(unittest.TestCase):
                     rc_p, out_p, _ = self._run_cli(["pick", "--role", "architect-pm", "--json"])
                     self.assertEqual(rc_p, 3)
                     self.assertIsNone(json.loads(out_p)["selected"])
+
+    def test_blocked_gemini_and_paused_opus_fail_closed_without_falling_back_to_paused_fable_or_grok(self):
+        self._write_json(self.runtime_pauses, {
+            "schema": 1,
+            "pauses": [
+                {"provider": "claude/opus", "until": FUTURE_ISO, "reason": "opus paused"},
+                {"provider": "claude/fable", "until": FUTURE_ISO, "reason": FABLE_REASON},
+            ],
+        })
+        for argv in (
+            ["pick", "--role", "architect-pm", "--json"],
+            ["pick", "--role", "architect-pm", "--tier", "strong", "--json"],
+            ["pick", "--role", "qa-sdet", "--json"],
+            ["pick", "--role", "reviewer_strong", "--json"],
+        ):
+            with self.subTest(argv=argv):
+                rc, out, _ = self._run_cli(argv, agy=self.agy_blocked)
+                res = json.loads(out)
+                self.assertEqual((rc, res["queue"], res["selected"]), (3, True, None))
+                self.assertNotIn("grok", [c["provider"] for c in res["candidates"]])
 
 
 if __name__ == "__main__":

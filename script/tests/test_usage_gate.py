@@ -1571,9 +1571,8 @@ class Pick(unittest.TestCase):
         with open(path) as f:
             chain = json.load(f)["roles"]["reviewer"]["chain"]
         self.assertEqual([(e["provider"], e["model"]) for e in chain],
-                         [("claude", "sonnet"), ("antigravity", "gemini-4-neon-high"),
-                          ("grok", "grok-4.7")])
-        self.assertEqual({ug.family(e) for e in chain}, {"gemini", "claude", "grok"})
+                         [("claude", "sonnet"), ("antigravity", "gemini-4-neon-high")])
+        self.assertEqual({ug.family(e) for e in chain}, {"gemini", "claude"})
 
     def test_light_preset_picks_antigravity_model_the_cli_lists(self):
         # #2120, #2727: the Light chain names a model id agy lists (gemini-helium-high).
@@ -2681,10 +2680,12 @@ class BuilderCursorRoute(unittest.TestCase):
                  {"provider": "antigravity", "model": "gemini-4-neon-high"}]
         roles = {role: {"tier": "strong", "chain": chain}
                  for role in ("elon", "architect-pm", "secops-finops")}
-        for role in roles:
+        for role, expected in (("elon", "--agent claude --model opus --effort medium"),
+                               ("architect-pm", "--agent antigravity --model gemini-4-neon-high"),
+                               ("secops-finops", "--agent claude --model opus --effort medium")):
             with self.subTest(role=role):
                 status, out = self.flags(role, roles, {"claude": 40, "antigravity": 40})
-                self.assertEqual((status, out), (0, "--agent claude --model opus --effort medium"))
+                self.assertEqual((status, out), (0, expected))
                 self.assertNotIn("grok", out)
 
     def test_qa_sdet_picks_claude_first_and_omits_grok(self):
@@ -2740,35 +2741,40 @@ class BuilderCursorRoute(unittest.TestCase):
                 mock.patch.object(ug, "antigravity_models", return_value=None):
             result = ug.pick("qa-sdet", "claude", None, None, None)
         self.assertEqual(result["selected"]["provider"], "claude")
+        self.assertEqual(result["selected"]["model"], "opus")
         self.assertTrue(result["selected"].get("same_family_fallback"))
         models = [row["model"] for row in result["candidates"] if row.get("same_family_fallback")]
-        self.assertEqual(models, ["fable", "opus", "sonnet"])
+        self.assertEqual(models, ["opus", "fable", "sonnet"])
 
     def test_shipped_chains_match_the_builder_rule(self):
         with open(self.PRESETS) as handle:
-            roles = json.load(handle)["roles"]
+            presets = json.load(handle)
+        roles = presets["roles"]
+        self.assertEqual(presets["default_chain"], ["antigravity", "claude"])
         fullstack = roles["fullstack-dev"]["chain"]
-        # owner 2026-12-13 (#2509), owner 2026-12-20 (#2727): broad work is Claude Opus, Antigravity Helium high, Grok; sensitive is Opus high, Helium high
+        # owner 2026-12-27 (#3106), 2026-12-26 (#3055): Gemini first, Claude fallback, never Grok
         self.assertEqual([(entry["provider"], entry["model"]) for entry in fullstack],
-                         [("claude", "opus"), ("antigravity", "gemini-helium-high"), ("grok", "grok-4.7")])
+                         [("antigravity", "gemini-helium-high"), ("claude", "opus")])
         self.assertEqual(roles["fullstack-dev-sensitive"]["chain"],
-                         [{"provider": "claude", "model": "opus", "effort": "high"},
-                          {"provider": "antigravity", "model": "gemini-helium-high"}])
-        for role in ("architect-pm", "secops-finops", "qa-sdet", "fullstack-dev-strong"):
+                         [{"provider": "antigravity", "model": "gemini-4-neon-high"},
+                          {"provider": "claude", "model": "opus", "effort": "high"}])
+        self.assertEqual(roles["architect-pm"]["chain"],
+                         [{"provider": "antigravity", "model": "gemini-4-neon-high"},
+                          {"provider": "claude", "model": "opus", "effort": "high"}])
+        for role in ("secops-finops", "fullstack-dev-strong"):
             models = [entry["model"] for entry in roles[role]["chain"] if entry["provider"] == "claude"]
-            self.assertEqual(models, ["fable", "opus"], role)  # owner 2026-12-12 (#2499): Fable, then Opus
+            self.assertEqual(models, ["fable", "opus"], role)
+        for role in ("qa-sdet", "reviewer_strong"):
+            models = [entry["model"] for entry in roles[role]["chain"] if entry["provider"] == "claude"]
+            self.assertEqual(models, ["opus", "fable"], role)  # owner 2026-12-29 (#3216): Opus ahead of Fable
+            self.assertEqual([entry["provider"] for entry in roles[role]["chain"]],
+                             ["claude", "claude", "antigravity"], role)
         light = roles["fullstack-dev-small"]
         self.assertEqual(light["tier"], "light")
-        self.assertEqual([entry["provider"] for entry in light["chain"]], ["claude", "antigravity"])
-        qa = roles["qa-sdet"]["chain"]
-        self.assertEqual([entry["provider"] for entry in qa], ["claude", "claude", "antigravity", "grok"])
-        self.assertEqual(qa[-1]["model"], "grok-4.7")
-        for role in ("elon", "architect-pm", "secops-finops"):
-            providers = [entry["provider"] for entry in roles[role]["chain"]]
-            self.assertNotIn("cursor", providers, role)
-            self.assertNotIn("grok", providers, role)
+        self.assertEqual([entry["provider"] for entry in light["chain"]], ["antigravity", "claude"])
         everywhere = {entry["provider"] for role in roles.values() for entry in role.get("chain", [])}
         self.assertNotIn("cursor", everywhere)
+        self.assertNotIn("grok", everywhere)
         # owner 2026-12-12 (#2499): the coordinator starts on Antigravity Neon high, then Claude Fable medium, then Opus
         self.assertEqual(roles["elon"]["chain"], [{"provider": "antigravity", "model": "gemini-4-neon-high"},
                                                   {"provider": "claude", "model": "fable", "effort": "medium"},
@@ -3224,10 +3230,10 @@ class VerifierTable1305(unittest.TestCase):
     def test_claude_builder_both_blocked_gets_a_different_claude_model(self):
         status, result = self.pick(agy="blocked", grok_live=2)
         selected = result["selected"]
-        self.assertEqual((status, selected["provider"], selected["model"]), (0, "claude", "fable"))
+        self.assertEqual((status, selected["provider"], selected["model"]), (0, "claude", "opus"))
         self.assertTrue(selected["same_family_fallback"])
         self.assertEqual([c["model"] for c in result["candidates"] if c.get("same_family_fallback")],
-                         ["fable", "opus", "sonnet"])
+                         ["opus", "fable", "sonnet"])
 
     def test_claude_builder_a_lower_rank_is_not_a_fallback(self):
         status, result = self.pick(grok_live=2)
@@ -3511,7 +3517,8 @@ class BuilderOrder2509(unittest.TestCase):
         self.assertEqual(self.chosen("release-manager", agy="blocked"), ("claude", "sonnet"))
         self.assertEqual(self.chosen("support-csm"), self.AGY)
         self.assertEqual(self.chosen("support-csm", agy="blocked"), ("claude", "sonnet"))
-        self.assertEqual(self.chosen("architect-pm"), ("claude", "fable"))
+        self.assertEqual(self.chosen("architect-pm"), ("antigravity", "gemini-4-neon-high"))
+        self.assertEqual(self.chosen("architect-pm", "--tier", "strong"), ("claude", "opus"))
         self.assertEqual(self.chosen("secops-finops"), ("claude", "fable"))
         self.assertEqual(self.chosen("reviewer_light"), ("claude", "haiku"))
         self.assertEqual(self.chosen("reviewer_light", "--avoid-family", "gemini"), ("claude", "haiku"))
@@ -3560,8 +3567,8 @@ class SalesOpusHigh2672(unittest.TestCase):
         with open(BuilderCursorRoute.PRESETS) as handle:
             entry = json.load(handle)["roles"]["sales-marketing"]
         self.assertEqual(entry["tier"], "strong")
-        self.assertEqual(entry["chain"], [{"provider": "claude", "model": "opus", "effort": "high"},
-                                          {"provider": "antigravity", "model": "gemini-4-neon-high"}])
+        self.assertEqual(entry["chain"], [{"provider": "antigravity", "model": "gemini-4-neon-high"},
+                                          {"provider": "claude", "model": "opus", "effort": "high"}])
 
     def test_pick_prints_antigravity_neon_high(self):
         self.assertEqual(self.main(), (0, "--agent antigravity --model gemini-4-neon-high"))
@@ -3945,10 +3952,10 @@ class GrokFirst2539(unittest.TestCase):
                     self.assertEqual(self.chosen("reviewer", "--avoid-family", "claude", *extra), self.AGY)
 
 class ReviewerStrong2533(unittest.TestCase):
-    """#2533: the reviewer_strong preset chain, repeatable --failed provider:model, cli_args and max_per_host."""
+    """#2533 + #3216: the reviewer_strong preset chain (Opus ahead of Fable by default), repeatable --failed, cli_args."""
 
-    LADDER = [("claude", "fable", ["--model", "fable", "--effort", "high"]),
-              ("claude", "opus", ["--model", "opus", "--effort", "high"]),
+    LADDER = [("claude", "opus", ["--model", "opus", "--effort", "high"]),
+              ("claude", "fable", ["--model", "fable", "--effort", "high"]),
               ("antigravity", "gemini-4-neon-high", ["--model", "gemini-4-neon-high"])]
 
     def setUp(self):
@@ -3974,11 +3981,11 @@ class ReviewerStrong2533(unittest.TestCase):
         self.assertEqual([(c["provider"], c["model"]) for c in candidates], [(p, m) for p, m, _ in self.LADDER])
 
     def test_a_failed_pair_blocks_only_that_model_not_its_family(self):
-        result = self.fit.pick("reviewer_strong", "--failed", "claude:fable")
+        result = self.fit.pick("reviewer_strong", "--failed", "claude:opus")
         by_model = {c["model"]: c for c in result["candidates"]}
-        self.assertTrue(by_model["fable"]["failed"])
-        self.assertFalse(by_model["opus"]["failed"])
-        self.assertEqual(result["selected"]["model"], "opus")
+        self.assertTrue(by_model["opus"]["failed"])
+        self.assertFalse(by_model["fable"]["failed"])
+        self.assertEqual(result["selected"]["model"], "fable")
 
     def test_malformed_failed_exits_2_with_a_clear_message(self):
         for value in ("claudefable", ":fable", "claude:", ":"):
@@ -3994,9 +4001,9 @@ class ReviewerStrong2533(unittest.TestCase):
         blocked = {"agy": "blocked", "grok_live": 2}
         self.assertEqual(self.fit.chosen("reviewer", "--avoid-family", "claude", **blocked), ("claude", "sonnet"))
         self.assertEqual(self.fit.chosen("reviewer", "--avoid-family", "claude", "--failed", "claude:sonnet",
-                                         **blocked), ("claude", "fable"))
+                                         **blocked), ("claude", "opus"))
         self.assertEqual(self.fit.chosen("reviewer", "--avoid-family", "claude", "--failed", "claude:sonnet",
-                                         "--failed", "claude:fable", **blocked), ("claude", "opus"))
+                                         "--failed", "claude:opus", **blocked), ("claude", "fable"))
 
     def test_text_output_is_unchanged(self):
         with mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": BuilderCursorRoute.PRESETS,
@@ -4005,8 +4012,8 @@ class ReviewerStrong2533(unittest.TestCase):
                     "provider": p, "verdict": "allowed", "ceiling": 95, "weekly_used": 10, "reserve": 0}), \
                 mock.patch.object(ug, "antigravity_models", return_value=None), \
                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
-            ug.main(["pick", "--role", "reviewer_strong", "--failed", "claude:fable"])
-        self.assertEqual(out.getvalue().strip(), "--agent claude --model opus --effort high")
+            ug.main(["pick", "--role", "reviewer_strong", "--failed", "claude:opus"])
+        self.assertEqual(out.getvalue().strip(), "--agent claude --model fable --effort high")
 
     def test_max_per_host_overrides_the_grok_live_limit(self):
         with mock.patch.object(ug, "grok_blocked_until", return_value=None), \
@@ -4020,7 +4027,7 @@ class ReviewerStrong2533(unittest.TestCase):
         with open(BuilderCursorRoute.PRESETS) as handle:
             presets = json.load(handle)
         chain = presets["roles"]["reviewer_strong"]["chain"]
-        next(e for e in chain if e["provider"] == "grok")["max_per_host"] = 3
+        chain.append({"provider": "grok", "model": "grok-4.7", "max_per_host": 3})
         path = os.path.join(self.fit.tmp, "presets.json")
         with open(path, "w") as handle:
             json.dump(presets, handle)
@@ -4156,9 +4163,9 @@ class AntigravityHelium2727(unittest.TestCase):
     all remaining roles (executors and Light) switch to gemini-helium-high."""
 
     PRESETS = BuilderCursorRoute.PRESETS
-    NEON_ROLES = ("elon", "architect-pm", "secops-finops", "qa-sdet", "sales-marketing", "reviewer", "reviewer_strong")
-    HELIUM_ROLES = ("fullstack-dev", "fullstack-dev-sensitive", "fullstack-dev-strong", "fullstack-dev-small",
-                    "tech-lead", "release-manager", "support-csm")
+    NEON_ROLES = ("elon", "architect-pm", "secops-finops", "qa-sdet", "sales-marketing", "ux-uat", "muggle",
+                  "reviewer", "reviewer_strong", "fullstack-dev-sensitive", "fullstack-dev-strong")
+    HELIUM_ROLES = ("fullstack-dev", "fullstack-dev-small", "tech-lead", "release-manager", "support-csm")
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -5141,3 +5148,165 @@ class ClaudeSubscriptionPools3197(unittest.TestCase):
         p_after = json.loads(buf2.getvalue())["pools"]
         self.assertEqual(p_after[self.POOL_1]["verdict"], "blocked")
         self.assertEqual(p_after[self.POOL_2]["verdict"], "blocked")
+
+
+class DemoteFableRouting3216(unittest.TestCase):
+    """#3216 (owner 2026-12-29): demote claude/fable from default #1 on architect-pm, qa-sdet and reviewer_strong,
+    and align .orca/presets.json with post-#3106/#3055 routing."""
+
+    PRESETS = BuilderCursorRoute.PRESETS
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.runtime_pauses = os.path.join(self.tmp, "runtime-pauses.json")
+        self.fleet_pauses = os.path.join(self.tmp, "fleet-pauses.json")
+        self.pools_path = os.path.join(self.tmp, "pools.json")
+
+    def _run_pick(self, argv, *, claude_pct=40.0, agy_pct=15.0, agy_claude_pct=15.0, pauses=None, presets=None):
+        now = ug.datetime(2026, 12, 29, 15, 0).timestamp()
+        if pauses is not None:
+            with open(self.runtime_pauses, "w", encoding="utf-8") as handle:
+                json.dump({"schema": 1, "pauses": pauses}, handle)
+        elif os.path.exists(self.runtime_pauses):
+            os.unlink(self.runtime_pauses)
+        claude_r = {"pct": claude_pct, "resets_at": now + 86400, "observed_at": now}
+        agy_r = {
+            "gemini-pro": {"pct": agy_pct, "resets_at": now + 86400, "observed_at": now},
+            "gemini-flash": {"pct": agy_pct, "resets_at": now + 86400, "observed_at": now},
+            "claude": {"pct": agy_claude_pct, "resets_at": now + 86400, "observed_at": now},
+        }
+        env = {
+            "USAGE_GATE_PRESETS": presets or self.PRESETS,
+            "USAGE_GATE_PROJECT_PRESETS": "",
+            "USAGE_GATE_RUNTIME_PAUSES": self.runtime_pauses,
+            "USAGE_GATE_FLEET_PAUSES": self.fleet_pauses,
+            "USAGE_GATE_CLAUDE_POOLS": self.pools_path,
+            "USAGE_GATE_ORCA": "false",
+            "USAGE_GATE_SSH": "",
+            "HOST_TELEMETRY_FILE": os.path.join(self.tmp, "no-telemetry.json"),
+            "FLEET_PULL_CONFIG": "/nonexistent",
+        }
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(ug, "STATE", self.tmp), \
+                mock.patch.object(ug, "active_pause", real_active_pause), \
+                mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)), \
+                mock.patch.object(ug, "orca_claude_accounts", return_value=None), \
+                mock.patch.object(ug, "claude_switch", return_value=None), \
+                mock.patch.object(ug, "read_claude_json", return_value={}), \
+                mock.patch.object(ug, "antigravity_models", return_value=None), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.time, "time", return_value=now), \
+                mock.patch.dict(ug.READERS, {"claude": lambda: dict(claude_r), "antigravity": lambda: dict(agy_r)}), \
+                contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            rc = ug.main(["pick", "--json", *argv])
+        return rc, json.loads(buf.getvalue())
+
+    def test_architect_pm_routine_walks_neon_then_opus_never_fable(self):
+        rc, res = self._run_pick(["--role", "architect-pm"])
+        self.assertEqual(rc, 0)
+        self.assertEqual([(c["provider"], c["model"], c.get("effort")) for c in res["candidates"]],
+                         [("antigravity", "gemini-4-neon-high", None), ("claude", "opus", "high")])
+        self.assertEqual((res["selected"]["provider"], res["selected"]["model"]),
+                         ("antigravity", "gemini-4-neon-high"))
+        self.assertNotIn("fable", [c["model"] for c in res["candidates"]])
+
+        # When Antigravity is blocked, falls back to Claude Opus high (never Fable).
+        rc_fb, res_fb = self._run_pick(["--role", "architect-pm"], agy_pct=96.0)
+        self.assertEqual(rc_fb, 0)
+        self.assertEqual((res_fb["selected"]["provider"], res_fb["selected"]["model"], res_fb["selected"].get("effort")),
+                         ("claude", "opus", "high"))
+
+        # Even a stale preset listing Fable before Opus cannot put Fable on architect-pm.
+        stale = os.path.join(self.tmp, "stale-presets.json")
+        with open(stale, "w", encoding="utf-8") as handle:
+            json.dump({"roles": {"architect-pm": {"tier": "strong", "chain": [
+                {"provider": "claude", "model": "fable", "effort": "high"},
+                {"provider": "claude", "model": "opus", "effort": "high"},
+                {"provider": "antigravity", "model": "gemini-4-neon-high"},
+            ]}}}, handle)
+        rc_s, res_s = self._run_pick(["--role", "architect-pm"], presets=stale)
+        self.assertEqual(rc_s, 0)
+        self.assertEqual([(c["provider"], c["model"]) for c in res_s["candidates"]],
+                         [("antigravity", "gemini-4-neon-high"), ("claude", "opus")])
+
+    def test_architect_pm_tier_strong_walks_opus_then_neon_never_fable(self):
+        rc, res = self._run_pick(["--role", "architect-pm", "--tier", "strong"])
+        self.assertEqual(rc, 0)
+        self.assertEqual([(c["provider"], c["model"], c.get("effort")) for c in res["candidates"]],
+                         [("claude", "opus", "high"), ("antigravity", "gemini-4-neon-high", None)])
+        self.assertEqual((res["selected"]["provider"], res["selected"]["model"], res["selected"].get("effort")),
+                         ("claude", "opus", "high"))
+        self.assertNotIn("fable", [c["model"] for c in res["candidates"]])
+
+        # When Claude Opus is blocked/paused, falls back to Antigravity Neon high.
+        rc_fb, res_fb = self._run_pick(["--role", "architect-pm", "--tier", "strong"], claude_pct=99.0)
+        self.assertEqual(rc_fb, 0)
+        self.assertEqual((res_fb["selected"]["provider"], res_fb["selected"]["model"]),
+                         ("antigravity", "gemini-4-neon-high"))
+
+    def test_qa_sdet_and_reviewer_strong_put_opus_ahead_of_fable_by_default_and_escalate_on_sensitive(self):
+        for role in ("qa-sdet", "reviewer_strong"):
+            with self.subTest(role=role):
+                # Default (no avoid, gemini author, grok author): Opus high first, then Fable high.
+                for extra in ((), ("--avoid-family", "gemini"), ("--avoid-family", "grok")):
+                    rc, res = self._run_pick(["--role", role, *extra])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual((res["selected"]["provider"], res["selected"]["model"], res["selected"].get("effort")),
+                                     ("claude", "opus", "high"))
+                    claude_models = [c["model"] for c in res["candidates"] if c["provider"] == "claude"]
+                    self.assertEqual(claude_models, ["opus", "fable"])
+
+                # Claude author still gets Antigravity Neon high first.
+                rc_c, res_c = self._run_pick(["--role", role, "--avoid-family", "claude"])
+                self.assertEqual(rc_c, 0)
+                self.assertEqual((res_c["selected"]["provider"], res_c["selected"]["model"]),
+                                 ("antigravity", "gemini-4-neon-high"))
+
+                # Explicit --sensitive escalates Fable high ahead of Opus high for non-Claude authors.
+                rc_s, res_s = self._run_pick(["--role", role, "--avoid-family", "gemini", "--sensitive"])
+                self.assertEqual(rc_s, 0)
+                self.assertEqual((res_s["selected"]["provider"], res_s["selected"]["model"], res_s["selected"].get("effort")),
+                                 ("claude", "fable", "high"))
+                # Claude author with --sensitive still gets cross-family Antigravity Neon high first.
+                rc_sc, res_sc = self._run_pick(["--role", role, "--avoid-family", "claude", "--sensitive"])
+                self.assertEqual(rc_sc, 0)
+                self.assertEqual((res_sc["selected"]["provider"], res_sc["selected"]["model"]),
+                                 ("antigravity", "gemini-4-neon-high"))
+
+    def test_negative_path_fails_closed_when_gemini_and_opus_blocked_or_paused_never_paused_fable_or_grok(self):
+        pauses = [
+            {"provider": "claude/opus", "until": "2027-01-04T03:00:00+08:00", "reason": "opus paused"},
+            {"provider": "claude/fable", "until": "2027-01-04T03:00:00+08:00", "reason": "fable paused"},
+            {"provider": "antigravity/gemini-pro", "until": "2027-01-04T03:00:00+08:00", "reason": "gemini paused"},
+            {"provider": "antigravity/claude", "until": "2027-01-04T03:00:00+08:00", "reason": "agy claude paused"},
+        ]
+        for argv in (
+            ["--role", "architect-pm"],
+            ["--role", "architect-pm", "--tier", "strong"],
+            ["--role", "qa-sdet"],
+            ["--role", "qa-sdet", "--avoid-family", "gemini"],
+            ["--role", "reviewer_strong"],
+            ["--role", "reviewer_strong", "--avoid-family", "gemini"],
+        ):
+            with self.subTest(argv=argv):
+                rc, res = self._run_pick(argv, pauses=pauses)
+                self.assertEqual((rc, res["queue"], res["selected"]), (3, True, None))
+                self.assertNotIn("grok", [c["provider"] for c in res["candidates"]])
+                fable_rows = [c for c in res["candidates"] if c["provider"] == "claude" and c["model"] == "fable"]
+                for row in fable_rows:
+                    self.assertEqual(row["verdict"], "blocked")
+
+        # Even if claude/fable is NOT paused, architect-pm and architect-pm --tier strong still fail closed
+        # when Antigravity Gemini and Claude Opus are paused/blocked (never falling back to fable or grok).
+        no_fable_pause = [
+            {"provider": "claude/opus", "until": "2027-01-04T03:00:00+08:00", "reason": "opus paused"},
+            {"provider": "antigravity/gemini-pro", "until": "2027-01-04T03:00:00+08:00", "reason": "gemini paused"},
+        ]
+        for argv in (["--role", "architect-pm"], ["--role", "architect-pm", "--tier", "strong"]):
+            with self.subTest(no_fable_pause=argv):
+                rc, res = self._run_pick(argv, pauses=no_fable_pause)
+                self.assertEqual((rc, res["queue"], res["selected"]), (3, True, None))
+                self.assertNotIn("fable", [c["model"] for c in res["candidates"]])
+                self.assertNotIn("grok", [c["provider"] for c in res["candidates"]])
