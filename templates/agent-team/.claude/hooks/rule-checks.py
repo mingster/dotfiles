@@ -56,7 +56,8 @@ PII_PHONE_RE = re.compile(
 RAW_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:"
     r"ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|"
-    r"sk-(?:proj-|live-|ant-)?[A-Za-z0-9_]{20,}|sk_live_[A-Za-z0-9]{12,}|pk_live_[A-Za-z0-9]{12,}|"
+    r"sk-(?:proj|live|ant|svcacct)-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|"
+    r"sk_live_[A-Za-z0-9]{12,}|pk_live_[A-Za-z0-9]{12,}|"
     r"AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|"
     r"Bearer\s+[A-Za-z0-9._~+/=-]{16,}|"
     r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|"
