@@ -69,6 +69,16 @@
 # #3133, #3152: briefs outside Out of scope, Context and Allowed files cannot direct workers to ad-hoc scratch paths directly
 # under $HOME (such as ~/.r4-*, ~/orca/briefs, ~/qa-*, ~/muggle-*, ~/.local/state/qa-*, ~/.cursor/chrome-*, or
 # ~/.claude/state/<ad-hoc>, including legacy ~/.claude/state/screenshots/) outside ~/.cache/agent-team/.
+# #3182 (R15-R17):
+#   R15: Role: secops-finops briefs require Threat model:; all UI briefs require Mobile parity:; App UI files
+#   (.tsx, UI .swift, UI .kt) require UI-MOCKUP: PASS or UX reviewed: (Sales reviewed: cannot bypass UI review);
+#   non-sweep briefs mixing multiple platform test harnesses (Web, iOS, Android) fail closed.
+#   R16: UI form-submit briefs require payload fields, inline error, and focus behavior in ## Acceptance;
+#   ## Fix round briefs require fail-first tests and explicit Allowed files; briefs invoking agent-browser require
+#   --session; unresolved template placeholders (<issue>, <pr>, <sha>) and /tmp/ scratch directives outside
+#   Context/Out of scope fail closed; DELTA walk briefs exceeding scope cap emit a warning on stderr.
+#   R17: a brief adding a new Store Admin route requires all 5 Store Admin route registry files in Allowed files;
+#   when the target repo has .agents/brief-lint-extra.sh, brief-lint.sh runs it and fails closed on non-zero exit.
 # Usage: brief-lint.sh [--issue-body [--labels <csv>]] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
 set -euo pipefail
 
@@ -423,8 +433,10 @@ function scope_line(line,    rest) {
   }
   # Read in any section: a plain "Allowed files:" line does not end Out of scope, where has_tests is not set.
   if (line ~ /^(- )?(\*\*)?Tests:/ && tolower(line) ~ /[^[:space:],`]*(test|spec)[^[:space:],`]*\.[a-z0-9]+/) sweep_guard = 1
-  if (sales_line(line)) has_sales = 1
+  if (ux_review_line(line)) has_ux_review = 1
+  if (sales_only_line(line)) has_sales_review = 1
   if (parity_line(line)) has_parity = 1
+  if (threat_model_line(line)) has_threat_model = 1
   if (line ~ /^(- )?(\*\*)?Grill approved:(\*\*)?/) {
     rest = line
     sub(/^(- )?(\*\*)?Grill approved:(\*\*)?/, "", rest)
@@ -436,27 +448,55 @@ function scope_line(line,    rest) {
   }
 }
 
-# #2714 A UI or user-facing wording path. Names keep their case, so LoginView.swift counts and ReviewService.swift does not.
-function sales_path(t) {
-  if (t ~ /(^|\/)tests?\// || t ~ /\.(test|spec)\./) return 0
+# #2714, #3182 (R15) App UI path vs wording path. Names keep their case, so LoginView.swift counts and ReviewService.swift does not.
+function app_ui_path(t) {
+  if (t ~ /(^|\/)(tests?|__tests__)(\/|$)/ || t ~ /\.(test|spec)\./) return 0
   if (t ~ /\.tsx$/) return 1
-  if (t ~ /\.(swift|kt)$/ && (t ~ /Screen|Component|View/ || t ~ /(^|[^A-Za-z])(screen|component|view)s?([^a-z]|$)/)) return 1
-  if (t ~ /(^|\/)locales(\/(.*\.json)?)?$/ || t ~ /(^|[\/}])(translation|marketing)\.json$/ || t ~ /\.xcstrings$/ || t ~ /(^|\/)strings\.xml$/) return 1
+  if (t ~ /\.(swift|kt)$/ && (t ~ /Screen|Component|View/ || t ~ /(^|[^A-Za-z])(screen|component|view|ui)s?([^a-z]|$)/)) return 1
   # A folder entry, with or without a glob, can hold any UI file.
   return (t !~ /\.[A-Za-z0-9]+$/ && t !~ /\/api(\/|$)/ && t ~ /(^|\/)(web\/src\/app|components)(\/|$)/)
 }
 
-# #2714, #2794 A Sales or UX review line with a real answer. A bare "exempt" gives no reason, and PASS+TWEAKS is not signed off.
-function sales_line(line,    v) {
+function wording_path(t) {
+  if (t ~ /(^|\/)(tests?|__tests__)(\/|$)/ || t ~ /\.(test|spec)\./) return 0
+  return (t ~ /(^|\/)locales(\/(.*\.json)?)?$/ || t ~ /(^|[\/}])(translation|marketing)\.json$/ || t ~ /\.xcstrings$/ || t ~ /(^|\/)strings\.xml$/)
+}
+
+# #2714, #2794, #3182 (R15) UX review line (UI-MOCKUP: PASS or UX reviewed: with a real answer).
+function ux_review_line(line,    v) {
   gsub(/[*`]/, "", line)
   sub(/^[[:space:]]*(-[[:space:]]+)?/, "", line)
   if (line ~ /^UI-MOCKUP:[[:space:]]*PASS([[:space:].,;(]|$)/) return 1
-  if (line !~ /^(Sales|UX) reviewed:/) return 0
+  if (line !~ /^UX reviewed:/) return 0
   v = tolower(line)
-  sub(/^(sales|ux) reviewed:/, "", v)
+  sub(/^ux reviewed:/, "", v)
   gsub(/[^a-z0-9]+/, " ", v)
   gsub(/^ | $/, "", v)
   return (v != "" && v != "exempt" && v !~ /^(no|not|none|n a|tbd|todo|pending)( |$)/)
+}
+
+# #2714, #3182 (R15) Sales review line (valid for wording/marketing files, never bypasses App UI review).
+function sales_only_line(line,    v) {
+  gsub(/[*`]/, "", line)
+  sub(/^[[:space:]]*(-[[:space:]]+)?/, "", line)
+  if (line !~ /^Sales reviewed:/) return 0
+  v = tolower(line)
+  sub(/^sales reviewed:/, "", v)
+  gsub(/[^a-z0-9]+/, " ", v)
+  gsub(/^ | $/, "", v)
+  return (v != "" && v != "exempt" && v !~ /^(no|not|none|n a|tbd|todo|pending)( |$)/)
+}
+
+# #3182 (R15) Threat model line for Role: secops-finops briefs.
+function threat_model_line(line,    v) {
+  gsub(/[*`]/, "", line)
+  sub(/^[[:space:]]*([-*][[:space:]]+)?/, "", line)
+  if (line !~ /^Threat model:/) return 0
+  v = tolower(line)
+  sub(/^threat model:/, "", v)
+  gsub(/[^a-z0-9]+/, " ", v)
+  gsub(/^ | $/, "", v)
+  return (v != "" && v !~ /^(tbd|todo|n a|pending)( |$)/)
 }
 
 # #2716 1 when the Allowed files value names a Store Admin path that is not a test.
@@ -470,12 +510,12 @@ function store_admin_work(value,    n, i, toks, t) {
   return 0
 }
 
-# #2716 A Mobile parity line with an issue number, or web-only with a reason that is more than spaces and punctuation.
+# #2716, #3182 A Mobile parity line with an issue number, or a platform-only/n/a reason that is more than spaces and punctuation.
 function parity_line(line) {
   gsub(/[*`]/, "", line)
   sub(/^[[:space:]]*(-[[:space:]]+)?/, "", line)
   if (line ~ /^Mobile parity:[[:space:]]*(paired|deferred)[[:space:]]+#[0-9]+([^A-Za-z0-9_]|$)/) return 1
-  if (line !~ /^Mobile parity:[[:space:]]*web-only[[:space:]]*\(.*\)/) return 0
+  if (line !~ /^Mobile parity:[[:space:]]*(web-only|ios-only|android-only|n\/a)[[:space:]]*\(.*\)/) return 0
   sub(/^[^(]*\(/, "", line)
   sub(/\)[^)]*$/, "", line)
   gsub(/[[:space:][:punct:]]/, "", line)
@@ -512,7 +552,7 @@ function sweep_sentence(v) {
 }
 
 # #2434 Sets broad_root (first catch-all directory named) and guarded (a script, parser, guard or auth path).
-# #2714 Sets sales_work (a UI or wording path).
+# #2714, #3182 Sets app_ui_work (App UI paths) and wording_work (locale/marketing copy paths), and checks Store Admin routes.
 function note_paths(value,    n, i, toks, t, norm) {
   n = split(value, toks, /[[:space:],]+/)
   for (i = 1; i <= n; i++) {
@@ -526,7 +566,65 @@ function note_paths(value,    n, i, toks, t, norm) {
     if (broad_root == "" && t != "script" && (norm == "changelog.d" || norm == "web/src/actions" || norm == "web/src/lib" || norm == "script")) broad_root = t
     if (index(t, "/") == 0 && t !~ /[^.]\.[^.]/) continue
     if (guarded_path(t)) guarded = 1
-    if (sales_path(t)) sales_work = 1
+    if (app_ui_path(t)) app_ui_work = 1
+    if (wording_path(t)) wording_work = 1
+    if (t ~ /(^|\/)web\/src\/app\/storeAdmin\/.*\(routes\)\/.*\/page\.tsx$/ && t !~ /\/components\//) {
+      sa_route_pages[++n_sa_route_pages] = t
+    }
+    allowed_paths[t] = 1
+  }
+}
+
+# #3182 (R17) Check whether all 5 Store Admin route registry files are in Allowed files when adding a new route.
+function missing_sa_registry(    reg, nreg, k, miss) {
+  nreg = split("web/src/app/storeAdmin/(dashboard)/[storeId]/(routes)/components/store-admin-breadcrumb.tsx" \
+    " web/src/lib/platform-help/draft-page-help.ts" \
+    " web/src/lib/platform-help/store-ai-page-context.ts" \
+    " web/src/lib/platform-help/platform-faq-install.ts" \
+    " web/src/lib/help-chat/help-chat-route-key.ts", reg, " ")
+  miss = ""
+  for (k = 1; k <= nreg; k++) {
+    if (!(reg[k] in allowed_paths)) {
+      miss = (miss == "" ? reg[k] : miss ", " reg[k])
+    }
+  }
+  return miss
+}
+
+# #3182 (R16) Refuse unresolved template placeholders (<issue>, <pr>, <sha>) and /tmp/ scratch directives outside Context/Out of scope.
+function harvest_r16_hygiene(line,    rest, clean, tok, rstart, rlen) {
+  if (sec == "Out of scope" || sec == "Context") return
+  if (line ~ /^\*\*(Out of scope|Non-goals|Allowed files \/ scope boundaries):\*\*/ ||
+      line ~ /^[[:space:]]*-[[:space:]]+\*\*(Out of scope|Non-goals|Allowed files \/ scope boundaries):\*\*/ ||
+      line ~ /^Leave alone:/) return
+  # Unresolved placeholders (<issue>, <pr>, <sha>). Allow documented multi-item/generic CLI patterns
+  # in triage-worker-brief.md and worker-startup.sh Finish lines.
+  clean = line
+  gsub(/owner-decisions\.sh[[:space:]]+<owner\/repo>[[:space:]]+<issue>/, "", clean)
+  gsub(/pr-review\.sh[[:space:]]+<pr>/, "", clean)
+  rest = tolower(clean)
+  while (match(rest, /<(issue|pr|sha)>/)) {
+    tok = substr(rest, RSTART, RLENGTH)
+    rest = substr(rest, RSTART + RLENGTH)
+    if (!(tok in unresolved_ph)) {
+      unresolved_ph[tok] = 1
+      unresolved_ph_order[++n_unresolved_ph] = tok
+    }
+  }
+  # /tmp/ scratch directives (skip Allowed files section).
+  if (sec == "Allowed" || line ~ /^(\*\*)?Allowed files:/) return
+  rest = line
+  while (match(rest, /(^|[^A-Za-z0-9_.\-~}])\/tmp\/[^[:space:]`"\047),;=<>]+/)) {
+    rstart = RSTART
+    rlen = RLENGTH
+    tok = substr(rest, rstart, rlen)
+    rest = substr(rest, rstart + rlen)
+    sub(/^[^\/]+/, "", tok)
+    while (tok != "" && index(".,;:)]*", substr(tok, length(tok), 1)) > 0) tok = substr(tok, 1, length(tok) - 1)
+    if (tok != "" && !(tok in tmp_scratch)) {
+      tmp_scratch[tok] = 1
+      tmp_scratch_order[++n_tmp_scratch] = tok
+    }
   }
 }
 
@@ -634,21 +732,66 @@ function harvest_searches(line,    rest, chunk, bare) {
 
 {
   sub(/\r$/, "")
+  total_lines++
   if ($0 ~ /^[[:space:]]*```/) in_fence = !in_fence
   else if (!in_fence) scope_line($0)
   harvest_searches($0)
   harvest_installers($0)
   harvest_adhoc_scratch($0)
+  harvest_r16_hygiene($0)
   if ($0 ~ /^(\*\*)?Allowed files:(\*\*)?/) {
     rest = $0
     sub(/^(\*\*)?Allowed files:(\*\*)?/, "", rest)
     note_allowed(rest)
+    if (tolower(rest) ~ /(^|[^a-z])new([^a-z]|$)/) sa_route_new_hint = 1
   } else if (sec == "Allowed" && $0 !~ /Decision owner:/) {
     note_allowed($0)
+    if (tolower($0) ~ /\(new\)/) sa_route_new_hint = 1
+  }
+  if (sec == "ThreatModel" && !in_fence) {
+    v = tolower($0)
+    gsub(/[^a-z0-9]+/, " ", v)
+    gsub(/^ | $/, "", v)
+    if (v != "" && v !~ /^(tbd|todo|n a|pending)( |$)/) has_threat_model = 1
+  }
+  if (sec == "FixRound") {
+    fix_round_text = fix_round_text "\n" $0
   }
   if (sec != "Out of scope" && sec != "Context") {
     low = tolower($0)
     if (low ~ /(^|[^a-z0-9_-])xcodebuild([^a-z0-9_-]|$)/ || index(low, "build-and-test.sh") > 0 || low ~ /ios[[:space:]]+unit[[:space:]]+tests?([^a-z]|$)/ || low ~ /simulator[[:space:]]+screenshots?([^a-z]|$)/) ios_work = 1
+    # R15(4): platform test harnesses.
+    if (low ~ /(^|[^a-z0-9_-])(playwright|vitest|jest|cypress)([^a-z0-9_-]|$)/ || low ~ /(^|[^a-z0-9_-])bun[[:space:]]+(run[[:space:]]+)?test([^a-z0-9_-]|$)/ || low ~ /(^|[^a-z0-9_-])npm[[:space:]]+test([^a-z0-9_-]|$)/) harnesses["web"] = 1
+    if (low ~ /(^|[^a-z0-9_-])(xcodebuild|xcuitest)([^a-z0-9_-]|$)/ || low ~ /(^|[^a-z0-9_-])swift[[:space:]]+test([^a-z0-9_-]|$)/ || index(low, "build-and-test.sh") > 0) harnesses["ios"] = 1
+    if (low ~ /(^|[^a-z0-9_-])(gradlew|connectedandroidtest|testdebugunittest|espresso)([^a-z0-9_-]|$)/) harnesses["android"] = 1
+    # R16(1): UI form-submit detection.
+    if (sec != "Allowed" && $0 !~ /^(\*\*)?Allowed files:/) {
+      if (low ~ /(form[[:space:]-]*submit|submit(s|ting|ted)?[[:space:]]+(the[[:space:]]+|a[[:space:]]+)?form|submitting[[:space:]]+to[[:space:]]|form[[:space:]]+submission|form[[:space:]]+validation|onsubmit|handlesubmit)/) form_submit_signal = 1
+      if (low ~ /(^|[^a-z])form([^a-z]|$)/) saw_form_word = 1
+      if (low ~ /(^|[^a-z])(submit|submits|submitting|payload|endpoint)([^a-z]|$)/) saw_submit_word = 1
+      if (low ~ /(add|adding|new|create|creating)[[:space:]]+([a-z0-9_-]+[[:space:]]+){0,4}(route|page|screen)([^a-z]|$)/) sa_route_new_hint = 1
+      # R16(3): agent-browser invocation requires --session.
+      if ($0 !~ /^\*\*(Out of scope|Non-goals|Allowed files \/ scope boundaries):\*\*/ &&
+          $0 !~ /^[[:space:]]*-[[:space:]]+\*\*(Out of scope|Non-goals|Allowed files \/ scope boundaries):\*\*/ &&
+          $0 !~ /^Leave alone:/ &&
+          $0 ~ /(^|[^A-Za-z0-9_.-])agent-browser([[:space:]`]|$)/ &&
+          low !~ /(never|do not|don\047t|no)[[:space:]]+(use[[:space:]]+)?agent-browser/ &&
+          $0 !~ /--session([[:space:]=]|$)/) {
+        missing_ab_session = 1
+      }
+    }
+    # R16(5): DELTA walk scope cap signals.
+    if (low ~ /(^|[^a-z])mode:[[:space:]]*delta([^a-z]|$)/ || low ~ /(^|[^a-z])delta[[:space:]]+walk([^a-z]|$)/) is_delta_walk = 1
+    if (low ~ /^##+[[:space:]]*(walk[[:space:]]+)?unit[[:space:]]+[0-9a-z]/ || low ~ /^[[:space:]]*[-*][[:space:]]+(\*\*)?(walk[[:space:]]+)?unit[[:space:]]+[0-9a-z]/) delta_units++
+    if (sec == "Screens" && $0 ~ /^[[:space:]]*([-*]|[0-9]+[.)])[[:space:]]+[^[:space:]]/) delta_screens++
+    if (low ~ /(^|[^a-z])all[[:space:]]+(6|six)[[:space:]]+missions([^a-z]|$)/) delta_all_missions = 1
+    mrest = $0
+    while (match(mrest, /(^|[^A-Za-z0-9])M[1-6]([^A-Za-z0-9]|$)/)) {
+      mtok = substr(mrest, RSTART, RLENGTH)
+      mrest = substr(mrest, RSTART + RLENGTH)
+      gsub(/[^M1-6]/, "", mtok)
+      if (mtok != "") delta_missions[mtok] = 1
+    }
   }
   if (tolower($0) ~ /^simulator:[[:space:]]*(yes|no)([^a-z0-9_]|$)/) has_simulator = 1
   if (sec != "Out of scope") {
@@ -716,8 +859,14 @@ function harvest_searches(line,    rest, chunk, bare) {
   else if ($0 ~ /^## Verify([[:space:]]|$)/) sec = "Verify"
   else if ($0 ~ /^## Allowed files([[:space:]]|$)/) sec = "Allowed"
   else if ($0 ~ /^## (Problem|Why|Background|Context|Evidence|Source|Owner decision)/) sec = "Context"
+  else if (tolower($0) ~ /^##[[:space:]]+fix[[:space:]]+round([[:space:]:]|$)/ && !in_fence) { sec = "FixRound"; has_fix_round = 1 }
+  else if (tolower($0) ~ /^##[[:space:]]+threat[[:space:]]+model([[:space:]:]|$)/ && !in_fence) sec = "ThreatModel"
+  else if (tolower($0) ~ /^##[[:space:]]+(changed[[:space:]]+)?screens([[:space:]:]|$)/ && !in_fence) sec = "Screens"
   else sec = ""
   next
+}
+sec == "Acceptance" {
+  acc_text = acc_text "\n" $0
 }
 sec == "Acceptance" && /^[[:space:]]*(- |[0-9]+[.)] )/ {
   line = $0
@@ -782,9 +931,97 @@ END {
     if (nplatforms > 1 || nrepos > 1) { print "brief-lint: a Sweep: brief covers one platform in one repo; file one brief per platform"; rc = 1 }
     if (nsweep > 1 || !sweep_sentence(sweep_value)) { print "brief-lint: the Sweep: line must name its one pattern in a single sentence"; rc = 1 }
   }
+  # R15(1): Role: secops-finops briefs require Threat model:
+  if (role_word == "secops-finops" && !has_threat_model) {
+    print "brief-lint: secops-finops brief requires a Threat model: line"; rc = 1
+  }
+  # R15(3): App UI files require UI-MOCKUP: PASS or UX reviewed: exempt (Sales reviewed: cannot bypass UI review).
   sales_scope = (need_refs == 1 || (("ready-for-agent" in has_label) && (("role:dev" in has_label) || ("role:growth" in has_label) || ("role:ux" in has_label))))
-  if (sales_work && sales_scope && !has_sales) { print "brief-lint: UI/wording brief requires Sales review (add Sales reviewed: or UI-MOCKUP: PASS)"; rc = 1 }
-  if (need_refs == 0 && !has_parity && store_admin_work(allow_value)) { print "brief-lint: Store Admin issue needs a Mobile parity: line (paired #<n>, deferred #<n> or web-only (<reason>))"; rc = 1 }
+  if (app_ui_work && sales_scope && !has_ux_review) {
+    print "brief-lint: App UI brief requires UI-MOCKUP: PASS or UX reviewed: exempt (<reason>) (Sales reviewed: does not satisfy UI review)"; rc = 1
+  } else if (wording_work && sales_scope && !(has_ux_review || has_sales_review)) {
+    print "brief-lint: UI/wording brief requires Sales review (add Sales reviewed: or UI-MOCKUP: PASS)"; rc = 1
+  }
+  # R15(2): all UI briefs (not only storeAdmin) require Mobile parity:.
+  if (kind == "build" && !exempt && !canned_brief && !has_parity) {
+    if (app_ui_work) {
+      print "brief-lint: UI brief needs a Mobile parity: line (paired #<n>, deferred #<n>, or web-only (<reason>))"; rc = 1
+    } else if (need_refs == 0 && store_admin_work(allow_value)) {
+      print "brief-lint: Store Admin issue needs a Mobile parity: line (paired #<n>, deferred #<n> or web-only (<reason>))"; rc = 1
+    }
+  }
+  # R15(4): non-sweep briefs mixing multiple platform test harnesses fail closed.
+  if (!nsweep && kind != "verify" && !exempt && !canned_brief) {
+    nharnesses = 0
+    hlist = ""
+    if ("web" in harnesses) { nharnesses++; hlist = (hlist == "" ? "web" : hlist ", web") }
+    if ("ios" in harnesses) { nharnesses++; hlist = (hlist == "" ? "ios" : hlist ", ios") }
+    if ("android" in harnesses) { nharnesses++; hlist = (hlist == "" ? "android" : hlist ", android") }
+    if (nharnesses > 1) {
+      print "brief-lint: non-sweep brief mixes multiple platform test harnesses (" hlist "); split into one brief per platform"; rc = 1
+    }
+  }
+  # R16(1): UI form-submit briefs require payload fields, inline error, and focus behavior in ## Acceptance.
+  if (kind == "build" && !exempt && !canned_brief && (app_ui_work || ui_brief) && (form_submit_signal || (saw_form_word && saw_submit_word))) {
+    acc_low = tolower(acc_text)
+    miss_form = ""
+    if (acc_low !~ /(payload|required[[:space:]]+fields?|server-required|request[[:space:]]+body)/) miss_form = (miss_form == "" ? "payload fields" : miss_form ", payload fields")
+    if (acc_low !~ /(inline[[:space:]]+error|field[[:space:]-]+level[[:space:]]+error|inline[[:space:]]+validation|error[[:space:]]+(beside|under|next to|below))/) miss_form = (miss_form == "" ? "inline error" : miss_form ", inline error")
+    if (acc_low !~ /(focus(es|ed|ing)?|autofocus|scroll[[:space:]]+to[[:space:]]+(the[[:space:]]+)?first[[:space:]]+invalid)/) miss_form = (miss_form == "" ? "focus behavior" : miss_form ", focus behavior")
+    if (miss_form != "") {
+      print "brief-lint: UI form-submit brief must specify " miss_form " in ## Acceptance"; rc = 1
+    }
+  }
+  # R16(2): ## Fix round briefs require fail-first tests and explicit Allowed files.
+  if (has_fix_round) {
+    fr_low = tolower(fix_round_text "\n" acc_text)
+    if (fr_low !~ /(fail[- ]first|failing[[:space:]]+test|red[- ]first|red[[:space:]]+test)/) {
+      print "brief-lint: Fix round brief requires fail-first tests in ## Fix round"; rc = 1
+    }
+    if (verdict != "files") {
+      print "brief-lint: Fix round brief requires explicit Allowed files"; rc = 1
+    }
+  }
+  # R16(3): briefs invoking agent-browser require --session.
+  if (missing_ab_session) {
+    print "brief-lint: brief invoking agent-browser requires --session <name>"; rc = 1
+  }
+  # R16(4): unresolved template placeholders (<issue>, <pr>, <sha>) and /tmp/ scratch directives.
+  for (i = 1; i <= n_unresolved_ph; i++) {
+    print "brief-lint: unresolved template placeholder (" unresolved_ph_order[i] ") in brief"; rc = 1
+  }
+  for (i = 1; i <= n_tmp_scratch; i++) {
+    print "brief-lint: /tmp/ scratch directive (" tmp_scratch_order[i] ") outside Context/Out of scope (use ~/.cache/agent-team/tmp/ or <worktree>/.scratch/)"; rc = 1
+  }
+  # R17: new Store Admin route requires all 5 Store Admin route registry files in Allowed files.
+  if (n_sa_route_pages > 0 && !sa_route_new_hint && repo_root != "") {
+    if ((getline _sa_chk < (repo_root "/web/src/lib/help-chat/help-chat-route-key.ts")) >= 0) {
+      close(repo_root "/web/src/lib/help-chat/help-chat-route-key.ts")
+      for (i = 1; i <= n_sa_route_pages; i++) {
+        if ((getline _sa_pg < (repo_root "/" sa_route_pages[i])) < 0) sa_route_new_hint = 1
+        else close(repo_root "/" sa_route_pages[i])
+      }
+    }
+  }
+  if (n_sa_route_pages > 0 && sa_route_new_hint) {
+    sa_miss = missing_sa_registry()
+    if (sa_miss != "") {
+      print "brief-lint: new Store Admin route requires all 5 route registry files in Allowed files (missing: " sa_miss ")"; rc = 1
+    }
+  }
+  # R16(5): warn when DELTA walk brief exceeds scope cap.
+  if (is_delta_walk) {
+    n_delta_missions = 0
+    for (s in delta_missions) n_delta_missions++
+    d_reasons = ""
+    if (delta_units > 3) d_reasons = (d_reasons == "" ? delta_units " walk units (> 3)" : d_reasons ", " delta_units " walk units (> 3)")
+    if (delta_screens > 5) d_reasons = (d_reasons == "" ? delta_screens " screens (> 5)" : d_reasons ", " delta_screens " screens (> 5)")
+    if (delta_all_missions || n_delta_missions >= 4) d_reasons = (d_reasons == "" ? "too many missions for DELTA" : d_reasons ", too many missions for DELTA")
+    if (total_lines > 120) d_reasons = (d_reasons == "" ? total_lines " lines (> 120)" : d_reasons ", " total_lines " lines (> 120)")
+    if (d_reasons != "") {
+      print "brief-lint: warning: DELTA walk brief exceeds scope cap (" d_reasons "); split into smaller walk units (<= 3 units, <= 5 screens, <= 120 lines)" > "/dev/stderr"
+    }
+  }
   if (("ready-for-agent" in has_label) && (("size:L" in has_label) || size_l)) {
     print "brief-lint: missing size:L slicing (size:L cannot be ready-for-agent; use needs-triage for architect-pm to slice it, or tracking)"; rc = 1
   }
@@ -932,4 +1169,11 @@ warn_owner_paths() {
   [ "$btype" = verify ] || printf '%s' "$warns"
 }
 warn_owner_paths
+
+# #3182 (R17): project-specific brief-lint hook (.agents/brief-lint-extra.sh) when present in target repo.
+if [ -n "$repo_dir" ] && [ -f "$repo_dir/.agents/brief-lint-extra.sh" ] && [ -r "$repo_dir/.agents/brief-lint-extra.sh" ]; then
+  BRIEF_LINT_ISSUE_BODY="$((1 - need_refs))" BRIEF_LINT_LABELS="$labels" \
+    bash "$repo_dir/.agents/brief-lint-extra.sh" "$file" "$repo_dir" || lint_rc=1
+fi
+
 exit "$lint_rc"

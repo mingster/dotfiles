@@ -795,11 +795,14 @@ sed 's|^- \[ \] New script|1) New script|' "$tmp/refs-base.md" >"$tmp/numbered2.
 out=$(bash "$lint" "$tmp/numbered2.md" 2>&1); ec=$?
 if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "1) Acceptance should pass (ec=$ec, out=$out)"; fi
 
-# 1324. The dotfiles coordinator brief template passes the lint as written.
+# 1324, 3182. The dotfiles coordinator brief template fails raw on <issue> (R16) and passes once <issue> is replaced.
 tpl_doc="$(cd "$(dirname "$0")/../.." && pwd)/docs/agents/dotfiles-brief-template.md"
-sed -n '/^```markdown$/,/^```$/p' "$tpl_doc" | sed '1d;$d' >"$tmp/dotfiles-template.md"
+sed -n '/^```markdown$/,/^```$/p' "$tpl_doc" | sed '1d;$d' >"$tmp/dotfiles-template-raw.md"
+out=$(bash "$lint" "$tmp/dotfiles-template-raw.md" 2>&1); ec=$?
+if [ "$ec" -eq 1 ] && [[ "$out" == *"unresolved template placeholder (<issue>)"* ]]; then ok; else bad "raw dotfiles brief template should fail on <issue> (ec=$ec, out=$out)"; fi
+sed 's/<issue>/123/g' "$tmp/dotfiles-template-raw.md" >"$tmp/dotfiles-template.md"
 out=$(bash "$lint" "$tmp/dotfiles-template.md" 2>&1); ec=$?
-if [ -s "$tmp/dotfiles-template.md" ] && [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "dotfiles brief template should pass brief-lint (ec=$ec, out=$out)"; fi
+if [ -s "$tmp/dotfiles-template.md" ] && [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "filled dotfiles brief template should pass brief-lint (ec=$ec, out=$out)"; fi
 
 # 1328. Allowed files naming an owner gated path warns (exit code unchanged); a normal path does not.
 allowed_brief() { # <out> <allowed-block>
@@ -906,7 +909,7 @@ extra_brief "$tmp/ui-none.md" '## Allowed files\n- web/src/app/(store)/page.tsx'
 lint_case "UI brief without 390x844" "$tmp/ui-none.md" 1 "brief-lint: UI brief needs a 390x844 phone check step"
 extra_brief "$tmp/ui-comp.md" 'Allowed files: `web/src/components/cart/Button.tsx`, docs/x.md'
 lint_case "components folder is a UI brief" "$tmp/ui-comp.md" 1 "390x844"
-extra_brief "$tmp/ui-ok.md" '## Allowed files\n- web/src/app/(store)/page.tsx\n\nSales reviewed: Yes (fixture)\n\n## Phone\n- [ ] Screenshot the page at 390x844 with the Orca browser.'
+extra_brief "$tmp/ui-ok.md" '## Allowed files\n- web/src/app/(store)/page.tsx\n\nUI-MOCKUP: PASS\nMobile parity: paired #1\n\n## Phone\n- [ ] Screenshot the page at 390x844 with the Orca browser.'
 lint_case "UI brief with a 390x844 step passes" "$tmp/ui-ok.md" 0 ""
 extra_brief "$tmp/ui-not.md" '## Allowed files\n- src/brief-lint.sh\n- docs/agents/team-reference.md'
 lint_case "a non-UI brief needs no 390x844 step" "$tmp/ui-not.md" 0 ""
@@ -1364,7 +1367,7 @@ for role in qa-sdet fullstack-dev fullstack-dev-strong; do
   done
 done
 for a in 'ios/App/LoginView.swift' 'apps/iOS/Model.swift'; do
-  s2501 fullstack-dev 'Login works.' "$a" 'Sales reviewed: Yes (fixture)\n'
+  s2501 fullstack-dev 'Login works.' "$a" 'UI-MOCKUP: PASS\nMobile parity: paired #1\n'
   if [ "$ec" -eq 1 ] && [ "$out" = "$s_msg" ]; then ok; else bad "2501: Allowed files $a without Simulator: fails (ec=$ec, out=$out)"; fi
 done
 s2501 qa-sdet 'Report the Verdict.' src/app.ts '' '```bash\nxcodebuild test -scheme App -only-testing:AppTests/One\nbash script/checks-local.sh\n```'
@@ -1488,7 +1491,7 @@ for mode in --issue-body ''; do
     if [ "$ec" -eq 1 ] && [[ "$out" == "$neg_msg"* ]]; then ok; else bad "2490: guarded $guarded ($mode) with no failure path should fail (ec=$ec, out=$out)"; fi
   done
   for plain in src/foo.sh web/src/app/page.tsx docs/guardrails.md src/authors.ts scripts.md 'docs/a.md (the script)'; do
-    g2434 "- $plain" 'it works.' '## Phone\n- [ ] Screenshot the page at 390x844.\n\nSales reviewed: Yes (fixture)\n'
+    g2434 "- $plain" 'it works.' '## Phone\n- [ ] Screenshot the page at 390x844.\n\nUI-MOCKUP: PASS\nMobile parity: paired #1\n'
     g_run $mode
     if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2490: $plain ($mode) is not guarded (ec=$ec, out=$out)"; fi
   done
@@ -1539,14 +1542,22 @@ if [ "$ec" -eq 1 ] && [[ "$out" == "$size_msg"* ]]; then ok; else bad "2434: Siz
 bash "$lint" --issue-body --labels >/dev/null 2>&1
 if [ $? -eq 2 ]; then ok; else bad "2434: --labels with no value is a usage error"; fi
 
-# 2714. A build brief whose Allowed files names UI or wording files needs a Sales review line.
+# 2714, 3182 (R15). App UI files require UI-MOCKUP: PASS or UX reviewed: (Sales reviewed: cannot bypass); wording files accept Sales reviewed:.
+app_ui_msg='brief-lint: App UI brief requires UI-MOCKUP: PASS or UX reviewed: exempt (<reason>) (Sales reviewed: does not satisfy UI review)'
 sales_msg='brief-lint: UI/wording brief requires Sales review (add Sales reviewed: or UI-MOCKUP: PASS)'
 phone2714='## Phone\n- [ ] Screenshot the page at 390x844.\n'
 s2714() { # <allowed path> <sales line> [type/role head]
-  g2434 "- $1" 'it works.' "$phone2714\nSimulator: no\n$2\n" "${3:-}"
+  g2434 "- $1" 'it works.' "$phone2714\nSimulator: no\nMobile parity: paired #1\n$2\n" "${3:-}"
 }
 for f in web/src/app/page.tsx 'web/src/app/(store)/page.tsx' 'src/Widget.tsx (one label)' web/src/components/cart/ ios/App/LoginView.swift ios/App/Views/Login.swift \
-  app/src/main/ui/LoginScreen.kt app/src/main/components/Card.kt web/src/app/i18n/locales/en/translation.json locales/tw/translation.json \
+  app/src/main/ui/LoginScreen.kt app/src/main/components/Card.kt; do
+  s2714 "$f" ''
+  g_run
+  if [ "$ec" -eq 1 ] && [ "$out" = "$app_ui_msg" ]; then ok; else bad "2714: $f without UX review fails (ec=$ec, out=$out)"; fi
+  g_run --issue-body --labels 'ready-for-agent,role:dev'
+  if [ "$ec" -eq 1 ] && [ "$out" = "$app_ui_msg" ]; then ok; else bad "2714: $f issue body without UX review fails (ec=$ec, out=$out)"; fi
+done
+for f in web/src/app/i18n/locales/en/translation.json locales/tw/translation.json \
   web/locales/tw.json translation.json ios/App/Localizable.xcstrings app/src/main/res/values/strings.xml web/content/marketing.json; do
   s2714 "$f" ''
   g_run
@@ -1554,8 +1565,15 @@ for f in web/src/app/page.tsx 'web/src/app/(store)/page.tsx' 'src/Widget.tsx (on
   g_run --issue-body --labels 'ready-for-agent,role:dev'
   if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2714: $f issue body without a Sales line fails (ec=$ec, out=$out)"; fi
 done
-for line in 'Sales reviewed: Yes (sales-marketing 2026-12-20)' '- **Sales reviewed:** Yes (bot:sales-agent)' 'Sales reviewed: exempt (pure logic fix, zero UI or wording change)' \
-  'UI-MOCKUP: PASS' '- `UI-MOCKUP: PASS` (issue comment)'; do
+for line in 'Sales reviewed: Yes (sales-marketing 2026-12-20)' '- **Sales reviewed:** Yes (bot:sales-agent)' 'Sales reviewed: exempt (pure logic fix, zero UI or wording change)'; do
+  s2714 web/locales/en/translation.json "$line"
+  g_run
+  if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2714: '$line' passes for wording file (ec=$ec, out=$out)"; fi
+  s2714 web/src/app/page.tsx "$line"
+  g_run
+  if [ "$ec" -eq 1 ] && [ "$out" = "$app_ui_msg" ]; then ok; else bad "3182: '$line' cannot bypass UX review for App UI (ec=$ec, out=$out)"; fi
+done
+for line in 'UI-MOCKUP: PASS' '- `UI-MOCKUP: PASS` (issue comment)'; do
   for f in web/src/app/page.tsx web/locales/en/translation.json; do
     s2714 "$f" "$line"
     g_run
@@ -1567,7 +1585,7 @@ for line in 'Sales reviewed:' 'Sales reviewed: TBD' 'Sales reviewed: pending' 'S
   'UI-MOCKUP: REVISE' '- [ ] UI-MOCKUP: PASS' 'Wait for UI-MOCKUP: PASS first.' '```\nSales reviewed: Yes (x)\n```'; do
   s2714 web/src/app/page.tsx "$line"
   g_run
-  if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2714: '$line' is not a Sales review (ec=$ec, out=$out)"; fi
+  if [ "$ec" -eq 1 ] && [ "$out" = "$app_ui_msg" ]; then ok; else bad "2714: '$line' is not a UI review (ec=$ec, out=$out)"; fi
 done
 for f in web/src/actions/store/update.ts web/src/app/api/orders/route.ts web/src/app/api/orders/ src/Button.test.tsx ios/App/ReviewService.swift app/src/main/Repo.kt package.json docs/a.md; do
   s2714 "$f" ''
@@ -1577,9 +1595,9 @@ done
 # An issue body is held to it only when ready-for-agent with role:dev or role:growth.
 s2714 web/src/app/page.tsx ''
 g_run --issue-body --labels 'role:growth,ready-for-agent'
-if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2714: role:growth issue body fails (ec=$ec, out=$out)"; fi
+if [ "$ec" -eq 1 ] && [ "$out" = "$app_ui_msg" ]; then ok; else bad "2714: role:growth issue body fails (ec=$ec, out=$out)"; fi
 g_run --issue-body --labels 'role:ux,ready-for-agent'
-if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2794: role:ux issue body fails without UX/Sales review (ec=$ec, out=$out)"; fi
+if [ "$ec" -eq 1 ] && [ "$out" = "$app_ui_msg" ]; then ok; else bad "2794: role:ux issue body fails without UX review (ec=$ec, out=$out)"; fi
 for line in 'UX reviewed: Yes (ux-uat 2026-12-21)' '- **UX reviewed:** Yes (ux-uat)' 'UX reviewed: exempt (pure logic fix, zero UI or wording change)' \
   'UI-MOCKUP: PASS'; do
   for f in web/src/app/page.tsx web/locales/en/translation.json; do
@@ -1594,9 +1612,9 @@ for line in 'UX reviewed:' 'UX reviewed: TBD' 'UX reviewed: pending' 'UX reviewe
   'UX reviewed: not yet' '```\nUX reviewed: Yes (ux-uat)\n```'; do
   s2714 web/src/app/page.tsx "$line"
   g_run
-  if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2794: '$line' is rejected (ec=$ec, out=$out)"; fi
+  if [ "$ec" -eq 1 ] && [ "$out" = "$app_ui_msg" ]; then ok; else bad "2794: '$line' is rejected (ec=$ec, out=$out)"; fi
   g_run --issue-body --labels 'role:ux,ready-for-agent'
-  if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2794: '$line' is rejected for role:ux (ec=$ec, out=$out)"; fi
+  if [ "$ec" -eq 1 ] && [ "$out" = "$app_ui_msg" ]; then ok; else bad "2794: '$line' is rejected for role:ux (ec=$ec, out=$out)"; fi
 done
 for l in 'needs-triage,role:dev' 'needs-triage,role:ux' 'ready-for-agent,role:ops' 'ready-for-agent,role:muggle' ready-for-agent ''; do
   g_run --issue-body --labels "$l"
@@ -1610,17 +1628,19 @@ sed -i.bak 's/^Grill approved: fixture/Grill approved: fleet-watch rework of PR 
 g_run
 if [ "$ec" -eq 0 ]; then ok; else bad "2714: a canned rework is not checked (ec=$ec, out=$out)"; fi
 
-# 2716. An issue body whose Allowed files names a non-test Store Admin path needs a Mobile parity line.
+# 2716, 3182 (R15). All UI briefs and Store Admin issue bodies need a Mobile parity line.
 parity_msg='brief-lint: Store Admin issue needs a Mobile parity: line (paired #<n>, deferred #<n> or web-only (<reason>))'
+ui_parity_msg='brief-lint: UI brief needs a Mobile parity: line (paired #<n>, deferred #<n>, or web-only (<reason>))'
 m2716() { # <allowed lines> <parity line> [type/role head]
   g2434 "$1" 'it works.' "$phone2714\n$2\n" "${3:-}"
   g_run --issue-body
 }
-m_fails() { if [ "$ec" -eq 1 ] && [ "$out" = "$parity_msg" ]; then ok; else bad "2716: $1 fails (ec=$ec, out=$out)"; fi; }
+m_fails() { if [ "$ec" -eq 1 ] && { [ "$out" = "$parity_msg" ] || [ "$out" = "$ui_parity_msg" ]; }; then ok; else bad "2716: $1 fails (ec=$ec, out=$out)"; fi; }
 m_passes() { if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2716: $1 passes (ec=$ec, out=$out)"; fi; }
 for f in '- web/src/app/storeAdmin/page.tsx' '- `web/src/app/storeAdmin/(root)/[storeId]/page.tsx` (one column)' '- web/src/actions/storeAdmin/order/update.ts' \
   '- web/src/app/storeAdmin/' '- web/src/actions/storeAdmin/**' '- web/src/app/storeAdmin' '- ./web/src/actions/storeAdmin/a.ts' \
-  '- web/src/actions/storeAdmin/a.test.ts\n- web/src/actions/storeAdmin/a.ts' '- docs/a.md, web/src/actions/storeAdmin/a.ts'; do
+  '- web/src/actions/storeAdmin/a.test.ts\n- web/src/actions/storeAdmin/a.ts' '- docs/a.md, web/src/actions/storeAdmin/a.ts' \
+  '- web/src/app/s/[storeId]/page.tsx' '- web/src/app/shop/page.tsx' '- web/src/app/liff/page.tsx' '- web/src/app/sysAdmin/page.tsx' '- web/src/app/storeAdminHelp/page.tsx'; do
   m2716 "$f" ''
   m_fails "'$f' without a parity line"
   m2716 "$f" 'Mobile parity: paired #1234'
@@ -1637,18 +1657,17 @@ for line in 'Mobile parity:' 'Mobile parity: web-only' 'Mobile parity: web-only 
   m2716 '- web/src/actions/storeAdmin/a.ts' "$line"
   m_fails "'$line'"
 done
-for f in '- web/src/app/s/[storeId]/page.tsx' '- web/src/app/shop/page.tsx' '- web/src/app/liff/page.tsx' '- web/src/app/sysAdmin/page.tsx' '- web/src/actions/sysAdmin/a.ts' \
-  '- web/src/app/storeAdminHelp/page.tsx' '- docs/storeAdmin/a.md' '- web/src/actions/storeAdmin/__tests__/a.ts' '- web/src/actions/storeAdmin/a.test.ts' \
+for f in '- web/src/actions/sysAdmin/a.ts' '- docs/storeAdmin/a.md' '- web/src/actions/storeAdmin/__tests__/a.ts' '- web/src/actions/storeAdmin/a.test.ts' \
   '- `web/src/app/storeAdmin/a.test.tsx`\n- web/src/app/storeAdmin/__tests__/\n- web/src/lib/a.ts'; do
   m2716 "$f" ''
   m_passes "'$f' without a parity line"
 done
-# A Store Admin path named only under Out of scope does not count, and a start brief is not checked.
+# A Store Admin path named only under Out of scope does not count, and a non-UI action start brief is not checked.
 m2716 '- docs/a.md' '## Out of scope\n- web/src/app/storeAdmin/page.tsx'
 m_passes 'a Store Admin path under Out of scope'
 g2434 '- web/src/actions/storeAdmin/a.ts'
 g_run
-m_passes 'a start brief without a parity line'
+m_passes 'a non-UI action start brief without a parity line'
 
 # 2971. A brief with a Sweep: line is one same-platform batch: Size M, 15 named files, a guard test, one platform, one pattern.
 sweep_ok='Sweep: replace the old spinner with the shared one\n'
@@ -1740,7 +1759,7 @@ b3058() { # <label> <entry the message names, empty to pass> ; lints the brief i
     else bad "3058: $1 ($mode) fails naming '$2' (ec=$ec, out=$out)"; fi
   done
 }
-ui3058="$phone2714\nSales reviewed: Yes (fixture)\n"
+ui3058="$phone2714\nUI-MOCKUP: PASS\nMobile parity: paired #1\n"
 for f in 'web/src/app/i18n/locales/{tw,en,jp}/translation.json' 'src/{a,b}.ts' '{src,lib}/a.ts' 'docs/part{1..3}.md' 'src/{a..c}/x.ts' 'src/{a,{b,c}}.ts' \
   'locales/{tw, en, jp}/translation.json' 'src/[storeId]/{page,layout}.tsx' 'src/{slug}/{a,b}.ts'; do
   want=$f
