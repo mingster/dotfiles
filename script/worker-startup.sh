@@ -905,34 +905,45 @@ builder_stay_line() {
   printf -- '- After Review PASS, hand the PR to fleet-watch: fix Review and Checks failures in place until Checks are green and `Review: PASS` lands at your final head, then run `orca worktree set --worktree active --workspace-status in-review` and send `worker_done` at once. fleet-watch owns the Verdict and the merge, so never wait for them. Name any open stage (Verdict or Merge) in `worker_done`. This holds even where an earlier line says to wait for the merge.\n'
 }
 builder_sections_line() {
-  printf -- '- PR body sections (checked by `bash ~/dotfiles/script/check-pr-body.sh <body file>` before the PR opens): the issue closing line, the `Builder:` line (agent and model), and `## Self-check` with the verify command and the tail of its output.\n'
+  printf -- '- PR body sections (checked by `bash ~/dotfiles/script/check-pr-body.sh <body file>` before the PR opens): at most 40 lines per `worker.md`, ordered `##` headings `Why`, `What changed`, `Scope`, `Tradeoffs`, `Blast Radius`, `Verification` (empty ones dropped), concise verify command and result in `## Verification` (put long logs and tables in a PR comment), plus the issue closing line, the `Builder:` line (agent and model), and required metadata (`Readers:`, `Perf:`, `Mobile parity:`, `Decisions:` when required).\n'
+}
+verifier_rule4_line() {
+  printf -- '- Verification bar (`worker.md` Rule 4): hold only for regressions at this head or a bug a user would hit; report a pre-existing base failure in one line.\n'
 }
 
 # The fixed Finish steps are not the author's to write (#968). A brief with no "## Finish" heading gets the
 # standard block appended in a copy; the original is untouched. Prints the spec path to use.
-with_finish_block() { # <spec_file> <run_id> <agent> <model>
-  local spec_file=$1 agent=${3:-} model=${4:-} out
-  local builder_line=""
+with_finish_block() { # <spec_file> <run_id> <agent> <model> [title]
+  local spec_file=$1 agent=${3:-} model=${4:-} title=${5:-} out
+  local builder_line="" is_verifier=0
   if [ -n "$agent" ] && [ -n "$model" ]; then
     builder_line="Builder: agent=$agent model=$model"
   fi
+  if is_verifier_start "$spec_file" "$title" \
+    || grep -qiE '^Role:[[:space:]]*(qa-sdet|secops-finops|reviewer)\b|^Type:[[:space:]]*(verify|review)\b' "$spec_file"; then
+    is_verifier=1
+  fi
   if grep -qE '^## Finish([[:space:]]|$)' "$spec_file"; then
+    local need_builder=0 need_review=0 need_sections=0 need_stay=0 need_rule4=0
     if grep -qi 'fullstack-dev' "$spec_file"; then
-      local need_builder=0 need_review=0 need_sections=0 need_stay=0
       [ -n "$builder_line" ] && ! grep -qF "$builder_line" "$spec_file" && need_builder=1
       grep -qF 'pr-review.sh' "$spec_file" || need_review=1
       grep -qF 'PR body sections' "$spec_file" || need_sections=1
       grep -qF 'hand the PR to fleet-watch' "$spec_file" || need_stay=1
-      if [ $((need_builder + need_review + need_sections + need_stay)) -gt 0 ]; then
-        out=$(mktemp "$WORKER_BRIEF_DIR/spec.XXXXXX") || die "cannot write the spec copy"
-        cp "$spec_file" "$out"
-        [ "$need_builder" -eq 0 ] || printf -- '- Put the line `%s` in the PR body.\n' "$builder_line" >>"$out"
-        [ "$need_review" -eq 0 ] || builder_review_line >>"$out"
-        [ "$need_sections" -eq 0 ] || builder_sections_line >>"$out"
-        [ "$need_stay" -eq 0 ] || builder_stay_line >>"$out"
-        printf '%s\n' "$out"
-        return 0
-      fi
+    fi
+    if [ "$is_verifier" -eq 1 ]; then
+      grep -qF 'hold only for regressions at this head' "$spec_file" || need_rule4=1
+    fi
+    if [ $((need_builder + need_review + need_sections + need_stay + need_rule4)) -gt 0 ]; then
+      out=$(mktemp "$WORKER_BRIEF_DIR/spec.XXXXXX") || die "cannot write the spec copy"
+      cp "$spec_file" "$out"
+      [ "$need_builder" -eq 0 ] || printf -- '- Put the line `%s` in the PR body.\n' "$builder_line" >>"$out"
+      [ "$need_review" -eq 0 ] || builder_review_line >>"$out"
+      [ "$need_sections" -eq 0 ] || builder_sections_line >>"$out"
+      [ "$need_stay" -eq 0 ] || builder_stay_line >>"$out"
+      [ "$need_rule4" -eq 0 ] || verifier_rule4_line >>"$out"
+      printf '%s\n' "$out"
+      return 0
     fi
     printf '%s\n' "$spec_file"
     return 0
@@ -948,6 +959,9 @@ with_finish_block() { # <spec_file> <run_id> <agent> <model>
       printf -- '- Wait until `gh pr checks <n> --watch --fail-fast` (or `gh run list --branch <branch> --limit 3`) shows the checks passing at your final head. Never send worker_done with red or pending checks.\n'
       builder_review_line
       builder_stay_line
+    fi
+    if [ "$is_verifier" -eq 1 ]; then
+      verifier_rule4_line
     fi
     printf -- '- When this work has a pull request, run `orca worktree set --worktree active --workspace-status in-review` before `worker_done`. When it has no pull request, run `orca worktree set --worktree active --workspace-status completed` before `worker_done`. Then send `worker_done` with the send command from your preamble, without a `--run` flag. Never wait for a reply. Never contact the user.\n'
   } >>"$out"
@@ -2407,7 +2421,7 @@ build_brief_spec() { # <orig_spec> <run> <title> <agent> <model> [repo_dir]
     return
   fi
   [ -n "$repo_dir" ] || repo_dir=$(resolve_preamble_repo_dir "${claim_repo_sel:-${repo:-}}" "${wt:-}")
-  s=$(with_finish_block "$1" "$2" "$4" "$5") || return $?
+  s=$(with_finish_block "$1" "$2" "$4" "$5" "$3") || return $?
   s=$(with_refs_line "$s" "$3") || return $?
   s=$(with_owner_decisions "$s" "$3" "$4") || return $?
   if [ -n "${PR_START_NUMBER:-}" ] && [ -n "${PR_START_BRANCH:-}" ]; then
