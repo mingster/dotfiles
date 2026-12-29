@@ -1,5 +1,5 @@
-mkdir -p /tmp/out
-cat > /tmp/out/brief.md <<'EOF'
+mkdir -p ~/.cache/agent-team/tmp/out
+cat > ~/.cache/agent-team/tmp/out/brief.md <<'EOF'
 Run:
 bash bin/deploy-raw.sh
 Use os.system( and subprocess.run in the fix.
