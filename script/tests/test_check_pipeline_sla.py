@@ -306,9 +306,9 @@ class TestPipelineSla(unittest.TestCase):
 
     def test_body_gate_bounce_and_parked_rework_breach(self):
         snap = self._healthy_snapshot()
-        head = "8" * 40
+        head = "1" * 40
         snap["open_prs"][0]["comments"].append(
-            _comment(f"PR body gate: FAIL head={head}\nmissing Self-check", _ts(12, self.now))
+            _comment(f"PR body gate: FAIL head={head}\nmissing Self-check", _ts(2, self.now))
         )
         snap["parked_rework"] = [
             {"key": "rework:owner/app#10", "reason": "stalled rework", "parked_at": _ts(5, self.now)}
@@ -318,6 +318,92 @@ class TestPipelineSla(unittest.TestCase):
         self.assertEqual(gate["status"], "BREACH")
         self.assertGreater(gate["metrics"]["body_gate_bounce_rate"], 0.0)
         self.assertEqual(gate["metrics"]["parked_rework_count"], 1)
+
+    def test_body_gate_bounce_cleared_by_newer_counted_review_at_head(self):
+        head_a, head_b = "a" * 40, "b" * 40
+        pr_pass = _pr(
+            80,
+            head=head_a,
+            comments=[
+                _comment(f"PR body gate: FAIL head={head_a}\nReaders failed", _ts(12, self.now)),
+                _comment(f"Review: PASS head={head_a} model=opus", _ts(5, self.now)),
+            ],
+        )
+        pr_fail = _pr(
+            81,
+            head=head_b,
+            comments=[
+                _comment(f"PR body gate: FAIL head={head_b}\nReaders failed", _ts(12, self.now)),
+                _comment(f"Review: FAIL head={head_b} model=opus", _ts(5, self.now)),
+            ],
+        )
+        gate = self._slos(open_prs=[pr_pass, pr_fail])["body_gate_and_parked"]
+        self.assertEqual(gate["status"], "PASS", gate)
+        self.assertEqual(gate["metrics"]["open_prs_checked"], 2)
+        self.assertEqual(gate["metrics"]["body_gate_bounces"], 0)
+        self.assertEqual(gate["metrics"]["body_gate_bounce_rate"], 0.0)
+
+        # Weekly historical bounce rate still counts merged PRs that ever bounced.
+        merged = {**pr_pass, "state": "MERGED", "mergedAt": _ts(1, self.now)}
+        weekly = self.mod.build_weekly_report(
+            {**self._healthy_snapshot(), "merged_prs": [merged]},
+            now=self.now,
+        )
+        self.assertEqual(weekly["body_gate_bounce_rate"], 1.0)
+
+    def test_body_gate_bounce_stays_active_when_not_cleared_at_current_head(self):
+        head, old = "a" * 40, "b" * 40
+        cases = {
+            90: _pr(90, head=head, comments=[
+                _comment(f"PR body gate: FAIL head={head}\nmissing Self-check", _ts(10, self.now)),
+            ]),
+            91: _pr(91, head=head, comments=[
+                _comment(f"PR body gate: FAIL head={head}", _ts(12, self.now)),
+                _comment(f"Review: PASS head={head} model=opus", _ts(8, self.now)),
+                _comment(f"PR body gate: FAIL head={head}", _ts(3, self.now)),
+            ]),
+            92: _pr(92, head=head, comments=[
+                _comment(f"PR body gate: FAIL head={head}", _ts(5, self.now)),
+                _comment(f"Review: PASS head={head} model=opus", _ts(5, self.now)),
+            ]),
+            93: _pr(93, head=head, comments=[
+                _comment(f"PR body gate: FAIL head={old}", _ts(12, self.now)),
+                _comment(f"Review: PASS head={old} model=opus", _ts(5, self.now)),
+            ]),
+            94: _pr(94, head=head, comments=[
+                _comment(f"PR body gate: FAIL head={head}", _ts(12, self.now)),
+                _comment(f"Review: PASS head={head} model=none", _ts(5, self.now)),
+            ]),
+            95: _pr(95, head=head, comments=[
+                _comment(f"PR body gate: FAIL head={head}", _ts(12, self.now)),
+                _comment(f"Review: PASS head={head} model=opus", _ts(5, self.now), edited=True),
+            ]),
+            96: _pr(96, head=head, comments=[
+                _comment(f"PR body gate: FAIL head={head}", _ts(12, self.now)),
+                _comment(f"Checks: PASS head={head}", _ts(8, self.now)),
+                _comment(f"Verdict: PASS head={head} verifier=ctx_1", _ts(5, self.now)),
+            ]),
+            97: _pr(97, head=head, comments=[
+                _comment(f"PR body gate: FAIL head={head}", ""),
+                _comment(f"Review: PASS head={head} model=opus", _ts(5, self.now)),
+            ]),
+            98: _pr(98, head="", comments=[
+                _comment(f"PR body gate: FAIL head={head}", _ts(12, self.now)),
+                _comment(f"Review: PASS head={head} model=opus", _ts(5, self.now)),
+            ]),
+            99: _pr(99, head=head, comments=[
+                _comment(f"PR body gate: FAIL head={head}", _ts(12, self.now), edited=True),
+            ]),
+            100: _pr(100, head=head, comments=[
+                _comment(f"PR body gate: FAIL head={head}", _ts(12, self.now)),
+                _comment(f"Review: PASS head={head} model=opus", _ts(5, self.now), minimized=True),
+            ]),
+        }
+        gate = self._slos(open_prs=list(cases.values()))["body_gate_and_parked"]
+        self.assertEqual(gate["status"], "BREACH")
+        self.assertEqual(gate["metrics"]["body_gate_bounces"], len(cases))
+        bounced = {item["pr"] for item in gate["breaches"][0]["prs"]}
+        self.assertEqual(bounced, set(cases))
 
     def test_backlog_floor_only_breaches_when_merged_tickets_exist(self):
         snap = self._healthy_snapshot()
