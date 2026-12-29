@@ -19,7 +19,11 @@ mkdir -p "$WORKER_STARTUP_LOCK_DIR"
 
 # Multi-lane test orca stub controlled via env vars:
 # ML_WORKERS, ML_FLEET_WORKERS, ML_FLEET_PAGE2, ML_FLEET_PAGE2_CURSOR, ML_FLEET_PAGE2_FAIL,
-# ML_FLEET_INFINITE_CURSOR, ML_CURSOR_COUNT_FILE, ML_TASKS, ML_TERMINALS, ML_START_SLEEP, ML_REPO_LIST
+# ML_FLEET_STATE_ONLY, ML_FLEET_RELEASED_PAGES, ML_FLEET_FAIL_STATE, ML_FLEET_INVALID_STATE,
+# ML_FLEET_REPEAT_CURSOR_STATE, ML_FLEET_INFINITE_STATE,
+# ML_FLEET_INFINITE_CURSOR, ML_CURSOR_COUNT_FILE,
+# ML_FLEET_UNFILTERED_P1, ML_FLEET_UNFILTERED_FAIL, ML_FLEET_UNFILTERED_NULL_ALL_PAGES,
+# ML_UNFILTERED_COUNT_FILE, ML_TASKS, ML_TERMINALS, ML_START_SLEEP, ML_REPO_LIST
 cat >"$tmp/orca-ml" <<EOS
 #!/usr/bin/env bash
 log="\${ORCA_STUB_LOG:-/dev/null}"
@@ -29,12 +33,14 @@ case " \$* " in
     if [[ " \$* " != *" --run "* ]]; then
       limit=""
       cursor=""
+      tstate=""
       has_cursor=0
       prev=""
       for arg in "\$@"; do
         case "\$prev" in
           --limit) limit="\$arg" ;;
           --cursor) cursor="\$arg"; has_cursor=1 ;;
+          --terminal-state) tstate="\$arg" ;;
         esac
         prev="\$arg"
       done
@@ -42,13 +48,74 @@ case " \$* " in
         printf '%s\n' '{"ok":false,"error":{"code":"invalid_argument","message":"Too big: expected number to be <=100"}}'
         exit 1
       fi
-      if [ "\${ML_FLEET_INFINITE_CURSOR:-}" = 1 ]; then
+      if [ -z "\$tstate" ]; then
+        if [ -n "\${ML_UNFILTERED_COUNT_FILE:-}" ]; then
+          un=0
+          [ -f "\$ML_UNFILTERED_COUNT_FILE" ] && un=\$(cat "\$ML_UNFILTERED_COUNT_FILE")
+          un=\$((un + 1))
+          printf '%s\n' "\$un" >"\$ML_UNFILTERED_COUNT_FILE"
+        fi
+        case "\${ML_FLEET_UNFILTERED_FAIL:-}" in
+          1)
+            printf '%s\n' '{"ok":false,"error":{"code":"internal_error","message":"unfiltered boom"}}'
+            exit 1 ;;
+          json)
+            printf '%s\n' '{not valid json'
+            exit 0 ;;
+          okfalse)
+            printf '%s\n' '{"ok":false,"error":{"code":"internal_error","message":"unfiltered ok false"}}'
+            exit 0 ;;
+        esac
+        if [ "\$has_cursor" = 0 ] && [ -n "\${ML_FLEET_UNFILTERED_P1:-}" ]; then
+          printf '%s\n' "\$ML_FLEET_UNFILTERED_P1"
+          exit 0
+        fi
+        if [ "\${ML_FLEET_UNFILTERED_NULL_ALL_PAGES:-}" = 1 ]; then
+          page=1
+          [ "\$has_cursor" = 1 ] && page=\${cursor#unull_}
+          if [ "\$page" -lt "\${ML_FLEET_RELEASED_PAGES:-52}" ]; then
+            printf '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_unull_%s","taskId":"task_u","workerState":"stopped","dispatchStatus":"failed","terminalState":null}],"nextCursor":"unull_%s"}}\n' "\$page" "\$((page + 1))"
+          else
+            printf '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_unull_%s","taskId":"task_u","workerState":"stopped","dispatchStatus":"failed","terminalState":null}]}}\n' "\$page"
+          fi
+          exit 0
+        fi
+      fi
+      if [ -n "\${ML_FLEET_RELEASED_PAGES:-}" ] && { [ -z "\$tstate" ] || [ "\$tstate" = released ]; }; then
+        page=1
+        if [ "\$has_cursor" = 1 ]; then
+          page=\${cursor#rel_}
+        fi
+        if [ "\$page" -lt "\$ML_FLEET_RELEASED_PAGES" ]; then
+          printf '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_rel_%s","taskId":"task_rel","state":"completed","liveness":"settled","terminalState":"released"}],"nextCursor":"rel_%s"}}\n' "\$page" "\$((page + 1))"
+        else
+          printf '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_rel_%s","taskId":"task_rel","state":"completed","liveness":"settled","terminalState":"released"}]}}\n' "\$page"
+        fi
+        exit 0
+      fi
+      if [ -n "\${ML_FLEET_FAIL_STATE:-}" ] && [ "\$tstate" = "\$ML_FLEET_FAIL_STATE" ]; then
+        printf '%s\n' '{"ok":false,"error":{"code":"internal_error","message":"state boom"}}'
+        exit 1
+      fi
+      if [ -n "\${ML_FLEET_INVALID_STATE:-}" ] && [ "\$tstate" = "\$ML_FLEET_INVALID_STATE" ]; then
+        printf '%s\n' '{not valid json'
+        exit 0
+      fi
+      if [ -n "\${ML_FLEET_REPEAT_CURSOR_STATE:-}" ] && [ "\$tstate" = "\$ML_FLEET_REPEAT_CURSOR_STATE" ]; then
+        printf '%s\n' '{"ok":true,"result":{"workers":[],"nextCursor":"cur_repeat"}}'
+        exit 0
+      fi
+      if [ "\${ML_FLEET_INFINITE_CURSOR:-}" = 1 ] && { [ -z "\${ML_FLEET_INFINITE_STATE:-}" ] || [ "\$tstate" = "\$ML_FLEET_INFINITE_STATE" ]; }; then
         cnt_file="\${ML_CURSOR_COUNT_FILE:-$tmp/ml-cursor-count}"
         n=0
         [ -f "\$cnt_file" ] && n=\$(cat "\$cnt_file")
         n=\$((n + 1))
         printf '%s\n' "\$n" >"\$cnt_file"
         printf '{"ok":true,"result":{"workers":[],"nextCursor":"cur_%s"}}\n' "\$n"
+        exit 0
+      fi
+      if [ -n "\${ML_FLEET_STATE_ONLY:-}" ] && [ "\$tstate" != "\$ML_FLEET_STATE_ONLY" ]; then
+        printf '%s\n' '{"ok":true,"result":{"workers":[]}}'
         exit 0
       fi
       if [ "\$has_cursor" = 1 ]; then
@@ -600,17 +667,21 @@ ML_WORKERS="$done_worker" ML_TERMINALS="$term_linger" DOTFILES_REPO=off ml_run "
 [ "$ml_ec" = 0 ] && ok || bad "6b: lingering pane of completed worker (terminal) must not block restart (ec=$ml_ec) $(cat "$tmp/ml.err")"
 
 # Cross-run completed worker reporting agentTerminalHandle (real Orca schema) with open pane must not block restart.
-done_agent_handle='{"ok":true,"result":{"workers":[{"dispatchId":"ctx_done_ah","taskId":"task_other","state":"completed","liveness":"settled","terminalState":"released","agentTerminalHandle":"term_ah3180"}]}}'
+done_agent_handle='{"ok":true,"result":{"workers":[{"dispatchId":"ctx_done_ah","taskId":"task_other","state":"completed","liveness":"settled","terminalState":"retained","agentTerminalHandle":"term_ah3180"}]}}'
 term_ah='{"ok":true,"result":{"terminals":[{"handle":"term_ah3180","title":"#3180|fullstack-dev","liveness":"alive","connected":true,"worktreePath":"/tmp/workspaces/app/issue-3180"}]}}'
-ML_FLEET_WORKERS="$done_agent_handle" ML_TERMINALS="$term_ah" DOTFILES_REPO=off ml_run "#3180|release-manager" "$ops_spec"
+ML_FLEET_STATE_ONLY=retained ML_FLEET_WORKERS="$done_agent_handle" ML_TERMINALS="$term_ah" DOTFILES_REPO=off ml_run "#3180|release-manager" "$ops_spec"
 [ "$ml_ec" = 0 ] && ok || bad "6b-ah: lingering pane of completed cross-run worker (agentTerminalHandle) must not block restart (ec=$ml_ec) $(cat "$tmp/ml.err")"
-grep -E 'orchestration worker-list --include-remote --limit 100 --json' "$tmp/orca-ml.log" >/dev/null \
-  && ok || bad "6b-ah: fleet-wide worker-list uses --limit 100 and omits --terminal-state active so completed workers expose terminal handles"
+states_ok=1
+for st in active reclaimable retained release_pending release_unknown; do
+  grep -Eq "orchestration worker-list --include-remote --terminal-state $st --limit 100 --json" "$tmp/orca-ml.log" || states_ok=0
+done
+[ "$states_ok" = 1 ] && ! grep -Eq 'orchestration worker-list --include-remote --terminal-state released' "$tmp/orca-ml.log" \
+  && ok || bad "6b-ah: fleet-wide worker-list queries non-released terminal states with --limit 100 and skips released"
 
 # Completed worker reporting resource.terminalHandle (real Orca schema) with open pane must not block restart.
-done_res_handle='{"ok":true,"result":{"workers":[{"dispatchId":"ctx_done_rh","taskId":"task_other","state":"succeeded","liveness":"settled","terminalState":"released","resource":{"terminalHandle":"term_rh3180"}}]}}'
+done_res_handle='{"ok":true,"result":{"workers":[{"dispatchId":"ctx_done_rh","taskId":"task_other","state":"succeeded","liveness":"settled","terminalState":"reclaimable","resource":{"terminalHandle":"term_rh3180"}}]}}'
 term_rh='{"ok":true,"result":{"terminals":[{"handle":"term_rh3180","title":"#3180|fullstack-dev","liveness":"alive","connected":true,"worktreePath":"/tmp/workspaces/app/issue-3180"}]}}'
-ML_FLEET_WORKERS="$done_res_handle" ML_TERMINALS="$term_rh" DOTFILES_REPO=off ml_run "#3180|fullstack-dev" "$ops_spec"
+ML_FLEET_STATE_ONLY=reclaimable ML_FLEET_WORKERS="$done_res_handle" ML_TERMINALS="$term_rh" DOTFILES_REPO=off ml_run "#3180|fullstack-dev" "$ops_spec"
 [ "$ml_ec" = 0 ] && ok || bad "6b-rh: lingering pane of completed worker (resource.terminalHandle) must not block restart (ec=$ml_ec) $(cat "$tmp/ml.err")"
 
 # 6c. Cross-run worker or terminal in ANOTHER project (/workspaces/other-project/issue-3180) or with unresolvable repo does NOT block acme/app#3180.
@@ -699,20 +770,20 @@ ML_WORKERS="$prose_other_workers" ML_TASKS="$prose_other_tasks" DOTFILES_REPO=ac
 
 p1_next='{"ok":true,"result":{"workers":[],"nextCursor":"c2"}}'
 
-# 7a. Live #3180|fullstack-dev from another run on page 2 only, no matching terminal title -> #3180|release-manager exits 2, no worker-start.
+# 7a. Live #3180|fullstack-dev from another run on page 2 of active only, no matching terminal title -> #3180|release-manager exits 2, no worker-start.
 p2_live_3180='{"ok":true,"result":{"workers":[{"dispatchId":"ctx_p2_live3180","taskId":"task_other_run","title":"#3180|fullstack-dev","repo":"acme/app","state":"running","liveness":"live","terminalState":"active","workspace":"repo::/tmp/workspaces/app/issue-3180"}]}}'
-ML_FLEET_WORKERS="$p1_next" ML_FLEET_PAGE2_CURSOR=c2 ML_FLEET_PAGE2="$p2_live_3180" DOTFILES_REPO=off \
+ML_FLEET_STATE_ONLY=active ML_FLEET_WORKERS="$p1_next" ML_FLEET_PAGE2_CURSOR=c2 ML_FLEET_PAGE2="$p2_live_3180" DOTFILES_REPO=off \
   ml_run "#3180|release-manager" "$ops_spec"
-[ "$ml_ec" = 2 ] && ok || bad "7a: live #3180|fullstack-dev on page 2 must refuse #3180|release-manager with exit 2 (ec=$ml_ec) $(cat "$tmp/ml.err")"
+[ "$ml_ec" = 2 ] && ok || bad "7a: live #3180|fullstack-dev on page 2 of active must refuse #3180|release-manager with exit 2 (ec=$ml_ec) $(cat "$tmp/ml.err")"
 grep -Fq 'ctx_p2_live3180' "$tmp/ml.err" && ok || bad "7a: refusal names page-2 live dispatch ($(cat "$tmp/ml.err"))"
 grep -q 'worktree create\|orchestration worker-start' "$tmp/orca-ml.log" && bad "7a: page-2 duplicate must not create worktree or reach worker-start" || ok
 
-# 7b. Finished worker on page 2 only, with its terminal still open and titled #3180|fullstack-dev -> start succeeds.
-p2_done_3180='{"ok":true,"result":{"workers":[{"dispatchId":"ctx_p2_done3180","taskId":"task_other_run","state":"completed","liveness":"settled","terminalState":"released","agentTerminalHandle":"term_p2_done"}]}}'
+# 7b. Finished worker on page 2 of retained only, with its terminal still open and titled #3180|fullstack-dev -> start succeeds.
+p2_done_3180='{"ok":true,"result":{"workers":[{"dispatchId":"ctx_p2_done3180","taskId":"task_other_run","state":"completed","liveness":"settled","terminalState":"retained","agentTerminalHandle":"term_p2_done"}]}}'
 term_p2_done='{"ok":true,"result":{"terminals":[{"handle":"term_p2_done","title":"#3180|fullstack-dev","liveness":"alive","connected":true,"worktreePath":"/tmp/workspaces/app/issue-3180"}]}}'
-ML_FLEET_WORKERS="$p1_next" ML_FLEET_PAGE2_CURSOR=c2 ML_FLEET_PAGE2="$p2_done_3180" ML_TERMINALS="$term_p2_done" DOTFILES_REPO=off \
+ML_FLEET_STATE_ONLY=retained ML_FLEET_WORKERS="$p1_next" ML_FLEET_PAGE2_CURSOR=c2 ML_FLEET_PAGE2="$p2_done_3180" ML_TERMINALS="$term_p2_done" DOTFILES_REPO=off \
   ml_run "#3180|release-manager" "$ops_spec"
-[ "$ml_ec" = 0 ] && ok || bad "7b: finished worker on page 2 with open terminal must not block restart (ec=$ml_ec) $(cat "$tmp/ml.err")"
+[ "$ml_ec" = 0 ] && ok || bad "7b: finished worker on page 2 of retained with open terminal must not block restart (ec=$ml_ec) $(cat "$tmp/ml.err")"
 
 # 7c. Failure path: page 2 fails -> exit 2, no worker-start; --allow-overlap REASON overrides on hand start; FLEET_WATCH=1 still refused.
 ML_FLEET_WORKERS="$p1_next" ML_FLEET_PAGE2_CURSOR=c2 ML_FLEET_PAGE2_FAIL=1 DOTFILES_REPO=off \
@@ -814,6 +885,165 @@ ml_ec=$?
 set -e
 [ "$ml_ec" = 2 ] && grep -Fq 'ctx_p2_live3180' "$tmp/ml.err" \
   && ok || bad "7f: fleet-wide worker-list clears ORCA_TERMINAL_HANDLE so cross-run page-2 duplicate is seen (ec=$ml_ec) $(cat "$tmp/ml.err")"
+
+# 7g. >5,000 released workers (52 pages if unfiltered/released) are skipped and never hit the 50-page cap (#3210).
+rm -f "$tmp/ml-unfiltered-count"
+ML_FLEET_RELEASED_PAGES=52 ML_UNFILTERED_COUNT_FILE="$tmp/ml-unfiltered-count" DOTFILES_REPO=off \
+  ml_run "#3180|release-manager" "$ops_spec"
+[ "$ml_ec" = 0 ] && ok || bad "7g: 52 pages of released history must be skipped without hitting 50-page cap (ec=$ml_ec) $(cat "$tmp/ml.err")"
+un_pages=0
+[ -f "$tmp/ml-unfiltered-count" ] && un_pages=$(cat "$tmp/ml-unfiltered-count")
+# fleet_worker_pages runs twice per start (refuse_live_duplicate and live_issue_numbers): 1 unfiltered page each, no --cursor.
+! grep -Eq 'orchestration worker-list --include-remote --terminal-state released' "$tmp/orca-ml.log" \
+  && grep -Eq 'orchestration worker-list --include-remote --limit 100 --json' "$tmp/orca-ml.log" \
+  && ! grep -Eq 'orchestration worker-list --include-remote --limit 100 --json --cursor' "$tmp/orca-ml.log" \
+  && [ "$un_pages" -eq 2 ] \
+  && ok || bad "7g: fleet worker-list must skip released and stop unfiltered after 1 page per call (un_pages=$un_pages)"
+
+# 7h. Finished open-terminal workers in each non-released non-active state (reclaimable, retained, release_pending, release_unknown) unblock restart.
+for st in reclaimable retained release_pending release_unknown; do
+  st_worker='{"ok":true,"result":{"workers":[{"dispatchId":"ctx_done_'"$st"'","taskId":"task_other","state":"completed","liveness":"settled","terminalState":"'"$st"'","agentTerminalHandle":"term_open_'"$st"'"}]}}'
+  st_term='{"ok":true,"result":{"terminals":[{"handle":"term_open_'"$st"'","title":"#3180|fullstack-dev","liveness":"alive","connected":true,"worktreePath":"/tmp/workspaces/app/issue-3180"}]}}'
+  ML_FLEET_STATE_ONLY="$st" ML_FLEET_WORKERS="$st_worker" ML_TERMINALS="$st_term" DOTFILES_REPO=off \
+    ml_run "#3180|release-manager" "$ops_spec"
+  [ "$ml_ec" = 0 ] && ok || bad "7h ($st): finished open-terminal worker in $st must not block restart (ec=$ml_ec) $(cat "$tmp/ml.err")"
+done
+
+# 7i. fleet_worker_pages deduplicates by dispatchId across state queries while keeping workers without string dispatchId.
+cat >"$tmp/orca-dedup" <<'EOS'
+#!/usr/bin/env bash
+tstate=""
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "--terminal-state" ] && tstate="$arg"
+  prev="$arg"
+done
+case "$tstate" in
+  active) printf '%s\n' '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_dup","state":"running"},{"dispatchId":"ctx_a"}]}}' ;;
+  retained) printf '%s\n' '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_dup","state":"completed"},{"dispatchId":"ctx_r"}]}}' ;;
+  release_unknown) printf '%s\n' '{"ok":true,"result":{"workers":[{"state":"unknown"},{"dispatchId":123}]}}' ;;
+  *) printf '%s\n' '{"ok":true,"result":{"workers":[]}}' ;;
+esac
+EOS
+chmod +x "$tmp/orca-dedup"
+dedup_fn=$(awk '/^fleet_worker_pages\(\) \{/,/^\}/' "$script")
+dedup_out=$(orca="$tmp/orca-dedup" python3="$PYTHON" bash -c "$dedup_fn; fleet_worker_pages")
+"$PYTHON" - "$dedup_out" <<'PY' \
+  && ok || bad "7i: fleet_worker_pages deduplicates by dispatchId across state queries ($dedup_out)"
+import json, sys
+ws = json.loads(sys.argv[1])["result"]["workers"]
+ids = [w.get("dispatchId") for w in ws]
+sys.exit(0 if ids == ["ctx_dup", "ctx_a", "ctx_r", None, 123] else 1)
+PY
+
+# 7j. Negative paths on non-active state queries: failure, invalid JSON, repeated cursor, and 50-page cap all exit 2.
+ML_FLEET_FAIL_STATE=retained DOTFILES_REPO=off ml_run "#3180|release-manager" "$ops_spec"
+[ "$ml_ec" = 2 ] && grep -Fq 'fleet worker list' "$tmp/ml.err" \
+  && ! grep -q 'worktree create\|orchestration worker-start' "$tmp/orca-ml.log" \
+  && ok || bad "7j-fail: retained query failure must exit 2 before worktree create (ec=$ml_ec) $(cat "$tmp/ml.err")"
+
+ML_FLEET_INVALID_STATE=release_unknown DOTFILES_REPO=off ml_run "#3180|release-manager" "$ops_spec"
+[ "$ml_ec" = 2 ] && grep -Fq 'fleet worker list' "$tmp/ml.err" \
+  && ! grep -q 'worktree create\|orchestration worker-start' "$tmp/orca-ml.log" \
+  && ok || bad "7j-json: release_unknown invalid JSON must exit 2 before worktree create (ec=$ml_ec) $(cat "$tmp/ml.err")"
+
+ML_FLEET_REPEAT_CURSOR_STATE=reclaimable DOTFILES_REPO=off ml_run "#3180|release-manager" "$ops_spec"
+[ "$ml_ec" = 2 ] && grep -Fq 'fleet worker list' "$tmp/ml.err" \
+  && ! grep -q 'worktree create\|orchestration worker-start' "$tmp/orca-ml.log" \
+  && ok || bad "7j-repeat: reclaimable repeated cursor must exit 2 before worktree create (ec=$ml_ec) $(cat "$tmp/ml.err")"
+
+rm -f "$tmp/ml-cursor-count"
+ML_FLEET_INFINITE_CURSOR=1 ML_FLEET_INFINITE_STATE=release_pending ML_CURSOR_COUNT_FILE="$tmp/ml-cursor-count" DOTFILES_REPO=off \
+  ml_run "#3180|release-manager" "$ops_spec"
+cur_pages=0
+[ -f "$tmp/ml-cursor-count" ] && cur_pages=$(cat "$tmp/ml-cursor-count")
+[ "$ml_ec" = 2 ] && [ "$cur_pages" -eq 50 ] \
+  && ! grep -q 'worktree create\|orchestration worker-start' "$tmp/orca-ml.log" \
+  && ok || bad "7j-cap: release_pending infinite cursor must exit 2 at 50 pages (ec=$ml_ec, pages=$cur_pages) $(cat "$tmp/ml.err")"
+
+# 7k. Live remote worker with terminalState:null on unfiltered page 1 (absent from all --terminal-state filtered queries)
+# is detected by refuse_live_duplicate (exit 2) and live_issue_numbers, even with 52 pages of released history (#3210).
+remote_null_p1='{"ok":true,"result":{"workers":[{"dispatchId":"ctx_remote_null","taskId":"task_remote_3180","title":"#3180|fullstack-dev","repo":"acme/app","workerState":"ready","dispatchStatus":"dispatched","agentTerminalHandle":null,"terminalState":null,"resource":null,"server":{"environmentId":"env-b","name":"host-b","asOf":"2026-12-29T06:00:00Z"}}],"nextCursor":"rel_2"}}'
+rm -f "$tmp/ml-unfiltered-count"
+ML_FLEET_STATE_ONLY=none ML_FLEET_RELEASED_PAGES=52 ML_FLEET_UNFILTERED_P1="$remote_null_p1" \
+  ML_UNFILTERED_COUNT_FILE="$tmp/ml-unfiltered-count" DOTFILES_REPO=off \
+  ml_run "#3180|release-manager" "$ops_spec"
+un_pages=0
+[ -f "$tmp/ml-unfiltered-count" ] && un_pages=$(cat "$tmp/ml-unfiltered-count")
+[ "$ml_ec" = 2 ] && grep -Fq 'ctx_remote_null' "$tmp/ml.err" \
+  && ! grep -q 'worktree create\|orchestration worker-start' "$tmp/orca-ml.log" \
+  && [ "$un_pages" -eq 2 ] \
+  && ok || bad "7k-dup: remote terminalState:null worker must refuse duplicate with exit 2 and stop unfiltered at page 2 (ec=$ml_ec, un_pages=$un_pages) $(cat "$tmp/ml.err")"
+
+other_issue_spec="$tmp/other-issue-spec.md"
+make_brief "$other_issue_spec" "acme/app#3190" "script/other.sh"
+rm -f "$tmp/overlap-args.txt" "$tmp/ml-unfiltered-count"
+ISSUE_OVERLAP_CLI="$tmp/overlap-cap-cli.sh" ML_FLEET_STATE_ONLY=none ML_FLEET_RELEASED_PAGES=52 \
+  ML_FLEET_UNFILTERED_P1="$remote_null_p1" ML_UNFILTERED_COUNT_FILE="$tmp/ml-unfiltered-count" DOTFILES_REPO=off \
+  ml_run "#3190|release-manager" "$other_issue_spec"
+un_pages=0
+[ -f "$tmp/ml-unfiltered-count" ] && un_pages=$(cat "$tmp/ml-unfiltered-count")
+# fleet_worker_pages runs twice per start (refuse_live_duplicate and live_issue_numbers): 2 unfiltered pages each, never rel_3.
+[ "$ml_ec" = 0 ] && [ -f "$tmp/overlap-args.txt" ] \
+  && grep -qx -- '--live-issues' "$tmp/overlap-args.txt" && grep -q '3180' "$tmp/overlap-args.txt" \
+  && ! grep -Fq -- '--cursor rel_3' "$tmp/orca-ml.log" \
+  && [ "$un_pages" -eq 4 ] \
+  && ok || bad "7k-live: live_issue_numbers must include remote terminalState:null issue #3180 (ec=$ml_ec, un_pages=$un_pages, args=$([ -f "$tmp/overlap-args.txt" ] && tr '\n' ' ' <"$tmp/overlap-args.txt" || echo missing)) $(cat "$tmp/ml.err")"
+
+# When every unfiltered page contains a terminalState:null row, unfiltered stops cleanly at 5 pages per call (10 across both scans).
+rm -f "$tmp/ml-unfiltered-count"
+ML_FLEET_STATE_ONLY=none ML_FLEET_RELEASED_PAGES=52 ML_FLEET_UNFILTERED_NULL_ALL_PAGES=1 \
+  ML_UNFILTERED_COUNT_FILE="$tmp/ml-unfiltered-count" DOTFILES_REPO=off \
+  ml_run "#3180|release-manager" "$ops_spec"
+un_pages=0
+[ -f "$tmp/ml-unfiltered-count" ] && un_pages=$(cat "$tmp/ml-unfiltered-count")
+[ "$ml_ec" = 0 ] && ! grep -Fq -- '--cursor unull_6' "$tmp/orca-ml.log" && [ "$un_pages" -eq 10 ] \
+  && ok || bad "7k-cap: unfiltered query must stop cleanly at 5 pages per call when null rows persist (ec=$ml_ec, un_pages=$un_pages) $(cat "$tmp/ml.err")"
+
+# 7l. Unfiltered query errors (CLI failure, invalid JSON, ok:false) fail closed with exit 2 before worktree create.
+for mode in 1 json okfalse; do
+  ML_FLEET_UNFILTERED_FAIL="$mode" DOTFILES_REPO=off ml_run "#3180|release-manager" "$ops_spec"
+  [ "$ml_ec" = 2 ] && grep -Fq 'fleet worker list' "$tmp/ml.err" \
+    && ! grep -q 'worktree create\|orchestration worker-start' "$tmp/orca-ml.log" \
+    && ok || bad "7l-$mode: unfiltered query failure ($mode) must exit 2 before worktree create (ec=$ml_ec) $(cat "$tmp/ml.err")"
+done
+
+# 7m. Unfiltered and filtered rows with the same dispatchId merge richer/non-null fields instead of dropping them.
+cat >"$tmp/orca-merge" <<'EOS'
+#!/usr/bin/env bash
+tstate=""
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "--terminal-state" ] && tstate="$arg"
+  prev="$arg"
+done
+case "$tstate" in
+  active) printf '%s\n' '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_m","state":"running","terminalState":"active","agentTerminalHandle":null}]}}' ;;
+  "") printf '%s\n' '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_m","state":null,"workerState":"ready","dispatchStatus":"dispatched","terminalState":null,"agentTerminalHandle":"term_m","server":{"name":"host-b"}}]}}' ;;
+  *) printf '%s\n' '{"ok":true,"result":{"workers":[]}}' ;;
+esac
+EOS
+chmod +x "$tmp/orca-merge"
+merge_fn=$(awk '/^fleet_worker_pages\(\) \{/,/^\}/' "$script")
+merge_out=$(orca="$tmp/orca-merge" python3="$PYTHON" bash -c "$merge_fn; fleet_worker_pages")
+"$PYTHON" - "$merge_out" <<'PY' \
+  && ok || bad "7m: fleet_worker_pages merges richer non-null fields across filtered and unfiltered rows ($merge_out)"
+import json, sys
+ws = json.loads(sys.argv[1])["result"]["workers"]
+if len(ws) != 1:
+    sys.exit(1)
+w = ws[0]
+ok = (
+    w.get("dispatchId") == "ctx_m"
+    and w.get("state") == "running"
+    and w.get("workerState") == "ready"
+    and w.get("dispatchStatus") == "dispatched"
+    and w.get("terminalState") == "active"
+    and w.get("agentTerminalHandle") == "term_m"
+    and w.get("server") == {"name": "host-b"}
+)
+sys.exit(0 if ok else 1)
+PY
 
 echo "worker-startup-multilane: $pass passed, $fail failed"
 [ "$fail" = 0 ]
