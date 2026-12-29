@@ -924,7 +924,8 @@ class TriageBatchCooldown(unittest.TestCase):
     def _pick(self, _role, avoid_family=None):
         return {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}}
 
-    def _run_triage(self, roots, backlogs, state, now, workers=(), order=None, cooldown_seconds=None, repos=None):
+    def _run_triage(self, roots, backlogs, state, now, workers=(), order=None, cooldown_seconds=None, repos=None,
+                    start_result=0):
         starts = []
         picks = []
         listed = []
@@ -939,11 +940,15 @@ class TriageBatchCooldown(unittest.TestCase):
             listed.append(repo)
             return backlogs.get(repo)
 
+        def do_start(cmd):
+            starts.append(cmd)
+            return start_result(cmd) if callable(start_result) else start_result
+
         with unittest.mock.patch.object(fw, 'rpc', return_value={'repos': []}):
             fw.end_pass_clock()
             bits, used = fw.issue_scan_try_triage(
                 cfg, state, now, target_repos, 'local', {'admitted': True, 'occupied': 0}, 0, list(workers),
-                start_worker=lambda cmd: starts.append(cmd) or 0,
+                start_worker=do_start,
                 list_backlog=list_backlog,
                 pick_fn=pick,
             )
@@ -977,6 +982,11 @@ class TriageBatchCooldown(unittest.TestCase):
             spec_b = self._spec_text(starts[1])
             self.assertIn('Repository: o/repo-a', spec_a)
             self.assertIn('Batched issues: #10, #11, #12', spec_a)
+            self.assertIn('Work ONLY this triage batch for o/repo-a: #10, #11, #12', spec_a)
+            self.assertIn('- [ ] Every issue in this triage batch (#10, #11, #12) got one outcome:', spec_a)
+            self.assertIn('- Any issue outside this triage batch (#10, #11, #12)', spec_a)
+            self.assertNotIn('every open issue labeled', spec_a)
+            self.assertNotIn('Every open `needs-triage`', spec_a)
             self.assertIn('Repository: o/repo-b', spec_b)
             self.assertIn('Batched issues: #20, #21', spec_b)
 
@@ -1026,38 +1036,143 @@ class TriageBatchCooldown(unittest.TestCase):
             self.assertEqual(state['issue_scan_triage_attempts'][REPO]['10']['at'], self.T0)
             self.assertEqual(state['issue_scan_triage_attempts'][REPO]['12']['at'], self.T0 + 900)
 
-    def test_retriggers_when_updated_at_advances_inside_cooldown_and_interval(self):
+    def test_retriggers_when_updated_at_advances_while_keeping_non_urgent_interval(self):
         with tempfile.TemporaryDirectory() as tmp:
             roots = {REPO: tmp}
             state = {}
+            urgent = {'min_active': 3, 'target_workers': 8}
             starts, _bits, _used, _p, _l = self._run_triage(
                 roots, {REPO: {10: self.OLD, 11: self.OLD}}, state, self.T0,
             )
             self.assertEqual(len(starts), 1)
 
-            # Unchanged 5 minutes later inside 2-hour interval: skipped.
+            # Non-urgent pass inside the 2-hour interval keeps waiting for already-seen issues even if updatedAt moves.
             starts, bits, _used, _p, _l = self._run_triage(
-                roots, {REPO: {10: self.OLD, 11: self.OLD}}, state, self.T0 + 300,
+                roots, {REPO: {10: self.UPDATED, 11: self.OLD}}, state, self.T0 + 300,
             )
             self.assertEqual(starts, [])
             self.assertIn('triage_skip_recent', bits)
 
-            # #10 updatedAt advances while #11 stays unchanged: re-triggers immediately for #10 only.
+            # Under urgent (or after the 2-hour interval), #10's advanced updatedAt skips cooldown and batches only #10.
             starts, bits, used, _p, _l = self._run_triage(
-                roots, {REPO: {10: self.UPDATED, 11: self.OLD}}, state, self.T0 + 360,
+                roots, {REPO: {10: self.UPDATED, 11: self.OLD}}, state, self.T0 + 360, order=urgent,
             )
             self.assertEqual((len(starts), used), (1, 1), bits)
             self.assertIn('triage_start=1', bits)
             spec = self._spec_text(starts[0])
             self.assertIn('Batched issues: #10', spec)
+            self.assertIn('Work ONLY this triage batch for %s: #10' % REPO, spec)
             self.assertNotIn('#11', spec)
             self.assertEqual(state['issue_scan_triage_attempts'][REPO]['10']['updated_at'], self.UPDATED)
 
             # Next pass with no further change stays suppressed.
             starts, _bits, _used, _p, _l = self._run_triage(
-                roots, {REPO: {10: self.UPDATED, 11: self.OLD}}, state, self.T0 + 660,
+                roots, {REPO: {10: self.UPDATED, 11: self.OLD}}, state, self.T0 + 660, order=urgent,
             )
             self.assertEqual(starts, [])
+
+    def test_worker_own_edit_settles_without_retriggering_and_owner_reply_retriggers(self):
+        worker_edit = '2026-12-29T10:02:00Z'
+        owner_reply = '2026-12-29T10:12:00Z'
+        urgent = {'min_active': 3, 'target_workers': 8}
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = {REPO: tmp}
+            state = {}
+            # Pass 1: dispatch ctx_t1 starts on #10 and #11 (marks both pending until dispatch finishes).
+            starts, bits, used, _p, _l = self._run_triage(
+                roots, {REPO: {10: self.OLD, 11: self.OLD}}, state, self.T0, order=urgent,
+                start_result=fw.BabysitStartResult(0, '', 'ctx_t1'),
+            )
+            self.assertEqual((len(starts), used), (1, 1), bits)
+            self.assertTrue(state['issue_scan_triage_attempts'][REPO]['10']['pending'])
+
+            # Pass 2: ctx_t1 is still live; duplicate start refused.
+            live_t1 = {
+                'dispatchId': 'ctx_t1', 'dispatchStatus': 'running', 'terminalState': 'active',
+                '_task_title': '#0|architect-pm',
+                'projection': {'liveness': {'verdict': 'live'}, 'workspace': {'id': 'wt::%s' % tmp}},
+            }
+            starts, bits, used, _p, _l = self._run_triage(
+                roots, {REPO: {10: worker_edit}}, state, self.T0 + 180, workers=[live_t1], order=urgent,
+            )
+            self.assertEqual((starts, used), ([], 0), bits)
+            self.assertIn('triage_skip_live', bits)
+
+            # Pass 3: ctx_t1 finished after commenting on ready-for-human #10 (updatedAt -> worker_edit) and promoting #11.
+            # Post-worker updatedAt settles as the new cooldown baseline so no second worker starts.
+            done_t1 = dict(live_t1, dispatchStatus='completed', terminalState='released',
+                           projection={'liveness': {'verdict': 'exited'}, 'workspace': {'id': 'wt::%s' % tmp}})
+            starts, bits, used, _p, _l = self._run_triage(
+                roots, {REPO: {10: worker_edit}}, state, self.T0 + 300, workers=[done_t1], order=urgent,
+            )
+            self.assertEqual((starts, used), ([], 0), bits)
+            self.assertEqual(state['issue_scan_triage_attempts'][REPO]['10']['updated_at'], worker_edit)
+            self.assertFalse(state['issue_scan_triage_attempts'][REPO]['10']['pending'])
+            self.assertNotIn('11', state['issue_scan_triage_attempts'][REPO])
+
+            # Pass 4: #10 remains unchanged on the next pass; stays suppressed.
+            starts, bits, used, _p, _l = self._run_triage(
+                roots, {REPO: {10: worker_edit}}, state, self.T0 + 600, workers=[done_t1], order=urgent,
+            )
+            self.assertEqual((starts, used), ([], 0), bits)
+
+            # Pass 5: owner replies to #10 (updatedAt advances past settled worker_edit) -> re-triggers for #10.
+            starts, bits, used, _p, _l = self._run_triage(
+                roots, {REPO: {10: owner_reply}}, state, self.T0 + 900, workers=[done_t1], order=urgent,
+                start_result=fw.BabysitStartResult(0, '', 'ctx_t2'),
+            )
+            self.assertEqual((len(starts), used), (1, 1), bits)
+            self.assertIn('Batched issues: #10', self._spec_text(starts[0]))
+
+    def test_fast_worker_settle_preserves_new_unseen_issue_in_same_pass(self):
+        worker_edit = '2026-12-29T10:02:00Z'
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = {REPO: tmp}
+            state = {}
+            starts, _bits, _used, _p, _l = self._run_triage(
+                roots, {REPO: {10: self.OLD}}, state, self.T0,
+                start_result=fw.BabysitStartResult(0, '', 'ctx_fast'),
+            )
+            self.assertEqual(len(starts), 1)
+            # Worker finishes before the next pass after editing #10, and new issue #12 arrives in the meantime.
+            starts, bits, used, _p, _l = self._run_triage(
+                roots, {REPO: {10: worker_edit, 12: worker_edit}}, state, self.T0 + 300,
+                start_result=fw.BabysitStartResult(0, '', 'ctx_next'),
+            )
+            self.assertEqual((len(starts), used), (1, 1), bits)
+            self.assertIn('triage_start=1', bits)
+            spec = self._spec_text(starts[0])
+            self.assertIn('Batched issues: #12', spec)
+            self.assertNotIn('#10', spec)
+            self.assertEqual(state['issue_scan_triage_attempts'][REPO]['10']['updated_at'], worker_edit)
+            self.assertFalse(state['issue_scan_triage_attempts'][REPO]['10']['pending'])
+            self.assertTrue(state['issue_scan_triage_attempts'][REPO]['12']['pending'])
+
+            # While ctx_next is live on #12, an owner replies to cooling #10; settling ctx_next must not swallow #10.
+            owner_reply = '2026-12-29T10:12:00Z'
+            live_next = {
+                'dispatchId': 'ctx_next', 'dispatchStatus': 'running', 'terminalState': 'active',
+                '_task_title': '#0|architect-pm',
+                'projection': {'liveness': {'verdict': 'live'}, 'workspace': {'id': 'wt::%s' % tmp}},
+            }
+            urgent = {'min_active': 3, 'target_workers': 8}
+            starts, bits, used, _p, _l = self._run_triage(
+                roots, {REPO: {10: owner_reply, 12: worker_edit}}, state, self.T0 + 420,
+                workers=[live_next], order=urgent,
+            )
+            self.assertEqual((starts, used), ([], 0), bits)
+            self.assertFalse(state['issue_scan_triage_attempts'][REPO]['10']['pending'])
+
+            done_next = dict(live_next, dispatchStatus='completed', terminalState='released',
+                             projection={'liveness': {'verdict': 'exited'}, 'workspace': {'id': 'wt::%s' % tmp}})
+            starts, bits, used, _p, _l = self._run_triage(
+                roots, {REPO: {10: owner_reply, 12: owner_reply}}, state, self.T0 + 600,
+                workers=[done_next], order=urgent, start_result=fw.BabysitStartResult(0, '', 'ctx_owner'),
+            )
+            self.assertEqual((len(starts), used), (1, 1), bits)
+            spec = self._spec_text(starts[0])
+            self.assertIn('Batched issues: #10', spec)
+            self.assertNotIn('#12', spec)
 
     def test_cooldown_boundary_defaults_to_thirty_minutes(self):
         attempts = {'10': {'at': self.T0, 'updated_at': self.OLD}}
