@@ -53,14 +53,17 @@ def git_lines(*args):
 if explicit_paths:
     changed = list(explicit_paths)
     added = list(explicit_paths)
+    added_or_modified = list(explicit_paths)
 else:
     if base:
         changed = git_lines("diff", "--no-renames", "--name-only", f"{base}...{head}")
         added = git_lines("diff", "--no-renames", "--name-only", "--diff-filter=A", f"{base}...{head}")
+        added_or_modified = git_lines("diff", "--no-renames", "--name-only", "--diff-filter=AM", f"{base}...{head}")
     else:
         changed = git_lines("diff", "--no-renames", "--name-only", head)
         added = git_lines("diff", "--no-renames", "--name-only", "--diff-filter=A", head)
-    if changed is None or added is None:
+        added_or_modified = git_lines("diff", "--no-renames", "--name-only", "--diff-filter=AM", head)
+    if changed is None or added is None or added_or_modified is None:
         print("check-ux-scar: cannot determine changed files from git", file=sys.stderr)
         sys.exit(2)
 
@@ -100,6 +103,7 @@ TEST_RE = re.compile(
 )
 WEB_UI_EXTS = (".tsx", ".jsx", ".vue", ".svelte", ".css", ".scss", ".sass", ".less", ".html", ".blade.php")
 WEB_UI_DIRS = {"components", "pages", "views", "ui", "styles", "locales", "lang"}
+SWIFT_UI_DIRS = {"ui", "view", "views", "screen", "screens", "component", "components"}
 ANDROID_UI_DIRS = {"ui", "screen", "screens", "components", "compose"}
 ANDROID_UI_SUFFIXES = ("Screen.kt", "View.kt", "Dialog.kt", "Sheet.kt")
 
@@ -116,7 +120,10 @@ def is_ui_code(path: str) -> bool:
     if low.endswith(WEB_UI_EXTS) or any(p in WEB_UI_DIRS for p in parts[:-1]):
         return True
     if low.endswith(".swift"):
-        return True
+        base_name = path.replace("\\", "/").split("/")[-1]
+        if any(p in SWIFT_UI_DIRS for p in parts[:-1]) or re.search(r"Screen|Component|View", base_name):
+            return True
+        return False
     if path.endswith(".kt"):
         if any(p in ANDROID_UI_DIRS for p in parts[:-1]) or path.endswith(ANDROID_UI_SUFFIXES):
             return True
@@ -154,7 +161,6 @@ BUGFIX_RE = re.compile(
     r"^(?:fix|bugfix|hotfix)(?:\([^)]*\))?[: ]|\b(?:bug ?fix|ui/ux fix|ux defect|muggle finding)\b",
     re.I,
 )
-NON_BUGFIX_TITLE_RE = re.compile(r"^(?:feat|chore|docs|refactor|perf|build|ci|style|test)(?:\([^)]*\))?[: ]", re.I)
 
 commit_subjects = []
 commit_bodies = ""
@@ -169,7 +175,7 @@ if base:
 is_bugfix = force_bugfix
 if not is_bugfix and title:
     is_bugfix = bool(BUGFIX_RE.search(title))
-elif not is_bugfix and not (title and NON_BUGFIX_TITLE_RE.search(title)):
+elif not is_bugfix:
     is_bugfix = any(BUGFIX_RE.search(s) for s in commit_subjects)
 
 if not is_bugfix:
@@ -185,12 +191,12 @@ if exempt_re.search(body_text) or exempt_re.search(commit_bodies):
     print("check-ux-scar: ok (explicit UX-scar exemption provided)")
     sys.exit(0)
 
-scar_tests = [p for p in changed if is_ux_scar_test(p)]
+scar_tests = [p for p in added_or_modified if is_ux_scar_test(p)]
 if not scar_tests:
     print(
         f"check-ux-scar: FAIL: UI/UX bugfix diff touches {', '.join(ui_files[:5])} without a UX scar regression test "
         "(add/extend web/e2e/regression/ux-invariants/ux-<issue>-<slug>.spec.ts or native iOS/Android UI invariant test; "
-        "helper unit tests alone do not qualify)",
+        "helper unit tests alone do not qualify; or add 'UX-scar: exempt <reason>' in a commit body)",
         file=sys.stderr,
     )
     sys.exit(1)

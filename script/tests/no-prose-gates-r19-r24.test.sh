@@ -274,6 +274,86 @@ printf 'export const fmt = (x: string) => x.trim();\n' > "$ux_repo/web/src/utils
 out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD 2>&1); rc=$?
 expect_pass "R22b: check-ux-scar passes non-UI bugfix" "" "$rc" "$out"
 
+# Non-UI Swift bugfix (AuthClient.swift + ReviewService.swift) passes with "no UI code changed".
+"$MF_REAL_GIT" -C "$ux_repo" checkout -q -B fix-swift-service "$ux_base"
+mkdir -p "$ux_repo/ios/Services" "$ux_repo/ios/Tests"
+printf 'final class AuthClient {}\n' > "$ux_repo/ios/Services/AuthClient.swift"
+printf 'final class AuthClientTests {}\n' > "$ux_repo/ios/Tests/AuthClientTests.swift"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "fix(ios): retry token refresh"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD 2>&1); rc=$?
+expect_pass "R22b: check-ux-scar ignores non-UI Swift service file" "no UI code changed" "$rc" "$out"
+
+"$MF_REAL_GIT" -C "$ux_repo" checkout -q -B fix-swift-review-service "$ux_base"
+mkdir -p "$ux_repo/ios/Services"
+printf 'final class ReviewService {}\n' > "$ux_repo/ios/Services/ReviewService.swift"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "fix(ios): handle empty review payload"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD 2>&1); rc=$?
+expect_pass "R22b: check-ux-scar ignores ReviewService.swift (case-sensitive View match)" "no UI code changed" "$rc" "$out"
+
+# Negative guard: iOS UI file LoginView.swift with no scar test still fails.
+"$MF_REAL_GIT" -C "$ux_repo" checkout -q -B fix-ios-no-test "$ux_base"
+mkdir -p "$ux_repo/ios/Views"
+printf 'struct LoginView {}\n' > "$ux_repo/ios/Views/LoginView.swift"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "fix(ios): align login button"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD 2>&1); rc=$?
+expect_fail "R22b: check-ux-scar fails iOS LoginView.swift bugfix without scar test" "UX-scar: exempt" "$rc" "$out"
+
+# PR title decides bugfix: feat(ui) title overrides fix: follow-up commit subject.
+"$MF_REAL_GIT" -C "$ux_repo" checkout -q -B feat-card-with-fix-commit "$ux_base"
+printf 'export const Card = () => null;\n' > "$ux_repo/web/src/components/Card.tsx"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "feat(ui): add card"
+printf 'export const Card = () => <div />;\n' > "$ux_repo/web/src/components/Card.tsx"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "fix: address review"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD --title 'feat(ui): card' 2>&1); rc=$?
+expect_pass "R22b: check-ux-scar uses feat(ui) title over fix: commit subject" "not a UI/UX bugfix" "$rc" "$out"
+
+# PR title decides bugfix: fix(ui) title catches neutral commit subjects.
+"$MF_REAL_GIT" -C "$ux_repo" checkout -q -B fix-modal-neutral-commits "$ux_base"
+printf 'export const Modal = () => <span />;\n' > "$ux_repo/web/src/components/Modal.tsx"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "wip"
+printf 'export const Modal = () => <div />;\n' > "$ux_repo/web/src/components/Modal.tsx"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "modal overlap"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD --title 'fix(ui): modal overlap' 2>&1); rc=$?
+expect_fail "R22b: check-ux-scar uses fix(ui) title on neutral commits and names exemption" "UX-scar: exempt" "$rc" "$out"
+
+# Deleting an existing scar test must NOT count as proof.
+"$MF_REAL_GIT" -C "$ux_repo" checkout -q -B base-with-scar "$ux_base"
+mkdir -p "$ux_repo/web/e2e/regression/ux-invariants"
+mkdir -p "$ux_repo/web/e2e/regression/ux-invariants"
+printf 'test("modal", () => {});\n' > "$ux_repo/web/e2e/regression/ux-invariants/ux-12-modal.spec.ts"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "test: existing modal scar test"
+ux_scar_base=$("$MF_REAL_GIT" -C "$ux_repo" rev-parse HEAD)
+
+"$MF_REAL_GIT" -C "$ux_repo" checkout -q -B fix-delete-scar "$ux_scar_base"
+printf 'export const Modal = () => <section />;\n' > "$ux_repo/web/src/components/Modal.tsx"
+"$MF_REAL_GIT" -C "$ux_repo" rm -q web/e2e/regression/ux-invariants/ux-12-modal.spec.ts
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "fix(ui): modal cleanup"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_scar_base" --head HEAD 2>&1); rc=$?
+expect_fail "R22b: check-ux-scar refuses deleted scar test as proof" "UX-scar: exempt" "$rc" "$out"
+
+# Paired guard: same diff adding ux-12-modal.spec.ts passes, without it fails.
+"$MF_REAL_GIT" -C "$ux_repo" checkout -q -B fix-add-ux-12 "$ux_base"
+printf 'export const Modal = () => <article />;\n' > "$ux_repo/web/src/components/Modal.tsx"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "fix(ui): modal sizing"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD 2>&1); rc=$?
+expect_fail "R22b: check-ux-scar fails Modal.tsx fix without ux-12-modal.spec.ts" "UX-scar: exempt" "$rc" "$out"
+mkdir -p "$ux_repo/web/e2e/regression/ux-invariants"
+printf 'test("modal", () => {});\n' > "$ux_repo/web/e2e/regression/ux-invariants/ux-12-modal.spec.ts"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "test(ux): add ux-12-modal.spec.ts"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD 2>&1); rc=$?
+expect_pass "R22b: check-ux-scar passes Modal.tsx fix with added ux-12-modal.spec.ts" "" "$rc" "$out"
+
 # ==============================================================================
 # R22c: head-checks.sh wiring of check-intent-roots.sh and check-ux-scar.sh
 # ==============================================================================
@@ -319,6 +399,46 @@ printf 'test("card", () => {});\n' > "$hc_repo/web/e2e/regression/ux-invariants/
 "$MF_REAL_GIT" -C "$hc_repo" commit -qm "test(ux): add scar test"
 out=$(HOME="$hc_home" HEAD_CHECKS_WAIT_SECONDS=0 bash "$here/head-checks.sh" --repo "$hc_repo" --ref HEAD --base "$hc_base" 2>&1); rc=$?
 expect_pass "R22c: head-checks passes UI bugfix once ux-<issue>-<slug>.spec.ts is added" "Checks: PASS" "$rc" "$out"
+
+# head-checks --pr passes the PR title to check-ux-scar.sh
+hc_pr_gh="$work/hc-pr-gh-bin"
+mkdir -p "$hc_pr_gh"
+"$MF_REAL_GIT" -C "$hc_repo" checkout -q -B hc-pr-feat-title "$hc_base"
+printf 'export const Card = () => <p />;\n' > "$hc_repo/web/src/components/Card.tsx"
+"$MF_REAL_GIT" -C "$hc_repo" add .
+"$MF_REAL_GIT" -C "$hc_repo" commit -qm "feat(ui): update card"
+printf 'export const Card = () => <main />;\n' > "$hc_repo/web/src/components/Card.tsx"
+"$MF_REAL_GIT" -C "$hc_repo" add .
+"$MF_REAL_GIT" -C "$hc_repo" commit -qm "fix: address review"
+hc_pr_head=$("$MF_REAL_GIT" -C "$hc_repo" rev-parse HEAD)
+cat > "$hc_pr_gh/gh" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = pr ] && [ "\${2:-}" = view ]; then
+  printf '{"headRefOid":"%s","baseRefOid":"%s","headRefName":"%s","title":"%s"}\n' \
+    "\$HC_TEST_HEAD" "$hc_base" "\$HC_TEST_BRANCH" "\$HC_TEST_TITLE"
+  exit 0
+fi
+if [ "\${1:-}" = pr ] && [ "\${2:-}" = comment ]; then
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "$hc_pr_gh/gh"
+out=$(PATH="$hc_pr_gh:$PATH" HOME="$hc_home" HEAD_CHECKS_WAIT_SECONDS=0 HEAD_CHECKS_TRIGGER_REVIEW=0 \
+  HC_TEST_HEAD="$hc_pr_head" HC_TEST_BRANCH="hc-pr-feat-title" HC_TEST_TITLE="feat(ui): card" \
+  bash "$here/head-checks.sh" --repo "$hc_repo" --pr 42 2>&1); rc=$?
+expect_pass "R22c: head-checks --pr passes feat(ui) title so fix: commit does not fail" "--title" "$rc" "$out"
+
+# head-checks --pr with fix(ui) title catches neutral commits and logs --title
+"$MF_REAL_GIT" -C "$hc_repo" checkout -q -B hc-pr-fix-title "$hc_base"
+printf 'export const Card = () => <aside />;\n' > "$hc_repo/web/src/components/Card.tsx"
+"$MF_REAL_GIT" -C "$hc_repo" add .
+"$MF_REAL_GIT" -C "$hc_repo" commit -qm "wip"
+hc_pr_fix_head=$("$MF_REAL_GIT" -C "$hc_repo" rev-parse HEAD)
+out=$(PATH="$hc_pr_gh:$PATH" HOME="$hc_home" HEAD_CHECKS_WAIT_SECONDS=0 HEAD_CHECKS_TRIGGER_REVIEW=0 \
+  HC_TEST_HEAD="$hc_pr_fix_head" HC_TEST_BRANCH="hc-pr-fix-title" HC_TEST_TITLE="fix(ui): card overflow" \
+  bash "$here/head-checks.sh" --repo "$hc_repo" --pr 42 2>&1); rc=$?
+expect_fail "R22c: head-checks --pr passes fix(ui) title on neutral commit and fails closed" "--title" "$rc" "$out"
 
 # ==============================================================================
 # R23: script/check-muggle-report.py and muggle-walk-close.sh wiring

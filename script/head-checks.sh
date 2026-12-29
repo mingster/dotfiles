@@ -87,7 +87,7 @@ sweep_dead_runs() {
 }
 # A non-login ssh run has a bare PATH; keep this line the same as in remote-heavy.sh.
 export PATH="$HOME/.bun/bin:$HOME/.asdf/shims:$PATH"
-repo="" pr="" ref="" sha="" worktree="" nm_key="" nm_app="" db_lock="" browser_lock="" refused="" train_heads=""
+repo="" pr="" pr_title="" ref="" sha="" worktree="" nm_key="" nm_app="" db_lock="" browser_lock="" refused="" train_heads=""
 override="" changed="" explicit_base="" main_sha="" check_result="" gate_tool="" gate_text="" result_note=""
 usage() { echo "head-checks: $*" >&2; exit 1; }
 need_value() { echo "head-checks: $1 needs a value" >&2; exit 2; }
@@ -519,7 +519,7 @@ if [ -n "$pr" ]; then
   gh_head_attempt=0
   pr_local_branch=0
   while :; do
-    if ! info=$(cd "$repo" && gh pr view "$pr" --json headRefOid,baseRefOid,headRefName); then
+    if ! info=$(cd "$repo" && gh pr view "$pr" --json headRefOid,baseRefOid,headRefName,title); then
       gh_head_attempt=$((gh_head_attempt + 1))
       [ "$gh_head_attempt" -lt $((pr_head_wait * 2)) ] || {
         refused=1
@@ -530,6 +530,7 @@ if [ -n "$pr" ]; then
     fi
     sha=$(jq -r .headRefOid <<<"$info"); base=$(jq -r .baseRefOid <<<"$info")
     branch=$(jq -r .headRefName <<<"$info")
+    pr_title=$(jq -r '.title // ""' <<<"$info")
     pr_local_branch=0
     if [ -n "$branch" ] && [ "$branch" != null ] && git -C "$repo" show-ref --verify --quiet "refs/heads/$branch"; then
       local_pushed=$(git -C "$repo" rev-parse "refs/heads/$branch")
@@ -730,9 +731,15 @@ if [ -f "$script_dir/check-ux-scar.sh" ]; then
     esac
   done < "$changed"
   if [ "$ux_scar_trigger" -eq 1 ]; then
-    printf '\nCommand: bash "%s/check-ux-scar.sh" --repo "%s" --base "%s" --head "%s"\n' "$script_dir" "$worktree" "$base" "$sha" >> "$log"
+    ux_scar_args=(--repo "$worktree" --base "$base" --head "$sha")
+    if [ -n "$pr" ] && [ -n "$pr_title" ]; then
+      ux_scar_args+=(--title "$pr_title")
+    fi
+    printf '\nCommand: bash "%s/check-ux-scar.sh"' "$script_dir" >> "$log"
+    for ux_arg in "${ux_scar_args[@]}"; do printf ' %q' "$ux_arg"; done >> "$log"
+    printf '\n' >> "$log"
     started=$SECONDS
-    if bash "$script_dir/check-ux-scar.sh" --repo "$worktree" --base "$base" --head "$sha" >> "$log" 2>&1; then
+    if bash "$script_dir/check-ux-scar.sh" "${ux_scar_args[@]}" >> "$log" 2>&1; then
       printf 'Result: exit 0\nDuration: %ss\n' "$((SECONDS - started))" >> "$log"
     else
       status=$?
