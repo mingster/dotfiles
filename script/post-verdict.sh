@@ -110,8 +110,42 @@ body="Verdict: $result head=$head verifier=$verifier author=$author"
 [ -z "$notes" ] || body+=$'\n\n'"$notes"
 
 if [ "$print_only" = true ]; then printf '%s\n' "$body"; exit 0; fi
-current=$(gh pr view "$pr" --repo "$repo" --json headRefOid --jq .headRefOid) || die "cannot read the PR head"
+pr_view=$(gh pr view "$pr" --repo "$repo" --json headRefOid,comments) || die "cannot read the PR head"
+current=$(jq -r .headRefOid <<<"$pr_view") || die "cannot read the PR head"
 [ "$current" = "$head" ] || die "stale head: PR is at $current, re-verify"
+if [ "$result" != FAIL ]; then
+  missing_unchecked=$(python3 -c '
+import json, re, sys
+head, notes = sys.argv[1], sys.argv[2]
+comments = (json.load(sys.stdin).get("comments") or [])
+latest_checks = None
+head_re = re.compile(r"^Checks:\s+[A-Z]+\s+head=" + re.escape(head) + r"(?:\s|$)")
+for c in comments:
+    if c.get("isMinimized"):
+        continue
+    body = (c.get("body") or "").replace("\r", "")
+    first = body.split("\n", 1)[0]
+    if head_re.match(first):
+        latest_checks = body
+if not latest_checks:
+    sys.exit(0)
+unchecked = []
+for line in latest_checks.splitlines():
+    if line.startswith("Unchecked paths:"):
+        rest = line[len("Unchecked paths:"):].strip()
+        for raw in rest.split(","):
+            item = raw.strip()
+            if not item:
+                continue
+            token = item.split()[0]
+            if token and token not in unchecked:
+                unchecked.append(token)
+missing = [p for p in unchecked if p not in notes]
+if missing:
+    print(", ".join(missing))
+' "$head" "$notes" <<<"$pr_view") || die "cannot inspect Checks comments for Unchecked paths"
+  [ -z "$missing_unchecked" ] || die "Checks at ${head:0:12} reports Unchecked paths not covered in --notes: $missing_unchecked"
+fi
 printf '%s\n' "$body" | gh pr comment "$pr" --repo "$repo" --body-file - >/dev/null
 status_state=failure; [ "$result" = FAIL ] || status_state=success
 gh api -X POST "repos/$repo/statuses/$head" -f state="$status_state" -f context=review -f description="Verdict: $result ($verifier)" >/dev/null

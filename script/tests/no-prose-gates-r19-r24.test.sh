@@ -1,0 +1,522 @@
+#!/usr/bin/env bash
+# Fail-first tests for /no-prose Batch 3 gates: R19 (post-verdict + ship),
+# R22 (check-intent-roots + check-ux-scar wired into head-checks),
+# R23 (check-muggle-report wired into muggle-walk-close),
+# R24 (check-store-release-walk + check-approval-preflight) (#3183).
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=script/tests/lib/asdf-pin.sh disable=SC1091
+. "$here/tests/lib/asdf-pin.sh"
+# shellcheck source=script/tests/lib/ship-fixture.sh disable=SC1091
+. "$here/tests/lib/ship-fixture.sh"
+
+# Save fixture paths from ship-fixture.sh (mf_setup already ran and cd'd into $MF_REPO).
+work=$(mktemp -d)
+work=$(cd "$work" && pwd -P)
+cleanup_all() {
+  chmod -R u+rwx "$work" 2>/dev/null || true
+  rm -rf "$work" "$so_dir" 2>/dev/null || true
+  mf_teardown
+}
+trap cleanup_all EXIT
+
+expect_fail() {
+  local label=$1 needle=$2 rc=$3 out=$4
+  if [ "$rc" -ne 0 ] && { [ -z "$needle" ] || grep -Fq -- "$needle" <<<"$out"; }; then
+    ok "$label"
+  else
+    bad "$label" "expected rc!=0 with [$needle], got rc=$rc out=$out"
+  fi
+}
+
+expect_pass() {
+  local label=$1 needle=$2 rc=$3 out=$4
+  if [ "$rc" -eq 0 ] && { [ -z "$needle" ] || grep -Fq -- "$needle" <<<"$out"; }; then
+    ok "$label"
+  else
+    bad "$label" "expected rc=0 with [$needle], got rc=$rc out=$out"
+  fi
+}
+
+# ==============================================================================
+# R19a: post-verdict.sh fails closed when Checks: reports Unchecked paths:
+#       unless --notes explicitly covers every unchecked path.
+# ==============================================================================
+r19_pr() { # <num> <branch>
+  mf_pr_add "$1" "$2" "Body" "script/r19-$1.sh"
+  local h
+  h=$(jq -r .headRefOid "$MF_GH_DIR/pr-$1.json")
+  mf_self_review "$1" "$h"
+  set_checks "$1" "$green_checks"
+  printf '%s' "$h"
+}
+
+h1=$(r19_pr 9101 feat-r19-unchecked)
+gh pr comment 9101 --repo example/repo --body $'Checks: PASS head='"$h1"$'\n\nUnchecked paths: jellyfin/Thing.cs, roku/main.brs\n\nResult: exit 0' >/dev/null
+before=$(jq '.comments | length' "$MF_GH_DIR/pr-9101.json")
+
+out=$(bash "$here/post-verdict.sh" --repo example/repo --pr 9101 --result PASS --head "$h1" --verifier ctx_verify --author ctx_author --agent claude --model opus 2>&1); rc=$?
+expect_fail "R19a: post-verdict refuses PASS when Unchecked paths has no --notes" "Unchecked paths" "$rc" "$out"
+if [ "$(jq '.comments | length' "$MF_GH_DIR/pr-9101.json")" = "$before" ]; then
+  ok "R19a: refused PASS posts no comment"
+else
+  bad "R19a: refused PASS posts no comment" "comment count changed"
+fi
+
+out=$(bash "$here/post-verdict.sh" --repo example/repo --pr 9101 --result PASS --head "$h1" --verifier ctx_verify --author ctx_author --agent claude --model opus --notes "Checked jellyfin/Thing.cs by hand." 2>&1); rc=$?
+expect_fail "R19a: post-verdict refuses PASS when --notes misses one unchecked path" "roku/main.brs" "$rc" "$out"
+
+out=$(bash "$here/post-verdict.sh" --repo example/repo --pr 9101 --result FAIL --head "$h1" --verifier ctx_verify --author ctx_author --agent claude --model opus --command "bash test.sh" --notes "- [ ] fix parser" 2>&1); rc=$?
+expect_pass "R19a: post-verdict allows FAIL without covering unchecked paths" "posted FAIL" "$rc" "$out"
+
+out=$(bash "$here/post-verdict.sh" --repo example/repo --pr 9101 --result PASS --head "$h1" --verifier ctx_verify --author ctx_author --agent claude --model opus --notes "Verified jellyfin/Thing.cs and roku/main.brs manually." 2>&1); rc=$?
+expect_pass "R19a: post-verdict accepts PASS when --notes covers every unchecked path" "posted PASS" "$rc" "$out"
+
+# Unchecked path with parenthetical reason in Checks receipt.
+h2=$(r19_pr 9102 feat-r19-unchecked-reason)
+gh pr comment 9102 --repo example/repo --body $'Checks: PASS head='"$h2"$'\n\nUnchecked paths: web/e2e/a.spec.ts (Playwright browser unavailable; rerun on browser host)\n' >/dev/null
+out=$(bash "$here/post-verdict.sh" --repo example/repo --pr 9102 --result PASS --head "$h2" --verifier ctx_verify --author ctx_author --agent claude --model opus --notes "Looks good." 2>&1); rc=$?
+expect_fail "R19a: post-verdict refuses PASS when parenthetical unchecked path is omitted" "web/e2e/a.spec.ts" "$rc" "$out"
+
+out=$(bash "$here/post-verdict.sh" --repo example/repo --pr 9102 --result PASS --head "$h2" --verifier ctx_verify --author ctx_author --agent claude --model opus --notes "Ran web/e2e/a.spec.ts on browser host: 3 pass." 2>&1); rc=$?
+expect_pass "R19a: post-verdict accepts PASS when parenthetical unchecked path is named in --notes" "posted PASS" "$rc" "$out"
+
+# Newer Checks comment at the same head without Unchecked paths clears the earlier unchecked list.
+h3=$(r19_pr 9103 feat-r19-unchecked-cleared)
+gh pr comment 9103 --repo example/repo --body $'Checks: PASS head='"$h3"$'\n\nUnchecked paths: web/e2e/b.spec.ts\n' >/dev/null
+gh pr comment 9103 --repo example/repo --body $'Checks: PASS head='"$h3"$'\n\nResult: exit 0\n' >/dev/null
+out=$(bash "$here/post-verdict.sh" --repo example/repo --pr 9103 --result PASS --head "$h3" --verifier ctx_verify --author ctx_author --agent claude --model opus 2>&1); rc=$?
+expect_pass "R19a: newer Checks at same head without Unchecked paths requires no notes" "posted PASS" "$rc" "$out"
+
+# ==============================================================================
+# R19b: ship.sh fails closed on PASS+NOTES unless later PR comment(s) address
+#       each note line with 'verified safe: <evidence>' or '#<issue>'.
+# ==============================================================================
+h4=$(r19_pr 9104 feat-r19-notes-uncovered)
+gh pr comment 9104 --repo example/repo --body "verified safe: posted before verdict should not count" >/dev/null
+gh pr comment 9104 --repo example/repo --body "Verdict: PASS+NOTES head=$h4 verifier=ctx_verifier author=ctx_author agent=claude model=opus
+Command: bash test.sh
+
+- Check retry backoff under load
+- Follow up on error copy wording" >/dev/null
+run_ship --repo example/repo --pr 9104
+expect_fail "R19b: ship refuses PASS+NOTES when no later comment addresses notes" "PASS+NOTES" "$SHIP_RC" "$SHIP_OUT"
+
+gh pr comment 9104 --repo example/repo --body "Looked at both notes, seems fine." >/dev/null
+run_ship --repo example/repo --pr 9104
+expect_fail "R19b: ship refuses PASS+NOTES when later comment has only prose" "PASS+NOTES" "$SHIP_RC" "$SHIP_OUT"
+
+gh pr comment 9104 --repo example/repo --body "verified safe:   " >/dev/null
+run_ship --repo example/repo --pr 9104
+expect_fail "R19b: ship refuses PASS+NOTES when verified safe has no evidence" "PASS+NOTES" "$SHIP_RC" "$SHIP_OUT"
+
+gh pr comment 9104 --repo example/repo --body "Checks: PASS head=$h4
+blocked by red gate #999" >/dev/null
+run_ship --repo example/repo --pr 9104
+expect_fail "R19b: ship ignores Checks receipt comments when counting addressed notes" "PASS+NOTES" "$SHIP_RC" "$SHIP_OUT"
+
+gh pr comment 9104 --repo example/repo --body "- retry backoff: verified safe: bounded to 3 attempts in unit test" >/dev/null
+run_ship --repo example/repo --pr 9104
+expect_fail "R19b: ship refuses PASS+NOTES when only 1 of 2 notes is addressed" "PASS+NOTES" "$SHIP_RC" "$SHIP_OUT"
+
+# Minimized comment must not count toward addressing notes.
+gh pr comment 9104 --repo example/repo --body "- error copy: tracked in #3199" >/dev/null
+min_idx=$(( $(jq '.comments | length' "$MF_GH_DIR/pr-9104.json") - 1 ))
+mf_comment_flag 9104 "$min_idx" minimized true
+run_ship --repo example/repo --pr 9104
+expect_fail "R19b: ship ignores minimized comment addressing note" "PASS+NOTES" "$SHIP_RC" "$SHIP_OUT"
+
+# Posting an active comment addressing the second note allows ship to merge.
+gh pr comment 9104 --repo example/repo --body "- error copy: tracked in #3199" >/dev/null
+run_ship --repo example/repo --pr 9104
+expect_pass "R19b: ship merges PASS+NOTES once every note is addressed with verified safe or #issue" "shipped PR 9104" "$SHIP_RC" "$SHIP_OUT"
+
+# secops-finops PASS+NOTES with note lines is also enforced.
+printf 'Secops: required\n' > "$so_dir/issue-9105.txt"
+mf_pr_add 9105 feat-r19-secops-notes "Closes #9105" "script/r19-9105.sh"
+h5=$(jq -r .headRefOid "$MF_GH_DIR/pr-9105.json")
+mf_self_review 9105 "$h5"; set_checks 9105 "$green_checks"
+post_verdict 9105 PASS "$h5"
+gh pr comment 9105 --repo example/repo --body "Verdict: PASS+NOTES head=$h5 verifier=ctx_secops author=ctx_author agent=claude model=opus role=secops-finops
+
+- Confirm idempotency key length limit" >/dev/null
+run_ship --repo example/repo --pr 9105
+expect_fail "R19b: ship refuses secops PASS+NOTES with unaddressed note" "PASS+NOTES" "$SHIP_RC" "$SHIP_OUT"
+gh pr comment 9105 --repo example/repo --body "verified safe: idempotency key is capped at 64 chars in schema" >/dev/null
+run_ship --repo example/repo --pr 9105
+expect_pass "R19b: ship merges secops PASS+NOTES once addressed" "shipped PR 9105" "$SHIP_RC" "$SHIP_OUT"
+
+# ==============================================================================
+# R22a: script/check-intent-roots.sh
+# ==============================================================================
+intent_repo="$work/intent-repo"
+mkdir -p "$intent_repo/docs/intent/alpha"
+"$MF_REAL_GIT" -C "$intent_repo" init -q -b main
+printf '# spec\n' > "$intent_repo/docs/intent/alpha/spec.md"
+"$MF_REAL_GIT" -C "$intent_repo" add docs/intent/alpha/spec.md
+"$MF_REAL_GIT" -C "$intent_repo" commit -qm "add orphan spec"
+
+out=$(bash "$here/check-intent-roots.sh" "$intent_repo" 2>&1); rc=$?
+expect_fail "R22a: check-intent-roots fails when tracked spec.md lacks intent.md" "docs/intent/alpha/intent.md" "$rc" "$out"
+
+# Untracked intent.md on disk must NOT satisfy the check.
+printf '# untracked\n' > "$intent_repo/docs/intent/alpha/intent.md"
+out=$(bash "$here/check-intent-roots.sh" "$intent_repo" 2>&1); rc=$?
+expect_fail "R22a: check-intent-roots fails when sibling intent.md is untracked" "docs/intent/alpha/intent.md" "$rc" "$out"
+
+# Symlink intent.md must NOT satisfy the check.
+rm -f "$intent_repo/docs/intent/alpha/intent.md"
+printf '# real\n' > "$intent_repo/other.md"
+ln -s ../../other.md "$intent_repo/docs/intent/alpha/intent.md"
+"$MF_REAL_GIT" -C "$intent_repo" add other.md docs/intent/alpha/intent.md
+"$MF_REAL_GIT" -C "$intent_repo" commit -qm "add symlink intent"
+out=$(bash "$here/check-intent-roots.sh" "$intent_repo" 2>&1); rc=$?
+expect_fail "R22a: check-intent-roots fails when sibling intent.md is a symlink" "docs/intent/alpha/intent.md" "$rc" "$out"
+
+# Real regular tracked intent.md passes; tickets.md without intent.md fails.
+rm -f "$intent_repo/docs/intent/alpha/intent.md"
+printf '# alpha intent\n' > "$intent_repo/docs/intent/alpha/intent.md"
+"$MF_REAL_GIT" -C "$intent_repo" add docs/intent/alpha/intent.md
+"$MF_REAL_GIT" -C "$intent_repo" commit -qm "real intent"
+out=$(bash "$here/check-intent-roots.sh" "$intent_repo" 2>&1); rc=$?
+expect_pass "R22a: check-intent-roots passes when regular tracked intent.md exists" "" "$rc" "$out"
+
+mkdir -p "$intent_repo/docs/intent/beta"
+printf '# tickets\n' > "$intent_repo/docs/intent/beta/tickets.md"
+"$MF_REAL_GIT" -C "$intent_repo" add docs/intent/beta/tickets.md
+"$MF_REAL_GIT" -C "$intent_repo" commit -qm "orphan tickets"
+out=$(bash "$here/check-intent-roots.sh" "$intent_repo" 2>&1); rc=$?
+expect_fail "R22a: check-intent-roots fails when tracked tickets.md lacks intent.md" "docs/intent/beta/intent.md" "$rc" "$out"
+
+# ==============================================================================
+# R22b: script/check-ux-scar.sh
+# ==============================================================================
+ux_repo="$work/ux-repo"
+mkdir -p "$ux_repo/web/src/components" "$ux_repo/web/src/utils" "$ux_repo/web/e2e/regression/ux-invariants" "$ux_repo/ios/Views" "$ux_repo/ios/UITests"
+"$MF_REAL_GIT" -C "$ux_repo" init -q -b main
+printf 'export const Modal = () => null;\n' > "$ux_repo/web/src/components/Modal.tsx"
+printf 'export const fmt = (x: string) => x;\n' > "$ux_repo/web/src/utils/fmt.ts"
+printf 'struct CheckoutView {}\n' > "$ux_repo/ios/Views/CheckoutView.swift"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "base"
+ux_base=$("$MF_REAL_GIT" -C "$ux_repo" rev-parse HEAD)
+
+# UI bugfix with no regression test fails.
+"$MF_REAL_GIT" -C "$ux_repo" checkout -q -B fix-no-test "$ux_base"
+printf 'export const Modal = () => <div />;\n' > "$ux_repo/web/src/components/Modal.tsx"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "fix(ui): modal overlap on mobile"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD 2>&1); rc=$?
+expect_fail "R22b: check-ux-scar fails UI bugfix with no regression test" "scar" "$rc" "$out"
+
+# UI bugfix with ONLY a helper unit test fails.
+printf 'test("fmt", () => {});\n' > "$ux_repo/web/src/utils/fmt.test.ts"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "fix(ui): add helper unit test only"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD 2>&1); rc=$?
+expect_fail "R22b: check-ux-scar fails UI bugfix with helper unit test only" "scar" "$rc" "$out"
+
+# UI bugfix with unnumbered ux-invariants filename fails.
+"$MF_REAL_GIT" -C "$ux_repo" checkout -q -B fix-unnumbered "$ux_base"
+mkdir -p "$ux_repo/web/e2e/regression/ux-invariants"
+printf 'export const Modal = () => <div />;\n' > "$ux_repo/web/src/components/Modal.tsx"
+printf 'test("modal", () => {});\n' > "$ux_repo/web/e2e/regression/ux-invariants/modal-overlap.spec.ts"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "fix(ui): modal overlap"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD 2>&1); rc=$?
+expect_fail "R22b: check-ux-scar rejects unnumbered ux-invariants filename" "ux-<issue>-<slug>" "$rc" "$out"
+
+# UI bugfix with zero-padded sequential filename fails.
+"$MF_REAL_GIT" -C "$ux_repo" checkout -q -B fix-seq "$ux_base"
+mkdir -p "$ux_repo/web/e2e/regression/ux-invariants"
+printf 'export const Modal = () => <div />;\n' > "$ux_repo/web/src/components/Modal.tsx"
+printf 'test("modal", () => {});\n' > "$ux_repo/web/e2e/regression/ux-invariants/01-modal.spec.ts"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "fix(ui): modal overlap"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD 2>&1); rc=$?
+expect_fail "R22b: check-ux-scar rejects sequential 01-modal.spec.ts filename" "ux-<issue>-<slug>" "$rc" "$out"
+
+"$MF_REAL_GIT" -C "$ux_repo" checkout -q -B fix-ux-01 "$ux_base"
+mkdir -p "$ux_repo/web/e2e/regression/ux-invariants"
+printf 'export const Modal = () => <div />;\n' > "$ux_repo/web/src/components/Modal.tsx"
+printf 'test("modal", () => {});\n' > "$ux_repo/web/e2e/regression/ux-invariants/ux-01-modal.spec.ts"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "fix(ui): modal overlap"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD 2>&1); rc=$?
+expect_fail "R22b: check-ux-scar rejects zero-padded ux-01-modal.spec.ts filename" "ux-<issue>-<slug>" "$rc" "$out"
+
+# Valid issue-numbered ux-invariants scar test passes.
+"$MF_REAL_GIT" -C "$ux_repo" checkout -q -B fix-good "$ux_base"
+mkdir -p "$ux_repo/web/e2e/regression/ux-invariants"
+printf 'export const Modal = () => <div />;\n' > "$ux_repo/web/src/components/Modal.tsx"
+printf 'test("modal", () => {});\n' > "$ux_repo/web/e2e/regression/ux-invariants/ux-3183-modal-overlap.spec.ts"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "fix(ui): modal overlap"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD 2>&1); rc=$?
+expect_pass "R22b: check-ux-scar passes UI bugfix with ux-<issue>-<slug>.spec.ts" "" "$rc" "$out"
+
+# Native iOS UI bugfix with UITests passes.
+"$MF_REAL_GIT" -C "$ux_repo" checkout -q -B fix-ios-good "$ux_base"
+mkdir -p "$ux_repo/ios/UITests"
+printf 'struct CheckoutView { let ok = true }\n' > "$ux_repo/ios/Views/CheckoutView.swift"
+printf 'final class CheckoutUx3183UITests {}\n' > "$ux_repo/ios/UITests/CheckoutUx3183UITests.swift"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "fix(ios): checkout button clipping"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD 2>&1); rc=$?
+expect_pass "R22b: check-ux-scar passes iOS UI bugfix with UITests" "" "$rc" "$out"
+
+# Non-UI bugfix passes without scar test.
+"$MF_REAL_GIT" -C "$ux_repo" checkout -q -B fix-non-ui "$ux_base"
+printf 'export const fmt = (x: string) => x.trim();\n' > "$ux_repo/web/src/utils/fmt.ts"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "fix: trim string"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD 2>&1); rc=$?
+expect_pass "R22b: check-ux-scar passes non-UI bugfix" "" "$rc" "$out"
+
+# ==============================================================================
+# R22c: head-checks.sh wiring of check-intent-roots.sh and check-ux-scar.sh
+# ==============================================================================
+hc_repo="$work/hc-repo"
+hc_home="$work/hc-home"
+mkdir -p "$hc_repo/.agents" "$hc_repo/web/src/components" "$hc_home"
+"$MF_REAL_GIT" -C "$hc_repo" init -q -b main
+printf 'true\n' > "$hc_repo/.agents/head-checks.conf"
+printf 'export const Card = () => null;\n' > "$hc_repo/web/src/components/Card.tsx"
+"$MF_REAL_GIT" -C "$hc_repo" add .
+"$MF_REAL_GIT" -C "$hc_repo" commit -qm "init"
+hc_base=$("$MF_REAL_GIT" -C "$hc_repo" rev-parse HEAD)
+"$MF_REAL_GIT" -C "$hc_repo" update-ref refs/remotes/origin/main "$hc_base"
+
+# head-checks fails on missing intent.md
+"$MF_REAL_GIT" -C "$hc_repo" checkout -q -B hc-bad-intent "$hc_base"
+mkdir -p "$hc_repo/docs/intent/orphan"
+printf '# spec\n' > "$hc_repo/docs/intent/orphan/spec.md"
+"$MF_REAL_GIT" -C "$hc_repo" add .
+"$MF_REAL_GIT" -C "$hc_repo" commit -qm "docs: add orphan spec"
+out=$(HOME="$hc_home" HEAD_CHECKS_WAIT_SECONDS=0 bash "$here/head-checks.sh" --repo "$hc_repo" --ref HEAD --base "$hc_base" 2>&1); rc=$?
+expect_fail "R22c: head-checks fails closed when check-intent-roots fails" "check-intent-roots" "$rc" "$out"
+
+# head-checks passes once tracked intent.md is added
+printf '# intent\n' > "$hc_repo/docs/intent/orphan/intent.md"
+"$MF_REAL_GIT" -C "$hc_repo" add .
+"$MF_REAL_GIT" -C "$hc_repo" commit -qm "docs: add sibling intent"
+out=$(HOME="$hc_home" HEAD_CHECKS_WAIT_SECONDS=0 bash "$here/head-checks.sh" --repo "$hc_repo" --ref HEAD --base "$hc_base" 2>&1); rc=$?
+expect_pass "R22c: head-checks passes when intent.md is tracked" "Checks: PASS" "$rc" "$out"
+
+# head-checks fails on UI bugfix without scar test
+"$MF_REAL_GIT" -C "$hc_repo" checkout -q -B hc-bad-ux "$hc_base"
+printf 'export const Card = () => <div />;\n' > "$hc_repo/web/src/components/Card.tsx"
+"$MF_REAL_GIT" -C "$hc_repo" add .
+"$MF_REAL_GIT" -C "$hc_repo" commit -qm "fix(ui): card overflow"
+out=$(HOME="$hc_home" HEAD_CHECKS_WAIT_SECONDS=0 bash "$here/head-checks.sh" --repo "$hc_repo" --ref HEAD --base "$hc_base" 2>&1); rc=$?
+expect_fail "R22c: head-checks fails closed when check-ux-scar fails" "check-ux-scar" "$rc" "$out"
+
+# head-checks passes once issue-numbered scar test is added
+mkdir -p "$hc_repo/web/e2e/regression/ux-invariants"
+printf 'test("card", () => {});\n' > "$hc_repo/web/e2e/regression/ux-invariants/ux-3183-card-overflow.spec.ts"
+"$MF_REAL_GIT" -C "$hc_repo" add .
+"$MF_REAL_GIT" -C "$hc_repo" commit -qm "test(ux): add scar test"
+out=$(HOME="$hc_home" HEAD_CHECKS_WAIT_SECONDS=0 bash "$here/head-checks.sh" --repo "$hc_repo" --ref HEAD --base "$hc_base" 2>&1); rc=$?
+expect_pass "R22c: head-checks passes UI bugfix once ux-<issue>-<slug>.spec.ts is added" "Checks: PASS" "$rc" "$out"
+
+# ==============================================================================
+# R23: script/check-muggle-report.py and muggle-walk-close.sh wiring
+# ==============================================================================
+muggle_home="$work/muggle-home"
+muggle_walks="$muggle_home/.cache/agent-team/walks"
+mkdir -p "$muggle_walks/slot-1/.claude" "$muggle_walks/archive"
+
+good_report() {
+  cat <<'EOF'
+# Walk Report
+
+## Findings
+
+### Finding 1: Save button unclear
+1. **Screen:** Store Settings
+2. **Exact taps:**
+   1. Tap Settings
+   2. Tap Save
+3. **Before/after PNG:** 01-settings-before.png, 02-settings-after.png
+4. **Exact words:** "Unable to process"
+5. **sha:** 0123456789abcdef0123456789abcdef01234567
+6. **Device:** iPhone 16 Pro, iOS 18.2, 390x844
+7. **Persona:** Taiwan shop owner, 50, iPhone
+
+Expected clear message; severity: annoyed.
+EOF
+}
+
+# Valid walk passes check-muggle-report.py
+w_good="$work/walk-good"
+mkdir -p "$w_good/screenshots"
+: > "$w_good/screenshots/01-settings-before.png"
+: > "$w_good/screenshots/02-settings-after.png"
+good_report > "$w_good/report.md"
+out=$(python3 "$here/check-muggle-report.py" "$w_good" 2>&1); rc=$?
+expect_pass "R23: check-muggle-report passes valid screenshots and 7-field Finding" "" "$rc" "$out"
+
+# Bad filename shape (<seq>-<screen>.png missing unit) fails
+w_shape="$work/walk-bad-shape"
+mkdir -p "$w_shape/screenshots"
+: > "$w_shape/screenshots/01-home.png"
+good_report > "$w_shape/report.md"
+out=$(python3 "$here/check-muggle-report.py" "$w_shape" 2>&1); rc=$?
+expect_fail "R23: check-muggle-report rejects 2-segment screenshot filename" "01-home.png" "$rc" "$out"
+
+# Verdict words in screenshot filenames fail closed
+for vw in pass fail bug broken hold; do
+  w_vw="$work/walk-vw-$vw"
+  mkdir -p "$w_vw/screenshots"
+  : > "$w_vw/screenshots/01-settings-${vw}.png"
+  good_report > "$w_vw/report.md"
+  out=$(python3 "$here/check-muggle-report.py" "$w_vw" 2>&1); rc=$?
+  expect_fail "R23: check-muggle-report rejects verdict word '$vw' in filename" "$vw" "$rc" "$out"
+done
+
+# Finding missing a required field (Persona) fails
+w_missing_field="$work/walk-missing-field"
+mkdir -p "$w_missing_field/screenshots"
+: > "$w_missing_field/screenshots/01-settings-home.png"
+good_report | grep -v 'Persona:' > "$w_missing_field/report.md"
+out=$(python3 "$here/check-muggle-report.py" "$w_missing_field" 2>&1); rc=$?
+expect_fail "R23: check-muggle-report fails when Finding omits Persona" "Persona" "$rc" "$out"
+
+# Finding with empty field value (sha:) fails
+w_empty_field="$work/walk-empty-field"
+mkdir -p "$w_empty_field/screenshots"
+: > "$w_empty_field/screenshots/01-settings-home.png"
+good_report | sed 's/5\. \*\*sha:\*\* .*/5. **sha:**/' > "$w_empty_field/report.md"
+out=$(python3 "$here/check-muggle-report.py" "$w_empty_field" 2>&1); rc=$?
+expect_fail "R23: check-muggle-report fails when Finding has empty sha field" "sha" "$rc" "$out"
+
+# Zero-findings report passes
+w_zero="$work/walk-zero"
+mkdir -p "$w_zero/screenshots"
+: > "$w_zero/screenshots/01-settings-home.png"
+printf '# Walk Report\n\n## Findings\nNo findings.\n' > "$w_zero/report.md"
+out=$(python3 "$here/check-muggle-report.py" "$w_zero" 2>&1); rc=$?
+expect_pass "R23: check-muggle-report passes zero-findings report" "" "$rc" "$out"
+
+# muggle-walk-close.sh refuses to archive/delete when check-muggle-report.py fails
+bad_close="$muggle_walks/slot-1/2026-12-29-bad"
+mkdir -p "$bad_close/screenshots" "$bad_close/shared-screenshots"
+: > "$bad_close/screenshots/01-settings-bug.png"
+: > "$bad_close/shared-screenshots/01-settings-home.png"
+good_report > "$bad_close/report.md"
+out=$(HOME="$muggle_home" AGENT_SCRATCH_ROOT="" bash "$here/muggle-walk-close.sh" slot-1 2026-12-29-bad 2>&1); rc=$?
+expect_fail "R23: muggle-walk-close fails closed on verdict-word screenshot" "bug" "$rc" "$out"
+if [ -d "$bad_close/shared-screenshots" ] && [ ! -e "$muggle_walks/archive/2026-12-29-bad" ]; then
+  ok "R23: failed muggle-walk-close leaves walk and shared-screenshots untouched"
+else
+  bad "R23: failed muggle-walk-close leaves walk and shared-screenshots untouched" "disk mutated"
+fi
+
+# muggle-walk-close.sh succeeds on a valid walk
+good_close="$muggle_walks/slot-1/2026-12-29-good"
+mkdir -p "$good_close/screenshots" "$good_close/shared-screenshots"
+: > "$good_close/screenshots/01-settings-before.png"
+: > "$good_close/screenshots/02-settings-after.png"
+: > "$good_close/shared-screenshots/01-settings-before.png"
+good_report > "$good_close/report.md"
+out=$(HOME="$muggle_home" AGENT_SCRATCH_ROOT="" bash "$here/muggle-walk-close.sh" slot-1 2026-12-29-good 2>&1); rc=$?
+expect_pass "R23: muggle-walk-close archives valid walk" "archived" "$rc" "$out"
+
+# ==============================================================================
+# R24a: script/check-store-release-walk.sh
+# ==============================================================================
+rel_sha="0123456789abcdef0123456789abcdef01234567"
+old_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+c_empty="$work/walk-empty.json"
+printf '[]\n' > "$c_empty"
+out=$(bash "$here/check-store-release-walk.sh" --platform ios --sha "$rel_sha" --comments-file "$c_empty" 2>&1); rc=$?
+expect_fail "R24a: store walk check fails when no UX-UI-WALK comment exists" "UX-UI-WALK" "$rc" "$out"
+
+c_delta="$work/walk-delta.json"
+jq -n --arg s "$rel_sha" '[{"body": ("UX-UI-WALK: PASS\nmode: delta\nplatform: ios\nsha: " + $s), "isMinimized": false}]' > "$c_delta"
+out=$(bash "$here/check-store-release-walk.sh" --platform ios --sha "$rel_sha" --comments-file "$c_delta" 2>&1); rc=$?
+expect_fail "R24a: store walk check refuses mode: delta" "mode: full" "$rc" "$out"
+
+c_wrong_plat="$work/walk-wrong-plat.json"
+jq -n --arg s "$rel_sha" '[{"body": ("UX-UI-WALK: PASS\nmode: full\nplatform: android\nsha: " + $s), "isMinimized": false}]' > "$c_wrong_plat"
+out=$(bash "$here/check-store-release-walk.sh" --platform ios --sha "$rel_sha" --comments-file "$c_wrong_plat" 2>&1); rc=$?
+expect_fail "R24a: store walk check refuses wrong platform" "ios" "$rc" "$out"
+
+c_wrong_sha="$work/walk-wrong-sha.json"
+jq -n --arg s "$old_sha" '[{"body": ("UX-UI-WALK: PASS\nmode: full\nplatform: ios\nsha: " + $s), "isMinimized": false}]' > "$c_wrong_sha"
+out=$(bash "$here/check-store-release-walk.sh" --platform ios --sha "$rel_sha" --comments-file "$c_wrong_sha" 2>&1); rc=$?
+expect_fail "R24a: store walk check refuses mismatched SHA" "$rel_sha" "$rc" "$out"
+
+c_hold_after="$work/walk-hold-after.json"
+jq -n --arg s "$rel_sha" '[
+  {"body": ("UX-UI-WALK: PASS\nmode: full\nplatform: ios\nsha: " + $s), "isMinimized": false},
+  {"body": ("UX-UI-WALK: HOLD\nmode: full\nplatform: ios\nsha: " + $s), "isMinimized": false}
+]' > "$c_hold_after"
+out=$(bash "$here/check-store-release-walk.sh" --platform ios --sha "$rel_sha" --comments-file "$c_hold_after" 2>&1); rc=$?
+expect_fail "R24a: store walk check fails when later HOLD supersedes PASS" "HOLD" "$rc" "$out"
+
+c_min="$work/walk-minimized.json"
+jq -n --arg s "$rel_sha" '[{"body": ("UX-UI-WALK: PASS\nmode: full\nplatform: ios\nsha: " + $s), "isMinimized": true}]' > "$c_min"
+out=$(bash "$here/check-store-release-walk.sh" --platform ios --sha "$rel_sha" --comments-file "$c_min" 2>&1); rc=$?
+expect_fail "R24a: store walk check ignores minimized PASS" "UX-UI-WALK" "$rc" "$out"
+
+c_pass="$work/walk-pass.json"
+jq -n --arg s "$rel_sha" '[
+  {"body": ("UX-UI-WALK: HOLD\nmode: full\nplatform: ios\nsha: " + $s), "isMinimized": false},
+  {"body": ("UX-UI-WALK: PASS\nmode: full\nplatform: ios\nsha: " + $s), "isMinimized": false}
+]' > "$c_pass"
+out=$(bash "$here/check-store-release-walk.sh" --platform ios --sha "$rel_sha" --comments-file "$c_pass" 2>&1); rc=$?
+expect_pass "R24a: store walk check passes on latest matching mode: full PASS" "PASS" "$rc" "$out"
+
+# Also verify --issue path using fake gh stub.
+fake_gh_dir="$work/fake-gh-bin"
+mkdir -p "$fake_gh_dir"
+cat > "$fake_gh_dir/gh" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = issue ] && [ "\${2:-}" = view ]; then
+  printf '{"comments": %s}\n' "\$(cat "$c_pass")"
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "$fake_gh_dir/gh"
+out=$(PATH="$fake_gh_dir:$PATH" bash "$here/check-store-release-walk.sh" --repo example/repo --issue 77 --platform ios --sha "$rel_sha" 2>&1); rc=$?
+expect_pass "R24a: store walk check reads comments via gh issue view" "PASS" "$rc" "$out"
+
+# ==============================================================================
+# R24b: script/check-approval-preflight.sh
+# ==============================================================================
+now_ts=1800000000
+
+out=$(bash "$here/check-approval-preflight.sh" --file "$work/missing-approval.json" --min-ttl 300 --now "$now_ts" 2>&1); rc=$?
+expect_fail "R24b: approval preflight fails on missing file" "not found" "$rc" "$out"
+
+printf 'not-json\n' > "$work/bad-approval.json"
+out=$(bash "$here/check-approval-preflight.sh" --file "$work/bad-approval.json" --min-ttl 300 --now "$now_ts" 2>&1); rc=$?
+expect_fail "R24b: approval preflight fails on malformed JSON" "invalid" "$rc" "$out"
+
+jq -n --argjson exp $((now_ts - 10)) '{"scope":"host","target":null,"created_at":($exp-1800),"expires_at":$exp}' > "$work/expired.json"
+out=$(bash "$here/check-approval-preflight.sh" --file "$work/expired.json" --min-ttl 300 --scope host --now "$now_ts" 2>&1); rc=$?
+expect_fail "R24b: approval preflight fails on expired approval" "expired" "$rc" "$out"
+
+jq -n --argjson exp $((now_ts + 120)) '{"scope":"host","target":null,"created_at":($exp-1800),"expires_at":$exp}' > "$work/short-ttl.json"
+out=$(bash "$here/check-approval-preflight.sh" --file "$work/short-ttl.json" --min-ttl 300 --scope host --now "$now_ts" 2>&1); rc=$?
+expect_fail "R24b: approval preflight fails when remaining TTL is below --min-ttl" "TTL" "$rc" "$out"
+
+jq -n --argjson exp $((now_ts + 900)) '{"scope":"promote","target":null,"created_at":($exp-1800),"expires_at":$exp}' > "$work/wrong-scope.json"
+out=$(bash "$here/check-approval-preflight.sh" --file "$work/wrong-scope.json" --min-ttl 300 --scope host --now "$now_ts" 2>&1); rc=$?
+expect_fail "R24b: approval preflight fails on scope mismatch" "scope" "$rc" "$out"
+
+jq -n --argjson exp $((now_ts + 900)) '{"scope":"host","target":null,"created_at":($exp-1800),"expires_at":$exp}' > "$work/good-approval.json"
+out=$(bash "$here/check-approval-preflight.sh" --file "$work/good-approval.json" --min-ttl 300 --scope host --now "$now_ts" 2>&1); rc=$?
+expect_pass "R24b: approval preflight passes with sufficient TTL and matching scope" "ok" "$rc" "$out"
+
+jq -n --argjson exp1 $((now_ts + 60)) --argjson exp2 $((now_ts + 1200)) \
+  '{"approvals":[{"scope":"promote","target":null,"expires_at":$exp1},{"scope":"host","target":"prod-1","expires_at":$exp2}]}' > "$work/list-approval.json"
+out=$(bash "$here/check-approval-preflight.sh" --file "$work/list-approval.json" --min-ttl 300 --scope host --target prod-1 --now "$now_ts" 2>&1); rc=$?
+expect_pass "R24b: approval preflight passes on approvals[] list entry" "ok" "$rc" "$out"
+
+echo "passed $pass, failed $fail"
+[ "$fail" -eq 0 ]

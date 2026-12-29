@@ -557,6 +557,15 @@ run_ship --repo example/repo --pr "$so_pr"; so_expect "a role=secops-finops PASS
 so_case "Closes #900"; post_verdict "$so_pr" PASS "$so_head"; so_secops "$so_pr" FAIL "$so_head"
 run_ship --repo example/repo --pr "$so_pr"; so_expect "a role=secops-finops FAIL still blocks beside a qa PASS" refused 'needs secops-finops Verdict\|Verdict FAIL from secops-finops'
 
+# #3183 R19: PASS+NOTES with note lines refuses until every note is addressed with verified safe: or #<issue>.
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+- Confirm retry limit" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES with unaddressed note refuses" refused 'PASS+NOTES'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: retry limit bounded to 3 in unit test" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES merges once note is addressed" merged
+
 rm -rf "$so_dir"
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]
