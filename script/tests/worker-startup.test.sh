@@ -960,5 +960,250 @@ else
   bad "2125: pre-push refusal names Owner-approved ($out)"
 fi
 
+# --- #3218: dynamic usage-gate backup failover for agy_host_rule and agent_not_in_foreground ---
+fo_lock_dir="$tmp/fo-locks"
+fo_pick_log="$tmp/fo-pick.log"
+fo_orca_log="$tmp/fo-orca.log"
+fo_agy_state="$tmp/fo-agy-state.json"
+mkdir -p "$fo_lock_dir"
+cat >"$tmp/fo-pick.py" <<'EOS'
+#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["FO_PICK_LOG"], "a") as fh:
+    fh.write(" ".join(sys.argv[1:]) + "\n")
+mode = os.environ.get("FO_PICK_MODE", "opus")
+is_backup = ("--avoid-provider" in sys.argv and "antigravity" in sys.argv) or ("--failed" in sys.argv)
+if not is_backup:
+    print(json.dumps({"selected": {"provider": "antigravity", "model": "gemini-4-neon-high", "cli_args": ["--model", "gemini-4-neon-high"]}}))
+    raise SystemExit(0)
+if mode == "exit3":
+    print(json.dumps({"selected": None, "queue": True}))
+    print("queue: all backup models paused/blocked", file=sys.stderr)
+    raise SystemExit(3)
+if mode == "empty":
+    print(json.dumps({"selected": None, "queue": True}))
+    raise SystemExit(0)
+if mode == "same":
+    print(json.dumps({"selected": {"provider": "antigravity", "model": "gemini-4-neon-high", "cli_args": ["--model", "gemini-4-neon-high"]}}))
+    raise SystemExit(0)
+print(json.dumps({"selected": {"provider": "claude", "model": "opus", "cli_args": ["--model", "opus", "--effort", "high"]}}))
+raise SystemExit(0)
+EOS
+chmod +x "$tmp/fo-pick.py"
+
+cat >"$tmp/fo-orca" <<'EOS'
+#!/usr/bin/env bash
+set -e
+log="${ORCA_STUB_LOG:?}"
+printf '%s\n' "$*" >>"$log"
+case "$1 ${2:-}" in
+  "worktree create")
+    printf '%s\n' "{\"ok\":true,\"result\":{\"worktree\":{\"path\":\"${FO_WT:?}\"}}}"
+    ;;
+  "worktree rm"|"worktree set")
+    printf '%s\n' '{"ok":true}'
+    ;;
+  "orchestration worker-start")
+    if [[ "$*" == *"--agent antigravity"* ]]; then
+      case "${FO_AGY_START:-ok}" in
+        sync_fg)
+          echo 'error: agent_not_in_foreground at dispatch_input' >&2
+          exit 1
+          ;;
+        async_fg)
+          n=$(grep -c 'orchestration worker-start' "$log")
+          printf '{"ok":true,"result":{"dispatchId":"ctx_fg%s","taskId":"task_fg","runId":"run_fo","state":"ready","agent":"antigravity","model":"gemini-4-neon-high","terminal":"term_fg%s"}}\n' "$n" "$n"
+          ;;
+        *)
+          printf '%s\n' '{"ok":true,"result":{"dispatchId":"ctx_agy_fo","taskId":"task_agy_fo","runId":"run_fo","state":"ready","agent":"antigravity","model":"gemini-4-neon-high","terminal":"term_agy_fo"}}'
+          ;;
+      esac
+    else
+      printf '%s\n' '{"ok":true,"result":{"dispatchId":"ctx_bak_fo","taskId":"task_bak_fo","runId":"run_fo","state":"ready","agent":"claude","model":"opus","terminal":"term_bak_fo"}}'
+    fi
+    ;;
+  "orchestration worker-show")
+    if [ "${FO_AGY_START:-ok}" = async_fg ] && [[ "$*" == *ctx_fg* ]]; then
+      printf '%s\n' '{"ok":true,"result":{"dispatchId":"ctx_fg","state":"failed","stage":"agent_readiness","lastError":"agent_not_in_foreground"}}'
+    else
+      printf '%s\n' '{"ok":true,"result":{"state":"running","liveness":"live","terminal":"term_bak_fo"}}'
+    fi
+    ;;
+  "orchestration worker-stop"|"orchestration worker-release")
+    printf '%s\n' '{"ok":true}'
+    ;;
+  "orchestration task-list"|"orchestration worker-list")
+    printf '%s\n' '{"ok":true,"result":{"tasks":[],"workers":[]}}'
+    ;;
+  "terminal list")
+    printf '%s\n' '{"ok":true,"result":{"terminals":[]}}'
+    ;;
+  "terminal rename"|"terminal set-pane-title"|"terminal close")
+    printf '%s\n' '{"ok":true}'
+    ;;
+  "terminal read")
+    if [ -n "${FO_SCREEN:-}" ] && [[ "$*" == *term_agy_fo* ]]; then
+      "$PYTHON" -c 'import json, os; print(json.dumps({"ok": True, "result": {"terminal": {"tail": open(os.environ["FO_SCREEN"]).read().splitlines()}}}))'
+    else
+      printf '%s\n' '{"ok":true,"result":{"terminal":{"tail":[]}}}'
+    fi
+    ;;
+  *)
+    printf 'unexpected fo-orca: %s\n' "$*" >&2
+    exit 99
+    ;;
+esac
+EOS
+chmod +x "$tmp/fo-orca"
+printf '%s\n' 'You are currently not signed in. Select login method' >"$tmp/fo-login.txt"
+
+fo_run() { # <title> <extra worker-startup args...>
+  : >"$fo_pick_log"
+  : >"$fo_orca_log"
+  rm -rf "$fo_lock_dir"/* 2>/dev/null || true
+  set +e
+  env -u BASH_ENV \
+    PATH="$run_path" ORCA_CLI_COMMAND="$tmp/fo-orca" ORCA_STUB_LOG="$fo_orca_log" \
+    FLEET_PULL_CONFIG="$tmp/fleet.json" FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" \
+    PYTHON="$PYTHON" USAGE_GATE_CLI="${FO_GATE_CLI:-$USAGE_GATE_CLI}" \
+    USAGE_GATE_PICK="${FO_PICK_CLI:-$tmp/fo-pick.py}" \
+    USAGE_GATE_STATE="${FO_UG_STATE:-$tmp/fo-ug-state}" \
+    ${FO_UG_CFG:+USAGE_GATE_CONFIG="$FO_UG_CFG"} \
+    FO_PICK_LOG="$fo_pick_log" FO_PICK_MODE="${FO_PICK_MODE:-opus}" \
+    FO_AGY_START="${FO_AGY_START:-ok}" FO_WT="$wt_proof" FO_SCREEN="${FO_SCREEN:-}" \
+    WORKER_STARTUP_LOCK_DIR="$fo_lock_dir" WORKER_STARTUP_AGY_WAIT=0 \
+    WORKER_STARTUP_READINESS_WAIT=1 AGY_UNAVAILABLE_STATE="$fo_agy_state" \
+    bash --noprofile --norc "$script" --run run_fo --spec "$nofin_spec" --title "$1" \
+    --agent antigravity --model gemini-4-neon-high \
+    --from term_coord --name nfo --repo "path:$clean" "${@:2}" >"$tmp/fo.out" 2>"$tmp/fo.err"
+  fo_ec=$?
+  set -e
+}
+
+# 3218-1: agy_host_rule (before) uses usage-gate.py pick --avoid-provider antigravity preserving role/tier/sensitive/avoid-family.
+rm -f "$fo_agy_state"
+FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" AGY_UNAVAILABLE_STATE="$fo_agy_state" "$PYTHON" "$here/../agy-signin.py" mark thishost >/dev/null
+FO_PICK_MODE=opus fo_run "#3218|fullstack-dev" --sensitive --tier strong --avoid-family gemini
+[ "$fo_ec" = 0 ] && ok || bad "3218: agy_host_rule before dynamic pick exits 0 ($fo_ec) $(cat "$tmp/fo.err")"
+grep -Fq -- '--role fullstack-dev --json --tier strong --sensitive --avoid-family gemini --avoid-provider antigravity' "$fo_pick_log" \
+  && ok || bad "3218: agy_host_rule before forwards role/tier/sensitive/avoid-family/avoid-provider ($(cat "$fo_pick_log"))"
+grep -Fq -- '--agent claude --model opus --effort high' "$fo_orca_log" && ! grep -Fq -- '--model sonnet' "$fo_orca_log" \
+  && ok || bad "3218: agy_host_rule before starts dynamic backup claude/opus, never hard-coded sonnet ($(grep 'worker-start' "$fo_orca_log"))"
+grep -Fq 'Builder: agent=claude model=opus' "$fo_orca_log" \
+  && ok || bad "3218: agy_host_rule before updates Builder line to dynamic backup"
+
+# 3218-2: agy_host_rule (after sign-in screen) uses usage-gate.py pick --avoid-provider antigravity preserving flags.
+rm -f "$fo_agy_state"
+FO_PICK_MODE=opus FO_SCREEN="$tmp/fo-login.txt" fo_run "#3218|fullstack-dev" --sensitive --avoid-family gemini
+[ "$fo_ec" = 0 ] && ok || bad "3218: agy_host_rule after dynamic pick exits 0 ($fo_ec) $(cat "$tmp/fo.err")"
+grep -Fq -- '--role fullstack-dev --json --sensitive --avoid-family gemini --avoid-provider antigravity' "$fo_pick_log" \
+  && ok || bad "3218: agy_host_rule after forwards sensitive/avoid-family/avoid-provider ($(cat "$fo_pick_log"))"
+grep -Fq 'orchestration worker-stop --dispatch ctx_agy_fo' "$fo_orca_log" \
+  && ok || bad "3218: agy_host_rule after stops signed-out agy dispatch"
+grep -Fq -- '--agent claude --model opus --effort high' "$fo_orca_log" && ! grep -Fq -- '--model sonnet' "$fo_orca_log" \
+  && ok || bad "3218: agy_host_rule after starts dynamic backup claude/opus, never hard-coded sonnet ($(grep 'worker-start' "$fo_orca_log"))"
+
+# 3218-3: agent_not_in_foreground (sync error) after transient retry fails over via pick --failed <provider>:<model>.
+rm -f "$fo_agy_state"
+FO_PICK_MODE=opus FO_AGY_START=sync_fg fo_run "#3218|fullstack-dev" --sensitive --tier strong --avoid-family gemini
+[ "$fo_ec" = 0 ] && ok || bad "3218: sync agent_not_in_foreground failover exits 0 ($fo_ec) $(cat "$tmp/fo.err")"
+grep -Fq -- '--role fullstack-dev --json --tier strong --sensitive --avoid-family gemini --failed antigravity:gemini-4-neon-high' "$fo_pick_log" \
+  && ok || bad "3218: sync agent_not_in_foreground passes --failed and flags to pick ($(cat "$fo_pick_log"))"
+[ "$(grep -c 'orchestration worker-start' "$fo_orca_log")" = 3 ] \
+  && ok || bad "3218: sync agent_not_in_foreground runs 2 agy attempts + 1 clean backup start ($(grep -c 'orchestration worker-start' "$fo_orca_log"))"
+grep -Fq -- '--agent claude --model opus --effort high' "$fo_orca_log" \
+  && ok || bad "3218: sync agent_not_in_foreground backup starts claude/opus --effort high ($(grep 'worker-start' "$fo_orca_log"))"
+grep -Fq 'Builder: agent=claude model=opus' "$fo_orca_log" \
+  && ok || bad "3218: sync agent_not_in_foreground backup brief updates Builder line"
+
+# 3218-4: agent_not_in_foreground (async worker-show on both attempts) releases both dispatches and fails over once.
+rm -f "$fo_agy_state"
+FO_PICK_MODE=opus FO_AGY_START=async_fg fo_run "#3218|fullstack-dev" --sensitive
+[ "$fo_ec" = 0 ] && ok || bad "3218: async agent_not_in_foreground failover exits 0 ($fo_ec) $(cat "$tmp/fo.err")"
+grep -Fq 'orchestration worker-release --dispatch ctx_fg1' "$fo_orca_log" \
+  && grep -Fq 'orchestration worker-release --dispatch ctx_fg2' "$fo_orca_log" \
+  && ok || bad "3218: async agent_not_in_foreground releases both failed dispatches ($(grep 'worker-release' "$fo_orca_log"))"
+grep -Fq -- '--failed antigravity:gemini-4-neon-high' "$fo_pick_log" \
+  && ok || bad "3218: async agent_not_in_foreground queries pick --failed ($(cat "$fo_pick_log"))"
+[ "$(grep -c 'orchestration worker-start' "$fo_orca_log")" = 3 ] && grep -Fq -- '--agent claude --model opus --effort high' "$fo_orca_log" \
+  && ok || bad "3218: async agent_not_in_foreground runs 1 clean backup start ($(grep -c 'orchestration worker-start' "$fo_orca_log"))"
+
+# 3218-5: --route-override pinned start never queries pick --failed or switches models on agent_not_in_foreground.
+rm -f "$fo_agy_state"
+FO_PICK_MODE=opus FO_AGY_START=sync_fg fo_run "#3218|fullstack-dev" --route-override "pinned antigravity"
+[ "$fo_ec" -ne 0 ] && ok || bad "3218: --route-override pinned agent_not_in_foreground exits non-zero ($fo_ec)"
+! grep -Fq -- '--failed' "$fo_pick_log" \
+  && ok || bad "3218: --route-override pinned start must not call pick --failed ($(cat "$fo_pick_log"))"
+[ "$(grep -c 'orchestration worker-start' "$fo_orca_log")" = 2 ] && ! grep -Fq -- '--agent claude' "$fo_orca_log" \
+  && ok || bad "3218: --route-override pinned start does not fail over to backup ($(grep 'worker-start' "$fo_orca_log"))"
+[ -z "$(ls -A "$fo_lock_dir")" ] && ok || bad "3218: --route-override failure releases startup lock cleanly ($(ls "$fo_lock_dir"))"
+
+# 3218-6: negative paths — pick exit 3 or no alternate fails closed, never falls back to sonnet/paused models, releases lock.
+rm -f "$fo_agy_state"
+FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" AGY_UNAVAILABLE_STATE="$fo_agy_state" "$PYTHON" "$here/../agy-signin.py" mark thishost >/dev/null
+FO_PICK_MODE=exit3 fo_run "#3218|fullstack-dev" --sensitive
+[ "$fo_ec" = 3 ] && ok || bad "3218: agy_host_rule before with pick exit 3 fails closed with exit 3 ($fo_ec) $(cat "$tmp/fo.err")"
+! grep -Fq 'orchestration worker-start' "$fo_orca_log" \
+  && ok || bad "3218: agy_host_rule before exit 3 starts no worker ($(grep 'worker-start' "$fo_orca_log"))"
+[ -z "$(ls -A "$fo_lock_dir")" ] && ok || bad "3218: agy_host_rule before exit 3 releases startup lock ($(ls "$fo_lock_dir"))"
+
+rm -f "$fo_agy_state"
+FO_PICK_MODE=exit3 FO_SCREEN="$tmp/fo-login.txt" fo_run "#3218|fullstack-dev" --sensitive
+[ "$fo_ec" = 3 ] && ok || bad "3218: agy_host_rule after with pick exit 3 fails closed with exit 3 ($fo_ec) $(cat "$tmp/fo.err")"
+[ "$(grep -c 'orchestration worker-start' "$fo_orca_log")" = 1 ] && ! grep -Fq -- '--agent claude' "$fo_orca_log" \
+  && ok || bad "3218: agy_host_rule after exit 3 starts no fallback worker ($(grep 'worker-start' "$fo_orca_log"))"
+[ -z "$(ls -A "$fo_lock_dir")" ] && ok || bad "3218: agy_host_rule after exit 3 releases startup lock ($(ls "$fo_lock_dir"))"
+
+for neg_mode in exit3 empty same; do
+  rm -f "$fo_agy_state"
+  FO_PICK_MODE="$neg_mode" FO_AGY_START=sync_fg fo_run "#3218|fullstack-dev" --sensitive
+  [ "$fo_ec" = 3 ] && ok || bad "3218: agent_not_in_foreground ($neg_mode) fails closed with exit 3 ($fo_ec) $(cat "$tmp/fo.err")"
+  [ "$(grep -c 'orchestration worker-start' "$fo_orca_log")" = 2 ] && ! grep -Fq -- '--agent claude' "$fo_orca_log" \
+    && ok || bad "3218: agent_not_in_foreground ($neg_mode) starts no fallback worker ($(grep 'worker-start' "$fo_orca_log"))"
+  [ -z "$(ls -A "$fo_lock_dir")" ] && ok || bad "3218: agent_not_in_foreground ($neg_mode) releases startup lock ($(ls "$fo_lock_dir"))"
+done
+
+# 3218-7: real usage-gate.py with paused claude/fable, claude/opus, claude/sonnet, grok -> fails closed (exit 3), never starts paused/sonnet.
+fo_real_ug="$tmp/fo-real-ug.py"
+fo_ug_state="$tmp/fo-real-ug-state"
+fo_ug_cfg="$tmp/fo-real-ug.config.json"
+mkdir -p "$fo_ug_state"
+cat >"$fo_ug_cfg" <<'EOS'
+{
+  "default_ceiling": 95,
+  "ceilings": {"claude": 99, "antigravity": 95},
+  "last_good_max_age_min": 120,
+  "reserve_weights": {"default": 1, "strong": 2},
+  "pauses": [
+    {"provider": "grok", "until": "2099-01-01", "reason": "paused"},
+    {"provider": "claude/fable", "until": "2099-01-01", "reason": "fable paused"},
+    {"provider": "claude/opus", "until": "2099-01-01", "reason": "opus paused"},
+    {"provider": "claude/sonnet", "until": "2099-01-01", "reason": "sonnet paused"},
+    {"provider": "claude/haiku", "until": "2099-01-01", "reason": "haiku paused"}
+  ]
+}
+EOS
+cat >"$fo_real_ug" <<EOS
+#!/usr/bin/env python3
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location("ug_3218", "$here/../usage-gate.py")
+ug = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ug)
+now_ts = time.time()
+ug.READERS["antigravity"] = lambda now=None: {"gemini-pro": {"pct": 100.0, "resets_at": now_ts + 3600, "observed_at": now_ts}, "gemini-flash": {"pct": 100.0, "resets_at": now_ts + 3600, "observed_at": now_ts}}
+ug.READERS["claude"] = lambda now=None: {"pct": 10.0, "resets_at": now_ts + 3600, "observed_at": now_ts, "accounts": 1}
+ug.running_reserve = lambda *a, **k: (0, 0.0)
+ug.link_presets = lambda: None
+raise SystemExit(ug.main(sys.argv[1:]))
+EOS
+chmod +x "$fo_real_ug"
+rm -f "$fo_agy_state"
+FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" AGY_UNAVAILABLE_STATE="$fo_agy_state" "$PYTHON" "$here/../agy-signin.py" mark thishost >/dev/null
+FO_PICK_CLI="$fo_real_ug" FO_UG_STATE="$fo_ug_state" FO_UG_CFG="$fo_ug_cfg" fo_run "#3218|fullstack-dev" --sensitive
+[ "$fo_ec" = 3 ] && ok || bad "3218: real usage-gate.py all-paused backups fail closed with exit 3 ($fo_ec) $(cat "$tmp/fo.err")"
+! grep -Fq 'orchestration worker-start' "$fo_orca_log" \
+  && ok || bad "3218: real usage-gate.py never starts paused claude/fable, grok, or hard-coded sonnet ($(grep 'worker-start' "$fo_orca_log"))"
+[ -z "$(ls -A "$fo_lock_dir")" ] && ok || bad "3218: real usage-gate.py fail-closed releases startup lock ($(ls "$fo_lock_dir"))"
+
 echo "worker-startup: $pass passed, $fail failed"
 [ "$fail" = 0 ]

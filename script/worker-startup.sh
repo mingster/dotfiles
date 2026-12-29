@@ -1670,8 +1670,11 @@ STARTUP_EXIT_RE='terminal_exited|agent_not_in_foreground|agent_readiness|dispatc
 # True when the dispatch failed at startup. Orca reports state=ready from the first second, before agent_readiness and
 # dispatch_input finish, so keep reading worker-show through the readiness wait while the stage is still a startup
 # stage (#1270). A failed state matches the startup errors, or a timeout at a startup stage.
+# Saves the matching worker-show JSON in STARTUP_SHOW_OUT so callers can inspect the exact error.
+STARTUP_SHOW_OUT=''
 startup_exit_failure() { # <dispatch id>
   local d=$1 end out state stage
+  STARTUP_SHOW_OUT=''
   end=$((SECONDS + ${WORKER_STARTUP_READINESS_WAIT:-6}))
   while :; do
     out=$("$orca" orchestration worker-show --dispatch "$d" --json 2>/dev/null) || out=
@@ -1679,8 +1682,17 @@ startup_exit_failure() { # <dispatch id>
     stage=$(jq -r '(.result.stage // .result.projection.stage // .result.dispatch.stage) | if type == "object" then (.detail // .name // "") else (. // "") end' <<<"$out" 2>/dev/null || true)
     case "$state" in
       failed|stopped|abandoned|rejected)
-        grep -Eq "$STARTUP_EXIT_RE" <<<"$out" && return 0
-        case "$stage" in agent_readiness|dispatch_input) grep -q 'timeout' <<<"$out" && return 0 ;; esac
+        if grep -Eq "$STARTUP_EXIT_RE" <<<"$out"; then
+          STARTUP_SHOW_OUT=$out
+          return 0
+        fi
+        case "$stage" in
+          agent_readiness|dispatch_input)
+            if grep -q 'timeout' <<<"$out"; then
+              STARTUP_SHOW_OUT=$out
+              return 0
+            fi ;;
+        esac
         return 1 ;;
       running|succeeded|completed) return 1 ;;
       ready|accepted|pending|'')
@@ -1707,33 +1719,66 @@ same_task_retry_command() { # <task id> <failed dispatch id> command... ; sets r
   retry_cmd+=(--task "$task_id" --retry-of "$failed")
 }
 
-start_with_startup_retry() { # worker-start wrapper args...; sets start_out like run_captured
-  local ec=0 errf dispatch task_id
+STARTUP_FAILURE_KIND=''
+classify_startup_retry_result() { # <retry_ec> <first_fg> <errf2>; sets STARTUP_FAILURE_KIND and returns final ec
+  local ec=$1 first_fg=$2 errf2=$3 retry_text dispatch2
+  retry_text="$start_out"$'\n'"$(cat "$errf2")"
+  if [ "$ec" -ne 0 ]; then
+    if grep -q 'agent_not_in_foreground' <<<"$retry_text" \
+      || { [ "$first_fg" = 1 ] && grep -Eq "$STARTUP_EXIT_RE" <<<"$retry_text"; }; then
+      STARTUP_FAILURE_KIND=agent_not_in_foreground
+    fi
+    return "$ec"
+  fi
+  dispatch2=$(jq -r '.result.dispatchId // empty' <<<"$start_out" 2>/dev/null || true)
+  if [ -n "$dispatch2" ] && startup_exit_failure "$dispatch2"; then
+    "$orca" orchestration worker-release --dispatch "$dispatch2" ${environment:+--environment "$environment"} >/dev/null 2>&1 \
+      || echo "worker-startup: could not release $dispatch2 after retry startup failure" >&2
+    start_out=''
+    if grep -q 'agent_not_in_foreground' <<<"$STARTUP_SHOW_OUT" || [ "$first_fg" = 1 ]; then
+      STARTUP_FAILURE_KIND=agent_not_in_foreground
+    fi
+    return 1
+  fi
+  return 0
+}
+
+start_with_startup_retry() { # worker-start wrapper args...; sets start_out like run_captured, STARTUP_FAILURE_KIND
+  local ec=0 errf errf2 dispatch task_id first_text first_fg=0
   local -a retry_cmd=()
-  errf=$(mktemp)
+  STARTUP_FAILURE_KIND=''
+  errf=$(mktemp "$WORKER_BRIEF_DIR/retry-err.XXXXXX")
+  errf2=$(mktemp "$WORKER_BRIEF_DIR/retry-err2.XXXXXX")
   run_captured "$@" 2>"$errf" || ec=$?
   cat "$errf" >&2
-  if [ "$ec" -ne 0 ] && grep -Eq "$STARTUP_EXIT_RE" <<<"$start_out"$'\n'"$(cat "$errf")"; then
+  first_text="$start_out"$'\n'"$(cat "$errf")"
+  if [ "$ec" -ne 0 ] && grep -Eq "$STARTUP_EXIT_RE" <<<"$first_text"; then
+    ! grep -q 'agent_not_in_foreground' <<<"$first_text" || first_fg=1
     echo "worker-startup: worker-start failed at startup, retrying once" >&2
     ec=0
-    run_captured "$@" || ec=$?
+    run_captured "$@" 2>"$errf2" || ec=$?
+    cat "$errf2" >&2
+    classify_startup_retry_result "$ec" "$first_fg" "$errf2" || ec=$?
   elif [ "$ec" -eq 0 ]; then
     dispatch=$(jq -r '.result.dispatchId // empty' <<<"$start_out" 2>/dev/null || true)
     task_id=$(jq -r '.result.taskId // empty' <<<"$start_out" 2>/dev/null || true)
     if [ -n "$dispatch" ] && startup_exit_failure "$dispatch"; then
+      ! grep -q 'agent_not_in_foreground' <<<"$STARTUP_SHOW_OUT" || first_fg=1
       echo "worker-startup: $dispatch failed at startup, retrying once" >&2
       ec=0
       if [ -n "$task_id" ]; then
         "$orca" orchestration worker-release --dispatch "$dispatch" ${environment:+--environment "$environment"} >/dev/null 2>&1 \
           || echo "worker-startup: could not release $dispatch before the retry" >&2
         same_task_retry_command "$task_id" "$dispatch" "$@"
-        run_captured "${retry_cmd[@]}" || ec=$?
+        run_captured "${retry_cmd[@]}" 2>"$errf2" || ec=$?
       else
-        run_captured "$@" || ec=$?
+        run_captured "$@" 2>"$errf2" || ec=$?
       fi
+      cat "$errf2" >&2
+      classify_startup_retry_result "$ec" "$first_fg" "$errf2" || ec=$?
     fi
   fi
-  rm -f "$errf"
+  rm -f "$errf" "$errf2"
   return "$ec"
 }
 
@@ -1929,15 +1974,101 @@ is_verifier_start() { # <spec_file> <title>: role qa-sdet or a Type: verify brie
   [ -f "${1:-}" ] && [ "$(sed -n 's/^Type:[[:space:]]*//p' "$1" | head -1)" = verify ]
 }
 
-# The one antigravity swap rule (#1966). It reads and sets the caller's agent and model, and AGY_RULE_MARK.
+# Pick a backup provider/model through usage-gate.py pick (#3218), preserving role/tier/sensitive/avoid-family flags.
+# mode: "avoid-provider" (--avoid-provider <target>) or "failed" (--failed <provider>:<model>).
+# On success, sets caller's agent, model, effort_args and effort_for and returns 0.
+# Fails closed (returns non-zero, 3 when pick exits 3 or returns no alternate) with no hard-coded fallback.
+pick_backup_model() { # <avoid-provider|failed> <target> <host> <spec_file> <title>
+  local mode=$1 target=$2 host=${3:-} spec_file=${4:-} title=${5:-}
+  local role pick_role kind='' strong='' medium='' medium_start='' eff_avoid_family=''
+  local pick_py pick_err pick_out pick_ec=0 want_agent='' want_model='' flag
+  local -a pick_args=() want_extra=()
+
+  role=$(role_from_title "$title" || true)
+  [ -n "$role" ] || role=${explicit_role:-}
+  [ -n "$role" ] || role=fullstack-dev
+  if [ "$role" != qa-sdet ]; then
+    kind=$(role_class "$role" 2>/dev/null || true)
+  fi
+  if [ "${tier:-}" = strong ]; then
+    strong=1
+  elif [ "$kind" = builder ] && [ -n "$spec_file" ] && [ -f "$spec_file" ] && builder_is_complex "$role" "$spec_file" "$title"; then
+    strong=1
+  elif [ "${tier:-}" = medium ] || [ -n "$medium_start" ]; then
+    medium=1
+  fi
+
+  pick_role=$role
+  [ "$pick_role" != builder ] || pick_role=fullstack-dev
+  eff_avoid_family=${avoid_family:-}
+  if [ -z "$eff_avoid_family" ] && [ "$pick_role" = architect-pm ] && [ "${FLEET_WATCH:-}" != 1 ]; then
+    eff_avoid_family=$(resolve_coordinator_family || true)
+  fi
+
+  pick_py=${USAGE_GATE_PICK:-${USAGE_GATE_CLI:-$here/usage-gate.py}}
+  pick_err="$WORKER_BRIEF_DIR/pick-backup.err"
+  pick_args=(pick --role "$pick_role" --json)
+  [ -z "$strong" ] || pick_args+=(--tier strong)
+  [ -z "$medium" ] || pick_args+=(--tier medium)
+  [ -z "${sensitive:-}" ] || pick_args+=(--sensitive)
+  [ -z "${bounded:-}" ] || pick_args+=(--bounded)
+  [ -z "${no_ui:-}" ] || pick_args+=(--no-ui)
+  [ -z "$eff_avoid_family" ] || pick_args+=(--avoid-family "$eff_avoid_family")
+  if [ "$mode" = avoid-provider ]; then
+    pick_args+=(--avoid-provider "$target")
+  else
+    pick_args+=(--failed "$target")
+    [ -z "${avoid_provider:-}" ] || pick_args+=(--avoid-provider "$avoid_provider")
+  fi
+  if [ -n "$host" ] && [ "$host" != all ]; then
+    pick_args+=(--host "$host")
+  fi
+  [ "${FLEET_WATCH:-}" != 1 ] || pick_args+=(--auto)
+
+  pick_out=$("$python3" "$pick_py" "${pick_args[@]}" 2>"$pick_err") || pick_ec=$?
+  if [ "$pick_ec" -ne 0 ]; then
+    [ ! -s "$pick_err" ] || cat "$pick_err" >&2
+    return "$pick_ec"
+  fi
+
+  want_agent=$(jq -r '.selected.provider // empty' <<<"$pick_out" 2>/dev/null) || want_agent=''
+  want_model=$(jq -r '.selected.model // empty' <<<"$pick_out" 2>/dev/null) || want_model=''
+  while IFS= read -r flag; do [ -z "$flag" ] || want_extra+=("$flag"); done < <(jq -r '.selected.cli_args[2:][]?' <<<"$pick_out" 2>/dev/null)
+
+  if [ -z "$want_agent" ] || [ -z "$want_model" ]; then
+    [ ! -s "$pick_err" ] || cat "$pick_err" >&2
+    return 3
+  fi
+  if [ "$mode" = avoid-provider ] && [ "$want_agent" = "$target" ]; then
+    echo "worker-startup: backup pick returned excluded provider $want_agent ($want_model); failing closed" >&2
+    return 3
+  fi
+  if [ "$mode" = failed ] && [ "$want_agent:$want_model" = "$target" ]; then
+    echo "worker-startup: backup pick returned the same failed pair $target; failing closed" >&2
+    return 3
+  fi
+  if [ "$want_agent" = grok ] && [ -n "${environment:-}" ] && ! fleet_pull_has_grok_hosts; then
+    echo "worker-startup: backup pick returned grok on $environment with no grok_hosts; failing closed" >&2
+    return 3
+  fi
+
+  agent=$want_agent
+  model=$want_model
+  effort_args=(${want_extra[@]+"${want_extra[@]}"})
+  effort_for="$agent/$model"
+  return 0
+}
+
+# The one antigravity swap rule (#1966, #3218). It reads and sets the caller's agent, model, effort_args, effort_for, and AGY_RULE_MARK.
 #   before <host> <spec> <title>: nothing started yet. A verifier exits 4, so the next pass picks again and skips the
-#     marked host. Any other start swaps to claude/sonnet. After the swap before placement, resolve_builder_provider
-#     replaces sonnet with the pick's Claude model for the unit's size (#2499).
+#     marked host. A muggle uses roles.muggle.chain. Any other start asks usage-gate.py pick --avoid-provider antigravity
+#     and fails closed when no backup provider/model is available.
 #   after <host> <spec> <title>: the start hit the sign-in screen. The host is marked first. Returns 10 for an issue start
 #     with WORKER_STARTUP_AGY_SIGNIN=exit whose mark worked (#1832, unchanged), 4 for any other verifier (the caller undoes
-#     the start and exits 4, even when the mark failed), else swaps to claude/sonnet in process and returns 0.
+#     the start and exits 4, even when the mark failed), else asks usage-gate.py pick --avoid-provider antigravity (or
+#     muggle_claude_fallback for muggle) and fails closed if no backup provider/model is available.
 agy_host_rule() { # before|after <host> <spec_file> <title>
-  local phase=$1 host=$2 spec_file=${3:-} title=${4:-}
+  local phase=$1 host=$2 spec_file=${3:-} title=${4:-} pick_rc=0
   AGY_RULE_MARK=
   if [ "$phase" = before ]; then
     if is_verifier_start "$spec_file" "$title"; then
@@ -1945,12 +2076,18 @@ agy_host_rule() { # before|after <host> <spec_file> <title>
       unrecord_placed_claim
       exit 4
     fi
-    echo "agy-signin: host=$host is agy-unavailable, using claude"
     if [ "$(role_from_title "$title" || true)" = muggle ]; then
+      echo "agy-signin: host=$host is agy-unavailable, using claude"
       muggle_claude_fallback
-    else
-      agent=claude model=sonnet
+      return 0
     fi
+    pick_backup_model avoid-provider antigravity "$host" "$spec_file" "$title" || pick_rc=$?
+    if [ "$pick_rc" -ne 0 ]; then
+      echo "agy-signin: refused: $host is agy-unavailable and no backup provider/model is available (pick exit $pick_rc)" >&2
+      unrecord_placed_claim
+      exit "$pick_rc"
+    fi
+    echo "agy-signin: host=$host is agy-unavailable, using $agent"
     return 0
   fi
   AGY_RULE_MARK=$("$python3" "$here/agy-signin.py" mark "$host" 2>/dev/null) || AGY_RULE_MARK=
@@ -1961,13 +2098,20 @@ agy_host_rule() { # before|after <host> <spec_file> <title>
     [ -n "$AGY_RULE_MARK" ] || echo "worker-startup: could not mark $host agy-unavailable" >&2
     return 4
   fi
-  [ -n "$AGY_RULE_MARK" ] || echo "worker-startup: could not mark $host agy-unavailable, falling back to claude in process" >&2
-  echo "agy-signin: host=$host fell back to claude"
   if [ "$(role_from_title "$title" || true)" = muggle ]; then
+    [ -n "$AGY_RULE_MARK" ] || echo "worker-startup: could not mark $host agy-unavailable, falling back to claude in process" >&2
+    echo "agy-signin: host=$host fell back to claude"
     muggle_claude_fallback
-  else
-    agent=claude model=sonnet
+    return 0
   fi
+  pick_backup_model avoid-provider antigravity "$host" "$spec_file" "$title" || pick_rc=$?
+  if [ "$pick_rc" -ne 0 ]; then
+    [ -n "$AGY_RULE_MARK" ] || echo "worker-startup: could not mark $host agy-unavailable" >&2
+    echo "agy-signin: refused: $host hit sign-in screen and no backup provider/model is available (pick exit $pick_rc)" >&2
+    return "$pick_rc"
+  fi
+  [ -n "$AGY_RULE_MARK" ] || echo "worker-startup: could not mark $host agy-unavailable, falling back to $agent in process" >&2
+  echo "agy-signin: host=$host fell back to $agent"
   return 0
 }
 
@@ -4237,14 +4381,16 @@ run_mode() {
     surface_antigravity_screen "$agent" "$start_out" || agy_ec=$?
     [ "$agy_ec" -ne 0 ] || { retry_claude_check; return 0; }
     [ "$agy_ec" -eq "$AGY_SIGNIN_EXIT" ] || exit "$agy_ec"
-    # A --retry-of start has no brief or title, so it is never a verifier here and always swaps.
-    WORKER_STARTUP_AGY_SIGNIN= agy_host_rule after "$(agy_host_label '')" '' '' || true
+    # A --retry-of start has no brief, so it swaps via usage-gate.py pick and fails closed when no backup is allowed.
+    WORKER_STARTUP_AGY_SIGNIN= agy_host_rule after "$(agy_host_label '')" '' "$title" || exit $?
     usage_gate_check "$agent" "$model" "$title" "$environment" \
       || { echo "worker-startup: refused by the usage gate" >&2; exit 3; }
+    local -a retry_pick_flags=()
+    [ "$agent/$model" != "$effort_for" ] || retry_pick_flags=(${effort_args[@]+"${effort_args[@]}"})
     retry_claude_ready
     run_captured pr_review_gates_orchestration_worker_start "$agent" "$model" "$wt_retry" -- \
       --run "$run" --task "$task" --retry-of "$retry_of" \
-      --worktree "$worktree_sel" --agent "$agent" --from "$from" --model "$model" || exit $?
+      --worktree "$worktree_sel" --agent "$agent" --from "$from" --model "$model" ${retry_pick_flags[@]+"${retry_pick_flags[@]}"} || exit $?
     retry_claude_check
     return 0
   fi
@@ -4703,9 +4849,10 @@ run_mode() {
     claim_at_risk= # the worker runs, so its claim stays
     exit 0
   }
-  start_agent_worker() { # starts the worker for the current agent, model and brief
-    local ec
-    local -a pick_flags=()
+  local backup_attempted=0
+  run_agent_worker_once() { # <use_retry: yes|no>; runs worker-start for the current agent, model and brief
+    local use_retry=$1 ec=0 b_dispatch=''
+    local -a pick_flags=() cmd=()
     [ "$agent/$model" != "$effort_for" ] || pick_flags=(${effort_args[@]+"${effort_args[@]}"})
     if [ "$agent" = grok ] && [ -z "$environment" ]; then
       grok_trust_worktree "$wt" || { echo "worker-startup: could not pre-trust $wt for grok (#1312)" >&2; start_failed 1; }
@@ -4714,13 +4861,66 @@ run_mode() {
       claude_settings_ready "$environment" "$wt" || start_failed "$?"
     fi
     if [ -n "$environment" ]; then
-      start_with_startup_retry bash "$here/start-remote-worker.sh" --run "$run" --spec "$brief" --agent "$agent" --model "$model" ${pick_flags[@]+"${pick_flags[@]}"} \
-        --on "$environment" --worktree "path:$wt" --task-title "$title" --from "$from" --json || { ec=$?; started_despite_failure "$ec" || start_failed "$ec"; }
+      cmd=(bash "$here/start-remote-worker.sh" --run "$run" --spec "$brief" --agent "$agent" --model "$model" ${pick_flags[@]+"${pick_flags[@]}"} \
+        --on "$environment" --worktree "path:$wt" --task-title "$title" --from "$from" --json)
     else
-      start_with_startup_retry pr_review_gates_orchestration_worker_start "$agent" "$model" "$wt" -- \
+      cmd=(pr_review_gates_orchestration_worker_start "$agent" "$model" "$wt" -- \
         --run "$run" --spec "$brief" --agent "$agent" --model "$model" ${pick_flags[@]+"${pick_flags[@]}"} \
-        --worktree "path:$wt" --task-title "$title" --from "$from" || { ec=$?; started_despite_failure "$ec" || start_failed "$ec"; }
+        --worktree "path:$wt" --task-title "$title" --from "$from")
     fi
+    if [ "$use_retry" = yes ]; then
+      start_with_startup_retry "${cmd[@]}" || ec=$?
+    else
+      STARTUP_FAILURE_KIND=''
+      run_captured "${cmd[@]}" || ec=$?
+      if [ "$ec" -eq 0 ]; then
+        b_dispatch=$(jq -r '.result.dispatchId // empty' <<<"$start_out" 2>/dev/null || true)
+        if [ -n "$b_dispatch" ] && startup_exit_failure "$b_dispatch"; then
+          "$orca" orchestration worker-release --dispatch "$b_dispatch" ${environment:+--environment "$environment"} >/dev/null 2>&1 \
+            || echo "worker-startup: could not release $b_dispatch after backup startup failure" >&2
+          start_out=''
+          ec=1
+        fi
+      fi
+    fi
+    return "$ec"
+  }
+  start_agent_worker() { # starts the worker for the current agent, model and brief; fails over once on agent_not_in_foreground (#3218)
+    local ec=0 pick_rc=0 failed_pair=''
+    run_agent_worker_once yes || ec=$?
+    [ "$ec" -ne 0 ] || return 0
+    if [ "$STARTUP_FAILURE_KIND" = agent_not_in_foreground ] && [ "$backup_attempted" -eq 0 ] && [ -z "$route_override" ]; then
+      backup_attempted=1
+      failed_pair="$agent:$model"
+      pick_backup_model failed "$failed_pair" "$placed_host" "$orig_spec" "$title" || pick_rc=$?
+      if [ "$pick_rc" -ne 0 ]; then
+        echo "worker-startup: $failed_pair failed with agent_not_in_foreground after retry and no backup provider/model is available (pick exit $pick_rc)" >&2
+        start_failed "$pick_rc"
+      fi
+      if [ "$agent" = grok ] && ! (require_grok_host "$environment" "$placed_host"); then
+        start_failed 3
+      fi
+      usage_gate_check "$agent" "$model" "$title" "$environment" \
+        || { echo "worker-startup: backup $agent/$model refused by the usage gate" >&2; start_failed 3; }
+      echo "worker-startup: $failed_pair failed with agent_not_in_foreground after retry; failing over to $agent/$model" >&2
+      spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || start_failed "$?"
+      brief=$(cat "$spec")
+      pr_review_gates_launch_record_worktree "$wt" "$agent" "$model"
+      case "$agent:$start_role" in
+        *:muggle) ;;
+        antigravity:*|grok:*)
+          if [ -z "$environment" ]; then
+            install_agent_hooks "$wt" || echo "worker-startup: WARNING: git hooks not installed in $wt" >&2
+          else
+            remote_install_agent_hooks "$wt" || echo "worker-startup: WARNING: git hooks not installed in $wt on $environment" >&2
+          fi
+          ;;
+      esac
+      ec=0
+      run_agent_worker_once no || ec=$?
+      [ "$ec" -ne 0 ] || return 0
+    fi
+    started_despite_failure "$ec" || start_failed "$ec"
   }
   claim_issue "$spec" "$title" "${claim_repo_sel:-$repo}" "$wt"
   install_start_error_wrapper
@@ -4738,6 +4938,7 @@ run_mode() {
     spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model") || start_failed "$?"
     brief=$(cat "$spec")
     pr_review_gates_launch_record_worktree "$wt" "$agent" "$model"
+    backup_attempted=1
     start_agent_worker
     release_startup_lock
   elif [ "$agy_ec" -ne 0 ]; then
