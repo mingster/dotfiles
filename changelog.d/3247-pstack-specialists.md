@@ -1,0 +1,1 @@
+- Wired pstack skills and playbooks into specialist roles (`secops-finops.md`, `release-manager.md`, `ux-uat.md`), template `coordinator-operations.md`, and `team-audit/SKILL.md`, replaced retired `resolving-merge-conflicts` with `fix-merge-conflicts` in `docs/agents/sdlc-skill-map.md`, and added `script/tests/specialist-skill-wiring.test.sh`. (#3251, #3247)

@@ -1,6 +1,6 @@
 # Coordinator operations
 
-Read before status reports, dispatch, or wake loops. Supervision and stall recovery follow `.agents/skills/poteto-mode/playbooks/autopilot-full.md` and `.agents/skills/poteto-mode/playbooks/babysit.md` (overlays in `.agents/skills/orca-adapter/playbooks/`).
+Read before status reports, dispatch, or wake loops. Supervision and stall recovery follow `.agents/skills/poteto-mode/playbooks/autopilot-full.md` and `.agents/skills/poteto-mode/playbooks/babysit.md` (overlays in `.agents/skills/orca-adapter/playbooks/`). Offload bulk reads (`principle-guard-the-context-window`); use `figure-it-out` when no playbook fits.
 
 ## Status evidence and process improvement
 
