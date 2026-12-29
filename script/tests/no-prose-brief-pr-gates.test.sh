@@ -1449,5 +1449,340 @@ else
   bad "R18(6): concise PR body (ec=$ec, out=$out, err=$err)"
 fi
 
+# ---------------------------------------------------------------------------
+# #3213: Align PR body gates and worker-startup guidance with worker.md ## Verification
+# ---------------------------------------------------------------------------
+
+# (1) Valid ## Verification PR body (worker.md headings, <=40 lines) passes pr-body-gate.py and check-pr-body.sh
+cat >"$tmp/p3213-verify-ok.md" <<'EOF'
+Closes #3213
+
+## Why
+Align PR body checks with worker.md Rule 8.
+
+## What changed
+- Accept ## Verification as primary heading and keep ## Self-check as legacy alias.
+
+## Scope
+- script/pr-body-gate.py, script/check-pr-body.sh, script/worker-startup.sh
+
+## Verification
+- `bash script/tests/no-prose-brief-pr-gates.test.sh` -> 55 passed, 0 failed
+- `bash script/checks-local.sh` -> all checks passed
+
+Builder: agent=claude model=claude-sonnet-5-5
+EOF
+run_gate "$tmp/p3213-verify-ok.md"
+if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then
+  ok "#3213: valid ## Verification PR body (worker.md headings, <=40 lines) passes pr-body-gate.py"
+else
+  bad "#3213: valid ## Verification PR body in pr-body-gate.py (ec=$ec, out=$out, err=$err)"
+fi
+run_check_pr "$tmp/p3213-verify-ok.md"
+if [ "$ec" -eq 0 ] && [ -z "$err" ]; then
+  ok "#3213: valid ## Verification PR body passes check-pr-body.sh"
+else
+  bad "#3213: valid ## Verification PR body in check-pr-body.sh (ec=$ec, out=$out, err=$err)"
+fi
+
+# (2a) Invalid ## Verification WITHOUT command+output is rejected by both pr-body-gate.py and check-pr-body.sh
+for case_pair in \
+  "prose-only|Verified manually, looks good." \
+  "cmd-no-out|\$ bash script/checks-local.sh" \
+  "inline-no-out|- \`bash script/checks-local.sh\`"; do
+  cname=${case_pair%%|*}
+  cbody=${case_pair#*|}
+  cat >"$tmp/p3213-verify-bad-${cname}.md" <<EOF
+Closes #3213
+
+## Why
+Test negative path.
+
+## Verification
+$cbody
+
+Builder: agent=claude model=claude-sonnet-5-5
+EOF
+  run_gate "$tmp/p3213-verify-bad-${cname}.md"
+  if [ "$ec" -eq 1 ] && [[ "$out" == *"## Verification"* ]]; then
+    ok "#3213: ## Verification ($cname) rejected by pr-body-gate.py naming ## Verification"
+  else
+    bad "#3213: ## Verification ($cname) in pr-body-gate.py (ec=$ec, out=$out)"
+  fi
+  run_check_pr "$tmp/p3213-verify-bad-${cname}.md"
+  if [ "$ec" -eq 1 ] && [[ "$err" == *"## Verification"* ]]; then
+    ok "#3213: ## Verification ($cname) rejected by check-pr-body.sh naming ## Verification"
+  else
+    bad "#3213: ## Verification ($cname) in check-pr-body.sh (ec=$ec, out=$out, err=$err)"
+  fi
+done
+
+# (2b) Invalid ## Verification WITH host-local screenshot path is rejected by both pr-body-gate.py and check-pr-body.sh
+cat >"$tmp/p3213-verify-shot.md" <<'EOF'
+Closes #3213
+
+## Verification
+- Checked page at 390x844: /Users/alice/shots/home.png
+- `bash script/checks-local.sh` -> all checks passed
+
+Builder: agent=claude model=claude-sonnet-5-5
+EOF
+run_gate "$tmp/p3213-verify-shot.md"
+if [ "$ec" -eq 1 ] && [[ "$out" == *"host-local screenshot path"* ]]; then
+  ok "#3213: ## Verification with host-local screenshot path rejected by pr-body-gate.py"
+else
+  bad "#3213: ## Verification host-local screenshot in pr-body-gate.py (ec=$ec, out=$out)"
+fi
+run_check_pr "$tmp/p3213-verify-shot.md"
+if [ "$ec" -eq 1 ] && [[ "$err" == *"host-local screenshot path"* ]]; then
+  ok "#3213: ## Verification with host-local screenshot path rejected by check-pr-body.sh"
+else
+  bad "#3213: ## Verification host-local screenshot in check-pr-body.sh (ec=$ec, out=$out, err=$err)"
+fi
+
+# (2c) UI diff with ## Verification enforces real UI check (helper unit tests alone rejected; Playwright/390x844 accepted)
+cat >"$tmp/p3213-ui-unit.md" <<'EOF'
+Closes #51
+Mobile parity: paired #61
+
+## Readers
+- CartBanner: covered by web/src/lib/cart.test.ts
+
+## Verification
+- `bun test --isolate web/src/lib/cart.test.ts` -> 4 passed, 0 failed
+
+Builder: agent=claude model=claude-sonnet-5-5
+EOF
+run_gate "$tmp/p3213-ui-unit.md" --diff "$tmp/r18-ui.diff"
+if [ "$ec" -eq 1 ] && [[ "$out" == *"helper unit tests alone"* ]]; then
+  ok "#3213: UI diff with helper unit tests alone in ## Verification rejected"
+else
+  bad "#3213: UI diff unit-only ## Verification (ec=$ec, out=$out)"
+fi
+
+cat >"$tmp/p3213-ui-ok.md" <<'EOF'
+Closes #51
+Mobile parity: paired #61
+
+## Readers
+- CartBanner: covered by web/e2e/cart.spec.ts
+
+## Verification
+- `bunx playwright test web/e2e/cart.spec.ts` -> 1 passed (390x844 viewport verified)
+
+Builder: agent=claude model=claude-sonnet-5-5
+EOF
+run_gate "$tmp/p3213-ui-ok.md" --diff "$tmp/r18-ui.diff"
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then
+  ok "#3213: UI diff with Playwright/390x844 check in ## Verification passes"
+else
+  bad "#3213: UI diff ok ## Verification (ec=$ec, out=$out, err=$err)"
+fi
+
+# (2d) Checked acceptance box (body and linked issue) without proof in ## Verification is rejected; with proof passes
+cat >"$tmp/p3213-acc-bad.md" <<'EOF'
+Closes #3214
+
+## Acceptance
+- [x] Parser rejects malformed lines cleanly.
+
+## Verification
+- Parser rejects malformed lines cleanly: looks good to me
+- `bash script/checks-local.sh` -> all checks passed
+
+Builder: agent=claude model=claude-sonnet-5-5
+EOF
+cat >"$tmp/issue-3214.md" <<'EOF'
+## Acceptance
+- [ ] Parser rejects malformed lines cleanly.
+EOF
+run_gate "$tmp/p3213-acc-bad.md"
+if [ "$ec" -eq 1 ] && [[ "$out" == *"Parser rejects malformed"* ]]; then
+  ok "#3213: checked acceptance box lacking proof in ## Verification rejected by pr-body-gate.py"
+else
+  bad "#3213: checked acceptance lacking proof in pr-body-gate.py (ec=$ec, out=$out)"
+fi
+run_check_pr "$tmp/p3213-acc-bad.md"
+if [ "$ec" -eq 1 ]; then
+  ok "#3213: linked issue acceptance box lacking proof in ## Verification rejected by check-pr-body.sh"
+else
+  bad "#3213: linked issue acceptance lacking proof in check-pr-body.sh (ec=$ec, out=$out, err=$err)"
+fi
+
+cat >"$tmp/p3213-acc-ok.md" <<'EOF'
+Closes #3214
+
+## Acceptance
+- [x] Parser rejects malformed lines cleanly.
+
+## Verification
+- Parser rejects malformed lines cleanly: `bash script/tests/parser.test.sh` -> 5 passed, 0 failed
+
+Builder: agent=claude model=claude-sonnet-5-5
+EOF
+run_gate "$tmp/p3213-acc-ok.md"
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then
+  ok "#3213: checked acceptance box with proof in ## Verification passes pr-body-gate.py"
+else
+  bad "#3213: checked acceptance with proof in pr-body-gate.py (ec=$ec, out=$out, err=$err)"
+fi
+run_check_pr "$tmp/p3213-acc-ok.md"
+if [ "$ec" -eq 0 ]; then
+  ok "#3213: linked issue acceptance box with proof in ## Verification passes check-pr-body.sh"
+else
+  bad "#3213: linked issue acceptance with proof in check-pr-body.sh (ec=$ec, out=$out, err=$err)"
+fi
+rm -f "$tmp/issue-3214.md"
+
+# (2e) PR body missing BOTH ## Verification and ## Self-check rejected naming ## Verification
+cat >"$tmp/p3213-missing-both.md" <<'EOF'
+Closes #3213
+
+## Why
+Test missing verification section.
+
+Builder: agent=claude model=claude-sonnet-5-5
+EOF
+run_gate "$tmp/p3213-missing-both.md"
+if [ "$ec" -eq 1 ] && [[ "$out" == *"## Verification"* ]]; then
+  ok "#3213: PR body missing both ## Verification and ## Self-check rejected by pr-body-gate.py naming ## Verification"
+else
+  bad "#3213: missing both in pr-body-gate.py (ec=$ec, out=$out)"
+fi
+run_check_pr "$tmp/p3213-missing-both.md"
+if [ "$ec" -eq 1 ] && [[ "$err" == *"## Verification"* ]]; then
+  ok "#3213: PR body missing both ## Verification and ## Self-check rejected by check-pr-body.sh naming ## Verification"
+else
+  bad "#3213: missing both in check-pr-body.sh (ec=$ec, out=$out, err=$err)"
+fi
+
+# (3) Legacy ## Self-check remains accepted by both pr-body-gate.py and check-pr-body.sh
+cat >"$tmp/p3213-legacy-sc.md" <<'EOF'
+Closes #3213
+
+Builder: agent=claude model=claude-sonnet-5-5
+
+## Self-check
+$ bash script/checks-local.sh
+all checks passed
+EOF
+run_gate "$tmp/p3213-legacy-sc.md"
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then
+  ok "#3213: legacy ## Self-check remains accepted by pr-body-gate.py"
+else
+  bad "#3213: legacy ## Self-check in pr-body-gate.py (ec=$ec, out=$out, err=$err)"
+fi
+run_check_pr "$tmp/p3213-legacy-sc.md"
+if [ "$ec" -eq 0 ]; then
+  ok "#3213: legacy ## Self-check remains accepted by check-pr-body.sh"
+else
+  bad "#3213: legacy ## Self-check in check-pr-body.sh (ec=$ec, out=$out, err=$err)"
+fi
+
+# (3b) Transitional PR body with prose ## Verification + command ## Self-check passes; host-local shot in either fails
+cat >"$tmp/p3213-both-ok.md" <<'EOF'
+Closes #3213
+
+## Verification
+- Passed.
+
+Builder: agent=claude model=claude-sonnet-5-5
+
+## Self-check
+$ bash script/checks-local.sh
+exit 0
+EOF
+run_gate "$tmp/p3213-both-ok.md"
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then
+  ok "#3213: transitional PR body with prose ## Verification and command ## Self-check passes"
+else
+  bad "#3213: transitional PR body (ec=$ec, out=$out, err=$err)"
+fi
+
+cat >"$tmp/p3213-both-bad-shot.md" <<'EOF'
+Closes #3213
+
+## Verification
+- `bash script/checks-local.sh` -> exit 0
+
+Builder: agent=claude model=claude-sonnet-5-5
+
+## Self-check
+- /tmp/leak-shot.png
+EOF
+run_gate "$tmp/p3213-both-bad-shot.md"
+if [ "$ec" -eq 1 ] && [[ "$out" == *"host-local screenshot path"* ]]; then
+  ok "#3213: host-local screenshot path in ## Self-check still rejected when ## Verification is present"
+else
+  bad "#3213: host-local screenshot in ## Self-check alongside ## Verification (ec=$ec, out=$out)"
+fi
+
+# (4) worker-startup.sh Finish block aligns builder PR-body guidance with worker.md and adds Rule 4 for verifiers
+ws_fn_out=$(bash -c '
+  set -euo pipefail
+  tmp_ws=$1
+  root_ws=$2
+  WORKER_BRIEF_DIR="$tmp_ws"
+  die() { echo "$*" >&2; exit 1; }
+  role_from_title() {
+    case "${1:-}" in
+      *\|*) printf "%s\n" "${1#*|}" ;;
+      *) return 1 ;;
+    esac
+  }
+  eval "$(sed -n "/^builder_review_line()/,/^with_refs_line()/p" "$root_ws/script/worker-startup.sh" | sed "\$d")"
+  eval "$(sed -n "/^is_verifier_start()/,/^}/p" "$root_ws/script/worker-startup.sh")"
+  cat >"$tmp_ws/b.md" <<'"'"'EOF'"'"'
+Refs #3213
+Role: fullstack-dev
+EOF
+  out_b=$(with_finish_block "$tmp_ws/b.md" run1 claude claude-sonnet-5-5 "#3213|fullstack-dev")
+  echo "===BUILDER==="
+  cat "$out_b"
+  cat >"$tmp_ws/v.md" <<'"'"'EOF'"'"'
+Refs #3213
+Type: verify
+Role: qa-sdet
+EOF
+  out_v=$(with_finish_block "$tmp_ws/v.md" run1 claude claude-sonnet-5-5 "#3213|qa-sdet")
+  echo "===VERIFIER_NOFIN==="
+  cat "$out_v"
+  cat >"$tmp_ws/v2.md" <<'"'"'EOF'"'"'
+Refs #3213
+Role: qa-sdet
+
+## Finish
+Post verdict.
+EOF
+  out_v2=$(with_finish_block "$tmp_ws/v2.md" run1 claude claude-sonnet-5-5 "#3213|qa-sdet")
+  echo "===VERIFIER_WITHFIN==="
+  cat "$out_v2"
+' _ "$tmp" "$root" 2>&1) || ws_fn_ec=$?
+ws_fn_ec=${ws_fn_ec:-0}
+if [ "$ws_fn_ec" -eq 0 ] \
+  && [[ "$ws_fn_out" == *"40 lines"* ]] \
+  && [[ "$ws_fn_out" == *"Why"* ]] \
+  && [[ "$ws_fn_out" == *"What changed"* ]] \
+  && [[ "$ws_fn_out" == *"Scope"* ]] \
+  && [[ "$ws_fn_out" == *"Tradeoffs"* ]] \
+  && [[ "$ws_fn_out" == *"Blast Radius"* ]] \
+  && [[ "$ws_fn_out" == *"## Verification"* ]] \
+  && [[ "$ws_fn_out" == *"PR comment"* ]] \
+  && [[ "$ws_fn_out" != *"## Self-check"* ]]; then
+  ok "#3213: worker-startup.sh builder Finish block aligns with worker.md ## Verification guidance"
+else
+  bad "#3213: worker-startup.sh builder Finish block (ec=$ws_fn_ec, out=$ws_fn_out)"
+fi
+verifier_nofin=${ws_fn_out#*===VERIFIER_NOFIN===}
+verifier_nofin=${verifier_nofin%%===VERIFIER_WITHFIN===*}
+verifier_withfin=${ws_fn_out#*===VERIFIER_WITHFIN===}
+if [ "$ws_fn_ec" -eq 0 ] \
+  && [[ "$verifier_nofin" == *"hold only for regressions at this head or a bug a user would hit; report a pre-existing base failure in one line"* ]] \
+  && [[ "$verifier_withfin" == *"hold only for regressions at this head or a bug a user would hit; report a pre-existing base failure in one line"* ]]; then
+  ok "#3213: worker-startup.sh verifier Finish block includes worker.md Rule 4 (with and without ## Finish)"
+else
+  bad "#3213: worker-startup.sh verifier Rule 4 (ec=$ws_fn_ec, out=$ws_fn_out)"
+fi
+
 echo "no-prose-brief-pr-gates: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

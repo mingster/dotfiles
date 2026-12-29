@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """PR body gate shared by fleet-watch and ship.sh.
 
-A builder may finish only when Acceptance has no unchecked box, ## Self-check
-names a command and a line of output, and the body has a valid
-"Builder: agent=<provider> model=<model>" line (#1201).
+A builder may finish only when Acceptance has no unchecked box, ## Verification
+(or legacy ## Self-check) names a command and its output, and the body has a valid
+"Builder: agent=<provider> model=<model>" line (#1201, #3213).
 
 Two opt-in rules (#1840), off unless the caller passes the input:
 --diff <file>: when the diff changes an existing function or field, the body has a Readers: section
@@ -20,6 +20,7 @@ import sys
 
 _ACCEPT_HEAD = re.compile(r'^(?:## Acceptance(?: criteria)?\b|\*\*Acceptance(?: criteria)?:\*\*)', re.I)
 _ANY_HEAD = re.compile(r'^(?:## |\*\*[^*]+:\*\*)')
+_VERIFY_HEAD = re.compile(r'^## Verification\b', re.I)
 _SELF_HEAD = re.compile(r'^## Self-check\b', re.I)
 _UNCHECKED = re.compile(r'^[ \t]*- \[ \]')
 _COMMAND = re.compile(
@@ -116,21 +117,64 @@ def unchecked_acceptance(body):
     return any(_UNCHECKED.match(line) for line in section.splitlines())
 
 
-def self_check_has_command_and_output(body):
-    section = _section(body, _SELF_HEAD)
-    if section is None:
+def _verification_sections(body):
+    """Text of ## Verification and legacy ## Self-check sections present in body."""
+    sections = []
+    for pat in (_VERIFY_HEAD, _SELF_HEAD):
+        sec = _section(body, pat)
+        if sec is not None:
+            sections.append(sec)
+    return sections
+
+
+def _line_has_command_and_output(text):
+    """True when a single verification line contains both a command and observed output."""
+    if not _COMMAND.search(text):
         return False
+    for m in _INLINE_CMD.finditer(text):
+        inner = m.group(1)
+        if _COMMAND.search(inner) or (' ' in inner or '/' in inner):
+            tail = text[m.end():].strip()
+            if re.search(r'(?:->|=>|:|\||\(|\b(?:ok|pass|passed|failed|exit\s+\d+|0\s+failed)\b)', tail, re.I):
+                cleaned = re.sub(r'^[\s:=>|-]+', '', tail).strip()
+                if re.search(r'[A-Za-z0-9]', cleaned):
+                    return True
+            break
+    m_cmd = _COMMAND.search(text)
+    if m_cmd:
+        tail = text[m_cmd.end():].strip()
+        if re.search(r'(?:->|=>)\s*\S', tail):
+            return True
+    return False
+
+
+_VERIFY_META_LINE = re.compile(
+    r'^(?:Builder:|Docs:|Perf:|Mobile parity:|Decisions:|(?:Closes|Closed|Close|Fixes|Fixed|Fix|Resolves|Resolved|Resolve|Refs)\s+(?:[A-Za-z0-9_./-]+)?#[0-9]+\b)',
+    re.I,
+)
+
+
+def _section_has_command_and_output(section):
     commands = []
     other = []
     for line in section.splitlines():
         text = line.strip()
-        if not text or text.startswith('#'):
+        if not text or text.startswith('#') or _FENCE_RE.match(text) or _VERIFY_META_LINE.match(text):
             continue
+        if _line_has_command_and_output(text):
+            return True
         if _COMMAND.search(text):
             commands.append(text)
         else:
             other.append(text)
     return bool(commands and other)
+
+
+def self_check_has_command_and_output(body):
+    sections = _verification_sections(body)
+    if not sections:
+        return False
+    return any(_section_has_command_and_output(sec) for sec in sections)
 
 
 def has_valid_builder_line(body):
@@ -356,15 +400,13 @@ def _contains_subseq(seq, key):
 
 
 def host_local_screenshot_path(body):
-    """R18(1): first host-local screenshot path (/Users/, ~/, /tmp/, $HOME/, /home/) in ## Self-check, or None."""
-    section = _section(body, _SELF_HEAD)
-    if section is None:
-        return None
-    for line in section.splitlines():
-        for pattern in (_HOST_LOCAL_MD_IMG, _HOST_LOCAL_IMG, _HOST_LOCAL_SCREENSHOT_DIR):
-            match = pattern.search(line)
-            if match:
-                return match.group(1).rstrip('.,;:)]*')
+    """R18(1): first host-local screenshot path (/Users/, ~/, /tmp/, $HOME/, /home/) in ## Verification or ## Self-check, or None."""
+    for section in _verification_sections(body):
+        for line in section.splitlines():
+            for pattern in (_HOST_LOCAL_MD_IMG, _HOST_LOCAL_IMG, _HOST_LOCAL_SCREENSHOT_DIR):
+                match = pattern.search(line)
+                if match:
+                    return match.group(1).rstrip('.,;:)]*')
     return None
 
 
@@ -444,11 +486,8 @@ def has_affected_baselines(body):
 
 
 def self_check_has_real_ui_check(body):
-    """R18(3): UI diffs require real UI/interactive check in ## Self-check, not helper unit tests alone."""
-    section = _section(body, _SELF_HEAD)
-    if section is None:
-        return False
-    return bool(_REAL_UI_CHECK.search(section))
+    """R18(3): UI diffs require real UI/interactive check in ## Verification or ## Self-check, not helper unit tests alone."""
+    return any(_REAL_UI_CHECK.search(section) for section in _verification_sections(body))
 
 
 def qr_diff_path(diff):
@@ -533,30 +572,28 @@ def self_check_entry_has_proof(entry_text):
 
 
 def _self_check_entries(body):
-    section = _section(body, _SELF_HEAD)
-    if section is None:
-        return []
     found = []
-    cur = None
-    in_fence = False
-    for line in section.splitlines():
-        if _FENCE_RE.match(line):
-            in_fence = not in_fence
-            if cur is not None:
+    for section in _verification_sections(body):
+        cur = None
+        in_fence = False
+        for line in section.splitlines():
+            if _FENCE_RE.match(line):
+                in_fence = not in_fence
+                if cur is not None:
+                    cur.append(line)
+                continue
+            if in_fence:
+                if cur is not None:
+                    cur.append(line)
+                continue
+            m = _SELF_ITEM.match(line)
+            if m:
+                cur = [m.group(1)]
+                found.append(cur)
+            elif cur is not None and line.strip() and (line.startswith('  ') or line.startswith('\t')):
                 cur.append(line)
-            continue
-        if in_fence:
-            if cur is not None:
-                cur.append(line)
-            continue
-        m = _SELF_ITEM.match(line)
-        if m:
-            cur = [m.group(1)]
-            found.append(cur)
-        elif cur is not None and line.strip() and (line.startswith('  ') or line.startswith('\t')):
-            cur.append(line)
-        else:
-            cur = None
+            else:
+                cur = None
     return [('\n'.join(e), _norm_tokens(' '.join(e))) for e in found]
 
 
@@ -603,7 +640,7 @@ def checked_acceptance_block_reason(body):
         if keys[b] and not assign(b, set()):
             missing.append(boxes[b])
     if missing:
-        return 'PR body ## Self-check is missing a proof entry for checked Acceptance item: %s' % '; '.join(missing)
+        return 'PR body ## Verification (or ## Self-check) is missing a proof entry for checked Acceptance item: %s' % '; '.join(missing)
     for e, b in owner.items():
         box_to_entry[b] = e
     unproved = []
@@ -612,7 +649,7 @@ def checked_acceptance_block_reason(body):
         if e is not None and not self_check_entry_has_proof(entries[e][0]):
             unproved.append(boxes[b])
     if unproved:
-        return 'PR body ## Self-check entry lacks command/output or n/a: <reason> for: %s' % '; '.join(unproved)
+        return 'PR body ## Verification (or ## Self-check) entry lacks command/output or n/a: <reason> for: %s' % '; '.join(unproved)
     return None
 
 
@@ -632,10 +669,10 @@ def finish_block_reason(body, issue=None, diff=None, asked=None, repo_dir=None, 
     if unchecked_acceptance(body):
         return 'unchecked Acceptance items'
     if not self_check_has_command_and_output(body):
-        return 'PR body needs ## Self-check with a command and its output'
+        return 'PR body needs ## Verification (or ## Self-check) with a command and its output'
     bad_shot = host_local_screenshot_path(body)
     if bad_shot:
-        return ('PR body ## Self-check has host-local screenshot path (%s); '
+        return ('PR body ## Verification (or ## Self-check) has host-local screenshot path (%s); '
                 'attach screenshots to the PR instead of /Users/, ~/ or /tmp/' % bad_shot)
     reason = checked_acceptance_block_reason(body)
     if reason:
@@ -662,7 +699,7 @@ def finish_block_reason(body, issue=None, diff=None, asked=None, repo_dir=None, 
                 return ('PR body needs a Mobile parity: line (paired #<n>, deferred #<n>, or web-only (<reason>)) '
                         'for UI diff (%s)' % ui_paths[0])
             if not self_check_has_real_ui_check(body):
-                return ('PR body ## Self-check for UI diff (%s) cannot rely on helper unit tests alone; '
+                return ('PR body ## Verification (or ## Self-check) for UI diff (%s) cannot rely on helper unit tests alone; '
                         'include a real UI/interactive check (Playwright/E2E, browser/390x844, XCUITest/Simulator, or Emulator)' % ui_paths[0])
         qr_hit = qr_diff_path(diff)
         if qr_hit and not has_qr_decoded(body):

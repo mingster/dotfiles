@@ -4,10 +4,10 @@
 # Usage: check-pr-body.sh [--issue <n>] [--title "<PR title>"] [--repo <owner/name>] [--diff <file>] [--asked yes|no] [--repo-dir <dir>] [--branch <name>] <body file>
 # --branch <name> (#2106): a <user>/issue-<N> branch needs Closes #<N> (or Closes <owner>/<repo>#<N>) in the body; any other branch is not checked. When omitted, reads the current branch of --repo-dir (#2741).
 # Exit 0: the body may open. Exit 1: refused; the message names the missing section. Exit 2: usage.
-# Required: ## Self-check with a command and a line of its output, a Builder: line, the issue closing
+# Required: ## Verification (or legacy ## Self-check) with a command and its output, a Builder: line, the issue closing
 # line (Closes #<n> when --issue is given), and no unchecked Acceptance box. With --title it also runs
 # check-pr-body-issues.sh (#1688): each issue number in the title must be closed or referred to in the body.
-# Then each acceptance box of the linked issue needs its own ## Self-check list entry; a failed issue read refuses (#2334).
+# Then each acceptance box of the linked issue needs its own ## Verification (or ## Self-check) list entry; a failed issue read refuses (#2334, #3213).
 # --repo-dir <dir> names the target project checkout (default the current directory) for the diff and the Perf: rule.
 # Readers: rule (#1882): --diff <file>, else the target checkout's diff from its merge base with origin/HEAD
 # (or origin/main) to HEAD; outside a checkout the rule is off. --asked yes|no is passed on (no means the
@@ -50,7 +50,7 @@ fi
 
 if ! reason=$(python3 "$here/pr-body-gate.py" ${issue:+--issue "$issue"} ${diff:+--diff "$diff"} ${asked:+--asked "$asked"} ${branch:+--branch "$branch"} --repo-dir "$repo_dir" <"$file"); then
   echo "check-pr-body: refused: ${reason:-pr-body-gate failed}" >&2
-  echo "Fix the PR body, then open the PR. Sections: closing line, Builder: line, ## Self-check (command and output tail), plus Readers:, Perf:, and Decisions: when required." >&2
+  echo "Fix the PR body, then open the PR. Sections: closing line, Builder: line, ## Verification (or ## Self-check) with command and result, plus Readers:, Perf:, and Decisions: when required." >&2
   exit 1
 fi
 if [ -n "$title" ]; then
@@ -97,20 +97,22 @@ def tokens(text):
 
 
 def entries(body):
-    found, cur = [], None
-    for line, fence in section(body, re.compile(r'^##\s+self-check\b', re.I)):
-        if fence:
-            if cur is not None:
+    found = []
+    for pat in (re.compile(r'^##\s+verification\b', re.I), re.compile(r'^##\s+self-check\b', re.I)):
+        cur = None
+        for line, fence in section(body, pat):
+            if fence:
+                if cur is not None:
+                    cur.append(line)
+                continue
+            m = ITEM.match(line)
+            if m:
+                cur = [m.group(1)]
+                found.append(cur)
+            elif cur is not None and line.strip() and (line.startswith('  ') or line.startswith('\t')):
                 cur.append(line)
-            continue
-        m = ITEM.match(line)
-        if m:
-            cur = [m.group(1)]
-            found.append(cur)
-        elif cur is not None and line.strip() and (line.startswith('  ') or line.startswith('\t')):
-            cur.append(line)
-        else:
-            cur = None
+            else:
+                cur = None
     return [('\n'.join(e), tokens(' '.join(e))) for e in found]
 
 
@@ -153,7 +155,7 @@ def main():
 
     missing = [boxes[b] for b in range(len(boxes)) if keys[b] and not assign(b, set())]
     if missing:
-        print(f'check-pr-body: refused: the ## Self-check has no entry for these acceptance lines of #{n}:', file=sys.stderr)
+        print(f'check-pr-body: refused: ## Verification (or ## Self-check) has no entry for these acceptance lines of #{n}:', file=sys.stderr)
         for box in missing:
             print(f'  - {box}', file=sys.stderr)
         return 1
@@ -161,7 +163,7 @@ def main():
     box_to_entry = {b: e for e, b in owner.items()}
     unproved = [boxes[b] for b in range(len(boxes)) if b in box_to_entry and not gate.self_check_entry_has_proof(ents[box_to_entry[b]][0])]
     if unproved:
-        print(f'check-pr-body: refused: ## Self-check entries for acceptance lines of #{n} must include command/output or n/a: <reason>:', file=sys.stderr)
+        print(f'check-pr-body: refused: ## Verification (or ## Self-check) entries for acceptance lines of #{n} must include command/output or n/a: <reason>:', file=sys.stderr)
         for box in unproved:
             print(f'  - {box}', file=sys.stderr)
         return 1

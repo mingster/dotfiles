@@ -253,7 +253,7 @@ class BodyGate(unittest.TestCase):
         self.assertEqual(gate.finish_block_reason('## Acceptance\n- [ ] open\n'), 'unchecked Acceptance items')
         self.assertEqual(
             gate.finish_block_reason('## Acceptance\n- [x] done\n'),
-            'PR body needs ## Self-check with a command and its output',
+            'PR body needs ## Verification (or ## Self-check) with a command and its output',
         )
         self.assertIsNone(gate.finish_block_reason(
             '## Acceptance\n- [x] done\n\n## Self-check\n$ bash script/checks-local.sh\nexit 0\nBuilder: agent=claude model=sonnet\n'

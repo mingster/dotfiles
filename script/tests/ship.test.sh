@@ -293,7 +293,7 @@ jq --arg l "Builder: agent=cursor model=grok-4.7-high" '.body = $l' "$MF_GH_DIR/
 set_checks 3027 "$green_checks"
 post_verdict 3027 PASS "$h3027"
 run_ship --repo example/repo --pr 3027
-if [ "$SHIP_RC" -ne 0 ] && grep -Fq "PR body needs ## Self-check" <<<"$SHIP_OUT"; then
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "PR body needs ## Verification (or ## Self-check)" <<<"$SHIP_OUT"; then
   ok "missing Self-check refuses"
 else
   bad "missing Self-check refuses" "rc=$SHIP_RC out=$SHIP_OUT"
