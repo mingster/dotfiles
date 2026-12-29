@@ -23,8 +23,8 @@ def pick(_role, avoid_family=None):
     return {'selected': {'provider': 'claude', 'model': 'opus'}}
 
 
-def run(issues, backlog, state=None, interval_hours=None, occupied=0, order=None, workers=None, now=NOW, notices_out=None,
-        go_live_date=None, starts_out=None):
+def run(issues, backlog, state=None, interval_hours=None, cooldown_seconds=None, occupied=0, order=None, workers=None,
+        now=NOW, notices_out=None, go_live_date=None, starts_out=None, triage_activity=None, start_rc=0):
     starts = [] if starts_out is None else starts_out
     config = scan_config('/work/app')
     if go_live_date is not None:
@@ -33,18 +33,20 @@ def run(issues, backlog, state=None, interval_hours=None, occupied=0, order=None
         config['work_order'] = order
     if interval_hours is not None:
         config['issue_scan']['triage_interval_hours'] = interval_hours
+    if cooldown_seconds is not None:
+        config['issue_scan']['triage_cooldown_seconds'] = cooldown_seconds
     state = {'issue_scan_backlog_sweep_at': NOW} if state is None else state
 
     def start(command):
         starts.append(command)
-        return 0
+        return start_rc
 
     with patch.object(fw, 'rpc', side_effect=fake_rpc):
         _n, bits = fw.issue_scan_pass(
             config, state, now, workers or [], pr_fetch=lambda _r: [], list_issues=lambda _r: list(issues),
             gate_check=lambda _c: True, admit_fn=lambda *_a: {'admitted': True, 'occupied': occupied},
             start_worker=start, act=lambda _c: 0, repo_id_lookup=lambda _h, _r: 'repo-id',
-            pick_fn=pick, list_backlog=lambda _r: backlog,
+            pick_fn=pick, list_backlog=lambda _r: backlog, triage_activity=triage_activity,
         )
     triage = [c for c in starts if 'triage-architect-pm' in c]
     if notices_out is not None:
@@ -82,13 +84,14 @@ class TriageWorker(unittest.TestCase):
     def test_new_needs_triage_issues_start_a_worker_inside_the_interval(self):
         repo = scan_config('/w')['issue_scan']['repos'][0]
         state = {'issue_scan_backlog_sweep_at': NOW, 'issue_scan_triage_at': {repo: NOW - 600},
-                 'issue_scan_triage_seen': {repo: {'at': NOW - 600, 'issues': [1]}}}
+                 'issue_scan_triage_attempts': {repo: {'1': {'at': NOW - 600, 'updated_at': '2026-01-01T00:00:00Z'}}}}
         old = {1: '2026-01-01T00:00:00Z'}
         triage, bits, _state = run([], backlog=old, state=state)
         self.assertEqual(triage, [])
-        self.assertIn('triage_skip_recent', bits)
+        self.assertIn('triage_skip_unchanged', bits)
         triage, bits, _state = run([], backlog={**old, **{n: '2026-01-01T00:00:00Z' for n in range(11923, 11933)}}, state=state)
         self.assertEqual(len(triage), 1, bits)
+        self.assertIn('triage_start=10', bits)
 
     def test_list_failure_inside_the_interval_is_named(self):
         repo = scan_config('/w')['issue_scan']['repos'][0]
@@ -162,13 +165,26 @@ class TriageWorker(unittest.TestCase):
         self.assertNotIn('issue_start=1', bits)
 
     def test_generated_spec_passes_brief_lint(self):
-        triage, _bits, _state = run([], backlog=3)
-        spec = Path(triage[0][triage[0].index('--spec') + 1])
         repo = Path(__file__).resolve().parents[2]
-        result = subprocess.run(['bash', str(repo / 'script/brief-lint.sh'), str(spec), str(repo)],
-                                capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('Setup: none', spec.read_text(encoding='utf-8'))
+        template_text = (repo / 'templates/agent-team/docs/agents/triage-worker-brief.md').read_text(encoding='utf-8')
+        self.assertNotIn('every open', template_text.lower())
+        self.assertIn('<!-- fleet-triage -->', template_text)
+        for backlog, expected_snippet in (
+            (3, 'All open `needs-triage` and `ready-for-human` issues of'),
+            ({7: '2026-01-01T00:00:00Z', 12: '2026-01-01T00:00:00Z'}, '- #7\n- #12'),
+        ):
+            with self.subTest(backlog=backlog):
+                triage, _bits, _state = run([], backlog=backlog)
+                spec = Path(triage[0][triage[0].index('--spec') + 1])
+                result = subprocess.run(['bash', str(repo / 'script/brief-lint.sh'), str(spec), str(repo)],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                text = spec.read_text(encoding='utf-8')
+                self.assertIn('Setup: none', text)
+                self.assertIn('## Batch', text)
+                self.assertIn(expected_snippet, text)
+                # _format_triage_brief only appends ## Batch without rewriting the template body.
+                self.assertIn(template_text.strip(), text)
 
 
 class KeepTargetUntilGoLive(unittest.TestCase):
