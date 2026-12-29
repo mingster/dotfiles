@@ -58,4 +58,4 @@ Read a skill before using it. Anything not listed here is not available: skip it
 
 ## Overlays
 
-`playbooks/` beside this file: `multi-phase-plan`, `opening-a-pr`, `feature`, `bug-fix`, `orchestrate`, `worktree-cleanup`, `swarm`, `shipping`.
+`playbooks/` beside this file: `multi-phase-plan`, `opening-a-pr`, `feature`, `bug-fix`, `orchestrate`, `worktree-cleanup`, `swarm`, `shipping`, `visual-parity`.
