@@ -269,6 +269,160 @@ class TestGuardBashR1ToR9(HookTestBase):
             transcript=pm_t,
         )
 
+    def test_r5_architect_pm_intent_status_resulting_file_and_bash_writes(self):
+        pm_t = self.worker_transcript("architect-pm", name="pm-intent-rework.jsonl")
+        intent_path = os.path.join(self.repo, "docs/intent/demo/intent.md")
+        os.makedirs(os.path.dirname(intent_path), exist_ok=True)
+        with open(intent_path, "w", encoding="utf-8") as fh:
+            fh.write("# Demo\n\nStatus: Proposed 2026-12-29\n\nBody text.\n")
+        docs_x = os.path.join(self.repo, "docs/x.md")
+        with open(docs_x, "w", encoding="utf-8") as fh:
+            fh.write("# X\n")
+
+        # Short edits and MultiEdit judged on resulting file, including `· Accepted` form
+        for label, tool, payload in (
+            (
+                "short-accept",
+                "Edit",
+                {"file_path": intent_path, "old_string": "Proposed 2026-12-29", "new_string": "Accepted 2026-12-29"},
+            ),
+            (
+                "short-reject",
+                "Edit",
+                {"file_path": intent_path, "old_string": "Proposed", "new_string": "Rejected"},
+            ),
+            (
+                "append-dot-accept",
+                "Edit",
+                {
+                    "file_path": intent_path,
+                    "old_string": "Proposed 2026-12-29",
+                    "new_string": "Proposed 2026-12-29 · Accepted 2026-12-30",
+                },
+            ),
+            (
+                "multiedit-second-accepts",
+                "MultiEdit",
+                {
+                    "file_path": intent_path,
+                    "edits": [
+                        {"old_string": "Body text.", "new_string": "Updated body."},
+                        {"old_string": "Proposed 2026-12-29", "new_string": "Accepted 2026-12-29"},
+                    ],
+                },
+            ),
+            (
+                "write-dot-accept",
+                "Write",
+                {"file_path": intent_path, "content": "# Demo\nStatus: Proposed 2026-12-29 · Accepted 2026-12-30\n"},
+            ),
+        ):
+            with self.subTest(case=label):
+                self.assertGuardDenied(tool, payload, transcript=pm_t, needle="Proposed")
+
+        # Bash content writes under docs/intent/** refused and point to Write or Edit
+        for cmd in (
+            f"cat > {intent_path} <<'EOF'\n# Demo\nStatus: Accepted 2026-12-29\nEOF",
+            f"printf 'Status: Accepted 2026-12-29\\n' >> {intent_path}",
+            f"cp docs/x.md {intent_path}",
+            f"sed -i 's/Proposed/Accepted/' {intent_path}",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertGuardDenied("Bash", {"command": cmd}, transcript=pm_t, needle="Write or Edit")
+
+        # Allowed edits and non-content Bash commands
+        self.assertGuardAllowed(
+            "Edit",
+            {"file_path": intent_path, "old_string": "Body text.", "new_string": "Clearer body text."},
+            transcript=pm_t,
+        )
+        self.assertGuardAllowed(
+            "Edit",
+            {"file_path": intent_path, "old_string": "Body text.", "new_string": "Accepted by users during testing."},
+            transcript=pm_t,
+        )
+        self.assertGuardAllowed("Bash", {"command": "mkdir -p docs/intent/new"}, transcript=pm_t)
+        self.assertGuardAllowed("Bash", {"command": f"cat {intent_path}"}, transcript=pm_t)
+
+        # Body edit on an already Accepted file stays allowed
+        with open(intent_path, "w", encoding="utf-8") as fh:
+            fh.write("# Demo\n\nStatus: Proposed 2026-12-29 · Accepted 2026-12-30\n\nBody text.\n")
+        self.assertGuardAllowed(
+            "Edit",
+            {"file_path": intent_path, "old_string": "Body text.", "new_string": "Clarified body text."},
+            transcript=pm_t,
+        )
+
+        # Existing intent file that cannot be read must be refused
+        if os.geteuid() != 0:
+            unreadable = os.path.join(self.repo, "docs/intent/demo/unreadable.md")
+            with open(unreadable, "w", encoding="utf-8") as fh:
+                fh.write("# Demo\nStatus: Proposed 2026-12-29\n")
+            os.chmod(unreadable, 0)
+            self.addCleanup(os.chmod, unreadable, 0o600)
+            self.assertGuardDenied(
+                "Edit",
+                {"file_path": unreadable, "old_string": "Body", "new_string": "New"},
+                transcript=pm_t,
+                needle="read",
+            )
+
+    def test_r5_r9_sed_inplace_rm_and_mv_sources(self):
+        for rel in ("web/src/app.ts", "src/allowed.ts", "docs/x.md"):
+            full = os.path.join(self.repo, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as fh:
+                fh.write("const a = 1;\n")
+            subprocess.run(["git", "-C", self.repo, "add", rel], check=True)
+        subprocess.run(["git", "-C", self.repo, "commit", "-qm", "add fixture files"], check=True)
+
+        roles = [
+            ("coordinator", self.coord_transcript("coord-r5r9.jsonl"), "worker-startup.sh"),
+            ("architect-pm", self.worker_transcript("architect-pm", name="pm-r5r9.jsonl"), "architect-pm"),
+            ("ux-uat", self.worker_transcript("ux-uat", name="ux-r5r9.jsonl"), "fileServer/sales"),
+            ("secops-finops", self.worker_transcript("secops-finops", name="sec-r5r9.jsonl"), "read-only"),
+            (
+                "scoped-builder",
+                self.worker_transcript("fullstack-dev", extra_brief="## Allowed files\n- src/allowed.ts\n", name="dev-r5r9.jsonl"),
+                "Allowed files",
+            ),
+        ]
+        deny_cmds = (
+            "sed -i 's/a/b/' web/src/app.ts",
+            "sed -i '' 's/a/b/' web/src/app.ts",
+            "sed -i.bak -e 's/a/b/' web/src/app.ts",
+            "sed -Ei 's/a/b/' web/src/app.ts",
+            "sed --in-place 's/a/b/' web/src/app.ts",
+            "rm web/src/app.ts",
+            "rm -rf web/src",
+            "mv web/src/app.ts ~/.cache/agent-team/tmp/x",
+        )
+        allow_cmds = (
+            "sed -n 1p web/src/app.ts",
+            "rm -f ~/.cache/agent-team/tmp/x 2>/dev/null",
+            "rm -rf node_modules",
+            "rm -rf /tmp/old",
+        )
+        for role_name, transcript, needle in roles:
+            for cmd in deny_cmds:
+                with self.subTest(role=role_name, deny_cmd=cmd):
+                    self.assertGuardDenied("Bash", {"command": cmd}, transcript=transcript, needle=needle)
+            for cmd in allow_cmds:
+                with self.subTest(role=role_name, allow_cmd=cmd):
+                    self.assertGuardAllowed("Bash", {"command": cmd}, transcript=transcript)
+
+        scoped_t = roles[-1][1]
+        for cmd in (
+            "sed -i 's/a/b/' src/allowed.ts",
+            "sed -i '' -e 's/a/b/' src/allowed.ts",
+            "rm src/allowed.ts",
+        ):
+            with self.subTest(role="scoped-builder", allow_cmd=cmd):
+                self.assertGuardAllowed("Bash", {"command": cmd}, transcript=scoped_t)
+
+        pm_t = roles[1][1]
+        self.assertGuardAllowed("Bash", {"command": "sed -i '' 's/a/b/' docs/x.md"}, transcript=pm_t)
+
     def test_r5_qa_sdet_no_git_push(self):
         qa_t = self.worker_transcript("qa-sdet")
         self.assertGuardDenied("Bash", {"command": "git push origin feat/x"}, transcript=qa_t, needle="post-verdict.sh")
@@ -825,6 +979,67 @@ esac''',
             {"command": "gh issue edit 200 --remove-label status:進行中"},
             needle="ctx_refonly",
         )
+
+    def test_r8_gh_issue_edit_urls_multiple_repo_and_flags(self):
+        # Fake orca holds a live worker on #123 only
+        self.write_fake_bin(
+            "orca",
+            '''sub="${2:-}"
+run_id=""
+args=("$@")
+i=0
+while [ $i -lt ${#args[@]} ]; do
+  case "${args[$i]}" in
+    --run) run_id="${args[$((i+1))]:-}"; i=$((i+1)) ;;
+  esac
+  i=$((i+1))
+done
+case "$sub" in
+  worker-list)
+    cat <<'JSON'
+{"ok":true,"result":{"workers":[{"dispatchId":"ctx_123","runId":"run_123","taskId":"task_123","workerState":"ready","terminalState":"active","projection":{"host":{"kind":"local","id":"local"}}}],"scope":{"source":"all"},"page":{"limit":100,"total":1,"hasMore":false,"nextCursor":null}}}
+JSON
+    ;;
+  task-list)
+    if [ "$run_id" = "run_123" ]; then
+      cat <<'JSON'
+{"ok":true,"result":{"tasks":[{"id":"task_123","run_id":"run_123","task_title":"#123|fullstack-dev","spec":"Refs: #123"}]}}
+JSON
+    else
+      cat <<'JSON'
+{"ok":true,"result":{"tasks":[]}}
+JSON
+    fi
+    ;;
+esac''',
+        )
+        for cmd in (
+            "gh issue edit https://github.com/o/r/issues/123 --remove-label status:進行中",
+            "gh issue edit 12 123 --remove-label status:進行中",
+            "gh issue edit '#123' --remove-label status:進行中",
+            "gh -R o/r issue edit 123 --remove-label status:進行中",
+            "gh issue -R o/r edit 123 --remove-label status:進行中",
+            "gh --repo=o/r issue edit 123 --remove-label status:進行中",
+        ):
+            with self.subTest(deny_cmd=cmd):
+                self.assertGuardDenied("Bash", {"command": cmd}, needle="#123")
+
+        for cmd in (
+            'gh issue edit "$N" --remove-label status:進行中',
+            'gh issue edit 12 "$N" --remove-label status:進行中',
+            "gh issue edit --remove-label status:進行中",
+        ):
+            with self.subTest(unreadable_cmd=cmd):
+                self.assertGuardDenied("Bash", {"command": cmd}, needle="could not be read")
+
+        for cmd in (
+            "gh issue edit 12 13 --remove-label status:進行中",
+            "gh issue edit https://github.com/o/r/issues/12 --remove-label status:進行中",
+            "gh issue edit 12 --parent 123 --remove-label status:進行中",
+            "gh issue edit --milestone 123 12 --remove-label status:進行中",
+        ):
+            with self.subTest(allow_cmd=cmd):
+                self.assertGuardAllowed("Bash", {"command": cmd})
 
     # R9: builder edits outside brief Allowed files when scope is known
     def test_r9_builder_allowed_files_scope(self):

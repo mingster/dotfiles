@@ -1704,10 +1704,44 @@ def _tool_written_text(tool_input):
     return "\n".join(parts)
 
 
-PM_INTENT_DECISION = re.compile(r"(?im)^\s*(?:[*_#>-]\s*)*status(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(?:accepted|rejected)\b")
+PM_INTENT_DECISION = re.compile(r"(?im)^\s*(?:[*_#>-]\s*)*status(?:\*\*|__)?\s*:[^\n]*\b(?:accepted|rejected)\b")
+PM_INTENT_STATUS_LINE = re.compile(r"(?im)^\s*(?:[*_#>-]\s*)*status(?:\*\*|__)?\s*:(.*)$")
+PM_INTENT_DECISION_TOKEN = re.compile(r"(?i)\b(accepted|rejected)\b(?:[*_]*\s+(\d{4}-\d{2}-\d{2}))?")
 
 
-def check_role_write_boundary(tool, full, tool_input=None, cwd=None):
+def _pm_intent_decisions(text):
+    counts: dict[tuple[str, str], int] = {}
+    for m in PM_INTENT_STATUS_LINE.finditer(text):
+        for tok in PM_INTENT_DECISION_TOKEN.finditer(m.group(1)):
+            key = (tok.group(1).lower(), tok.group(2) or "")
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _apply_intent_edits(current, tool, tool_input):
+    if not isinstance(tool_input, dict):
+        return None
+    if tool == "Write":
+        content = tool_input.get("content")
+        return content if isinstance(content, str) else ""
+    if tool == "Edit":
+        old_s, new_s = tool_input.get("old_string"), tool_input.get("new_string")
+        if isinstance(old_s, str) and isinstance(new_s, str) and old_s:
+            return current.replace(old_s, new_s) if tool_input.get("replace_all") else current.replace(old_s, new_s, 1)
+        return current
+    if tool == "MultiEdit":
+        result = current
+        for item in tool_input.get("edits") or []:
+            if not isinstance(item, dict):
+                continue
+            old_s, new_s = item.get("old_string"), item.get("new_string")
+            if isinstance(old_s, str) and isinstance(new_s, str) and old_s:
+                result = result.replace(old_s, new_s) if item.get("replace_all") else result.replace(old_s, new_s, 1)
+        return result
+    return None
+
+
+def check_role_write_boundary(tool, full, tool_input=None, cwd=None, bash_content_write=False):
     """R5: enforce per-role write boundaries."""
     role = effective_session_role()
     if not role:
@@ -1722,12 +1756,39 @@ def check_role_write_boundary(tool, full, tool_input=None, cwd=None):
     elif role == "architect-pm":
         norm = os.path.normpath(full).replace("\\", "/")
         if "/docs/intent/" in norm or norm.startswith("docs/intent/"):
-            written = _tool_written_text(tool_input)
-            if PM_INTENT_DECISION.search(written):
-                deny(
-                    f"{tool} on `{full}` is refused for `architect-pm`: never mark `docs/intent/**` as "
-                    "Accepted or Rejected. Write `Status: Proposed YYYY-MM-DD` and let the owner or coordinator record acceptance."
-                )
+            if tool == "Bash":
+                if bash_content_write:
+                    deny(
+                        f"{tool} content write on `{full}` is refused for `architect-pm`: "
+                        "use the Write or Edit tool for `docs/intent/**` so status changes can be checked "
+                        "(never mark an intent Accepted or Rejected; write `Status: Proposed YYYY-MM-DD`)."
+                    )
+            else:
+                written = _tool_written_text(tool_input)
+                if PM_INTENT_DECISION.search(written):
+                    deny(
+                        f"{tool} on `{full}` is refused for `architect-pm`: never mark `docs/intent/**` as "
+                        "Accepted or Rejected. Write `Status: Proposed YYYY-MM-DD` and let the owner or coordinator record acceptance."
+                    )
+                current = ""
+                if os.path.lexists(full):
+                    try:
+                        with open(full, encoding="utf-8") as fh:
+                            current = fh.read()
+                    except (OSError, UnicodeDecodeError) as exc:
+                        deny(
+                            f"{tool} on `{full}` is refused for `architect-pm`: the existing intent file could not be read "
+                            f"({type(exc).__name__}), so its status line cannot be verified."
+                        )
+                resulting = _apply_intent_edits(current, tool, tool_input)
+                if resulting is not None:
+                    cur_dec = _pm_intent_decisions(current)
+                    res_dec = _pm_intent_decisions(resulting)
+                    if any(cnt > cur_dec.get(k, 0) for k, cnt in res_dec.items()):
+                        deny(
+                            f"{tool} on `{full}` is refused for `architect-pm`: never mark `docs/intent/**` as "
+                            "Accepted or Rejected. Write `Status: Proposed YYYY-MM-DD` and let the owner or coordinator record acceptance."
+                        )
         if _is_cache_or_state_write(full):
             return
         if not (norm.endswith(".md") or "/docs/" in norm):
@@ -3905,6 +3966,155 @@ def _active_worker_holding_issue(issue_num):
     return None, None
 
 
+GH_ISSUE_EDIT_VALUE_FLAGS = {
+    "--add-assignee", "--add-blocked-by", "--add-blocking", "--add-label",
+    "--add-project", "--add-sub-issue", "--attach",
+    "-b", "--body", "-F", "--body-file", "-m", "--milestone", "--parent",
+    "--remove-assignee", "--remove-blocked-by", "--remove-blocking",
+    "--remove-label", "--remove-project", "--remove-sub-issue",
+    "-t", "--title", "--type", "-R", "--repo",
+}
+GH_ISSUE_URL_RE = re.compile(r"https?://[^/\s]+/[^/\s]+/[^/\s]+/issues/(\d+)/?(?:[?#]\S*)?")
+
+
+def _gh_issue_subcommand(args):
+    """Parse `gh [-R repo] issue [-R repo] <subcmd> ...`, returning (subcmd, rest)."""
+    def skip_repo_and_redirects(idx):
+        while idx < len(args):
+            a = args[idx]
+            if a in ("-R", "--repo") and idx + 1 < len(args):
+                idx += 2
+            elif a.startswith("--repo=") or (a.startswith("-R") and len(a) > 2):
+                idx += 1
+            elif REDIRECT_WORD.match(a):
+                idx += 2 if REDIRECT_WORD.fullmatch(a) else 1
+            else:
+                break
+        return idx
+
+    i = skip_repo_and_redirects(0)
+    if i >= len(args) or args[i] != "issue":
+        return None, []
+    i = skip_repo_and_redirects(i + 1)
+    if i >= len(args):
+        return None, []
+    return args[i], args[i + 1:]
+
+
+def _gh_issue_edit_operands(rest):
+    operands, i, opts_done = [], 0, False
+    while i < len(rest):
+        a = rest[i]
+        if REDIRECT_WORD.match(a):
+            i += 2 if REDIRECT_WORD.fullmatch(a) else 1
+            continue
+        if not opts_done and a == "--":
+            opts_done = True
+            i += 1
+            continue
+        if not opts_done and a in GH_ISSUE_EDIT_VALUE_FLAGS:
+            i += 2 if i + 1 < len(rest) else 1
+            continue
+        if not opts_done and a.startswith("-"):
+            i += 1
+            continue
+        operands.append(a)
+        i += 1
+    return operands
+
+
+def _parse_gh_issue_number(operand):
+    m = re.fullmatch(r"#?(\d+)", operand)
+    if m:
+        return m.group(1)
+    m = GH_ISSUE_URL_RE.fullmatch(operand)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _strip_redirect_tokens(args):
+    out, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if REDIRECT_WORD.match(a):
+            i += 2 if REDIRECT_WORD.fullmatch(a) else 1
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+def _sed_inplace_targets(args):
+    in_place, has_script, opts_done, operands, i = False, False, False, [], 0
+    while i < len(args):
+        a = args[i]
+        if REDIRECT_WORD.match(a):
+            i += 2 if REDIRECT_WORD.fullmatch(a) else 1
+            continue
+        if not opts_done and a == "--":
+            opts_done = True
+            i += 1
+            continue
+        if not opts_done and a.startswith("--"):
+            if a == "--in-place" or a.startswith("--in-place="):
+                in_place = True
+            elif a in ("--expression", "--file"):
+                has_script = True
+                i += 1
+            elif a.startswith(("--expression=", "--file=")):
+                has_script = True
+            elif a == "--line-length":
+                i += 1
+            i += 1
+            continue
+        if not opts_done and a.startswith("-") and len(a) > 1:
+            flags = a[1:]
+            j = 0
+            while j < len(flags):
+                ch = flags[j]
+                if ch == "i":
+                    in_place = True
+                    if j + 1 < len(flags):
+                        break
+                    if i + 1 < len(args) and args[i + 1] == "":
+                        i += 1
+                    break
+                if ch in ("e", "f"):
+                    has_script = True
+                    if j + 1 < len(flags):
+                        break
+                    i += 1
+                    break
+                if ch == "l":
+                    if j + 1 < len(flags):
+                        break
+                    i += 1
+                    break
+                j += 1
+            i += 1
+            continue
+        operands.append(a)
+        i += 1
+    if not in_place:
+        return []
+    return operands if has_script else operands[1:]
+
+
+def _is_git_tracked(full):
+    root = git_root_of(full)
+    if not root:
+        return False
+    abs_full = os.path.abspath(full)
+    target = os.path.join(os.path.realpath(os.path.dirname(abs_full)), os.path.basename(abs_full))
+    rel = os.path.relpath(target, os.path.realpath(root)).replace("\\", "/")
+    if rel.startswith("../"):
+        return False
+    if rel == ".":
+        return bool(git_out("ls-files", cwd=root))
+    return bool(git_out("ls-files", "--", rel, cwd=root))
+
+
 def _gh_flag_values(args, names):
     vals, i = [], 0
     while i < len(args):
@@ -4068,46 +4278,64 @@ def check_no_prose_bash(segment, base, args, cwd=None):
                 )
 
     # R8: gh issue close as completed without merged PR; gh issue edit --remove-label status:進行中 with live worker
-    if base == "gh" and len(args) >= 2 and args[0] == "issue":
-        if args[1] == "close":
-            reasons = [r.strip().lower() for r in _gh_flag_values(args[2:], ("--reason", "-r"))]
+    if base == "gh":
+        issue_sub, issue_rest = _gh_issue_subcommand(args)
+        if issue_sub == "close":
+            reasons = [r.strip().lower() for r in _gh_flag_values(issue_rest, ("--reason", "-r"))]
             non_completed = any(r in ("not planned", "not_planned", "duplicate") for r in reasons)
             if not non_completed:
-                comments = _gh_flag_values(args[2:], ("--comment", "-c"))
+                comments = _gh_flag_values(issue_rest, ("--comment", "-c"))
                 joined = "\n".join(comments)
                 if not MERGED_PR_CITE_RE.search(joined):
                     deny(
                         "Closing an issue as completed requires citing the merged PR in `--comment` (R8). "
                         'Run `gh issue close <n> --comment "Closed by merged PR #<pr>"` or pass `--reason "not planned"`.'
                     )
-        elif args[1] == "edit":
+        elif issue_sub == "edit":
             removed = []
-            for val in _gh_flag_values(args[2:], ("--remove-label",)):
+            for val in _gh_flag_values(issue_rest, ("--remove-label",)):
                 removed.extend(item.strip() for item in val.split(",") if item.strip())
             if "status:進行中" in removed:
-                pos = [a for a in args[2:] if not a.startswith("-") and a.isdigit()]
-                if pos:
-                    holder, err = _active_worker_holding_issue(pos[0])
+                operands = _gh_issue_edit_operands(issue_rest)
+                if not operands:
+                    deny(
+                        "Removing `status:進行中` via `gh issue edit` is refused because the issue number could not be read (none given) (R8). "
+                        "Retry with plain issue numbers (for example `gh issue edit 123 --remove-label status:進行中`)."
+                    )
+                issue_nums, seen = [], set()
+                for op in operands:
+                    num = _parse_gh_issue_number(op)
+                    if not num:
+                        deny(
+                            f"Removing `status:進行中` via `gh issue edit` is refused because the issue number could not be read (`{op}`) (R8). "
+                            "Retry with plain issue numbers (for example `gh issue edit 123 --remove-label status:進行中`)."
+                        )
+                    if num not in seen:
+                        seen.add(num)
+                        issue_nums.append(num)
+                for num in issue_nums:
+                    holder, err = _active_worker_holding_issue(num)
                     if err:
                         deny(
-                            f"Removing `status:進行中` from #{pos[0]} is refused because the Orca worker list could not be read ({err}) (R8). "
+                            f"Removing `status:進行中` from #{num} is refused because the Orca worker list could not be read ({err}) (R8). "
                             "Verify Orca is reachable with `orca orchestration worker-list --full --include-remote --terminal-state active --limit 100 --json`, confirm no active worker holds "
-                            f"#{pos[0]}, and retry `gh issue edit {pos[0]} --remove-label status:進行中`."
+                            f"#{num}, and retry `gh issue edit {num} --remove-label status:進行中`."
                         )
                     if holder:
                         deny(
-                            f"Removing `status:進行中` from #{pos[0]} is refused while an active worker (`{holder}`) holds it (R8). "
+                            f"Removing `status:進行中` from #{num} is refused while an active worker (`{holder}`) holds it (R8). "
                             "Wait for the worker to settle or release it with `~/.claude/skills/orca-team/worker-pane-close.sh --release <dispatch_id>` first."
                         )
 
 
 def check_tmp_and_role_bash_writes(segment, base, args, cwd=None):
-    """R5 bash write redirects and R8 ad-hoc /tmp/ scratch writes & mv node_modules to /tmp.
+    """R5 bash write redirects/in-place edits/removals and R8 ad-hoc /tmp/ scratch writes & mv node_modules to /tmp.
     Runs after check_secrets_dir so secrets-dir denials keep their higher-priority message."""
     eff_cwd = cwd or GATE_CWD or os.getcwd()
+    clean_args = _strip_redirect_tokens(args)
     # R8: moving node_modules to /tmp
     if base == "mv":
-        operands = [a for a in args if not a.startswith("-")]
+        operands = [a for a in clean_args if not a.startswith("-")]
         if len(operands) >= 2:
             sources, dest = operands[:-1], operands[-1]
             if any("node_modules" in s for s in sources) and _is_tmp_scratch_path(dest, eff_cwd):
@@ -4116,17 +4344,37 @@ def check_tmp_and_role_bash_writes(segment, base, args, cwd=None):
                     "Use `~/.node-modules-store/` or remove/reinstall inside the worktree instead (`~/.cache/agent-team/`)."
                 )
 
-    write_targets = list(extract_redirect_targets(segment))
+    write_targets = [(t, True) for t in extract_redirect_targets(segment)]
+    removal_targets = []
     if base in {"mkdir", "touch", "tee", "truncate"}:
-        write_targets.extend(a for a in args if not a.startswith("-"))
-    elif base in {"cp", "mv", "ln", "install"}:
-        operands, target_dir, i, opts_done = [], None, 0, False
-        while i < len(args):
-            a = args[i]
+        content_write = base != "mkdir"
+        opts_done = False
+        for a in clean_args:
             if not opts_done and a == "--":
                 opts_done = True
-            elif not opts_done and a in {"-t", "--target-directory"} and i + 1 < len(args):
-                target_dir = args[i + 1]
+            elif not opts_done and a.startswith("-"):
+                pass
+            else:
+                write_targets.append((a, content_write))
+    elif base in {"sed", "gsed"}:
+        write_targets.extend((t, True) for t in _sed_inplace_targets(args))
+    elif base in {"rm", "rmdir"}:
+        opts_done = False
+        for a in clean_args:
+            if not opts_done and a == "--":
+                opts_done = True
+            elif not opts_done and a.startswith("-"):
+                pass
+            else:
+                removal_targets.append(a)
+    elif base in {"cp", "mv", "ln", "install"}:
+        operands, target_dir, i, opts_done = [], None, 0, False
+        while i < len(clean_args):
+            a = clean_args[i]
+            if not opts_done and a == "--":
+                opts_done = True
+            elif not opts_done and a in {"-t", "--target-directory"} and i + 1 < len(clean_args):
+                target_dir = clean_args[i + 1]
                 i += 1
             elif not opts_done and a.startswith("--target-directory="):
                 target_dir = a.split("=", 1)[1]
@@ -4136,16 +4384,26 @@ def check_tmp_and_role_bash_writes(segment, base, args, cwd=None):
                 operands.append(a)
             i += 1
         if target_dir:
-            write_targets.append(target_dir)
+            write_targets.append((target_dir, True))
+            if base == "mv":
+                removal_targets.extend(operands)
         elif len(operands) >= 2:
-            write_targets.append(operands[-1])
+            write_targets.append((operands[-1], True))
+            if base == "mv":
+                removal_targets.extend(operands[:-1])
 
-    for target in write_targets:
+    for target, content_write in write_targets:
         if _is_tmp_scratch_path(target, eff_cwd):
             deny_tmp_scratch(target)
         full = os.path.normpath(os.path.join(eff_cwd, os.path.expanduser(target.strip("'\""))))
-        check_role_write_boundary("Bash", full, cwd=eff_cwd)
+        check_role_write_boundary("Bash", full, cwd=eff_cwd, bash_content_write=content_write)
         check_builder_allowed_files("Bash", full)
+
+    for target in removal_targets:
+        full = os.path.normpath(os.path.join(eff_cwd, os.path.expanduser(target.strip("'\""))))
+        if _is_git_tracked(full):
+            check_role_write_boundary("Bash", full, cwd=eff_cwd, bash_content_write=False)
+            check_builder_allowed_files("Bash", full)
 
 
 def check_team_gates(base, args):
