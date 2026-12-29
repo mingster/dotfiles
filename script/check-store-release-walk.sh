@@ -94,8 +94,11 @@ for c in comments:
     plat = pm.group(1).lower() if pm else ""
     csha = sm.group(1).lower() if sm else ""
     saw_any.append((result, mode, plat, csha))
-    if plat == want_platform and csha == want_sha:
-        latest_match = (result, mode, plat, csha)
+    if plat == want_platform:
+        if result == "HOLD" and csha and want_sha.startswith(csha):
+            latest_match = (result, mode, plat, csha)
+        elif result == "PASS" and csha == want_sha:
+            latest_match = (result, mode, plat, csha)
 
 if latest_match is None:
     if not saw_any:

@@ -59,10 +59,13 @@ VERDICT_PHRASES = frozenset({
     ("needs", "fix"),
 })
 
-# Finding block start: singular "Finding" heading or bold/colon header, never plural "## Findings".
-FINDING_HEADING_RE = re.compile(r"^(#{1,6})\s+Finding(?:\b|[\s:#0-9])", re.I)
+# Finding block start: singular "Finding" or "F1."/"F2." heading or inline header, never plural "## Findings".
+FINDING_HEADING_RE = re.compile(
+    r"^(#{1,6})\s+(?:Finding(?:\b|[\s:#0-9])|F-?\d+(?:[\s:.\-\u2014]|$))",
+    re.I,
+)
 FINDING_INLINE_RE = re.compile(
-    r"^(?:[-*+]\s+)?(?:\*\*|__)?Finding(?:\s+#?\d+)?(?:\s*[:.\-\u2014]|\s*\*\*|\s*__)",
+    r"^(?:[-*+]\s+)?(?:\*\*|__)?(?:Finding(?:\s+#?\d+)?|F-?\d+)(?:\s*[:.\-\u2014]|\s*\*\*|\s*__)",
     re.I,
 )
 ANY_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
@@ -71,10 +74,10 @@ HR_RE = re.compile(r"^[-*_]{3,}\s*$")
 REQUIRED_FIELDS: list[tuple[str, re.Pattern[str]]] = [
     ("Screen", re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*Screen\s*(?:\*\*|__)?\s*:(.*)$", re.I)),
     ("Exact taps", re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*Exact\s+taps\s*(?:\*\*|__)?\s*:(.*)$", re.I)),
-    ("Before/after PNG", re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*Before\s*/\s*after\s+PNGs?\s*(?:\*\*|__)?\s*:(.*)$", re.I)),
+    ("Before/after PNG", re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*Before\s*(?:/|and)\s*after\s+PNGs?\s*(?:\*\*|__)?\s*:(.*)$", re.I)),
     ("Exact words", re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*Exact\s+words\s*(?:\*\*|__)?\s*:(.*)$", re.I)),
     ("sha", re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*sha\s*(?:\*\*|__)?\s*:(.*)$", re.I)),
-    ("Device", re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*Device\s*(?:\*\*|__)?\s*:(.*)$", re.I)),
+    ("Device", re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*Device(?:\s*(?:/|and)\s*Viewport)?\s*(?:\*\*|__)?\s*:(.*)$", re.I)),
     ("Persona", re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*Persona\s*(?:\*\*|__)?\s*:(.*)$", re.I)),
 ]
 
