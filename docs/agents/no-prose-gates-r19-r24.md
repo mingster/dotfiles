@@ -1,0 +1,24 @@
+# Verdict, ship, and check script gates (R19 and R22 through R24)
+
+This reference covers the executable gates added for Batch 3 of the team guide cleanup (#3183). Each check fails closed on violations and prints the missing field or required action.
+
+## R19: Verdict unchecked paths and PASS+NOTES resolution
+
+* `script/post-verdict.sh` inspects the newest non-minimized `Checks:` comment at `--head` before posting a `PASS` or `PASS+NOTES` Verdict. When `Checks:` lists `Unchecked paths:`, every unchecked path must be explicitly named in `--notes`, or `post-verdict.sh` exits 1 and posts nothing. `FAIL` verdicts are not blocked.
+* `script/ship.sh` inspects any active `PASS+NOTES` Verdict (both the un-roled QA verdict and `role=secops-finops`). When the Verdict body carries note lines, later non-minimized, non-receipt PR comments must contain at least one `verified safe: <evidence>` or `#<issue>` disposition line per note line, or `ship.sh` refuses the merge. Bare `PASS+NOTES` headers with zero note lines remain accepted.
+
+## R22: Intent roots and UX scar test checks
+
+* `script/check-intent-roots.sh [<repo dir>]` verifies that every tracked `docs/intent/<dir>/spec.md` or `docs/intent/<dir>/tickets.md` has a tracked regular (non-symlink) sibling `docs/intent/<dir>/intent.md`.
+* `script/check-ux-scar.sh [--repo <dir>] [--base <ref>] [--head <ref>] [--title <text>] [--body-file <file>] [--bugfix] [<path>...]` verifies that UI/UX bugfix diffs include a permanent UI invariant or regression test (helper unit tests alone do not qualify) and rejects unnumbered or sequential filenames under `ux-invariants/` (requiring `ux-<issue>-<slug>.spec.ts`).
+* `script/head-checks.sh` invokes `script/check-intent-roots.sh` whenever the worktree has tracked files under `docs/intent/`, and invokes `script/check-ux-scar.sh` whenever the PR diff touches UI paths or `ux-invariants/`.
+
+## R23: Muggle report and screenshot contract
+
+* `script/check-muggle-report.py [--screenshots-dir <dir>] [--report <file>] [<walk-dir>]` verifies that every file in `screenshots/` is a regular `.png` matching `<seq>-<unit>-<screen>.png` with zero verdict words (`pass`, `fail`, `bug`, `broken`, `hold`, and related judgment tokens), and that every `Finding` block in `report.md` includes all 7 required fields (`Screen`, `Exact taps`, `Before/after PNG`, `Exact words`, `sha`, `Device`, `Persona`) with non-empty values.
+* `script/muggle-walk-close.sh` runs `script/check-muggle-report.py` before deleting `shared-screenshots/` or archiving the walk folder, leaving disk untouched on failure.
+
+## R24: Store release walk and production approval preflight
+
+* `script/check-store-release-walk.sh --platform <ios|android> --sha <40-hex-sha> (--issue <N> [--repo <owner/name>] | --comments-file <path>)` verifies that the newest active `UX-UI-WALK:` verdict for the target store platform and exact 40-character release SHA is `PASS` with `mode: full` (rejecting `mode: delta`, mismatched platform or SHA, minimized `PASS`, or a superseding `HOLD`).
+* `script/check-approval-preflight.sh (--file <path> | --namespace <ns>) [--min-ttl <seconds>] [--scope <scope>] [--target <target>] [--component <component>] [--now <epoch>]` checks `approval.json` before production ssh execution and fails closed if the file is missing, invalid, expired, mismatched on scope/target/component, or has less remaining TTL than `--min-ttl` (default 300 seconds).

@@ -708,6 +708,39 @@ if [ "$team_files" -eq 1 ]; then
     exit 1
   fi
 fi
+# R22: Verify every tracked docs/intent/<dir>/spec.md or tickets.md has a tracked regular sibling intent.md.
+if [ -f "$script_dir/check-intent-roots.sh" ] && git -C "$worktree" ls-files -- docs/intent | grep -q .; then
+  printf '\nCommand: bash "%s/check-intent-roots.sh" "%s"\n' "$script_dir" "$worktree" >> "$log"
+  started=$SECONDS
+  if bash "$script_dir/check-intent-roots.sh" "$worktree" >> "$log" 2>&1; then
+    printf 'Result: exit 0\nDuration: %ss\n' "$((SECONDS - started))" >> "$log"
+  else
+    status=$?
+    printf 'Result: exit %s; remaining checks stopped\nDuration: %ss\n' "$status" "$((SECONDS - started))" >> "$log"
+    exit 1
+  fi
+fi
+# R22: Verify UI/UX bugfix diffs carry an invariant/regression scar test and reject unnumbered sequential filenames.
+if [ -f "$script_dir/check-ux-scar.sh" ]; then
+  ux_scar_trigger=0
+  while IFS= read -r -d '' changed_path; do
+    case "$changed_path" in
+      *ux-invariants*|*.tsx|*.jsx|*.vue|*.svelte|*.css|*.scss|*.sass|*.less|*.html|*.blade.php|*.swift|*.kt|*/components/*|components/*|*/pages/*|pages/*|*/views/*|views/*|*/ui/*|ui/*|*/styles/*|styles/*|*/locales/*|locales/*|*/lang/*|lang/*)
+        ux_scar_trigger=1; break ;;
+    esac
+  done < "$changed"
+  if [ "$ux_scar_trigger" -eq 1 ]; then
+    printf '\nCommand: bash "%s/check-ux-scar.sh" --repo "%s" --base "%s" --head "%s"\n' "$script_dir" "$worktree" "$base" "$sha" >> "$log"
+    started=$SECONDS
+    if bash "$script_dir/check-ux-scar.sh" --repo "$worktree" --base "$base" --head "$sha" >> "$log" 2>&1; then
+      printf 'Result: exit 0\nDuration: %ss\n' "$((SECONDS - started))" >> "$log"
+    else
+      status=$?
+      printf 'Result: exit %s; remaining checks stopped\nDuration: %ss\n' "$status" "$((SECONDS - started))" >> "$log"
+      exit 1
+    fi
+  fi
+fi
 # Read the complete output before tailing it. Bun assertion diagnostics also say
 # error:, so use its unhandled-error summary rather than counting all diagnostics.
 test_summary() {

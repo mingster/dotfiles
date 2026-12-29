@@ -50,7 +50,10 @@ verdict 42 --result PASS+NOTES --head "$h" --verifier ctx_verify --author ctx_au
 [ "$(first_line 42)" = "Verdict: PASS+NOTES head=$h verifier=ctx_verify author=ctx_author agent=claude model=opus" ] && ok "PASS+NOTES: first line parsed form" || bad "NOTES line: $(first_line 42)"
 jq -r '.comments[-1].body' "$MF_GH_DIR/pr-42.json" | grep -qx 'Command: bun test a.test.ts' && ok "PASS+NOTES: Command line present" || bad "no Command line"
 out=$(merge 42 "$h"); code=$?
-[ "$code" -eq 0 ] && grep -q '^shipped' <<<"$out" && ok "PASS+NOTES: ship accepts it" || bad "NOTES merge: $out"
+[ "$code" -ne 0 ] && [[ "$out" == *"PASS+NOTES"* ]] && ok "PASS+NOTES: ship refuses until note is addressed" || bad "NOTES unaddressed merge: $code $out"
+gh pr comment 42 --repo example/repo --body "verified safe: unchecked paths checked by hand" >/dev/null
+out=$(merge 42 "$h"); code=$?
+[ "$code" -eq 0 ] && grep -q '^shipped' <<<"$out" && ok "PASS+NOTES: ship accepts it once addressed" || bad "NOTES merge: $out"
 
 # FAIL is read as a FAIL: alone it blocks, and a newer PASS decides
 h=$(new_pr 43); post_checks 43 "$h"
