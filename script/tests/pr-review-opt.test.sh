@@ -621,7 +621,7 @@ ok "5a: small safe diff uses sparse changed-file checkout without tarball and no
 reset_fake
 printf 'src/lib/old.ts\nsrc/lib/new.ts\n' > "$tmp/files"
 printf '[{"filename":"src/lib/old.ts","additions":0,"deletions":5},{"filename":"src/lib/new.ts","additions":5,"deletions":0}]\n' > "$tmp/files-json"
-printf 'diff --git a/src/lib/old.ts b/src/lib/old.ts\n--- a/src/lib/old.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\ndiff --git a/src/lib/new.ts b/src/lib/new.ts\n--- /dev/null\n+++ b/src/lib/new.ts\n@@ -0,0 +1 @@\n+new\n' > "$tmp/diff-patch"
+printf 'diff --git a/src/lib/old.ts b/src/lib/old.ts\n--- a/src/lib/old.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-const old = 1;\ndiff --git a/src/lib/new.ts b/src/lib/new.ts\n--- /dev/null\n+++ b/src/lib/new.ts\n@@ -0,0 +1 @@\n+new\n' > "$tmp/diff-patch"
 FAKE_CONTENT_404="src/lib/old.ts" run_pr_review
 [ ! -e "$tmp/tarball-calls" ] || fail "5b: 404 deleted file must not trigger full tarball"
 [ -s "$tmp/seen-new-ts" ] || fail "5b: non-deleted file must be fetched into head/src/lib/new.ts"

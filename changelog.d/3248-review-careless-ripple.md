@@ -1,1 +1,1 @@
-Add blocker kind (8) careless ripple (duplicate producer, dropped source field, unmigrated consumer) to `script/review-prompt.txt` and give producer, wording, contract-removing, and empty/unreadable diffs the full tree in `script/pr-review.sh` (#3248).
+Add blocker kind (8) careless ripple (duplicate producer, dropped source field, unmigrated consumer) to `script/review-prompt.txt` and keep the sparse checkout in `script/pr-review.sh` only when no producer or wording path changes and every removed line outside tests and docs is plain ASCII code (#3248).
