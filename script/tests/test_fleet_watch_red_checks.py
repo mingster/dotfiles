@@ -6,6 +6,7 @@ script/tests/fixtures/fleet-watch/ when #990 has recorded that call.
 import importlib.util
 import json
 import subprocess
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -261,6 +262,225 @@ class RedCheckLadder(unittest.TestCase):
         )
         self.assertNotIn(['issue', 'create'], self.verbs())
         self.assertFalse(any('failed twice on' in str(notice) for notice in notices))
+
+
+class CancelledChecksRerun(unittest.TestCase):
+    CONFIG = RedCheckLadder.CONFIG
+    BRANCH = 'mingster/issue-999'
+
+    def setUp(self):
+        self.commands = []
+        self.rerun_code = 0
+        self.cancel_code = 0
+        fleet_env.guard_gh_writes(self)
+
+    def act(self, command):
+        self.commands.append(command)
+        if command[1:3] == ['run', 'rerun']:
+            return self.rerun_code
+        if command[1:3] == ['run', 'cancel']:
+            return self.cancel_code
+        return 0
+
+    @staticmethod
+    def check(run_id, conclusion='CANCELLED', status='COMPLETED', workflow='Checks',
+              name='script-tests', started=NOW - 120, completed=NOW - 60, head_sha=None):
+        row = {
+            'name': name,
+            'workflowName': workflow,
+            'status': status,
+            'conclusion': conclusion,
+            'detailsUrl': 'https://github.com/%s/actions/runs/%s/job/1' % (REPO, run_id),
+        }
+        if started is not None:
+            row['startedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(started))
+        if completed is not None:
+            row['completedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(completed))
+        if head_sha is not None:
+            row['headSha'] = head_sha
+        return row
+
+    @classmethod
+    def pr(cls, number=42, head=HEAD, branch=None, state='OPEN', is_draft=False, checks=()):
+        return {
+            'number': number,
+            'state': state,
+            'isDraft': is_draft,
+            'headRefOid': head,
+            'headRefName': cls.BRANCH if branch is None else branch,
+            'statusCheckRollup': list(checks),
+        }
+
+    def run_cancelled(self, state, prs, branch_runs=()):
+        return fw.cancelled_checks_pass(
+            self.CONFIG, state, NOW,
+            fetch=lambda repo: list(prs),
+            runs_fetch=lambda repo, branch: list(branch_runs),
+            act=self.act,
+        )
+
+    def test_cancelled_checks_at_current_head_gets_one_whole_run_rerun(self):
+        state = {}
+        pr = self.pr(checks=[
+            self.check(101, conclusion='SUCCESS', name='shellcheck'),
+            self.check(101, conclusion='CANCELLED', name='script-tests'),
+            self.check(101, conclusion='SKIPPED', name='summary'),
+        ])
+        notices, log_bits = self.run_cancelled(state, [pr])
+        self.assertEqual(notices, [])
+        self.assertEqual(self.commands, [['gh', 'run', 'rerun', '101', '--repo', REPO]])
+        self.assertNotIn('--failed', self.commands[0])
+        self.assertEqual(state['workflow_head_rerun'][REPO][HEAD], '101')
+        self.assertIn('cancelled_rerun=101', log_bits)
+
+    def test_cancels_active_older_commit_checks_on_same_branch_before_rerun(self):
+        state = {}
+        pr = self.pr(checks=[self.check(202, conclusion='CANCELLED')])
+        branch_runs = [
+            {'databaseId': 150, 'workflowName': 'Checks', 'status': 'in_progress',
+             'headSha': OTHER, 'headBranch': self.BRANCH},
+            {'databaseId': 151, 'workflowName': 'Checks', 'status': 'queued',
+             'headSha': THIRD, 'headBranch': self.BRANCH},
+            {'databaseId': 152, 'workflowName': 'Checks', 'status': 'in_progress',
+             'headSha': OTHER, 'headBranch': 'mingster/other-branch'},
+            {'databaseId': 153, 'workflowName': 'Review', 'status': 'in_progress',
+             'headSha': OTHER, 'headBranch': self.BRANCH},
+            {'databaseId': 154, 'workflowName': 'Checks', 'status': 'completed',
+             'headSha': OTHER, 'headBranch': self.BRANCH},
+        ]
+        notices, _log = self.run_cancelled(state, [pr], branch_runs=branch_runs)
+        self.assertEqual(notices, [])
+        self.assertEqual(self.commands, [
+            ['gh', 'run', 'cancel', '150', '--repo', REPO],
+            ['gh', 'run', 'cancel', '151', '--repo', REPO],
+            ['gh', 'run', 'rerun', '202', '--repo', REPO],
+        ])
+
+    def test_no_rerun_when_checks_at_head_is_queued_running_or_successful(self):
+        cases = [
+            ('queued', [
+                self.check(101, conclusion='CANCELLED', completed=NOW - 120),
+                self.check(102, status='QUEUED', conclusion='', started=None, completed=None),
+            ]),
+            ('running', [
+                self.check(101, conclusion='CANCELLED', completed=NOW - 120),
+                self.check(102, status='IN_PROGRESS', conclusion='', completed=None),
+            ]),
+            ('successful', [
+                self.check(101, conclusion='CANCELLED', completed=NOW - 120),
+                self.check(102, conclusion='SUCCESS', completed=NOW - 30),
+            ]),
+            ('same_run_still_running', [
+                self.check(101, conclusion='CANCELLED', name='job-a'),
+                self.check(101, status='IN_PROGRESS', conclusion='', name='job-b', completed=None),
+            ]),
+            ('fail_fast_failure_with_cancelled_sibling', [
+                self.check(101, conclusion='FAILURE', name='job-a'),
+                self.check(101, conclusion='CANCELLED', name='job-b'),
+            ]),
+            ('other_workflow_cancelled', [
+                self.check(101, conclusion='CANCELLED', workflow='Review'),
+            ]),
+        ]
+        for label, checks in cases:
+            with self.subTest(label=label):
+                self.commands = []
+                state = {}
+                notices, _log = self.run_cancelled(state, [self.pr(checks=checks)])
+                self.assertEqual(self.commands, [])
+                self.assertEqual(notices, [])
+
+    def test_no_second_rerun_after_reload_and_one_notice_when_rerun_cancelled_too(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / 'state.json'
+            pr = self.pr(number=88, checks=[self.check(303, conclusion='CANCELLED')])
+            state = {}
+            notices1, _ = self.run_cancelled(state, [pr])
+            self.assertEqual(notices1, [])
+            self.assertEqual(self.commands, [['gh', 'run', 'rerun', '303', '--repo', REPO]])
+            fw.save_state(state_path, state)
+
+            reloaded = json.loads(state_path.read_text())
+            notices2, _ = self.run_cancelled(reloaded, [pr])
+            self.assertEqual(len(self.commands), 1)
+            self.assertEqual(len(notices2), 1)
+            self.assertIn('%s #88' % REPO, notices2[0])
+            fw.save_state(state_path, reloaded)
+
+            reloaded2 = json.loads(state_path.read_text())
+            notices3, _ = self.run_cancelled(reloaded2, [pr])
+            self.assertEqual(len(self.commands), 1)
+            self.assertEqual(notices3, [])
+
+    def test_leaves_older_commit_draft_and_closed_prs_alone(self):
+        state = {}
+        prs = [
+            self.pr(number=10, is_draft=True, checks=[self.check(401, conclusion='CANCELLED')]),
+            self.pr(number=11, state='CLOSED', checks=[self.check(402, conclusion='CANCELLED')]),
+            self.pr(number=12, state='MERGED', checks=[self.check(403, conclusion='CANCELLED')]),
+            self.pr(number=13, head=HEAD, checks=[self.check(404, conclusion='CANCELLED', head_sha=OTHER)]),
+        ]
+        notices, _ = self.run_cancelled(state, prs)
+        self.assertEqual(self.commands, [])
+        self.assertEqual(notices, [])
+
+    def test_failed_rerun_does_not_mark_head_and_retries_next_pass(self):
+        state = {}
+        pr = self.pr(checks=[self.check(505, conclusion='CANCELLED')])
+        self.rerun_code = 1
+        notices1, _ = self.run_cancelled(state, [pr])
+        self.assertEqual(notices1, [])
+        self.assertNotIn(HEAD, state.get('workflow_head_rerun', {}).get(REPO, {}))
+        self.assertEqual(self.commands, [['gh', 'run', 'rerun', '505', '--repo', REPO]])
+
+        self.rerun_code = 0
+        notices2, _ = self.run_cancelled(state, [pr])
+        self.assertEqual(notices2, [])
+        self.assertEqual(state['workflow_head_rerun'][REPO][HEAD], '505')
+        self.assertEqual(self.commands, [
+            ['gh', 'run', 'rerun', '505', '--repo', REPO],
+            ['gh', 'run', 'rerun', '505', '--repo', REPO],
+        ])
+
+    def test_shares_workflow_head_rerun_with_workflow_notices(self):
+        state = {}
+        fw.workflow_notices(self.CONFIG, state, NOW, fetch=lambda _r: [run_row(601, head=HEAD)], act=self.act)
+        pr = self.pr(number=91, checks=[self.check(602, conclusion='CANCELLED')])
+        notices, _ = self.run_cancelled(state, [pr])
+        self.assertEqual(self.commands, [['gh', 'run', 'rerun', '601', '--repo', REPO, '--failed']])
+        self.assertEqual(len(notices), 1)
+        self.assertIn('%s #91' % REPO, notices[0])
+
+    def test_newest_checks_run_decides_when_multiple_runs_exist_at_head(self):
+        state = {}
+        pr_newest_failed = self.pr(number=92, checks=[
+            self.check(701, conclusion='CANCELLED', completed=NOW - 120),
+            self.check(702, conclusion='FAILURE', completed=NOW - 60),
+        ])
+        notices, _ = self.run_cancelled(state, [pr_newest_failed])
+        self.assertEqual(self.commands, [])
+        self.assertEqual(notices, [])
+
+        pr_newest_cancelled = self.pr(number=93, head=OTHER, checks=[
+            self.check(703, conclusion='FAILURE', completed=NOW - 120),
+            self.check(704, conclusion='CANCELLED', completed=NOW - 60),
+        ])
+        notices, _ = self.run_cancelled(state, [pr_newest_cancelled])
+        self.assertEqual(notices, [])
+        self.assertEqual(self.commands, [['gh', 'run', 'rerun', '704', '--repo', REPO]])
+
+    def test_skips_when_branch_runs_show_active_checks_at_current_head(self):
+        state = {}
+        pr = self.pr(checks=[self.check(801, conclusion='CANCELLED')])
+        branch_runs = [
+            {'databaseId': 802, 'workflowName': 'Checks', 'status': 'in_progress',
+             'headSha': HEAD, 'headBranch': self.BRANCH},
+            {'databaseId': 800, 'workflowName': 'Checks', 'status': 'in_progress',
+             'headSha': OTHER, 'headBranch': self.BRANCH},
+        ]
+        notices, _ = self.run_cancelled(state, [pr], branch_runs=branch_runs)
+        self.assertEqual(self.commands, [])
+        self.assertEqual(notices, [])
 
 
 class GhWriteGuardTrips(unittest.TestCase):

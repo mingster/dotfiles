@@ -191,6 +191,46 @@ class HungChecks(unittest.TestCase):
         self.tick(NOW + 300, 'IN_PROGRESS', NOW - 31 * 60)
         self.assertEqual(self.calls, ['cancel', 'cancel'])
 
+    def test_ci_hang_cancelled_run_is_rerun_once_in_total_with_cancelled_checks_pass(self):
+        head = 'a' * 40
+        cfg = {'babysit': {'repos': ['o/r']}}
+
+        def prs_for(status, started, conclusion=None):
+            return [{
+                'number': 9,
+                'state': 'OPEN',
+                'isDraft': False,
+                'headRefOid': head,
+                'headRefName': 'feat/hang',
+                'statusCheckRollup': [{
+                    'name': 'script-tests',
+                    'workflowName': 'Checks',
+                    'status': status,
+                    'conclusion': conclusion,
+                    'startedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(started)),
+                    'detailsUrl': 'https://github.com/o/r/actions/runs/77/job/1',
+                }],
+            }]
+
+        def act(cmd):
+            self.calls.append(cmd[2])
+            return 0
+
+        hang_prs = prs_for('IN_PROGRESS', NOW - 31 * 60)
+        fw.cancelled_checks_pass(cfg, self.state, NOW, fetch=lambda _r: hang_prs, runs_fetch=lambda _r, _b: [], act=act)
+        fw.ci_hang_pass(cfg, self.state, NOW, fetch=lambda _r: hang_prs, act=act)
+        self.assertEqual(self.calls, ['cancel'])
+
+        cancelled_prs = prs_for('COMPLETED', NOW - 31 * 60, conclusion='CANCELLED')
+        notices, _ = fw.cancelled_checks_pass(
+            cfg, self.state, NOW + 300, fetch=lambda _r: cancelled_prs, runs_fetch=lambda _r, _b: [], act=act)
+        self.assertEqual(notices, [])
+        fw.ci_hang_pass(cfg, self.state, NOW + 300, fetch=lambda _r: cancelled_prs, act=act)
+        notices_after, _ = fw.cancelled_checks_pass(
+            cfg, self.state, NOW + 300, fetch=lambda _r: cancelled_prs, runs_fetch=lambda _r, _b: [], act=act)
+        self.assertEqual(notices_after, [])
+        self.assertEqual(self.calls, ['cancel', 'rerun'])
+
 
 if __name__ == '__main__':
     unittest.main()

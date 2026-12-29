@@ -1,0 +1,1 @@
+- fleet-watch: rerun a cancelled `Checks` run at an open, non-draft PR's current head once per head (cancelling active `Checks` runs for older commits on the same branch first, sharing `workflow_head_rerun`, leaving `ci_hang_pass` runs alone, and sending one notice when the rerun is cancelled too) (#3238).

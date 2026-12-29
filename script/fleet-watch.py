@@ -6779,7 +6779,7 @@ def signal_limit_seconds(config):
 def fetch_branch_runs(repo, branch):
     """Newest runs on one branch (any status), or None when gh fails."""
     command = ['gh', 'run', 'list', '--repo', repo, '--branch', branch, '--limit', '10',
-               '--json', 'databaseId,workflowName,status,createdAt,startedAt,headSha']
+               '--json', 'databaseId,workflowName,status,createdAt,startedAt,headSha,headBranch']
     try:
         output = subprocess.run(command, capture_output=True, text=True, timeout=30, check=True)
         return json.loads(output.stdout)
@@ -16851,6 +16851,140 @@ def _issue_scan_pass(
     return notices, log_bits
 
 
+_FAILED_CHECK_CONCLUSIONS = frozenset(('failure', 'timed_out', 'action_required', 'startup_failure'))
+_CANCELLED_CHECKS_WORKFLOW = 'Checks'
+
+
+def _check_is_active(check):
+    status = str(check.get('status') or '').lower()
+    conclusion = str(check.get('conclusion') or '').lower()
+    if status in REVIEW_RUN_ACTIVE_STATUSES:
+        return True
+    if status and status != 'completed':
+        return True
+    return not status and not conclusion
+
+
+def _cancelled_checks_target(pr):
+    """Run id of the newest Checks run at head when it ended cancelled and none is active or successful."""
+    head = (pr.get('headRefOid') or '').strip()
+    if not head:
+        return None
+    by_run = {}
+    for check in pr.get('statusCheckRollup') or []:
+        if not isinstance(check, dict):
+            continue
+        if (check.get('workflowName') or '') != _CANCELLED_CHECKS_WORKFLOW:
+            continue
+        check_head = (check.get('headSha') or '').strip()
+        if check_head and check_head != head:
+            continue
+        run_id = _workflow_run_id_from_check(check)
+        if run_id:
+            by_run.setdefault(run_id, []).append(check)
+    if not by_run:
+        return None
+    newest_key = None
+    newest_id = None
+    newest_cancelled = False
+    for run_id, checks in by_run.items():
+        if any(_check_is_active(c) for c in checks):
+            return None
+        conclusions = {str(c.get('conclusion') or '').lower() for c in checks}
+        if 'success' in conclusions and conclusions <= {'success', 'neutral', 'skipped'}:
+            return None
+        failed = bool(conclusions & _FAILED_CHECK_CONCLUSIONS)
+        cancelled = not failed and 'cancelled' in conclusions
+        ts = max(
+            max(_iso_epoch(c.get('completedAt')) or 0, _iso_epoch(c.get('startedAt')) or 0)
+            for c in checks
+        )
+        order = (ts, int(run_id))
+        if newest_key is None or order > newest_key:
+            newest_key = order
+            newest_id = run_id
+            newest_cancelled = cancelled
+    return newest_id if newest_cancelled else None
+
+
+def cancelled_checks_pass(config, state, now, fetch=None, runs_fetch=None, act=None):
+    """Rerun a cancelled Checks run at an open non-draft PR head once per head (#3238).
+
+    Cancels active Checks runs for older commits on the same branch first, shares workflow_head_rerun
+    with workflow_notices, leaves ci_hangs runs to ci_hang_pass, and sends one notice when the rerun
+    ends cancelled too.
+    """
+    fetch = fetch or fetch_prs
+    runs_fetch = runs_fetch or fetch_branch_runs
+    act = act or run_gh
+    repos = list((config.get('pr_watch') or {}).get('repos') or []) or babysit_repos(config)
+    if not repos:
+        return [], []
+    spent = state.setdefault('workflow_head_rerun', {})
+    notified = state.setdefault('cancelled_checks_notified', {})
+    notices, log_bits = [], []
+    for repo in repos:
+        prs = fetch(repo)
+        if not isinstance(prs, list):
+            continue
+        ci_hangs = (state.get('ci_hangs') or {}).get(repo) or {}
+        spent_heads = spent.setdefault(repo, {})
+        notified_heads = notified.setdefault(repo, {})
+        reran_this_pass = set()
+        for pr in prs:
+            if not isinstance(pr, dict) or pr.get('state') != 'OPEN' or pr.get('isDraft'):
+                continue
+            head = (pr.get('headRefOid') or '').strip()
+            run_id = _cancelled_checks_target(pr)
+            if not head or not run_id:
+                continue
+            if ci_hangs.get(run_id):
+                continue
+            number = pr.get('number')
+            if head in spent_heads:
+                if head not in reran_this_pass and head not in notified_heads:
+                    notified_heads[head] = run_id
+                    notices.append(Urgent(
+                        '%s #%s run %s (head %s): Checks cancelled again after one rerun; inspect and rerun by hand.'
+                        % (repo, number, run_id, head[:12])))
+                    log_bits.append('cancelled_again=%s' % run_id)
+                continue
+            branch = (pr.get('headRefName') or '').strip()
+            if branch:
+                branch_runs = runs_fetch(repo, branch)
+                if not isinstance(branch_runs, list):
+                    continue
+                head_active = False
+                older_active = []
+                for run in branch_runs:
+                    if not isinstance(run, dict) or (run.get('workflowName') or '') != _CANCELLED_CHECKS_WORKFLOW:
+                        continue
+                    run_branch = (run.get('headBranch') or '').strip()
+                    if run_branch and run_branch != branch:
+                        continue
+                    if str(run.get('status') or '').lower() not in REVIEW_RUN_ACTIVE_STATUSES:
+                        continue
+                    run_head = (run.get('headSha') or '').strip()
+                    old_id = str(run.get('databaseId') or '').strip()
+                    if run_head == head:
+                        head_active = True
+                        break
+                    if run_head and old_id and old_id != run_id:
+                        older_active.append(old_id)
+                if head_active:
+                    continue
+                for old_id in older_active:
+                    if act(['gh', 'run', 'cancel', old_id, '--repo', repo]) == 0:
+                        log_bits.append('cancelled_old=%s' % old_id)
+            if act(['gh', 'run', 'rerun', run_id, '--repo', repo]) == 0:
+                spent_heads[head] = run_id
+                reran_this_pass.add(head)
+                log_bits.append('cancelled_rerun=%s' % run_id)
+            else:
+                log_bits.append('cancelled_rerun_failed=%s' % run_id)
+    return notices, log_bits
+
+
 def workflow_notices(config, state, now, fetch=None, act=None):
     """Rerun one failed workflow once per head. Never open a failed-twice issue.
 
@@ -20000,7 +20134,10 @@ def _main():
     pass_phase('notices')
     notices += usage_notices(config)
     workflow_watch_prior = copy.deepcopy(state.get('workflow_watch') or {})
+    cancelled_log = []
     if not gh_read_only:
+        cancelled_extra, cancelled_log = cancelled_checks_pass(config, state, now, fetch=fetch_once)
+        notices += cancelled_extra
         notices += workflow_notices(config, state, now)
         notices += main_red_notices(config, state, now)
     backup_age = backup_age_seconds(config, now)
@@ -20317,6 +20454,8 @@ def _main():
         parts.append('limits ' + ','.join(limit_log))
     if hang_log:
         parts.append('ci ' + ','.join(hang_log))
+    if cancelled_log:
+        parts.append('cancelled ' + ','.join(cancelled_log))
     if nudge_log:
         parts.append('nudge ' + ','.join(nudge_log))
     if idle_log:
