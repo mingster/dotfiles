@@ -483,6 +483,71 @@ else
   bad "remote dispatch forwarding (out=$ssh_out20)"
 fi
 
+# 21. A settled Orca dispatch acquire lock is auto-reaped even with an unexpired lease,
+# while an active live dispatch lock is still refused with exit 75 (#3176).
+orca_stub="$tmp/orca-stub"
+cat > "$orca_stub" <<'EOF'
+#!/usr/bin/env bash
+dispatch=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dispatch) dispatch="${2:-}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+case "$dispatch" in
+  ctx_settled)
+    printf '{"ok":true,"result":{"dispatchId":"ctx_settled","state":"succeeded","stage":"released","liveness":"exited"}}\n'
+    ;;
+  ctx_active)
+    printf '{"ok":true,"result":{"dispatchId":"ctx_active","state":"ready","liveness":"live"}}\n'
+    ;;
+  *)
+    printf '{"ok":false,"error":"not found"}\n'
+    ;;
+esac
+EOF
+chmod +x "$orca_stub"
+
+tok21a=$(ORCA_DISPATCH_ID=ctx_active ORCA_TERMINAL_HANDLE=term_active "${sut[@]}" --lease-seconds 600 acquire 2>/dev/null | sed -n 's/^LIVE_CHECK_TOKEN=//p')
+set +e
+ORCA_CLI_COMMAND="$orca_stub" "${sut[@]}" --wait-seconds 0 -- true 2>"$tmp/err21a"
+rc21a=$?
+set -e
+if [ "$rc21a" -eq 75 ] && [ -d "$state_dir/lock" ]; then
+  ok "refuses to reap an acquire lock held by an active live dispatch"
+else
+  bad "active dispatch acquire lock should refuse (rc=$rc21a err=$(cat "$tmp/err21a"))"
+fi
+"${sut[@]}" --token "$tok21a" release || true
+
+ORCA_DISPATCH_ID=ctx_settled ORCA_TERMINAL_HANDLE=term_settled "${sut[@]}" --lease-seconds 600 acquire >/dev/null 2>&1
+set +e
+ORCA_CLI_COMMAND="$orca_stub" "${sut[@]}" --wait-seconds 0 -- true 2>"$tmp/err21b"
+rc21b=$?
+set -e
+if [ "$rc21b" -eq 0 ] \
+  && grep -q 'reaping stale lock: acquire dispatch ctx_settled is settled' "$tmp/err21b" \
+  && [ ! -d "$state_dir/lock" ]; then
+  ok "auto-reaps a settled Orca dispatch acquire lock before lease expiry"
+else
+  bad "settled dispatch acquire lock was not reaped (rc=$rc21b err=$(cat "$tmp/err21b"))"
+fi
+
+# 22. An orphaned empty lock directory past the grace window is auto-reaped (#3176).
+mkdir -p "$state_dir/lock"
+set +e
+LIVE_CHECK_ORPHAN_GRACE_SECONDS=0 "${sut[@]}" --wait-seconds 0 -- true 2>"$tmp/err22"
+rc22=$?
+set -e
+if [ "$rc22" -eq 0 ] \
+  && grep -q 'reaping stale lock: orphaned lock directory without metadata' "$tmp/err22" \
+  && [ ! -d "$state_dir/lock" ]; then
+  ok "auto-reaps an orphaned empty lock directory past grace window"
+else
+  bad "orphaned empty lock directory was not reaped (rc=$rc22 err=$(cat "$tmp/err22"))"
+fi
+
 bash "$SUT" --state-dir "$state_dir" stop >/dev/null 2>&1 || true
 
 echo "$pass passed, $fail failed"

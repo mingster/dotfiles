@@ -114,6 +114,11 @@ origin_commit() { # <bare.git> — second commit on main (clone may not check ou
 # Seed a clean bare-backed ~/dotfiles checkout so strict worker startup fast-forward passes in tests (#3097).
 make_repo "$HOME/dotfiles" "$tmp/dotfiles.git"
 export DOTFILES_DIR="$HOME/dotfiles"
+# Seed required pstack kickoff files in the pinned test HOME so fail-closed worker-preamble.py resolves them (#3176).
+mkdir -p "$HOME/.agents/skills/poteto-mode" "$HOME/.agents/skills/orca-adapter"
+printf 'worker kickoff\n' >"$HOME/.agents/skills/poteto-mode/worker.md"
+printf 'poteto skill\n' >"$HOME/.agents/skills/poteto-mode/SKILL.md"
+printf 'orca adapter\n' >"$HOME/.agents/skills/orca-adapter/ORCA-ADAPTER.md"
 
 # Orca stub, placement config and load sensor, and the good brief in $spec_file.
 setup_orca_fixtures() {

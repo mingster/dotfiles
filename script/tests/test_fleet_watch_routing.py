@@ -277,6 +277,7 @@ class Preamble(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / 'home'
             for rel in (
+                '.agents/skills/poteto-mode/worker.md',
                 '.agents/skills/poteto-mode/SKILL.md',
                 '.agents/skills/orca-adapter/ORCA-ADAPTER.md',
                 '.claude/agents/qa-sdet.md',
@@ -297,9 +298,9 @@ class Preamble(unittest.TestCase):
         # #3016: only Claude has a hook for these, so the brief must name them, even one that already lists the paths.
         listed = 'Read:\n- /x/poteto-mode/SKILL.md\n- /x/ORCA-ADAPTER.md\n\nRefs o/r#1\n'
         with tempfile.TemporaryDirectory() as home:
-            for rel in ('poteto-mode/SKILL.md', 'orca-adapter/ORCA-ADAPTER.md'):
+            for rel in ('poteto-mode/worker.md', 'poteto-mode/SKILL.md', 'orca-adapter/ORCA-ADAPTER.md'):
                 path = Path(home) / '.agents/skills' / rel
-                path.parent.mkdir(parents=True)
+                path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('x\n', encoding='utf-8')
             for brief in ('Refs o/r#1\n', listed):
                 text = preamble.prepend(brief, 'fullstack-dev', home=home, dotfiles=home)
@@ -314,6 +315,7 @@ class Preamble(unittest.TestCase):
             root = Path(tmp) / 'repo'
             root.mkdir()
             for rel in (
+                '.agents/skills/poteto-mode/worker.md',
                 '.agents/skills/poteto-mode/SKILL.md',
                 '.agents/skills/orca-adapter/ORCA-ADAPTER.md',
                 '.claude/agents/qa-sdet.md',
