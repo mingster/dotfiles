@@ -1630,6 +1630,21 @@ def fetch_open_prs(repo):
     return _fetch_pr_list(repo, 'open')
 
 
+def fetch_commit_prs(repo, sha, run=None):
+    """Pull requests linked to commit `sha` in `repo`, or None on failure (#3241)."""
+    if not repo or not isinstance(sha, str) or not _COMMIT_SHA_RE.match(sha.strip()):
+        return None
+    if run is None:
+        run = subprocess.run
+    command = ['gh', 'api', 'repos/%s/commits/%s/pulls' % (repo, sha.strip())]
+    try:
+        output = run(command, capture_output=True, text=True, timeout=30, check=True)
+        data = json.loads(output.stdout)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+    return data if isinstance(data, list) else None
+
+
 newest_comment_receipt = rs.newest_comment_receipt
 _receipt_first_line = rs.receipt_first_line
 
@@ -5213,11 +5228,38 @@ _PROTECTED_WORKTREE_NAMES = frozenset({
 })
 _PROTECTED_WORKTREE_PREFIXES = ('_checks', 'walk-', 'slot-', 'muggle-', '_live-check', 'lead-')
 _PROTECTED_WORKTREE_BRANCHES = frozenset({'main', 'master', 'staging', 'production', 'head'})
-_WTCHK_RE = re.compile(r'WTCHK\|(\d+)\|([01])\|([01u])\|([01u])\|([0-9a-f]{40,64}|u)\|EOR')
+_SETUP_TERMINAL_TITLES = frozenset({'Setup', '初始設定'})
+_KNOWN_TEST_OUTPUT_DIRS = (
+    'test-results',
+    'playwright-report',
+    'blob-report',
+    'coverage',
+)
+_KNOWN_TEST_OUTPUT_FOLDERS = frozenset(
+    prefix + d
+    for prefix in ('', 'web/')
+    for d in _KNOWN_TEST_OUTPUT_DIRS
+)
+_KNOWN_TEST_OUTPUT_PREFIXES = tuple(sorted(f + '/' for f in _KNOWN_TEST_OUTPUT_FOLDERS))
+_WTCHK_RE = re.compile(r'WTCHK\|(\d+)\|([01])\|([01u])\|([01u])\|([01u])\|([0-9a-f]{40,64}|u)\|EOR')
+_WTKL_RE = re.compile(r'WTKL\|(\d+)\|([^|\r\n]+)\|EOR')
+_WTUO_RE = re.compile(r'WTUO\|(\d+)\|([^|\r\n]+)\|EOR')
+_WTCLEAN_RE = re.compile(r'WTCLEAN\|([01])\|([^|\r\n]+)\|EOR')
 _COMMIT_SHA_RE = re.compile(r'^[0-9a-f]{40,64}$')
 _REMOTE_WT_SAFETY_PY = '\n'.join((
     'import base64, json, os, subprocess, sys',
     'paths = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))',
+    'PREFIXES = %r' % (_KNOWN_TEST_OUTPUT_PREFIXES,),
+    'def known_dir(rel):',
+    '    if not rel or rel.startswith("/"):',
+    '        return ""',
+    '    parts = rel.split("/")',
+    '    if any(x in ("", ".", "..") for x in parts[:-1]) or parts[-1] in (".", ".."):',
+    '        return ""',
+    '    for pf in PREFIXES:',
+    '        if rel.startswith(pf) and len(rel) > len(pf):',
+    '            return pf[:-1]',
+    '    return ""',
     'def g(p, *a):',
     '    try:',
     '        return subprocess.run(["git", "-C", p, "--no-optional-locks", *a], capture_output=True, text=True, timeout=10)',
@@ -5225,11 +5267,33 @@ _REMOTE_WT_SAFETY_PY = '\n'.join((
     '        return None',
     'for i, p in enumerate(paths):',
     '    lk = 1 if (os.path.exists(p + ".lock") or os.path.exists(os.path.join(p, ".lock"))) else 0',
-    '    d, m, h = "u", "u", "u"',
+    '    td, ut, m, h = "u", "u", "u", "u"',
+    '    kl, uo = set(), []',
     '    if os.path.isdir(p):',
-    '        r = g(p, "status", "--porcelain", "--untracked-files=all")',
+    '        r = g(p, "status", "--porcelain", "-z", "--untracked-files=all")',
     '        if r is not None and r.returncode == 0:',
-    '            d = "1" if r.stdout.strip() else "0"',
+    '            tdirty = False',
+    '            toks = r.stdout.split("\\0")',
+    '            j = 0',
+    '            while j < len(toks):',
+    '                e = toks[j]; j += 1',
+    '                if not e:',
+    '                    continue',
+    '                if len(e) < 4 or e[2] != " ":',
+    '                    tdirty = True; continue',
+    '                xy, rel = e[:2], e[3:]',
+    '                if xy == "??":',
+    '                    kd = known_dir(rel)',
+    '                    if kd:',
+    '                        kl.add(kd)',
+    '                    else:',
+    '                        uo.append(rel)',
+    '                else:',
+    '                    tdirty = True',
+    '                    if xy[0] in ("R", "C") or xy[1] in ("R", "C"):',
+    '                        j += 1',
+    '            td = "1" if tdirty else "0"',
+    '            ut = "1" if (kl or uo) else "0"',
     '        rh = g(p, "rev-parse", "HEAD")',
     '        if rh is not None and rh.returncode == 0:',
     '            h = rh.stdout.strip()',
@@ -5240,7 +5304,95 @@ _REMOTE_WT_SAFETY_PY = '\n'.join((
     '                rm = g(p, "merge-base", "--is-ancestor", "HEAD", ref)',
     '                m = "1" if (rm is not None and rm.returncode == 0) else ("0" if (rm is not None and rm.returncode == 1) else "u")',
     '                break',
-    '    print("WTCHK|%d|%d|%s|%s|%s|EOR" % (i, lk, d, m, h))',
+    '    print("WTCHK|%d|%d|%s|%s|%s|%s|EOR" % (i, lk, td, ut, m, h))',
+    '    for d in sorted(kl):',
+    '        print("WTKL|%d|%s|EOR" % (i, d))',
+    '    if uo:',
+    '        nm = sorted(uo)[0].replace("|", "_").replace("\\r", "").replace("\\n", "")[:48] or "untracked"',
+    '        print("WTUO|%d|%s|EOR" % (i, nm))',
+))
+_REMOTE_WT_CLEAN_PY = '\n'.join((
+    'import base64, json, os, subprocess, sys',
+    'cfg = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))',
+    'p = cfg["path"].rstrip("/")',
+    'allowed = set(cfg["folders"])',
+    'expected_head = cfg["head"]',
+    'PREFIXES = %r' % (_KNOWN_TEST_OUTPUT_PREFIXES,),
+    'def known_dir(rel):',
+    '    if not rel or rel.startswith("/"):',
+    '        return ""',
+    '    parts = rel.split("/")',
+    '    if any(x in ("", ".", "..") for x in parts[:-1]) or parts[-1] in (".", ".."):',
+    '        return ""',
+    '    for pf in PREFIXES:',
+    '        if rel.startswith(pf) and len(rel) > len(pf):',
+    '            return pf[:-1]',
+    '    return ""',
+    'def g(*a):',
+    '    try:',
+    '        return subprocess.run(["git", "-C", p, "--no-optional-locks", *a], capture_output=True, text=True, timeout=10)',
+    '    except Exception:',
+    '        return None',
+    'def run():',
+    '    if not p or not os.path.isdir(p) or os.path.exists(p + ".lock") or os.path.exists(os.path.join(p, ".lock")):',
+    '        return "0|locked_or_missing"',
+    '    rh = g("rev-parse", "HEAD")',
+    '    if rh is None or rh.returncode != 0 or rh.stdout.strip() != expected_head:',
+    '        return "0|head_mismatch"',
+    '    rs = g("status", "--porcelain", "-z", "--untracked-files=all")',
+    '    if rs is None or rs.returncode != 0:',
+    '        return "0|status_failed"',
+    '    root_real = os.path.realpath(p)',
+    '    toks = rs.stdout.split("\\0")',
+    '    targets = []',
+    '    j = 0',
+    '    while j < len(toks):',
+    '        e = toks[j]; j += 1',
+    '        if not e:',
+    '            continue',
+    '        if len(e) < 4 or e[2] != " ":',
+    '            return "0|tracked_dirty"',
+    '        xy, rel = e[:2], e[3:]',
+    '        if xy != "??":',
+    '            return "0|tracked_dirty"',
+    '        kd = known_dir(rel)',
+    '        if not kd or kd not in allowed:',
+    '            return "0|other_untracked"',
+    '        cur = p',
+    '        parts = rel.split("/")',
+    '        for seg in parts[:-1]:',
+    '            cur = os.path.join(cur, seg)',
+    '            if os.path.islink(cur):',
+    '                return "0|symlink"',
+    '        target = os.path.join(cur, parts[-1])',
+    '        parent_real = os.path.realpath(os.path.dirname(target))',
+    '        if parent_real != root_real and not parent_real.startswith(root_real + os.sep):',
+    '            return "0|escape"',
+    '        targets.append((target, kd))',
+    '    for target, _kd in targets:',
+    '        try:',
+    '            os.unlink(target)',
+    '        except FileNotFoundError:',
+    '            pass',
+    '        except OSError:',
+    '            return "0|unlink_failed"',
+    '    pruned = set()',
+    '    for target, kd in targets:',
+    '        stop = os.path.normpath(os.path.join(p, kd))',
+    '        cur = os.path.normpath(os.path.dirname(target))',
+    '        while cur not in pruned:',
+    '            if cur != stop and not cur.startswith(stop + os.sep):',
+    '                break',
+    '            pruned.add(cur)',
+    '            try:',
+    '                os.rmdir(cur)',
+    '            except OSError:',
+    '                break',
+    '            if cur == stop:',
+    '                break',
+    '            cur = os.path.dirname(cur)',
+    '    return "1|ok"',
+    'print("WTCLEAN|%s|EOR" % run())',
 ))
 
 
@@ -5351,10 +5503,120 @@ def _is_linked_worker_worktree(wt, main_paths):
     return True
 
 
-def _local_worktree_git_safety(path, run=subprocess.run):
-    """Inspect a local worktree for lock files, dirty state, HEAD SHA, and origin/main ancestry (#3230).
+def _known_test_output_dir(rel_path):
+    """Return the allowlisted test output folder for an untracked relative path, or '' (#3241)."""
+    if not isinstance(rel_path, str) or not rel_path or rel_path.startswith('/'):
+        return ''
+    parts = rel_path.split('/')
+    if any(p in ('', '.', '..') for p in parts[:-1]) or parts[-1] in ('.', '..'):
+        return ''
+    for prefix in _KNOWN_TEST_OUTPUT_PREFIXES:
+        if rel_path.startswith(prefix) and len(rel_path) > len(prefix):
+            return prefix[:-1]
+    return ''
 
-    Returns {'locked': bool, 'dirty': bool, 'in_main': bool, 'head': sha} or None when unreadable (fail closed)."""
+
+def _parse_git_status_porcelain_z(raw):
+    """Split `git status --porcelain -z --untracked-files=all` into (tracked_dirty, untracked_paths) (#3241)."""
+    tracked_dirty = False
+    untracked = []
+    tokens = (raw or '').split('\0')
+    i = 0
+    while i < len(tokens):
+        entry = tokens[i]
+        i += 1
+        if not entry:
+            continue
+        if len(entry) < 4 or entry[2] != ' ':
+            tracked_dirty = True
+            continue
+        xy, rel = entry[:2], entry[3:]
+        if xy == '??':
+            untracked.append(rel)
+        else:
+            tracked_dirty = True
+            if xy[0] in ('R', 'C') or xy[1] in ('R', 'C'):
+                i += 1
+    return tracked_dirty, sorted(untracked)
+
+
+def _classify_untracked(paths):
+    """Split untracked relative paths into (known_leftover_folders, other_untracked_paths) (#3241)."""
+    known = set()
+    other = []
+    for rel in sorted(paths or ()):
+        folder = _known_test_output_dir(rel)
+        if folder:
+            known.add(folder)
+        else:
+            other.append(rel)
+    return sorted(known), other
+
+
+def _normalize_safety(safety):
+    """Validate and normalize a local, remote, or test safety dict; returns None when unreadable (#3241)."""
+    if not isinstance(safety, dict):
+        return None
+    locked = safety.get('locked')
+    in_main = safety.get('in_main')
+    head = str(safety.get('head') or '').strip()
+    if not isinstance(locked, bool) or not isinstance(in_main, bool) or not _COMMIT_SHA_RE.match(head):
+        return None
+    if any(k in safety for k in ('tracked_dirty', 'untracked', 'known_leftovers', 'other_untracked')):
+        tracked_dirty = safety.get('tracked_dirty')
+        if not isinstance(tracked_dirty, bool):
+            return None
+        if 'known_leftovers' in safety or 'other_untracked' in safety:
+            kl = safety.get('known_leftovers')
+            ou = safety.get('other_untracked')
+            if not isinstance(kl, list) or not isinstance(ou, list):
+                return None
+            known_leftovers = []
+            other_untracked = [str(x) for x in ou]
+            for folder in kl:
+                if folder in _KNOWN_TEST_OUTPUT_FOLDERS:
+                    known_leftovers.append(folder)
+                else:
+                    other_untracked.append(str(folder))
+            untracked = [str(x) for x in (safety.get('untracked') or ())]
+        else:
+            raw_untracked = safety.get('untracked')
+            if not isinstance(raw_untracked, list):
+                return None
+            untracked = [str(x) for x in raw_untracked]
+            known_leftovers, other_untracked = _classify_untracked(untracked)
+    else:
+        dirty = safety.get('dirty')
+        if not isinstance(dirty, bool):
+            return None
+        tracked_dirty = dirty
+        untracked = []
+        known_leftovers = []
+        other_untracked = []
+    return {
+        'locked': locked,
+        'tracked_dirty': tracked_dirty,
+        'untracked': sorted(untracked),
+        'known_leftovers': sorted(set(known_leftovers)),
+        'other_untracked': sorted(other_untracked),
+        'in_main': in_main,
+        'head': head,
+    }
+
+
+def _format_untracked_skip_reason(names):
+    cleaned = [str(n) for n in (names or ()) if n]
+    if not cleaned:
+        return 'untracked file'
+    if len(cleaned) == 1:
+        return 'untracked file %s' % cleaned[0]
+    return 'untracked file %s (+%d more)' % (cleaned[0], len(cleaned) - 1)
+
+
+def _local_worktree_git_safety(path, run=subprocess.run):
+    """Inspect a local worktree for lock files, tracked changes, untracked files, HEAD SHA, and origin/main ancestry (#3230, #3241).
+
+    Returns a safety dict or None when unreadable (fail closed)."""
     norm = _norm_worktree_path(path)
     if not norm or not os.path.isdir(norm):
         return None
@@ -5366,10 +5628,11 @@ def _local_worktree_git_safety(path, run=subprocess.run):
         except (OSError, subprocess.SubprocessError):
             return None
 
-    st = git_call('status', '--porcelain', '--untracked-files=all')
+    st = git_call('status', '--porcelain', '-z', '--untracked-files=all')
     if st is None or getattr(st, 'returncode', 1) != 0:
         return None
-    dirty = bool((getattr(st, 'stdout', '') or '').strip())
+    tracked_dirty, untracked = _parse_git_status_porcelain_z(getattr(st, 'stdout', '') or '')
+    known_leftovers, other_untracked = _classify_untracked(untracked)
     hd = git_call('rev-parse', 'HEAD')
     if hd is None or getattr(hd, 'returncode', 1) != 0:
         return None
@@ -5391,13 +5654,92 @@ def _local_worktree_git_safety(path, run=subprocess.run):
             else:
                 return None
             break
-    return {'locked': locked, 'dirty': dirty, 'in_main': in_main, 'head': head}
+    return {
+        'locked': locked,
+        'tracked_dirty': tracked_dirty,
+        'untracked': untracked,
+        'known_leftovers': known_leftovers,
+        'other_untracked': other_untracked,
+        'dirty': tracked_dirty or bool(untracked),
+        'in_main': in_main,
+        'head': head,
+    }
+
+
+def _local_clean_known_leftovers(path, safety, run=subprocess.run):
+    """Delete only the exact known test output untracked files from `safety` in local worktree `path` (#3241)."""
+    norm = _norm_worktree_path(path)
+    if not norm or not os.path.isdir(norm):
+        return False
+    if os.path.exists(norm + '.lock') or os.path.exists(os.path.join(norm, '.lock')):
+        return False
+    expected_head = str((safety or {}).get('head') or '').strip()
+    allowed_folders = set((safety or {}).get('known_leftovers') or ()) & _KNOWN_TEST_OUTPUT_FOLDERS
+    untracked = list((safety or {}).get('untracked') or ())
+    if not expected_head or not allowed_folders or not untracked:
+        return False
+    try:
+        hd = run(['git', '-C', norm, '--no-optional-locks', 'rev-parse', 'HEAD'],
+                 capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if getattr(hd, 'returncode', 1) != 0 or (getattr(hd, 'stdout', '') or '').strip() != expected_head:
+        return False
+    root_real = os.path.realpath(norm)
+    targets = []
+    for rel in untracked:
+        folder = _known_test_output_dir(rel)
+        if not folder or folder not in allowed_folders:
+            return False
+        cur = norm
+        parts = rel.split('/')
+        for seg in parts[:-1]:
+            cur = os.path.join(cur, seg)
+            if os.path.islink(cur):
+                return False
+        target = os.path.join(cur, parts[-1])
+        parent_real = os.path.realpath(os.path.dirname(target))
+        if parent_real != root_real and not parent_real.startswith(root_real + os.sep):
+            return False
+        targets.append((target, folder))
+    for target, _folder in targets:
+        try:
+            os.unlink(target)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+    pruned = set()
+    for target, folder in targets:
+        stop = os.path.normpath(os.path.join(norm, folder))
+        cur = os.path.normpath(os.path.dirname(target))
+        while cur not in pruned:
+            if cur != stop and not cur.startswith(stop + os.sep):
+                break
+            pruned.add(cur)
+            try:
+                os.rmdir(cur)
+            except OSError:
+                break
+            if cur == stop:
+                break
+            cur = os.path.dirname(cur)
+    return True
 
 
 def _parse_remote_worktree_safety(lines, paths):
-    """Parse batched WTCHK lines from a remote probe terminal into {path: safety_dict_or_None} (#3230)."""
+    """Parse batched WTCHK/WTKL/WTUO lines from a remote probe terminal into {path: safety_dict_or_None} (#3230, #3241)."""
     if not any(str(line).strip() == PROBE_END_LINE for line in lines or ()):
         return {}
+    kl_by_idx, uo_by_idx = {}, {}
+    for line in lines or ():
+        text = str(line)
+        m_kl = _WTKL_RE.search(text)
+        if m_kl:
+            kl_by_idx.setdefault(int(m_kl.group(1)), []).append(m_kl.group(2).strip())
+        m_uo = _WTUO_RE.search(text)
+        if m_uo:
+            uo_by_idx.setdefault(int(m_uo.group(1)), []).append(m_uo.group(2).strip())
     out = {}
     for line in lines or ():
         match = _WTCHK_RE.search(str(line))
@@ -5407,16 +5749,34 @@ def _parse_remote_worktree_safety(lines, paths):
         if idx < 0 or idx >= len(paths):
             continue
         locked = match.group(2) == '1'
-        d_tok, m_tok, h_tok = match.group(3), match.group(4), match.group(5)
-        if d_tok == 'u' or m_tok == 'u' or h_tok == 'u':
+        td_tok, ut_tok, m_tok, h_tok = match.group(3), match.group(4), match.group(5), match.group(6)
+        if td_tok == 'u' or ut_tok == 'u' or m_tok == 'u' or h_tok == 'u':
             out[paths[idx]] = None
-        else:
-            out[paths[idx]] = {
-                'locked': locked,
-                'dirty': d_tok == '1',
-                'in_main': m_tok == '1',
-                'head': h_tok,
-            }
+            continue
+        known_leftovers = []
+        other_untracked = list(uo_by_idx.get(idx, ()))
+        for folder in kl_by_idx.get(idx, ()):
+            if folder in _KNOWN_TEST_OUTPUT_FOLDERS:
+                known_leftovers.append(folder)
+            else:
+                other_untracked.append(folder)
+        known_leftovers = sorted(set(known_leftovers))
+        other_untracked = sorted(set(other_untracked))
+        if (ut_tok == '1' and not (known_leftovers or other_untracked)) or (
+            ut_tok == '0' and (known_leftovers or other_untracked)
+        ):
+            out[paths[idx]] = None
+            continue
+        out[paths[idx]] = {
+            'locked': locked,
+            'tracked_dirty': td_tok == '1',
+            'untracked': other_untracked + [f + '/' for f in known_leftovers],
+            'known_leftovers': known_leftovers,
+            'other_untracked': other_untracked,
+            'dirty': (td_tok == '1') or (ut_tok == '1'),
+            'in_main': m_tok == '1',
+            'head': h_tok,
+        }
     return out
 
 
@@ -5451,11 +5811,56 @@ def _remote_worktrees_git_safety(rpc_call, env, paths, worktrees):
     return _parse_remote_worktree_safety(tail, paths)
 
 
+def _remote_clean_known_leftovers(rpc_call, env, path, safety, worktrees):
+    """Delete only known test output leftovers on remote host `env` after re-verifying safety on host (#3241)."""
+    rows = [r for r in worktrees or () if isinstance(r, dict) and r.get('path') and not r.get('isArchived')]
+    rows.sort(key=lambda r: not r.get('isMainWorktree'))
+    folders = sorted(set((safety or {}).get('known_leftovers') or ()) & _KNOWN_TEST_OUTPUT_FOLDERS)
+    head = str((safety or {}).get('head') or '').strip()
+    if not rows or not path or not folders or not _COMMIT_SHA_RE.match(head):
+        return False
+    script_b64 = base64.b64encode(_REMOTE_WT_CLEAN_PY.encode('utf-8')).decode('ascii')
+    payload = {'path': path, 'folders': folders, 'head': head}
+    payload_b64 = base64.b64encode(json.dumps(payload).encode('utf-8')).decode('ascii')
+    cmd = 'python3 -c "import base64,sys;exec(base64.b64decode(sys.argv[1]))" %s %s; echo %s' % (
+        script_b64, payload_b64, PROBE_END_LINE,
+    )
+    try:
+        created = rpc_call('terminal', 'create', '--environment', env,
+                           '--worktree', 'path:%s' % rows[0]['path'], '--command', cmd)
+    except SEND_ERRORS:
+        return False
+    handle = ((created or {}).get('terminal') or {}).get('handle')
+    if not handle:
+        return False
+    try:
+        read = _probe_output_until_end(rpc_call, env, handle, PROBE_DEADLINE_SECONDS)
+    except SEND_ERRORS:
+        return False
+    finally:
+        close_worker_terminal(rpc_call, handle, env)
+    tail = ((read or {}).get('terminal') or {}).get('tail') or []
+    if not any(str(line).strip() == PROBE_END_LINE for line in tail):
+        return False
+    for line in tail:
+        match = _WTCLEAN_RE.search(str(line))
+        if match:
+            return match.group(1) == '1'
+    return False
+
+
 def _worktrees_git_safety(rpc_call, env, paths, worktrees):
     """Map each candidate worktree path on `env` to its git+lock safety dict, or None when unreadable."""
     if not env:
         return {p: _local_worktree_git_safety(p) for p in paths}
     return _remote_worktrees_git_safety(rpc_call, env, paths, worktrees)
+
+
+def _clean_worktree_known_leftovers(rpc_call, env, path, safety, worktrees):
+    """Remove only known test output leftovers on `env` before re-checking worktree safety (#3241)."""
+    if not env:
+        return _local_clean_known_leftovers(path, safety)
+    return _remote_clean_known_leftovers(rpc_call, env, path, safety, worktrees)
 
 
 def _worktree_github_repo(wt, config):
@@ -5473,11 +5878,11 @@ def _worktree_github_repo(wt, config):
 
 
 def _is_setup_or_worktree_shell(title, path):
-    """True for an Orca `Setup` terminal or a default shell terminal titled after its worktree folder."""
+    """True for an Orca `Setup` (or `初始設定`) terminal or a default shell terminal titled after its worktree folder."""
     if not path:
         return False
     stripped = title.strip()
-    if stripped == 'Setup':
+    if stripped in _SETUP_TERMINAL_TITLES:
         return True
     base = path.split('/')[-1]
     return bool(base) and stripped == base
@@ -5556,17 +5961,18 @@ def run_tail_finished(rpc_call, handle, env, job):
 
 
 def orphan_terminal_sweep(config, now, rpc_call, hosts, rows, dry_run=None):
-    """Close orphaned worker (`#N|role`), automation run (`<job> run N` or `auto-<job>-run-<n>`), `Setup`, and
-    default worktree-named shell terminals that no live row holds on each fleet host (#1963, #3230). Worker, `Setup`,
-    and worktree-named shell terminals close when idle 15 minutes or more; `Setup` and worktree-named shell terminals
-    also require a linked non-main, non-protected worker worktree with no live dispatch and no live agent terminal
-    (failing closed if `worktree list` cannot be read). A run terminal whose job has finished closes without that
-    wait (#2002): its Orca run record is `completed`, or its tail has the job's `ok <job>` or `FAILED <job>` reply
-    line. `hosts` are environment names, '' for this host; `rows` are the pass's fleet_rows. A host whose terminal
-    list cannot be read, whose rows carry `_host_read: False`, or whose worker list fleet_rows could not read, is
-    skipped. A terminal with no lastOutputAt counts as not idle. Closing goes through close_worker_terminal, so
-    close_guard keeps the coordinator's and live terminals. With `dry_run`, each terminal it would close is passed
-    to dry_run as one line and nothing is closed. Returns the handles closed."""
+    """Close orphaned worker (`#N|role`), automation run (`<job> run N` or `auto-<job>-run-<n>`), `Setup`
+    (and Traditional Chinese `初始設定`), and default worktree-named shell terminals that no live row holds on
+    each fleet host (#1963, #3230, #3241). Worker, `Setup`/`初始設定`, and worktree-named shell terminals close
+    when idle 15 minutes or more; `Setup`/`初始設定` and worktree-named shell terminals also require a linked
+    non-main, non-protected worker worktree with no live dispatch and no live agent terminal (failing closed if
+    `worktree list` cannot be read). A run terminal whose job has finished closes without that wait (#2002): its
+    Orca run record is `completed`, or its tail has the job's `ok <job>` or `FAILED <job>` reply line. `hosts`
+    are environment names, '' for this host; `rows` are the pass's fleet_rows. A host whose terminal list cannot
+    be read, whose rows carry `_host_read: False`, or whose worker list fleet_rows could not read, is skipped. A
+    terminal with no lastOutputAt counts as not idle. Closing goes through close_worker_terminal, so close_guard
+    keeps the coordinator's and live terminals. With `dry_run`, each terminal it would close is passed to
+    dry_run as one line and nothing is closed. Returns the handles closed."""
     ended_by_env = {}
     unread, live_handles, live_paths = _sweep_live_state(rows, hosts)
     closed = []
@@ -5640,24 +6046,32 @@ def orphan_terminal_sweep(config, now, rpc_call, hosts, rows, dry_run=None):
 
 
 def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
-                            pr_fetch=None, open_pr_fetch=None, git_safety=None, dry_run=None):
-    """Remove settled linked worker worktrees across fleet hosts via `orca worktree rm --delete-branch` (#3230).
+                            pr_fetch=None, open_pr_fetch=None, commit_pr_fetch=None,
+                            git_safety=None, clean_leftovers=None, dry_run=None):
+    """Remove settled linked worker worktrees across fleet hosts via `orca worktree rm --delete-branch` (#3230, #3241).
 
     Removes a worktree only when all hold: it is a linked non-main worker worktree (not protected, not `lead-*`,
     not under `orca-rh`, not pinned, not on a protected or `archive/*` branch), no live dispatch or live
     agent/guarded terminal holds it, GitHub open PRs for its repo were read cleanly and none matches its branch
     or head, it is past WORKTREE_SWEEP_GRACE_SECONDS (5 min), and the host git+lock check confirms no `.lock`
-    file, a clean working tree (including untracked files), and no unmerged local commits (on-disk HEAD is an
-    ancestor of `origin/main` or `origin/master`, OR matches a `MERGED` PR's `headRefOid`). Runs without
-    `--force` so Orca also fails safe. Fails closed with zero deletions when any worker, terminal, worktree, git
-    probe, or GitHub PR list cannot be read. Returns `[(env, path), ...]` removed (empty under `dry_run`)."""
+    file, no changed tracked files, no non-allowlisted untracked files, and no unmerged local commits (on-disk
+    HEAD is an ancestor of `origin/main` or `origin/master`, matches a `MERGED` PR's `headRefOid`, or links via
+    GitHub `commits/SHA/pulls` to a PR with `merged_at` set and no open PR). When every other condition passes
+    and the only leftovers are known test output folders (`test-results/`, `playwright-report/`, `blob-report/`,
+    `coverage/` at top level or under `web/`), deletes only those leftovers, re-checks safety, and removes the
+    worktree without `--force`. Logs one skip line per merged-PR worktree until its skip reason changes. Fails
+    closed with zero deletions when any worker, terminal, worktree, git probe, or GitHub PR list cannot be read.
+    Returns `[(env, path), ...]` removed (empty under `dry_run`)."""
     pr_fetch = pr_fetch or fetch_prs
     open_pr_fetch = open_pr_fetch or fetch_open_prs
+    commit_pr_fetch = commit_pr_fetch or fetch_commit_prs
     git_safety = git_safety or _worktrees_git_safety
+    clean_leftovers = clean_leftovers or _clean_worktree_known_leftovers
     hosts = sweep_hosts(config) if hosts is None else hosts
     unread, live_handles, live_paths = _sweep_live_state(rows, hosts, state)
     seen = state.setdefault('worktree_sweep_seen', {}) if isinstance(state, dict) else None
-    open_prs_by_repo, all_prs_by_repo = {}, {}
+    skip_logged = state.setdefault('worktree_sweep_skipped', {}) if isinstance(state, dict) else None
+    open_prs_by_repo, all_prs_by_repo, commit_prs_by_key = {}, {}, {}
 
     def get_open_prs(repo):
         if repo not in open_prs_by_repo:
@@ -5681,6 +6095,26 @@ def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
             all_prs_by_repo[repo] = res if isinstance(res, list) else None
         return all_prs_by_repo[repo]
 
+    def get_commit_prs(repo, sha):
+        key = (repo, sha)
+        if key not in commit_prs_by_key:
+            try:
+                res = commit_pr_fetch(repo, sha)
+            except (*SEND_ERRORS, OSError, subprocess.SubprocessError, ValueError):
+                res = None
+            commit_prs_by_key[key] = res if isinstance(res, list) else None
+        return commit_prs_by_key[key]
+
+    def record_skip(skey, path, env, reason):
+        if dry_run is not None:
+            dry_run('worktree sweep: would skip %s on %s reason=%s' % (path, env or 'this host', reason))
+            return
+        if skip_logged is not None and skip_logged.get(skey) == reason:
+            return
+        log_fleet_watch('worktree sweep: skipped %s on %s reason=%s' % (path, env or 'local', reason))
+        if skip_logged is not None:
+            skip_logged[skey] = reason
+
     removed = []
     for env in hosts or ():
         if pass_deadline_reached():
@@ -5699,11 +6133,14 @@ def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
         main_paths = _main_worktree_paths(config, worktrees)
         listed_paths = {_norm_worktree_path(wt.get('path') or '') for wt in worktrees}
         listed_paths.discard('')
-        if seen is not None and dry_run is None:
+        if dry_run is None:
             prefix = env + '::'
-            for key in list(seen):
-                if key.startswith(prefix) and key[len(prefix):] not in listed_paths:
-                    seen.pop(key, None)
+            for book in (seen, skip_logged):
+                if book is None:
+                    continue
+                for key in list(book):
+                    if key.startswith(prefix) and key[len(prefix):] not in listed_paths:
+                        book.pop(key, None)
         candidates = []
         for wt in worktrees:
             if pass_deadline_reached():
@@ -5743,6 +6180,8 @@ def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
                    for p in open_prs):
                 continue
             settled_prs = []
+            merged_pr_from_list = None
+            is_completed = str(wt.get('workspaceStatus') or '').strip() == 'completed'
             if branch:
                 all_prs = get_all_prs(repo)
                 if all_prs is None:
@@ -5756,8 +6195,16 @@ def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
                     and p.get('state') in ('MERGED', 'CLOSED')
                     and (p.get('headRefName') == branch or (head and p.get('headRefOid') == head))
                 ]
-                if not settled_prs and str(wt.get('workspaceStatus') or '').strip() != 'completed':
+                merged_pr_from_list = next((p for p in settled_prs if p.get('state') == 'MERGED'), None)
+            elif head:
+                all_prs = get_all_prs(repo)
+                if all_prs is None:
                     continue
+                merged_pr_from_list = next(
+                    (p for p in all_prs
+                     if isinstance(p, dict) and p.get('state') == 'MERGED' and p.get('headRefOid') == head),
+                    None,
+                )
             pr_timestamps = [ts for p in settled_prs for ts in (_parse_iso_ts(p.get('updatedAt')),) if ts is not None]
             if pr_timestamps and now - max(pr_timestamps) < grace:
                 continue
@@ -5776,42 +6223,135 @@ def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
                     continue
                 if now - first_seen < grace:
                     continue
-            candidates.append((path, branch, repo, open_prs))
+            candidates.append((path, branch, repo, open_prs, merged_pr_from_list, bool(settled_prs), is_completed))
         if not candidates or pass_deadline_reached():
             continue
         safety_map = git_safety(rpc_call, env, [c[0] for c in candidates], worktrees)
         if not isinstance(safety_map, dict):
+            for path, _branch, _repo, _open_prs, merged_pr_from_list, _has_settled, _is_comp in candidates:
+                if merged_pr_from_list is not None:
+                    record_skip('%s::%s' % (env, path), path, env, 'unreadable')
             continue
-        for path, branch, repo, open_prs in candidates:
+        for path, branch, repo, open_prs, merged_pr_from_list, has_settled_pr, is_completed in candidates:
             if pass_deadline_reached():
                 break
-            safety = safety_map.get(path)
-            if not isinstance(safety, dict):
+            skey = '%s::%s' % (env, path)
+            safety = _normalize_safety(safety_map.get(path))
+            if safety is None:
+                if merged_pr_from_list is not None:
+                    record_skip(skey, path, env, 'unreadable')
                 continue
-            if safety.get('locked') is not False or safety.get('dirty') is not False:
-                continue
-            disk_head = str(safety.get('head') or '').strip()
-            if not _COMMIT_SHA_RE.match(disk_head):
-                continue
+            disk_head = safety['head']
             if any(isinstance(p, dict) and p.get('headRefOid') == disk_head for p in open_prs):
                 continue
-            reason = ''
-            if safety.get('in_main') is True:
-                reason = 'in_main'
+            merged_pr = merged_pr_from_list
+            merged_proof = ''
+            commit_pr_unreadable = False
+            has_open_commit_pr = False
+            too_recent = False
+            skip_pre_reason = ''
+            if safety['locked']:
+                skip_pre_reason = 'locked'
+            elif safety['tracked_dirty']:
+                skip_pre_reason = 'changed file'
+            elif safety['other_untracked']:
+                skip_pre_reason = _format_untracked_skip_reason(safety['other_untracked'])
+
+            if skip_pre_reason and merged_pr is not None:
+                record_skip(skey, path, env, skip_pre_reason)
+                continue
+
+            if safety['in_main']:
+                if not branch or has_settled_pr or is_completed:
+                    merged_proof = 'in_main'
             else:
                 all_prs = get_all_prs(repo)
                 if all_prs is None:
+                    if merged_pr is not None:
+                        record_skip(skey, path, env, 'unreadable')
                     continue
                 merged_match = next(
                     (p for p in all_prs
                      if isinstance(p, dict) and p.get('state') == 'MERGED' and p.get('headRefOid') == disk_head),
                     None,
                 )
-                if merged_match is None:
+                if merged_match is not None:
+                    ts = _parse_iso_ts(merged_match.get('updatedAt'))
+                    if ts is not None and now - ts < WORKTREE_SWEEP_GRACE_SECONDS:
+                        too_recent = True
+                    else:
+                        merged_proof = 'PR #%s MERGED' % merged_match.get('number')
+                        merged_pr = merged_pr or merged_match
+                else:
+                    commit_prs = get_commit_prs(repo, disk_head)
+                    if commit_prs is None:
+                        commit_pr_unreadable = True
+                    elif any(isinstance(p, dict) and str(p.get('state') or '').lower() == 'open' for p in commit_prs):
+                        has_open_commit_pr = True
+                    else:
+                        commit_merged = next(
+                            (p for p in commit_prs
+                             if isinstance(p, dict) and isinstance(p.get('merged_at'), str)
+                             and bool(p.get('merged_at').strip())),
+                            None,
+                        )
+                        if commit_merged is not None:
+                            ts_list = [
+                                ts for k in ('updated_at', 'merged_at')
+                                for ts in (_parse_iso_ts(commit_merged.get(k)),) if ts is not None
+                            ]
+                            if ts_list and now - max(ts_list) < WORKTREE_SWEEP_GRACE_SECONDS:
+                                too_recent = True
+                            else:
+                                merged_proof = 'PR #%s MERGED' % commit_merged.get('number')
+                                merged_pr = merged_pr or commit_merged
+
+            if has_open_commit_pr or too_recent:
+                continue
+            if skip_pre_reason:
+                if merged_pr is not None:
+                    record_skip(skey, path, env, skip_pre_reason)
+                continue
+            if not merged_proof:
+                if merged_pr is not None:
+                    record_skip(skey, path, env, 'unreadable' if commit_pr_unreadable else 'commit not merged')
+                continue
+
+            if safety['known_leftovers']:
+                if dry_run is not None:
+                    dry_run('worktree sweep: would clean leftovers (%s) and remove %s (%s) on %s' % (
+                        ', '.join(safety['known_leftovers']), path, merged_proof, env or 'this host'))
                     continue
-                reason = 'PR #%s MERGED' % merged_match.get('number')
+                if not clean_leftovers(rpc_call, env, path, safety, worktrees):
+                    if merged_pr is not None:
+                        record_skip(skey, path, env, 'unreadable')
+                    continue
+                safety2_map = git_safety(rpc_call, env, [path], worktrees)
+                safety2 = _normalize_safety(safety2_map.get(path)) if isinstance(safety2_map, dict) else None
+                if safety2 is None:
+                    if merged_pr is not None:
+                        record_skip(skey, path, env, 'unreadable')
+                    continue
+                if safety2['locked']:
+                    if merged_pr is not None:
+                        record_skip(skey, path, env, 'locked')
+                    continue
+                if safety2['tracked_dirty']:
+                    if merged_pr is not None:
+                        record_skip(skey, path, env, 'changed file')
+                    continue
+                if safety2['other_untracked'] or safety2['known_leftovers']:
+                    if merged_pr is not None:
+                        names = safety2['other_untracked'] or safety2['untracked'] or safety2['known_leftovers']
+                        record_skip(skey, path, env, _format_untracked_skip_reason(names))
+                    continue
+                if safety2['head'] != disk_head:
+                    if merged_pr is not None:
+                        record_skip(skey, path, env, 'commit not merged')
+                    continue
+
             if dry_run is not None:
-                dry_run('worktree sweep: would remove %s (%s) on %s' % (path, reason, env or 'this host'))
+                dry_run('worktree sweep: would remove %s (%s) on %s' % (path, merged_proof, env or 'this host'))
             else:
                 try:
                     rpc_call('worktree', 'rm', *_env_args(env), '--worktree', 'path:' + path, '--delete-branch')
@@ -5820,9 +6360,11 @@ def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
                         path, env or 'this host', error))
                     continue
                 log_fleet_watch('worktree sweep: removed %s on %s branch=%s commit=%s reason=%s' % (
-                    path, env or 'local', branch or '(detached)', disk_head, reason))
+                    path, env or 'local', branch or '(detached)', disk_head, merged_proof))
                 if seen is not None:
-                    seen.pop('%s::%s' % (env, path), None)
+                    seen.pop(skey, None)
+                if skip_logged is not None:
+                    skip_logged.pop(skey, None)
                 removed.append((env, path))
     return removed
 

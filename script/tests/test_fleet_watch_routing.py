@@ -1317,6 +1317,7 @@ class OrphanSetupAndShellSweep(_SweepBase):
         ]
         remote_terms = [
             self._term('t_remote_setup', 'Setup', '/rw/issue-88', last=self.IDLE_TERM),
+            self._term('t_remote_setup_zh', '初始設定', '/rw/issue-88', last=self.IDLE_TERM),
             self._term('t_remote_shell', 'issue-88', '/rw/issue-88', last=self.IDLE_TERM),
         ]
         rows = [self._live_row('ctx_disp', 't_disp_term', '/w/issue-active-dispatch')]
@@ -1327,7 +1328,9 @@ class OrphanSetupAndShellSweep(_SweepBase):
         )
         with unittest.mock.patch.object(fw, 'environment_name_by_id', return_value={'env-b': 'host-b'}):
             closed = fw.orphan_terminal_sweep(cfg, self.NOW, orca, ['', 'host-b'], rows)
-        self.assertEqual(sorted(closed), ['t_remote_setup', 't_remote_shell', 't_setup_settled', 't_shell_settled'])
+        self.assertEqual(sorted(closed), [
+            't_remote_setup', 't_remote_setup_zh', 't_remote_shell', 't_setup_settled', 't_shell_settled',
+        ])
 
     def test_fails_closed_when_terminal_worker_or_worktree_list_unreadable(self):
         cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
@@ -1378,12 +1381,18 @@ class OrphanSetupAndShellSweep(_SweepBase):
 
 
 class FinishedWorktreeSweep(_SweepBase):
-    """#3230: finished_worktree_sweep removes clean, unlocked, merged worker worktrees across all hosts without --force."""
+    """#3230, #3241: finished_worktree_sweep removes clean, unlocked, merged worker worktrees across all hosts without --force."""
 
     MERGED_SHA = '1' * 40
     EXTRA_SHA = '2' * 40
     DETACHED_SHA = '3' * 40
     OPEN_SHA = 'e' * 40
+
+    def setUp(self):
+        super().setUp()
+        self._commit_pr_patcher = unittest.mock.patch.object(fw, 'fetch_commit_prs', return_value=[])
+        self._commit_pr_patcher.start()
+        self.addCleanup(self._commit_pr_patcher.stop)
 
     def _safe(self, head=None, in_main=True, dirty=False, locked=False):
         return {'head': head or self.MERGED_SHA, 'in_main': in_main, 'dirty': dirty, 'locked': locked}
@@ -1634,7 +1643,11 @@ class FinishedWorktreeSweep(_SweepBase):
 
             # Clean ancestor of origin/main, unlocked.
             clean = fw._local_worktree_git_safety(str(wt))
-            self.assertEqual(clean, {'locked': False, 'dirty': False, 'in_main': True, 'head': base_sha})
+            self.assertEqual(clean, {
+                'locked': False, 'tracked_dirty': False, 'untracked': [],
+                'known_leftovers': [], 'other_untracked': [], 'dirty': False,
+                'in_main': True, 'head': base_sha,
+            })
 
             # Sibling .lock file (remote-heavy convention).
             lock_path = Path(str(wt) + '.lock')
@@ -1642,15 +1655,32 @@ class FinishedWorktreeSweep(_SweepBase):
             self.assertTrue(fw._local_worktree_git_safety(str(wt))['locked'])
             lock_path.unlink()
 
-            # Tracked modification marks dirty.
+            # Tracked modification marks tracked_dirty without untracked.
             (wt / 'a.txt').write_text('edited\n', encoding='utf-8')
-            self.assertTrue(fw._local_worktree_git_safety(str(wt))['dirty'])
+            tracked_res = fw._local_worktree_git_safety(str(wt))
+            self.assertTrue(tracked_res['tracked_dirty'])
+            self.assertEqual(tracked_res['untracked'], [])
+            self.assertTrue(tracked_res['dirty'])
             (wt / 'a.txt').write_text('one\n', encoding='utf-8')
 
-            # Untracked file marks dirty.
+            # Untracked file marks untracked without tracked_dirty.
             (wt / 'untracked.txt').write_text('wip\n', encoding='utf-8')
-            self.assertTrue(fw._local_worktree_git_safety(str(wt))['dirty'])
+            untracked_res = fw._local_worktree_git_safety(str(wt))
+            self.assertFalse(untracked_res['tracked_dirty'])
+            self.assertEqual(untracked_res['untracked'], ['untracked.txt'])
+            self.assertEqual(untracked_res['other_untracked'], ['untracked.txt'])
+            self.assertEqual(untracked_res['known_leftovers'], [])
             (wt / 'untracked.txt').unlink()
+
+            # Known test output folder is classified under known_leftovers.
+            (wt / 'test-results').mkdir()
+            (wt / 'test-results' / 'a.png').write_text('png', encoding='utf-8')
+            known_res = fw._local_worktree_git_safety(str(wt))
+            self.assertFalse(known_res['tracked_dirty'])
+            self.assertEqual(known_res['known_leftovers'], ['test-results'])
+            self.assertEqual(known_res['other_untracked'], [])
+            (wt / 'test-results' / 'a.png').unlink()
+            (wt / 'test-results').rmdir()
 
             # Unmerged local commit marks in_main=False and returns new head SHA.
             (wt / 'a.txt').write_text('two\n', encoding='utf-8')
@@ -1658,18 +1688,28 @@ class FinishedWorktreeSweep(_SweepBase):
             git(wt, 'commit', '-qm', 'local work')
             new_sha = git(wt, 'rev-parse', 'HEAD')
             unmerged = fw._local_worktree_git_safety(str(wt))
-            self.assertEqual(unmerged, {'locked': False, 'dirty': False, 'in_main': False, 'head': new_sha})
+            self.assertEqual(unmerged, {
+                'locked': False, 'tracked_dirty': False, 'untracked': [],
+                'known_leftovers': [], 'other_untracked': [], 'dirty': False,
+                'in_main': False, 'head': new_sha,
+            })
 
             # Missing path fails closed (None).
             self.assertIsNone(fw._local_worktree_git_safety(str(Path(tmp) / 'missing')))
 
     def test_remote_worktrees_git_safety_probe_and_fail_closed(self):
-        paths = ['/rw/ok', '/rw/dirty', '/rw/locked', '/rw/unknown']
+        paths = ['/rw/ok', '/rw/tracked', '/rw/known', '/rw/other', '/rw/locked', '/rw/unknown', '/rw/inconsistent']
         tail = [
-            'WTCHK|0|0|0|1|%s|EOR' % self.MERGED_SHA,
-            'WTCHK|1|0|1|1|%s|EOR' % self.MERGED_SHA,
-            'WTCHK|2|1|0|1|%s|EOR' % self.MERGED_SHA,
-            'WTCHK|3|0|u|0|u|EOR',
+            'WTCHK|0|0|0|0|1|%s|EOR' % self.MERGED_SHA,
+            'WTCHK|1|0|1|0|1|%s|EOR' % self.MERGED_SHA,
+            'WTCHK|2|0|0|1|1|%s|EOR' % self.MERGED_SHA,
+            'WTKL|2|test-results|EOR',
+            'WTKL|2|web/playwright-report|EOR',
+            'WTCHK|3|0|0|1|1|%s|EOR' % self.MERGED_SHA,
+            'WTUO|3|src/new.ts|EOR',
+            'WTCHK|4|1|0|0|1|%s|EOR' % self.MERGED_SHA,
+            'WTCHK|5|0|u|u|0|u|EOR',
+            'WTCHK|6|0|0|1|1|%s|EOR' % self.MERGED_SHA,  # ut=1 with no WTKL/WTUO -> fail closed
             fw.PROBE_END_LINE,
         ]
         calls = []
@@ -1686,14 +1726,112 @@ class FinishedWorktreeSweep(_SweepBase):
 
         wts = [self._wt('/rw/main', is_main=True)]
         res = fw._remote_worktrees_git_safety(fake_rpc, 'host-b', paths, wts)
-        self.assertEqual(res['/rw/ok'], {'locked': False, 'dirty': False, 'in_main': True, 'head': self.MERGED_SHA})
-        self.assertTrue(res['/rw/dirty']['dirty'])
+        self.assertEqual(res['/rw/ok'], {
+            'locked': False, 'tracked_dirty': False, 'untracked': [],
+            'known_leftovers': [], 'other_untracked': [], 'dirty': False,
+            'in_main': True, 'head': self.MERGED_SHA,
+        })
+        self.assertTrue(res['/rw/tracked']['tracked_dirty'])
+        self.assertEqual(res['/rw/tracked']['untracked'], [])
+        self.assertFalse(res['/rw/known']['tracked_dirty'])
+        self.assertEqual(res['/rw/known']['known_leftovers'], ['test-results', 'web/playwright-report'])
+        self.assertEqual(res['/rw/known']['other_untracked'], [])
+        self.assertEqual(res['/rw/other']['other_untracked'], ['src/new.ts'])
         self.assertTrue(res['/rw/locked']['locked'])
         self.assertIsNone(res['/rw/unknown'])
+        self.assertIsNone(res['/rw/inconsistent'])
         self.assertTrue(any(c[:2] == ('terminal', 'close') and 'term_probe_1' in c for c in calls))
 
         # Missing PROBE-END fails closed with empty result.
         self.assertEqual(fw._parse_remote_worktree_safety(tail[:-1], paths), {})
+
+    def test_remote_scripts_execute_cleanly_on_real_git_worktrees(self):
+        """Run the actual _REMOTE_WT_SAFETY_PY and _REMOTE_WT_CLEAN_PY payloads against real throwaway git worktrees."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / 'repo'
+            wt_clean = Path(tmp) / 'wt-clean'
+            wt_keep = Path(tmp) / 'wt-keep'
+            repo.mkdir()
+
+            def git(cwd, *args):
+                return subprocess.check_output(['git', '-C', str(cwd), *args], text=True).strip()
+
+            git(repo, 'init', '-q')
+            git(repo, 'config', 'user.name', 'Test')
+            git(repo, 'config', 'user.email', 'test@example.invalid')
+            (repo / 'a.txt').write_text('one\n', encoding='utf-8')
+            git(repo, 'add', '.')
+            git(repo, 'commit', '-qm', 'base')
+            base_sha = git(repo, 'rev-parse', 'HEAD')
+            git(repo, 'update-ref', 'refs/remotes/origin/main', base_sha)
+            git(repo, 'worktree', 'add', '-q', '-b', 'u/r1', str(wt_clean), base_sha)
+            git(repo, 'worktree', 'add', '-q', '-b', 'u/r2', str(wt_keep), base_sha)
+
+            (wt_clean / 'test-results').mkdir()
+            (wt_clean / 'test-results' / 'a.png').write_text('png', encoding='utf-8')
+            (wt_clean / 'web' / 'playwright-report').mkdir(parents=True)
+            (wt_clean / 'web' / 'playwright-report' / 'index.html').write_text('<html>', encoding='utf-8')
+
+            (wt_keep / 'test-results').mkdir()
+            (wt_keep / 'test-results' / 'keep.png').write_text('png', encoding='utf-8')
+            (wt_keep / 'src').mkdir()
+            (wt_keep / 'src' / 'new.ts').write_text('x\n', encoding='utf-8')
+
+            paths = [str(wt_clean), str(wt_keep)]
+            script_b64 = fw.base64.b64encode(fw._REMOTE_WT_SAFETY_PY.encode('utf-8')).decode('ascii')
+            paths_b64 = fw.base64.b64encode(json.dumps(paths).encode('utf-8')).decode('ascii')
+            proc = subprocess.run(
+                [sys.executable, '-c', 'import base64,sys;exec(base64.b64decode(sys.argv[1]))', script_b64, paths_b64],
+                capture_output=True, text=True, check=True,
+            )
+            parsed = fw._parse_remote_worktree_safety(proc.stdout.splitlines() + [fw.PROBE_END_LINE], paths)
+            self.assertEqual(parsed[str(wt_clean)]['known_leftovers'], ['test-results', 'web/playwright-report'])
+            self.assertEqual(parsed[str(wt_clean)]['other_untracked'], [])
+            self.assertEqual(parsed[str(wt_keep)]['other_untracked'], ['src/new.ts'])
+
+            # Remote clean succeeds on wt_clean and aborts without deleting on wt_keep.
+            clean_b64 = fw.base64.b64encode(fw._REMOTE_WT_CLEAN_PY.encode('utf-8')).decode('ascii')
+            ok_payload = fw.base64.b64encode(json.dumps({
+                'path': str(wt_clean), 'folders': ['test-results', 'web/playwright-report'], 'head': base_sha,
+            }).encode('utf-8')).decode('ascii')
+            proc_ok = subprocess.run(
+                [sys.executable, '-c', 'import base64,sys;exec(base64.b64decode(sys.argv[1]))', clean_b64, ok_payload],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn('WTCLEAN|1|ok|EOR', proc_ok.stdout)
+            self.assertFalse((wt_clean / 'test-results').exists())
+            self.assertFalse((wt_clean / 'web' / 'playwright-report').exists())
+
+            keep_payload = fw.base64.b64encode(json.dumps({
+                'path': str(wt_keep), 'folders': ['test-results'], 'head': base_sha,
+            }).encode('utf-8')).decode('ascii')
+            proc_keep = subprocess.run(
+                [sys.executable, '-c', 'import base64,sys;exec(base64.b64decode(sys.argv[1]))', clean_b64, keep_payload],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn('WTCLEAN|0|other_untracked|EOR', proc_keep.stdout)
+            self.assertTrue((wt_keep / 'test-results' / 'keep.png').exists())
+            self.assertTrue((wt_keep / 'src' / 'new.ts').exists())
+
+    def test_fetch_commit_prs_calls_gh_api_and_fails_closed(self):
+        self._commit_pr_patcher.stop()
+        seen = []
+        sha = 'a' * 40
+
+        def ok_run(cmd, **_kw):
+            seen.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout='[{"number": 7, "merged_at": "2026-12-28T00:00:00Z"}]', stderr='')
+
+        res = fw.fetch_commit_prs('o/r', sha, run=ok_run)
+        self.assertEqual(seen, [['gh', 'api', 'repos/o/r/commits/%s/pulls' % sha]])
+        self.assertEqual(res, [{'number': 7, 'merged_at': '2026-12-28T00:00:00Z'}])
+
+        def fail_run(cmd, **_kw):
+            raise subprocess.CalledProcessError(1, cmd)
+
+        self.assertIsNone(fw.fetch_commit_prs('o/r', sha, run=fail_run))
+        self.assertIsNone(fw.fetch_commit_prs('o/r', 'not-a-sha', run=ok_run))
+        self.assertIsNone(fw.fetch_commit_prs('o/r', sha, run=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout='{}', stderr='')))
 
     def test_dirty_worktree_is_kept(self):
         """Fix round Defect 1: a merged worktree with uncommitted changes is kept and --force is never passed."""
@@ -1858,6 +1996,311 @@ class FinishedWorktreeSweep(_SweepBase):
             and ('commit=' + self.MERGED_SHA) in line and 'reason=PR #42 MERGED' in line
             for line in logged
         ), logged)
+
+    def test_removes_earlier_commit_of_squash_merged_pr_and_pr_older_than_50(self):
+        """#3241 Rule 3: commit-to-PR lookup removes earlier squash-merged commits and PRs outside newest 50."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        first_sha = 'a' * 40
+        old_sha = 'b' * 40
+        unmerged_sha = 'c' * 40
+        err_sha = 'd' * 40
+        open_commit_sha = 'f' * 40
+        old_iso = fw.datetime.datetime.fromtimestamp(self.NOW - 600, tz=fw.datetime.timezone.utc).isoformat()
+        wts = {'': [
+            self._wt('/w/earlier-commit', branch='refs/heads/u/squash', head=first_sha, last_act=self.OLD_ACT),
+            self._wt('/w/older-than-50', branch='refs/heads/u/old50', status='in-review', head=old_sha, last_act=self.OLD_ACT),
+            self._wt('/w/no-merged-pr', branch='refs/heads/u/closed-only', head=unmerged_sha, last_act=self.OLD_ACT),
+            self._wt('/w/gh-error', branch='refs/heads/u/gh-err', head=err_sha, last_act=self.OLD_ACT),
+            self._wt('/w/open-commit', branch='refs/heads/u/reopened', head=open_commit_sha, last_act=self.OLD_ACT),
+            self._wt('/w/fresh-in-main', branch='refs/heads/u/fresh', status='in-progress', head=self.DETACHED_SHA, last_act=self.OLD_ACT),
+        ]}
+        all_prs = [
+            {'number': 10, 'state': 'MERGED', 'headRefName': 'u/squash', 'headRefOid': self.MERGED_SHA, 'updatedAt': old_iso},
+            {'number': 11, 'state': 'MERGED', 'headRefName': 'u/gh-err', 'headRefOid': self.MERGED_SHA, 'updatedAt': old_iso},
+            {'number': 12, 'state': 'CLOSED', 'headRefName': 'u/closed-only', 'headRefOid': unmerged_sha, 'updatedAt': old_iso},
+        ]
+        safety_by_path = {
+            '/w/earlier-commit': self._safe(head=first_sha, in_main=False),
+            '/w/older-than-50': self._safe(head=old_sha, in_main=False),
+            '/w/no-merged-pr': self._safe(head=unmerged_sha, in_main=False),
+            '/w/gh-error': self._safe(head=err_sha, in_main=False),
+            '/w/open-commit': self._safe(head=open_commit_sha, in_main=False),
+            '/w/fresh-in-main': self._safe(head=self.DETACHED_SHA, in_main=True),
+        }
+        commit_calls = []
+
+        def fake_commit_prs(repo, sha):
+            commit_calls.append((repo, sha))
+            if sha == first_sha:
+                return [{'number': 10, 'state': 'closed', 'merged_at': old_iso, 'updated_at': old_iso}]
+            if sha == old_sha:
+                return [{'number': 5, 'state': 'closed', 'merged_at': old_iso, 'updated_at': old_iso}]
+            if sha == unmerged_sha:
+                return [{'number': 12, 'state': 'closed', 'merged_at': None, 'updated_at': old_iso}]
+            if sha == err_sha:
+                return None
+            if sha == open_commit_sha:
+                return [
+                    {'number': 8, 'state': 'closed', 'merged_at': old_iso, 'updated_at': old_iso},
+                    {'number': 99, 'state': 'open', 'merged_at': None, 'updated_at': old_iso},
+                ]
+            return []
+
+        orca = _SweepFakeOrca(terminals={'': []}, worktrees=wts)
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca, [''], [],
+            pr_fetch=lambda _r: all_prs,
+            open_pr_fetch=lambda _r: [],
+            commit_pr_fetch=fake_commit_prs,
+            git_safety=lambda _rpc, _env, paths, _wts: {p: safety_by_path.get(p) for p in paths},
+        )
+        self.assertEqual(removed, [('', '/w/earlier-commit'), ('', '/w/older-than-50')])
+        self.assertNotIn(('o/r', self.DETACHED_SHA), commit_calls)
+        self.assertEqual(len(commit_calls), len(set(commit_calls)))
+        for call in [c for c in orca.calls if c[:2] == ('worktree', 'rm')]:
+            self.assertNotIn('--force', call)
+
+    def test_removes_known_test_leftovers_and_keeps_unsafe_cases_without_deleting_on_real_git_worktrees(self):
+        """#3241 Rules 4-6: real git worktrees with only known test leftovers are removed; unsafe cases keep every file."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        old_iso = fw.datetime.datetime.fromtimestamp(self.NOW - 600, tz=fw.datetime.timezone.utc).isoformat()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / 'repo'
+            repo.mkdir()
+
+            def git(cwd, *args):
+                return subprocess.check_output(['git', '-C', str(cwd), *args], text=True).strip()
+
+            git(repo, 'init', '-q')
+            git(repo, 'config', 'user.name', 'Test')
+            git(repo, 'config', 'user.email', 'test@example.invalid')
+            (repo / 'a.txt').write_text('one\n', encoding='utf-8')
+            git(repo, 'add', '.')
+            git(repo, 'commit', '-qm', 'base')
+            base_sha = git(repo, 'rev-parse', 'HEAD')
+            git(repo, 'update-ref', 'refs/remotes/origin/main', base_sha)
+
+            def make_wt(name, branch, extra_commit=False):
+                wt = Path(tmp) / name
+                git(repo, 'worktree', 'add', '-q', '-b', branch, str(wt), base_sha)
+                if extra_commit:
+                    (wt / 'a.txt').write_text(name + '\n', encoding='utf-8')
+                    git(wt, 'add', 'a.txt')
+                    git(wt, 'commit', '-qm', 'commit ' + name)
+                return wt, git(wt, 'rev-parse', 'HEAD')
+
+            wt_ok, sha_ok = make_wt('wt-ok', 'u/ok', extra_commit=True)
+            (wt_ok / 'test-results' / 'spec').mkdir(parents=True)
+            (wt_ok / 'test-results' / 'spec' / 'fail.png').write_text('png', encoding='utf-8')
+            (wt_ok / 'playwright-report').mkdir(parents=True)
+            (wt_ok / 'playwright-report' / 'index.html').write_text('<html>', encoding='utf-8')
+
+            wt_web, sha_web = make_wt('wt-web', 'u/web', extra_commit=True)
+            (wt_web / 'web' / 'blob-report').mkdir(parents=True)
+            (wt_web / 'web' / 'blob-report' / 'r.zip').write_text('zip', encoding='utf-8')
+            (wt_web / 'web' / 'coverage').mkdir(parents=True)
+            (wt_web / 'web' / 'coverage' / 'lcov.info').write_text('cov', encoding='utf-8')
+
+            wt_tracked, sha_tracked = make_wt('wt-tracked', 'u/tracked', extra_commit=True)
+            (wt_tracked / 'a.txt').write_text('modified\n', encoding='utf-8')
+            (wt_tracked / 'test-results').mkdir()
+            (wt_tracked / 'test-results' / 'keep.png').write_text('png', encoding='utf-8')
+
+            wt_staged, sha_staged = make_wt('wt-staged', 'u/staged', extra_commit=True)
+            (wt_staged / 'a.txt').write_text('staged\n', encoding='utf-8')
+            git(wt_staged, 'add', 'a.txt')
+            (wt_staged / 'test-results').mkdir()
+            (wt_staged / 'test-results' / 'keep.png').write_text('png', encoding='utf-8')
+
+            wt_other, sha_other = make_wt('wt-other', 'u/other', extra_commit=True)
+            (wt_other / 'src').mkdir()
+            (wt_other / 'src' / 'new.ts').write_text('export const x = 1;\n', encoding='utf-8')
+            (wt_other / 'test-results').mkdir()
+            (wt_other / 'test-results' / 'keep.png').write_text('png', encoding='utf-8')
+
+            wt_unmerged, sha_unmerged = make_wt('wt-unmerged', 'u/unmerged', extra_commit=True)
+            (wt_unmerged / 'test-results').mkdir()
+            (wt_unmerged / 'test-results' / 'keep.png').write_text('png', encoding='utf-8')
+
+            all_prs = [
+                {'number': 20, 'state': 'MERGED', 'headRefName': 'u/ok', 'headRefOid': sha_ok, 'updatedAt': old_iso},
+                {'number': 21, 'state': 'MERGED', 'headRefName': 'u/web', 'headRefOid': sha_web, 'updatedAt': old_iso},
+                {'number': 22, 'state': 'MERGED', 'headRefName': 'u/tracked', 'headRefOid': sha_tracked, 'updatedAt': old_iso},
+                {'number': 23, 'state': 'MERGED', 'headRefName': 'u/staged', 'headRefOid': sha_staged, 'updatedAt': old_iso},
+                {'number': 24, 'state': 'MERGED', 'headRefName': 'u/other', 'headRefOid': sha_other, 'updatedAt': old_iso},
+                {'number': 25, 'state': 'MERGED', 'headRefName': 'u/unmerged', 'headRefOid': self.MERGED_SHA, 'updatedAt': old_iso},
+            ]
+            wts = {'': [
+                self._wt(str(wt_ok), branch='refs/heads/u/ok', head=sha_ok, last_act=self.OLD_ACT),
+                self._wt(str(wt_web), branch='refs/heads/u/web', head=sha_web, last_act=self.OLD_ACT),
+                self._wt(str(wt_tracked), branch='refs/heads/u/tracked', head=sha_tracked, last_act=self.OLD_ACT),
+                self._wt(str(wt_staged), branch='refs/heads/u/staged', head=sha_staged, last_act=self.OLD_ACT),
+                self._wt(str(wt_other), branch='refs/heads/u/other', head=sha_other, last_act=self.OLD_ACT),
+                self._wt(str(wt_unmerged), branch='refs/heads/u/unmerged', head=sha_unmerged, last_act=self.OLD_ACT),
+            ]}
+
+            class _RealGitRmOrca(_SweepFakeOrca):
+                def __call__(self, *args):
+                    if args[:2] == ('worktree', 'rm'):
+                        self.calls.append(tuple(args))
+                        if '--force' in args:
+                            raise AssertionError('--force must never be passed')
+                        sel = args[args.index('--worktree') + 1]
+                        path = sel[len('path:'):]
+                        subprocess.run(['git', '-C', str(repo), 'worktree', 'remove', path], check=True)
+                        return {'ok': True}
+                    return super().__call__(*args)
+
+            orca = _RealGitRmOrca(terminals={'': []}, worktrees=wts)
+            removed = fw.finished_worktree_sweep(
+                cfg, {}, self.NOW, orca, [''], [],
+                pr_fetch=lambda _r: all_prs,
+                open_pr_fetch=lambda _r: [],
+                commit_pr_fetch=lambda _r, _s: [],
+            )
+            self.assertEqual(removed, [('', str(wt_ok)), ('', str(wt_web))])
+            self.assertFalse(wt_ok.exists())
+            self.assertFalse(wt_web.exists())
+            for kept_wt in (wt_tracked, wt_staged, wt_other, wt_unmerged):
+                self.assertTrue(kept_wt.exists(), kept_wt)
+                self.assertTrue((kept_wt / 'test-results' / 'keep.png').exists(), kept_wt)
+            self.assertTrue((wt_other / 'src' / 'new.ts').exists())
+
+    def test_file_appearing_between_two_checks_keeps_worktree(self):
+        """#3241 Acceptance: a file appearing between the two safety checks keeps the worktree."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        old_iso = fw.datetime.datetime.fromtimestamp(self.NOW - 600, tz=fw.datetime.timezone.utc).isoformat()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / 'repo'
+            wt = Path(tmp) / 'wt-race'
+            repo.mkdir()
+
+            def git(cwd, *args):
+                return subprocess.check_output(['git', '-C', str(cwd), *args], text=True).strip()
+
+            git(repo, 'init', '-q')
+            git(repo, 'config', 'user.name', 'Test')
+            git(repo, 'config', 'user.email', 'test@example.invalid')
+            (repo / 'a.txt').write_text('one\n', encoding='utf-8')
+            git(repo, 'add', '.')
+            git(repo, 'commit', '-qm', 'base')
+            base_sha = git(repo, 'rev-parse', 'HEAD')
+            git(repo, 'update-ref', 'refs/remotes/origin/main', base_sha)
+            git(repo, 'worktree', 'add', '-q', '-b', 'u/race', str(wt), base_sha)
+            (wt / 'test-results').mkdir()
+            (wt / 'test-results' / 'old.png').write_text('png', encoding='utf-8')
+
+            all_prs = [{'number': 30, 'state': 'MERGED', 'headRefName': 'u/race', 'headRefOid': base_sha, 'updatedAt': old_iso}]
+            orca = _SweepFakeOrca(
+                terminals={'': []},
+                worktrees={'': [self._wt(str(wt), branch='refs/heads/u/race', head=base_sha, last_act=self.OLD_ACT)]},
+            )
+            real_clean = fw._clean_worktree_known_leftovers
+
+            def clean_then_write(*args):
+                ok = real_clean(*args)
+                (wt / 'src').mkdir(exist_ok=True)
+                (wt / 'src' / 'appeared.ts').write_text('new\n', encoding='utf-8')
+                return ok
+
+            removed = fw.finished_worktree_sweep(
+                cfg, {}, self.NOW, orca, [''], [],
+                pr_fetch=lambda _r: all_prs,
+                open_pr_fetch=lambda _r: [],
+                commit_pr_fetch=lambda _r, _s: [],
+                clean_leftovers=clean_then_write,
+            )
+            self.assertEqual(removed, [])
+            self.assertTrue((wt / 'src' / 'appeared.ts').exists())
+            self.assertEqual([c for c in orca.calls if c[:2] == ('worktree', 'rm')], [])
+
+            # Even a new file inside test-results/ appearing between Check 1 and Check 2 keeps the worktree.
+            (wt / 'src' / 'appeared.ts').unlink()
+            (wt / 'src').rmdir()
+            (wt / 'test-results').mkdir(exist_ok=True)
+            (wt / 'test-results' / 'old.png').write_text('png', encoding='utf-8')
+
+            def clean_then_write_known(*args):
+                ok = real_clean(*args)
+                (wt / 'test-results').mkdir(exist_ok=True)
+                (wt / 'test-results' / 'new.png').write_text('png2', encoding='utf-8')
+                return ok
+
+            removed2 = fw.finished_worktree_sweep(
+                cfg, {}, self.NOW, orca, [''], [],
+                pr_fetch=lambda _r: all_prs,
+                open_pr_fetch=lambda _r: [],
+                commit_pr_fetch=lambda _r, _s: [],
+                clean_leftovers=clean_then_write_known,
+            )
+            self.assertEqual(removed2, [])
+            self.assertTrue((wt / 'test-results' / 'new.png').exists())
+            self.assertEqual([c for c in orca.calls if c[:2] == ('worktree', 'rm')], [])
+
+    def test_skipped_merged_pr_worktree_logs_reason_once_until_reason_changes(self):
+        """#3241 Rule 7: each skipped merged-PR worktree logs one line with path and reason, and repeats only when reason changes."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        old_iso = fw.datetime.datetime.fromtimestamp(self.NOW - 600, tz=fw.datetime.timezone.utc).isoformat()
+        wts = {'': [
+            self._wt('/w/skip-changed', branch='refs/heads/u/m1', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/skip-untracked', branch='refs/heads/u/m2', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/skip-unmerged', branch='refs/heads/u/m3', head=self.EXTRA_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/skip-locked', branch='refs/heads/u/m4', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/skip-unreadable', branch='refs/heads/u/m5', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+        ]}
+        all_prs = [
+            {'number': 41, 'state': 'MERGED', 'headRefName': 'u/m1', 'headRefOid': self.MERGED_SHA, 'updatedAt': old_iso},
+            {'number': 42, 'state': 'MERGED', 'headRefName': 'u/m2', 'headRefOid': self.MERGED_SHA, 'updatedAt': old_iso},
+            {'number': 43, 'state': 'MERGED', 'headRefName': 'u/m3', 'headRefOid': self.MERGED_SHA, 'updatedAt': old_iso},
+            {'number': 44, 'state': 'MERGED', 'headRefName': 'u/m4', 'headRefOid': self.MERGED_SHA, 'updatedAt': old_iso},
+            {'number': 45, 'state': 'MERGED', 'headRefName': 'u/m5', 'headRefOid': self.MERGED_SHA, 'updatedAt': old_iso},
+        ]
+        safety = {
+            '/w/skip-changed': {'head': self.MERGED_SHA, 'in_main': False, 'locked': False, 'tracked_dirty': True, 'untracked': []},
+            '/w/skip-untracked': {'head': self.MERGED_SHA, 'in_main': False, 'locked': False, 'tracked_dirty': False, 'untracked': ['src/new.ts']},
+            '/w/skip-unmerged': {'head': self.EXTRA_SHA, 'in_main': False, 'locked': False, 'tracked_dirty': False, 'untracked': []},
+            '/w/skip-locked': {'head': self.MERGED_SHA, 'in_main': False, 'locked': True, 'tracked_dirty': False, 'untracked': []},
+            '/w/skip-unreadable': None,
+        }
+        state = {}
+        orca = _SweepFakeOrca(terminals={'': []}, worktrees=wts)
+        logged = []
+        with unittest.mock.patch.object(fw, 'log_fleet_watch', side_effect=logged.append):
+            fw.finished_worktree_sweep(
+                cfg, state, self.NOW, orca, [''], [],
+                pr_fetch=lambda _r: all_prs, open_pr_fetch=lambda _r: [], commit_pr_fetch=lambda _r, _s: [],
+                git_safety=lambda _rpc, _env, paths, _wts: {p: safety.get(p) for p in paths},
+            )
+            self.assertEqual(len(logged), 5, logged)
+            self.assertTrue(any('/w/skip-changed' in l and 'changed file' in l for l in logged), logged)
+            self.assertTrue(any('/w/skip-untracked' in l and 'src/new.ts' in l for l in logged), logged)
+            self.assertTrue(any('/w/skip-unmerged' in l and 'commit not merged' in l for l in logged), logged)
+            self.assertTrue(any('/w/skip-locked' in l and 'locked' in l for l in logged), logged)
+            self.assertTrue(any('/w/skip-unreadable' in l and 'unreadable' in l for l in logged), logged)
+
+            # Pass 2 with identical state -> no repeats
+            logged.clear()
+            fw.finished_worktree_sweep(
+                cfg, state, self.NOW + 300, orca, [''], [],
+                pr_fetch=lambda _r: all_prs, open_pr_fetch=lambda _r: [], commit_pr_fetch=lambda _r, _s: [],
+                git_safety=lambda _rpc, _env, paths, _wts: {p: safety.get(p) for p in paths},
+            )
+            self.assertEqual(logged, [])
+
+            # Pass 3: reason changes for /w/skip-untracked -> logs once with new reason
+            safety['/w/skip-untracked'] = {'head': self.MERGED_SHA, 'in_main': False, 'locked': False, 'tracked_dirty': True, 'untracked': []}
+            fw.finished_worktree_sweep(
+                cfg, state, self.NOW + 600, orca, [''], [],
+                pr_fetch=lambda _r: all_prs, open_pr_fetch=lambda _r: [], commit_pr_fetch=lambda _r, _s: [],
+                git_safety=lambda _rpc, _env, paths, _wts: {p: safety.get(p) for p in paths},
+            )
+            self.assertEqual(len(logged), 1, logged)
+            self.assertIn('/w/skip-untracked', logged[0])
+            self.assertIn('changed file', logged[0])
 
 
 class ClaudeModelLimitFailover(unittest.TestCase):
