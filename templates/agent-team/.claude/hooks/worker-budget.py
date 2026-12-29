@@ -56,6 +56,7 @@ def worktree_leftover_processes(cwd):
         out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=5).stdout
     except Exception:
         out = ""
+    target_res = [re.compile(re.escape(t) + r"(?:$|[\s/:'\"=),;])") for t in targets]
     for line in out.splitlines():
         m = re.match(r"^\s*(\d+)\s+(.*)$", line)
         if not m:
@@ -64,7 +65,7 @@ def worktree_leftover_processes(cwd):
         pcmd = m.group(2).strip()
         if pid in skip_pids or "orchestration send" in pcmd:
             continue
-        if any(t in pcmd for t in targets) and LEFTOVER_PROC_RE.search(pcmd):
+        if any(rx.search(pcmd) for rx in target_res) and LEFTOVER_PROC_RE.search(pcmd):
             found.append((pid, pcmd[:160]))
     seen = {p for p, _ in found}
     for folder in (cwd, os.path.join(cwd, ".scratch")):

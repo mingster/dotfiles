@@ -207,6 +207,7 @@ class TestGuardBashR1ToR9(HookTestBase):
 
         dev_t = self.worker_transcript("fullstack-dev")
         self.assertGuardDenied("Bash", {"command": "git rebase origin/main"}, transcript=dev_t, needle="git merge origin/main")
+        self.assertGuardAllowed("Bash", {"command": "git rebase --abort"}, transcript=dev_t)
         self.assertGuardAllowed("Bash", {"command": "git merge origin/main"}, transcript=dev_t)
         self.assertGuardAllowed("Bash", {"command": "git rebase origin/main"})
 
@@ -255,6 +256,13 @@ class TestGuardBashR1ToR9(HookTestBase):
             transcript=pm_t,
             needle="Proposed",
         )
+        self.assertGuardDenied(
+            "Write",
+            {"file_path": intent_path, "content": "# Demo\n**Status:** Accepted 2026-12-29\n"},
+            transcript=pm_t,
+            needle="Proposed",
+        )
+        self.assertGuardDenied("Bash", {"command": "echo x > web/src/app.ts"}, transcript=pm_t, needle="architect-pm")
         self.assertGuardAllowed(
             "Write",
             {"file_path": intent_path, "content": "# Demo\nStatus: Proposed 2026-12-29\n"},
@@ -350,7 +358,7 @@ class TestGuardBashR1ToR9(HookTestBase):
         )
         self.assertGuardAllowed(
             "Bash",
-            {"command": 'orca orchestration send --from term_1 --type escalation --subject "Build failed" --body "Compile error on main"'},
+            {"command": 'orca orchestration send --from term_1 --type escalation --subject "Build failed" --body "Smoke test did not pass on staging env"'},
             transcript=rm_t,
         )
 
@@ -399,9 +407,16 @@ class TestGuardBashR1ToR9(HookTestBase):
     def test_r9_builder_allowed_files_scope(self):
         scoped_t = self.worker_transcript("fullstack-dev", extra_brief="## Allowed files\n- src/allowed.ts\n- src/pkg/\n- tests/*.test.ts\n", name="r9-scoped.jsonl")
         self.assertGuardDenied("Edit", {"file_path": os.path.join(self.repo, "src/other.ts"), "old_string": "a", "new_string": "b"}, transcript=scoped_t, needle="Allowed files")
+        self.assertGuardDenied("Bash", {"command": "echo x > src/other.ts"}, transcript=scoped_t, needle="Allowed files")
         self.assertGuardAllowed("Edit", {"file_path": os.path.join(self.repo, "src/allowed.ts"), "old_string": "a", "new_string": "b"}, transcript=scoped_t)
         self.assertGuardAllowed("Write", {"file_path": os.path.join(self.repo, "src/pkg/sub.ts"), "content": "x"}, transcript=scoped_t)
+        self.assertGuardAllowed("Bash", {"command": "mkdir -p src/pkg"}, transcript=scoped_t)
         self.assertGuardAllowed("Write", {"file_path": os.path.join(self.repo, "tests/foo.test.ts"), "content": "x"}, transcript=scoped_t)
+
+        # Monotonicity: owner-gated path still requires exact match (glob or dir prefix must not bypass check_builder_owner_path)
+        wide_t = self.worker_transcript("fullstack-dev", extra_brief="## Allowed files\n- .claude/\n- docs/intent/\n- *\n", name="r9-wide.jsonl")
+        self.assertGuardDenied("Edit", {"file_path": os.path.join(self.repo, "docs/intent/a/intent.md"), "old_string": "a", "new_string": "b"}, transcript=wide_t, needle="needs the owner")
+        self.assertGuardDenied("Edit", {"file_path": os.path.join(self.repo, ".claude/settings.json"), "old_string": "a", "new_string": "b"}, transcript=wide_t, extra_env={"AGENT_TEAM_SYNC": "1"}, needle="needs the owner")
 
         unscoped_t = self.worker_transcript("fullstack-dev", extra_brief="Fix the bug.\n", name="r9-unscoped.jsonl")
         self.assertGuardAllowed("Edit", {"file_path": os.path.join(self.repo, "src/any.ts"), "old_string": "a", "new_string": "b"}, transcript=unscoped_t)
@@ -459,10 +474,19 @@ class TestWorkerBudgetR20(HookTestBase):
         self.assertIn("42421", reason)
         self.assertIn("kill", reason)
 
-        # Unrelated worktree process does not block
+        # Simulator process owned by worktree also blocks
         self.write_fake_bin(
             "ps",
-            'printf "  42421 next dev --dir /other/worktree\\n"',
+            f'printf "  42423 xcrun simctl launch --console {wt_real}/app.app\\n"',
+        )
+        dec_sim, reason_sim = self.run_budget(wd)
+        self.assertEqual(dec_sim, "deny", reason_sim)
+        self.assertIn("42423", reason_sim)
+
+        # Sibling worktree with shared prefix (issue-3179 vs issue-31790) must NOT block
+        self.write_fake_bin(
+            "ps",
+            f'printf "  42421 next dev --dir {wt_real}0\\n  42422 next dev --dir /other/worktree\\n"',
         )
         dec2, reason2 = self.run_budget(wd)
         self.assertEqual(dec2, "allow", reason2)
@@ -588,6 +612,8 @@ class TestRuleChecksAndOwnerStopR21(HookTestBase):
             "DB: postgresql://admin:<password>@localhost:5432/app\n",
             "DB: postgres://user:${DB_PASS}@localhost:5432/app\n",
             "DB: postgres://user:[redacted]@localhost:5432/app\n",
+            "DB: postgres://postgres:postgres@localhost:5432/app\n",
+            "See docs/task-queue-retry-policy-design.md and risk-assessment-and-mitigation-plan (#task-breakdown-and-acceptance-criteria).\n",
         ):
             with self.subTest(good=good):
                 dec, reason = self.run_rule_checks("PreToolUse", "Write", {"file_path": md_path, "content": good})
@@ -622,9 +648,10 @@ class TestRuleChecksAndOwnerStopR21(HookTestBase):
         self.assertEqual(res2["decision"], "block")
         self.assertIn("fleet-workers.py", res2["reason"])
 
-        # Claiming full WITH fleet-workers.py counts allowed
+        # Claiming full WITH fleet-workers.py counts allowed, and non-capacity "full" prose allowed
         res3 = self.run_owner_stop("Fleet is full per fleet-workers.py (18/18, min_active=12, max_workers=18).")
         self.assertIsNone(res3)
+        self.assertIsNone(self.run_owner_stop("The worker ran the full test suite and passed."))
 
         # architect-pm dispatched worker is checked for answered owner decisions
         pm_first = "You are a dispatched worker.\nWorker role: architect-pm\nTriage #7."
