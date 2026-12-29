@@ -1161,5 +1161,704 @@ class FailPmTransientRetry(unittest.TestCase):
         self.assertIn('fail_pm_start=9', bits_hw2)
 
 
+class _SweepFakeOrca:
+    """Fake Orca RPC for orphan terminal and finished worktree sweep tests (#3230)."""
+
+    def __init__(self, terminals=None, worktrees=None, fail=None, truncated=None):
+        self.terminals = {k: list(v) for k, v in (terminals or {}).items()}
+        self.worktrees = {k: list(v) for k, v in (worktrees or {}).items()}
+        self.fail = set(fail or ())
+        self.truncated = set(truncated or ())
+        self.calls = []
+
+    def __call__(self, *args):
+        self.calls.append(tuple(args))
+        items = list(args)
+        env = ''
+        if '--environment' in items:
+            idx = items.index('--environment')
+            env = items[idx + 1]
+            del items[idx:idx + 2]
+        verb = tuple(items[:2])
+        if verb in self.fail or (env, verb) in self.fail:
+            raise fw.OrcaReadError('rpc failed for %s %s' % (env or 'local', verb))
+        if verb == ('terminal', 'list'):
+            return {'terminals': list(self.terminals.get(env, []))}
+        if verb == ('terminal', 'close'):
+            handle = items[items.index('--terminal') + 1]
+            self.terminals[env] = [t for t in self.terminals.get(env, []) if t.get('handle') != handle]
+            return {'ok': True}
+        if verb == ('worktree', 'list'):
+            out = {'worktrees': list(self.worktrees.get(env, []))}
+            if env in self.truncated:
+                out['truncated'] = True
+            return out
+        if verb == ('worktree', 'rm'):
+            sel = items[items.index('--worktree') + 1]
+            path = sel[len('path:'):] if sel.startswith('path:') else sel
+            if (env, 'rm', path) in self.fail:
+                raise fw.OrcaReadError('rm failed')
+            self.worktrees[env] = [w for w in self.worktrees.get(env, []) if w.get('path') != path]
+            return {'ok': True}
+        return {}
+
+
+class _SweepBase(unittest.TestCase):
+    NOW = 2_000_000
+    IDLE_TERM = (NOW - 20 * 60) * 1000
+    FRESH_TERM = (NOW - 60) * 1000
+    OLD_ACT = (NOW - 10 * 60) * 1000
+    RECENT_ACT = (NOW - 120) * 1000
+    COORD = 'term_coord_guard'
+
+    def setUp(self):
+        fw._PROTECTED_HANDLES.clear()
+        fw._LIVE_TERMINALS.clear()
+        fw._UNREAD_WORKER_HOSTS.clear()
+        self.addCleanup(fw._PROTECTED_HANDLES.clear)
+        self.addCleanup(fw._LIVE_TERMINALS.clear)
+        self.addCleanup(fw._UNREAD_WORKER_HOSTS.clear)
+
+    def _wt(self, path, branch='refs/heads/u/issue-1', is_main=False, project_id='github:o/r',
+            last_act=None, status='in-progress', head='', **extra):
+        row = {
+            'path': path,
+            'branch': branch,
+            'isMainWorktree': is_main,
+            'isBare': False,
+            'isPinned': False,
+            'isArchived': False,
+            'projectId': project_id,
+            'workspaceStatus': status,
+            'head': head,
+        }
+        if last_act is not None:
+            row['lastActivityAt'] = last_act
+        row.update(extra)
+        return row
+
+    def _term(self, handle, title, path, last=None, agent=None, connected=True):
+        row = {
+            'handle': handle,
+            'title': title,
+            'worktreePath': path,
+            'connected': connected,
+            'agentIdentity': agent,
+        }
+        if last is not None:
+            row['lastOutputAt'] = last
+        return row
+
+    def _live_row(self, did, handle, path, host=''):
+        row = {
+            'dispatchId': did,
+            'taskId': 'task_' + did,
+            'state': 'running',
+            'terminal': '' if host else handle,
+            'terminalState': 'active',
+            'workspace': '' if host else 'ws::' + path,
+            '_host': host,
+            '_host_read': True,
+        }
+        if host:
+            row['_host_terminal'] = handle
+            row['_host_workspace'] = 'ws::' + path
+        return row
+
+
+class OrphanSetupAndShellSweep(_SweepBase):
+    """#3230: orphan_terminal_sweep closes idle Setup and worktree-named shell terminals on settled worker worktrees."""
+
+    def test_closes_idle_setup_and_worktree_named_shells_and_preserves_protected_or_active(self):
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}], 'repo_roots': {'o/r': '/srv/main-cfg'}}
+        protected_names = [
+            '_checks-1', 'spookfish', 'sailfish', 'walk-1', 'slot-2', 'lead-train',
+            'muggle-scratch', 'muggle-live', 'muggle-web-9', '_live-check', 'evidence', 'shots', 'wt',
+        ]
+        local_wts = [
+            self._wt('/srv/main', branch='refs/heads/main', is_main=True),
+            self._wt('/srv/main-cfg', branch='refs/heads/main', is_main=False),
+            self._wt('/w/issue-17994', branch='refs/heads/u/issue-17994'),
+            self._wt('/w/verify-3191-2', branch='refs/heads/u/verify-3191-2'),
+            self._wt('/w/issue-active-dispatch', branch='refs/heads/u/active'),
+            self._wt('/w/issue-active-agent', branch='refs/heads/u/agent'),
+            self._wt('/w/issue-busy-worker', branch='refs/heads/u/busy-worker'),
+            self._wt('/w/issue-fresh-setup', branch='refs/heads/u/fresh'),
+            self._wt('/w/issue-no-age', branch='refs/heads/u/no-age'),
+            self._wt('/w/issue-main-branch', branch='refs/heads/main'),
+            self._wt('/w/issue-archive-branch', branch='refs/heads/archive/old-1'),
+            self._wt('/w/issue-plain-zsh', branch='refs/heads/u/zsh'),
+            self._wt('/w/issue-coord', branch='refs/heads/u/coord'),
+            self._wt('/w/issue-agent-named', branch='refs/heads/u/agent-named'),
+        ] + [self._wt('/w/' + name, branch='refs/heads/u/' + name) for name in protected_names]
+        remote_wts = [
+            self._wt('/rw/issue-88', branch='refs/heads/u/issue-88'),
+        ]
+        local_terms = [
+            self._term('t_setup_settled', 'Setup', '/w/issue-17994', last=self.IDLE_TERM),
+            self._term('t_shell_settled', 'verify-3191-2', '/w/verify-3191-2', last=self.IDLE_TERM),
+            self._term('t_main_setup', 'Setup', '/srv/main', last=self.IDLE_TERM),
+            self._term('t_main_cfg_setup', 'Setup', '/srv/main-cfg', last=self.IDLE_TERM),
+            self._term('t_dispatch_setup', 'Setup', '/w/issue-active-dispatch', last=self.IDLE_TERM),
+            self._term('t_agent_live', 'claude', '/w/issue-active-agent', last=self.IDLE_TERM, agent='claude'),
+            self._term('t_agent_setup', 'Setup', '/w/issue-active-agent', last=self.IDLE_TERM),
+            self._term('t_busy_worker', '#9|fullstack-dev', '/w/issue-busy-worker', last=self.FRESH_TERM),
+            self._term('t_busy_worker_setup', 'Setup', '/w/issue-busy-worker', last=self.IDLE_TERM),
+            self._term('t_fresh_setup', 'Setup', '/w/issue-fresh-setup', last=self.FRESH_TERM),
+            self._term('t_no_age_setup', 'Setup', '/w/issue-no-age', last=None),
+            self._term('t_main_branch_setup', 'Setup', '/w/issue-main-branch', last=self.IDLE_TERM),
+            self._term('t_archive_branch_setup', 'Setup', '/w/issue-archive-branch', last=self.IDLE_TERM),
+            self._term('t_plain_zsh', 'zsh', '/w/issue-plain-zsh', last=self.IDLE_TERM),
+            self._term(self.COORD, 'Setup', '/w/issue-coord', last=self.IDLE_TERM),
+            self._term('t_agent_named', 'issue-agent-named', '/w/issue-agent-named', last=self.IDLE_TERM, agent='antigravity'),
+        ] + [
+            self._term('t_prot_' + name, 'Setup', '/w/' + name, last=self.IDLE_TERM)
+            for name in protected_names
+        ]
+        remote_terms = [
+            self._term('t_remote_setup', 'Setup', '/rw/issue-88', last=self.IDLE_TERM),
+            self._term('t_remote_shell', 'issue-88', '/rw/issue-88', last=self.IDLE_TERM),
+        ]
+        rows = [self._live_row('ctx_disp', 't_disp_term', '/w/issue-active-dispatch')]
+        fw.protect_pass_terminals(cfg, rows)
+        orca = _SweepFakeOrca(
+            terminals={'': local_terms, 'host-b': remote_terms},
+            worktrees={'': local_wts, 'host-b': remote_wts},
+        )
+        with unittest.mock.patch.object(fw, 'environment_name_by_id', return_value={'env-b': 'host-b'}):
+            closed = fw.orphan_terminal_sweep(cfg, self.NOW, orca, ['', 'host-b'], rows)
+        self.assertEqual(sorted(closed), ['t_remote_setup', 't_remote_shell', 't_setup_settled', 't_shell_settled'])
+
+    def test_fails_closed_when_terminal_worker_or_worktree_list_unreadable(self):
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        terms = {
+            '': [self._term('t_local_setup', 'Setup', '/w/issue-1', last=self.IDLE_TERM)],
+            'host-b': [self._term('t_remote_setup', 'Setup', '/rw/issue-2', last=self.IDLE_TERM)],
+        }
+        wts = {
+            '': [self._wt('/w/issue-1', branch='refs/heads/u/issue-1')],
+            'host-b': [self._wt('/rw/issue-2', branch='refs/heads/u/issue-2')],
+        }
+
+        orca_wt_fail = _SweepFakeOrca(terminals=terms, worktrees=wts, fail={('host-b', ('worktree', 'list'))})
+        with unittest.mock.patch.object(fw, 'environment_name_by_id', return_value={'env-b': 'host-b'}):
+            closed = fw.orphan_terminal_sweep(cfg, self.NOW, orca_wt_fail, ['', 'host-b'], [])
+        self.assertEqual(closed, ['t_local_setup'])
+
+        orca_trunc = _SweepFakeOrca(terminals=terms, worktrees=wts, truncated={'host-b'})
+        with unittest.mock.patch.object(fw, 'environment_name_by_id', return_value={'env-b': 'host-b'}):
+            closed = fw.orphan_terminal_sweep(cfg, self.NOW, orca_trunc, ['', 'host-b'], [])
+        self.assertEqual(closed, ['t_local_setup'])
+
+        orca_term_fail = _SweepFakeOrca(terminals=terms, worktrees=wts, fail={('host-b', ('terminal', 'list'))})
+        with unittest.mock.patch.object(fw, 'environment_name_by_id', return_value={'env-b': 'host-b'}):
+            closed = fw.orphan_terminal_sweep(cfg, self.NOW, orca_term_fail, ['', 'host-b'], [])
+        self.assertEqual(closed, ['t_local_setup'])
+
+        orca_unread = _SweepFakeOrca(terminals=terms, worktrees=wts)
+        fw._UNREAD_WORKER_HOSTS.add('host-b')
+        with unittest.mock.patch.object(fw, 'environment_name_by_id', return_value={'env-b': 'host-b'}):
+            closed = fw.orphan_terminal_sweep(cfg, self.NOW, orca_unread, ['', 'host-b'], [])
+        self.assertEqual(closed, ['t_local_setup'])
+
+    def test_dry_run_reports_setup_and_shell_without_closing(self):
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        orca = _SweepFakeOrca(
+            terminals={'': [self._term('t_setup', 'Setup', '/w/issue-1', last=self.IDLE_TERM)]},
+            worktrees={'': [self._wt('/w/issue-1', branch='refs/heads/u/issue-1')]},
+        )
+        lines = []
+        closed = fw.orphan_terminal_sweep(cfg, self.NOW, orca, [''], [], dry_run=lines.append)
+        self.assertEqual(closed, [])
+        self.assertEqual([c for c in orca.calls if c[:2] == ('terminal', 'close')], [])
+        self.assertEqual(len(lines), 1)
+        self.assertIn('would close t_setup (Setup)', lines[0])
+
+
+class FinishedWorktreeSweep(_SweepBase):
+    """#3230: finished_worktree_sweep removes clean, unlocked, merged worker worktrees across all hosts without --force."""
+
+    MERGED_SHA = '1' * 40
+    EXTRA_SHA = '2' * 40
+    DETACHED_SHA = '3' * 40
+    OPEN_SHA = 'e' * 40
+
+    def _safe(self, head=None, in_main=True, dirty=False, locked=False):
+        return {'head': head or self.MERGED_SHA, 'in_main': in_main, 'dirty': dirty, 'locked': locked}
+
+    def test_removes_clean_merged_or_ancestor_across_hosts_without_force_and_preserves_unsafe_or_protected(self):
+        cfg = {
+            'runs': [{'id': 'run_1', 'terminal': self.COORD}],
+            'local_host': 'host-a',
+            'host_caps': {'host-a': 4, 'host-b': 8},
+            'repo_roots': {'o/r': '/srv/main-cfg'},
+        }
+        old_rh_act = (self.NOW - 25 * 3600) * 1000
+        protected_names = [
+            '_checks-9', 'spookfish', 'sailfish', 'walk-2', 'slot-1', 'lead-train',
+            'muggle-scratch', 'muggle-live', 'muggle-delta-1', '_live-check', 'evidence', 'shots', 'wt',
+        ]
+        local_wts = [
+            self._wt('/srv/main', branch='refs/heads/main', is_main=True, last_act=self.OLD_ACT),
+            self._wt('/srv/main-cfg', branch='refs/heads/u/cfg', is_main=False, last_act=self.OLD_ACT),
+            self._wt('/w/issue-merged', branch='refs/heads/u/merged', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/issue-closed-in-main', branch='refs/heads/u/closed', head=self.DETACHED_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/issue-closed-unmerged', branch='refs/heads/u/closed', head=self.EXTRA_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/issue-post-merge-commit', branch='refs/heads/u/merged', head=self.EXTRA_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/issue-dirty', branch='refs/heads/u/merged', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/issue-completed-unpushed', branch='refs/heads/u/local-only', status='completed', head=self.EXTRA_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/issue-detached-merged', branch='', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/issue-detached-unmerged', branch='', head=self.EXTRA_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/issue-open', branch='refs/heads/u/open', status='completed', last_act=self.OLD_ACT),
+            self._wt('/w/issue-detached-open', branch='', head=self.OPEN_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/issue-nopr', branch='refs/heads/u/new-branch', status='in-progress', last_act=self.OLD_ACT),
+            self._wt('/w/issue-live-dispatch', branch='refs/heads/u/merged', last_act=self.OLD_ACT),
+            self._wt('/w/issue-live-agent', branch='refs/heads/u/merged', last_act=self.OLD_ACT),
+            self._wt('/w/issue-coord', branch='refs/heads/u/merged', last_act=self.OLD_ACT),
+            self._wt('/w/issue-recent', branch='refs/heads/u/merged', last_act=self.RECENT_ACT),
+            self._wt('/w/issue-recent-term', branch='refs/heads/u/merged', last_act=self.OLD_ACT),
+            self._wt('/w/issue-recent-pr', branch='refs/heads/u/just-merged', last_act=self.OLD_ACT),
+            self._wt('/w/issue-pinned', branch='refs/heads/u/merged', last_act=self.OLD_ACT, isPinned=True),
+            self._wt('/w/issue-folder', branch='refs/heads/u/merged', project_id='folder:x', last_act=self.OLD_ACT),
+            self._wt('/w/issue-main-br', branch='refs/heads/main', last_act=self.OLD_ACT),
+            self._wt('/w/issue-archive-br', branch='refs/heads/archive/save-1', last_act=self.OLD_ACT),
+            self._wt('/srv/orca-rh/job-locked', branch='', head=self.MERGED_SHA, last_act=old_rh_act),
+            self._wt('/srv/orca-rh/job-too-new', branch='', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+            self._wt('/srv/orca-rh/lead-train', branch='', head=self.MERGED_SHA, last_act=old_rh_act),
+            self._wt('/srv/orca-rh/job-old-clean', branch='', head=self.MERGED_SHA, last_act=old_rh_act),
+        ] + [
+            self._wt('/w/' + name, branch='refs/heads/u/merged', last_act=self.OLD_ACT)
+            for name in protected_names
+        ]
+        remote_wts = [
+            self._wt('/rw/issue-remote-merged', branch='refs/heads/u/merged', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+            self._wt('/rw/verify-77', branch='refs/heads/u/verify-77', status='completed', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+            self._wt('/rw/issue-remote-live', branch='refs/heads/u/merged', last_act=self.OLD_ACT),
+        ]
+        local_terms = [
+            self._term('t_idle_setup', 'Setup', '/w/issue-merged', last=self.IDLE_TERM),
+            self._term('t_agent', 'claude', '/w/issue-live-agent', last=self.IDLE_TERM, agent='claude'),
+            self._term(self.COORD, 'Setup', '/w/issue-coord', last=self.IDLE_TERM),
+            self._term('t_recent', 'Setup', '/w/issue-recent-term', last=self.FRESH_TERM),
+        ]
+        rows = [
+            self._live_row('ctx_local', 't_live_local', '/w/issue-live-dispatch'),
+            self._live_row('ctx_remote', 't_live_remote', '/rw/issue-remote-live', host='env-b'),
+        ]
+        fw.protect_pass_terminals(cfg, rows)
+        orca = _SweepFakeOrca(
+            terminals={'': local_terms, 'host-b': []},
+            worktrees={'': local_wts, 'host-b': remote_wts},
+        )
+        old_iso = fw.datetime.datetime.fromtimestamp(self.NOW - 600, tz=fw.datetime.timezone.utc).isoformat()
+        recent_iso = fw.datetime.datetime.fromtimestamp(self.NOW - 60, tz=fw.datetime.timezone.utc).isoformat()
+        open_prs = [
+            {'number': 1, 'state': 'OPEN', 'headRefName': 'u/open', 'headRefOid': self.OPEN_SHA},
+        ]
+        all_prs = open_prs + [
+            {'number': 2, 'state': 'MERGED', 'headRefName': 'u/merged', 'headRefOid': self.MERGED_SHA, 'updatedAt': old_iso},
+            {'number': 3, 'state': 'CLOSED', 'headRefName': 'u/closed', 'headRefOid': self.EXTRA_SHA, 'updatedAt': old_iso},
+            {'number': 4, 'state': 'MERGED', 'headRefName': 'u/just-merged', 'headRefOid': '4' * 40, 'updatedAt': recent_iso},
+        ]
+        safety_by_path = {
+            '/w/issue-merged': self._safe(head=self.MERGED_SHA, in_main=False),
+            '/w/issue-closed-in-main': self._safe(head=self.DETACHED_SHA, in_main=True),
+            '/w/issue-closed-unmerged': self._safe(head=self.EXTRA_SHA, in_main=False),
+            '/w/issue-post-merge-commit': self._safe(head=self.EXTRA_SHA, in_main=False),
+            '/w/issue-dirty': self._safe(head=self.MERGED_SHA, in_main=True, dirty=True),
+            '/w/issue-completed-unpushed': self._safe(head=self.EXTRA_SHA, in_main=False),
+            '/w/issue-detached-merged': self._safe(head=self.MERGED_SHA, in_main=False),
+            '/w/issue-detached-unmerged': self._safe(head=self.EXTRA_SHA, in_main=False),
+            '/srv/orca-rh/job-locked': self._safe(head=self.MERGED_SHA, in_main=True, locked=True),
+            '/srv/orca-rh/job-old-clean': self._safe(head=self.MERGED_SHA, in_main=True),
+            '/rw/issue-remote-merged': self._safe(head=self.MERGED_SHA, in_main=False),
+            '/rw/verify-77': self._safe(head=self.MERGED_SHA, in_main=False),
+        }
+        state = {}
+        with unittest.mock.patch.object(fw, 'environment_name_by_id', return_value={'env-b': 'host-b'}):
+            removed = fw.finished_worktree_sweep(
+                cfg, state, self.NOW, orca, ['', 'host-b'], rows,
+                pr_fetch=lambda _r: all_prs,
+                open_pr_fetch=lambda _r: open_prs,
+                git_safety=lambda _rpc, _env, paths, _wts: {p: safety_by_path.get(p) for p in paths},
+            )
+        self.assertEqual(removed, [
+            ('', '/w/issue-merged'),
+            ('', '/w/issue-closed-in-main'),
+            ('', '/w/issue-detached-merged'),
+            ('host-b', '/rw/issue-remote-merged'),
+            ('host-b', '/rw/verify-77'),
+        ])
+        rm_calls = [c for c in orca.calls if c[:2] == ('worktree', 'rm')]
+        self.assertTrue(rm_calls)
+        for call in rm_calls:
+            self.assertNotIn('--force', call)
+            self.assertIn('--delete-branch', call)
+        self.assertIn(('worktree', 'rm', '--worktree', 'path:/w/issue-merged', '--delete-branch'), rm_calls)
+        self.assertIn(
+            ('worktree', 'rm', '--environment', 'host-b', '--worktree', 'path:/rw/issue-remote-merged',
+             '--delete-branch'),
+            rm_calls,
+        )
+
+    def test_missing_last_activity_waits_for_grace_period_via_state(self):
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        orca = _SweepFakeOrca(
+            terminals={'': []},
+            worktrees={'': [self._wt('/w/issue-notime', branch='refs/heads/u/merged', last_act=None)]},
+        )
+        all_prs = [{'number': 2, 'state': 'MERGED', 'headRefName': 'u/merged', 'headRefOid': self.MERGED_SHA}]
+        safety_fn = lambda _rpc, _env, paths, _wts: {p: self._safe() for p in paths}
+        state = {}
+        first = fw.finished_worktree_sweep(
+            cfg, state, self.NOW, orca, [''], [],
+            pr_fetch=lambda _r: all_prs, open_pr_fetch=lambda _r: [], git_safety=safety_fn,
+        )
+        self.assertEqual(first, [])
+        too_soon = fw.finished_worktree_sweep(
+            cfg, state, self.NOW + 299, orca, [''], [],
+            pr_fetch=lambda _r: all_prs, open_pr_fetch=lambda _r: [], git_safety=safety_fn,
+        )
+        self.assertEqual(too_soon, [])
+        after_grace = fw.finished_worktree_sweep(
+            cfg, state, self.NOW + 300, orca, [''], [],
+            pr_fetch=lambda _r: all_prs, open_pr_fetch=lambda _r: [], git_safety=safety_fn,
+        )
+        self.assertEqual(after_grace, [('', '/w/issue-notime')])
+        self.assertNotIn('::/w/issue-notime', state.get('worktree_sweep_seen', {}))
+
+    def test_fails_closed_when_terminal_worker_worktree_git_probe_or_open_pr_list_unreadable(self):
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        wts = {
+            '': [self._wt('/w/issue-1', branch='refs/heads/u/merged', last_act=self.OLD_ACT)],
+            'host-b': [self._wt('/rw/issue-2', branch='refs/heads/u/merged', last_act=self.OLD_ACT)],
+        }
+        all_prs = [{'number': 2, 'state': 'MERGED', 'headRefName': 'u/merged', 'headRefOid': self.MERGED_SHA}]
+        safety_ok = lambda _rpc, _env, paths, _wts: {p: self._safe() for p in paths}
+
+        orca_gh_fail = _SweepFakeOrca(terminals={'': [], 'host-b': []}, worktrees=wts)
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca_gh_fail, ['', 'host-b'], [],
+            pr_fetch=lambda _r: all_prs, open_pr_fetch=lambda _r: None, git_safety=safety_ok,
+        )
+        self.assertEqual(removed, [])
+
+        many_open = [{'number': i, 'state': 'OPEN', 'headRefName': 'u/other-%d' % i} for i in range(50)]
+        orca_gh_trunc = _SweepFakeOrca(terminals={'': [], 'host-b': []}, worktrees=wts)
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca_gh_trunc, ['', 'host-b'], [],
+            pr_fetch=lambda _r: all_prs, open_pr_fetch=lambda _r: many_open, git_safety=safety_ok,
+        )
+        self.assertEqual(removed, [])
+
+        # Unreadable git safety probe -> zero deletions.
+        orca_probe_fail = _SweepFakeOrca(terminals={'': [], 'host-b': []}, worktrees=wts)
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca_probe_fail, ['', 'host-b'], [],
+            pr_fetch=lambda _r: all_prs, open_pr_fetch=lambda _r: [],
+            git_safety=lambda _rpc, _env, paths, _wts: {p: None for p in paths},
+        )
+        self.assertEqual(removed, [])
+
+        orca_term_fail = _SweepFakeOrca(
+            terminals={'': [], 'host-b': []}, worktrees=wts, fail={('host-b', ('terminal', 'list'))},
+        )
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca_term_fail, ['', 'host-b'], [],
+            pr_fetch=lambda _r: all_prs, open_pr_fetch=lambda _r: [], git_safety=safety_ok,
+        )
+        self.assertEqual(removed, [('', '/w/issue-1')])
+
+        orca_wt_fail = _SweepFakeOrca(
+            terminals={'': [], 'host-b': []}, worktrees=wts, fail={('host-b', ('worktree', 'list'))},
+        )
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca_wt_fail, ['', 'host-b'], [],
+            pr_fetch=lambda _r: all_prs, open_pr_fetch=lambda _r: [], git_safety=safety_ok,
+        )
+        self.assertEqual(removed, [('', '/w/issue-1')])
+
+        orca_unread = _SweepFakeOrca(terminals={'': [], 'host-b': []}, worktrees=wts)
+        fw._UNREAD_WORKER_HOSTS.add('host-b')
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca_unread, ['', 'host-b'], [],
+            pr_fetch=lambda _r: all_prs, open_pr_fetch=lambda _r: [], git_safety=safety_ok,
+        )
+        self.assertEqual(removed, [('', '/w/issue-1')])
+
+    def test_dry_run_and_rm_error_resilience(self):
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        wts = {'': [
+            self._wt('/w/issue-fail', branch='refs/heads/u/merged', last_act=self.OLD_ACT),
+            self._wt('/w/issue-ok', branch='refs/heads/u/merged', last_act=self.OLD_ACT),
+        ]}
+        all_prs = [{'number': 2, 'state': 'MERGED', 'headRefName': 'u/merged', 'headRefOid': self.MERGED_SHA}]
+        safety_ok = lambda _rpc, _env, paths, _wts: {p: self._safe() for p in paths}
+        orca_dry = _SweepFakeOrca(terminals={'': []}, worktrees=wts)
+        lines = []
+        self.assertEqual(fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca_dry, [''], [],
+            pr_fetch=lambda _r: all_prs, open_pr_fetch=lambda _r: [], git_safety=safety_ok, dry_run=lines.append,
+        ), [])
+        self.assertEqual([c for c in orca_dry.calls if c[:2] == ('worktree', 'rm')], [])
+        self.assertEqual(len(lines), 2)
+
+        orca_err = _SweepFakeOrca(terminals={'': []}, worktrees=wts, fail={('', 'rm', '/w/issue-fail')})
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca_err, [''], [],
+            pr_fetch=lambda _r: all_prs, open_pr_fetch=lambda _r: [], git_safety=safety_ok,
+        )
+        self.assertEqual(removed, [('', '/w/issue-ok')])
+
+    def test_local_worktree_git_safety_real_git_repo_and_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / 'repo'
+            wt = Path(tmp) / 'wt-1'
+            repo.mkdir()
+            def git(cwd, *args):
+                return subprocess.check_output(['git', '-C', str(cwd), *args], text=True).strip()
+            git(repo, 'init', '-q')
+            git(repo, 'config', 'user.name', 'Test')
+            git(repo, 'config', 'user.email', 'test@example.invalid')
+            (repo / 'a.txt').write_text('one\n', encoding='utf-8')
+            git(repo, 'add', '.')
+            git(repo, 'commit', '-qm', 'base')
+            base_sha = git(repo, 'rev-parse', 'HEAD')
+            git(repo, 'update-ref', 'refs/remotes/origin/main', base_sha)
+            git(repo, 'worktree', 'add', '-q', '-b', 'u/test', str(wt), base_sha)
+
+            # Clean ancestor of origin/main, unlocked.
+            clean = fw._local_worktree_git_safety(str(wt))
+            self.assertEqual(clean, {'locked': False, 'dirty': False, 'in_main': True, 'head': base_sha})
+
+            # Sibling .lock file (remote-heavy convention).
+            lock_path = Path(str(wt) + '.lock')
+            lock_path.write_text('123\n', encoding='utf-8')
+            self.assertTrue(fw._local_worktree_git_safety(str(wt))['locked'])
+            lock_path.unlink()
+
+            # Tracked modification marks dirty.
+            (wt / 'a.txt').write_text('edited\n', encoding='utf-8')
+            self.assertTrue(fw._local_worktree_git_safety(str(wt))['dirty'])
+            (wt / 'a.txt').write_text('one\n', encoding='utf-8')
+
+            # Untracked file marks dirty.
+            (wt / 'untracked.txt').write_text('wip\n', encoding='utf-8')
+            self.assertTrue(fw._local_worktree_git_safety(str(wt))['dirty'])
+            (wt / 'untracked.txt').unlink()
+
+            # Unmerged local commit marks in_main=False and returns new head SHA.
+            (wt / 'a.txt').write_text('two\n', encoding='utf-8')
+            git(wt, 'add', 'a.txt')
+            git(wt, 'commit', '-qm', 'local work')
+            new_sha = git(wt, 'rev-parse', 'HEAD')
+            unmerged = fw._local_worktree_git_safety(str(wt))
+            self.assertEqual(unmerged, {'locked': False, 'dirty': False, 'in_main': False, 'head': new_sha})
+
+            # Missing path fails closed (None).
+            self.assertIsNone(fw._local_worktree_git_safety(str(Path(tmp) / 'missing')))
+
+    def test_remote_worktrees_git_safety_probe_and_fail_closed(self):
+        paths = ['/rw/ok', '/rw/dirty', '/rw/locked', '/rw/unknown']
+        tail = [
+            'WTCHK|0|0|0|1|%s|EOR' % self.MERGED_SHA,
+            'WTCHK|1|0|1|1|%s|EOR' % self.MERGED_SHA,
+            'WTCHK|2|1|0|1|%s|EOR' % self.MERGED_SHA,
+            'WTCHK|3|0|u|0|u|EOR',
+            fw.PROBE_END_LINE,
+        ]
+        calls = []
+
+        def fake_rpc(*args):
+            calls.append(args)
+            if args[:2] == ('terminal', 'create'):
+                return {'terminal': {'handle': 'term_probe_1'}}
+            if args[:2] == ('terminal', 'read'):
+                return {'terminal': {'tail': tail}}
+            if args[:2] == ('terminal', 'close'):
+                return {'ok': True}
+            return {}
+
+        wts = [self._wt('/rw/main', is_main=True)]
+        res = fw._remote_worktrees_git_safety(fake_rpc, 'host-b', paths, wts)
+        self.assertEqual(res['/rw/ok'], {'locked': False, 'dirty': False, 'in_main': True, 'head': self.MERGED_SHA})
+        self.assertTrue(res['/rw/dirty']['dirty'])
+        self.assertTrue(res['/rw/locked']['locked'])
+        self.assertIsNone(res['/rw/unknown'])
+        self.assertTrue(any(c[:2] == ('terminal', 'close') and 'term_probe_1' in c for c in calls))
+
+        # Missing PROBE-END fails closed with empty result.
+        self.assertEqual(fw._parse_remote_worktree_safety(tail[:-1], paths), {})
+
+    def test_dirty_worktree_is_kept(self):
+        """Fix round Defect 1: a merged worktree with uncommitted changes is kept and --force is never passed."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        wt_path = '/w/issue-dirty-merged'
+        wts = {'': [self._wt(wt_path, branch='refs/heads/u/merged', head=self.MERGED_SHA, last_act=self.OLD_ACT)]}
+        all_prs = [{'number': 2, 'state': 'MERGED', 'headRefName': 'u/merged', 'headRefOid': self.MERGED_SHA}]
+
+        class _DirtyRejectOrca(_SweepFakeOrca):
+            def __call__(self, *args):
+                if args[:2] == ('worktree', 'rm') and '--force' not in args:
+                    self.calls.append(tuple(args))
+                    raise fw.OrcaReadError('dirty worktree')
+                return super().__call__(*args)
+
+        orca = _DirtyRejectOrca(terminals={'': []}, worktrees=wts)
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca, [''], [],
+            pr_fetch=lambda _r: all_prs,
+            open_pr_fetch=lambda _r: [],
+            git_safety=lambda _rpc, _env, paths, _wts: {p: self._safe(head=self.MERGED_SHA, in_main=True, dirty=True) for p in paths},
+        )
+        self.assertEqual(removed, [])
+        self.assertTrue(any(w['path'] == wt_path for w in orca.worktrees['']))
+        rm_calls = [c for c in orca.calls if c[:2] == ('worktree', 'rm')]
+        self.assertFalse(any('--force' in c for c in rm_calls))
+
+        # Even if git_safety somehow saw clean right before a dirty write, Orca without --force refuses and keeps it.
+        orca2 = _DirtyRejectOrca(terminals={'': []}, worktrees=wts)
+        removed2 = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca2, [''], [],
+            pr_fetch=lambda _r: all_prs,
+            open_pr_fetch=lambda _r: [],
+            git_safety=lambda _rpc, _env, paths, _wts: {p: self._safe(head=self.MERGED_SHA, in_main=True, dirty=False) for p in paths},
+        )
+        self.assertEqual(removed2, [])
+        self.assertTrue(any(w['path'] == wt_path for w in orca2.worktrees['']))
+        rm_calls2 = [c for c in orca2.calls if c[:2] == ('worktree', 'rm')]
+        self.assertEqual(len(rm_calls2), 1)
+        self.assertNotIn('--force', rm_calls2[0])
+
+    def test_completed_without_pr_keeps_unmerged_commit(self):
+        """Fix round Defect 2a: completed card with no PR and a local unmerged commit is kept."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        orca = _SweepFakeOrca(
+            terminals={'': []},
+            worktrees={'': [self._wt('/w/local-done', branch='refs/heads/u/local-done', status='completed',
+                                     head=self.EXTRA_SHA, last_act=self.OLD_ACT)]},
+        )
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca, [''], [],
+            pr_fetch=lambda _r: [],
+            open_pr_fetch=lambda _r: [],
+            git_safety=lambda _rpc, _env, paths, _wts: {p: self._safe(head=self.EXTRA_SHA, in_main=False) for p in paths},
+        )
+        self.assertEqual(removed, [])
+
+    def test_commit_after_merge_is_kept(self):
+        """Fix round Defect 2b: merged PR branch with a newer post-merge commit is kept."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        orca = _SweepFakeOrca(
+            terminals={'': []},
+            worktrees={'': [self._wt('/w/post-merge', branch='refs/heads/u/merged',
+                                     head=self.EXTRA_SHA, last_act=self.OLD_ACT)]},
+        )
+        all_prs = [{'number': 2, 'state': 'MERGED', 'headRefName': 'u/merged', 'headRefOid': self.MERGED_SHA}]
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca, [''], [],
+            pr_fetch=lambda _r: all_prs,
+            open_pr_fetch=lambda _r: [],
+            git_safety=lambda _rpc, _env, paths, _wts: {p: self._safe(head=self.EXTRA_SHA, in_main=False) for p in paths},
+        )
+        self.assertEqual(removed, [])
+
+    def test_detached_unmerged_commit_is_kept(self):
+        """Fix round Defect 2c: detached HEAD with its own unmerged commit is kept."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        orca = _SweepFakeOrca(
+            terminals={'': []},
+            worktrees={'': [self._wt('/w/detached-wip', branch='', head=self.EXTRA_SHA, last_act=self.OLD_ACT)]},
+        )
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca, [''], [],
+            pr_fetch=lambda _r: [],
+            open_pr_fetch=lambda _r: [],
+            git_safety=lambda _rpc, _env, paths, _wts: {p: self._safe(head=self.EXTRA_SHA, in_main=False) for p in paths},
+        )
+        self.assertEqual(removed, [])
+
+    def test_unreadable_commit_proof_is_kept(self):
+        """Fix round Defect 2d: unreadable commit proof keeps worktree; in_main and merged PR head proofs remove."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        wts = {'': [
+            self._wt('/w/unreadable', branch='refs/heads/u/merged', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/in-main', branch='refs/heads/u/in-main', status='completed', head=self.DETACHED_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/squash-merged', branch='refs/heads/u/squash', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+        ]}
+        all_prs = [
+            {'number': 2, 'state': 'MERGED', 'headRefName': 'u/merged', 'headRefOid': self.MERGED_SHA},
+            {'number': 5, 'state': 'MERGED', 'headRefName': 'u/squash', 'headRefOid': self.MERGED_SHA},
+        ]
+        safety = {
+            '/w/unreadable': None,
+            '/w/in-main': self._safe(head=self.DETACHED_SHA, in_main=True),
+            '/w/squash-merged': self._safe(head=self.MERGED_SHA, in_main=False),
+        }
+        orca = _SweepFakeOrca(terminals={'': []}, worktrees=wts)
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca, [''], [],
+            pr_fetch=lambda _r: all_prs,
+            open_pr_fetch=lambda _r: [],
+            git_safety=lambda _rpc, _env, paths, _wts: {p: safety.get(p) for p in paths},
+        )
+        self.assertEqual(removed, [('', '/w/in-main'), ('', '/w/squash-merged')])
+
+    def test_lead_remote_heavy_and_archive_are_kept(self):
+        """Fix round Defect 3: orca-rh, lead-*, and archive/* stay even with a commit proven merged."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        wts = {'': [
+            self._wt('/home/u/orca-rh/lead-train', branch='', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+            self._wt('/home/u/orca-rh/job-1', branch='', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/lead-x', branch='refs/heads/u/merged', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+            self._wt('/w/issue-arch', branch='refs/heads/archive/x', head=self.MERGED_SHA, last_act=self.OLD_ACT),
+        ]}
+        all_prs = [{'number': 2, 'state': 'MERGED', 'headRefName': 'u/merged', 'headRefOid': self.MERGED_SHA}]
+        orca = _SweepFakeOrca(terminals={'': []}, worktrees=wts)
+        removed = fw.finished_worktree_sweep(
+            cfg, {}, self.NOW, orca, [''], [],
+            pr_fetch=lambda _r: all_prs,
+            open_pr_fetch=lambda _r: [],
+            git_safety=lambda _rpc, _env, paths, _wts: {p: self._safe(head=self.MERGED_SHA, in_main=True) for p in paths},
+        )
+        self.assertEqual(removed, [])
+
+    def test_removal_log_names_commit_and_reason(self):
+        """Fix round Defect 4: removal log names path, host, branch, full commit SHA, and reason."""
+        cfg = {'runs': [{'id': 'run_1', 'terminal': self.COORD}]}
+        fw.protect_pass_terminals(cfg, [])
+        orca = _SweepFakeOrca(
+            terminals={'host-b': []},
+            worktrees={'host-b': [self._wt('/rw/issue-log', branch='refs/heads/u/merged',
+                                           head=self.MERGED_SHA, last_act=self.OLD_ACT)]},
+        )
+        all_prs = [{'number': 42, 'state': 'MERGED', 'headRefName': 'u/merged', 'headRefOid': self.MERGED_SHA}]
+        logged = []
+        with unittest.mock.patch.object(fw, 'log_fleet_watch', side_effect=logged.append):
+            removed = fw.finished_worktree_sweep(
+                cfg, {}, self.NOW, orca, ['host-b'], [],
+                pr_fetch=lambda _r: all_prs,
+                open_pr_fetch=lambda _r: [],
+                git_safety=lambda _rpc, _env, paths, _wts: {p: self._safe(head=self.MERGED_SHA, in_main=False) for p in paths},
+            )
+        self.assertEqual(removed, [('host-b', '/rw/issue-log')])
+        self.assertTrue(any(
+            '/rw/issue-log' in line and 'host-b' in line and 'branch=u/merged' in line
+            and ('commit=' + self.MERGED_SHA) in line and 'reason=PR #42 MERGED' in line
+            for line in logged
+        ), logged)
+
+
 if __name__ == '__main__':
     unittest.main()

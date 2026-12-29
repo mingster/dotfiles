@@ -32,7 +32,7 @@ Pause on the coordinator: `orca automations edit <id> --disabled` (or reinstall 
 
 | Name | Schedule (cron) | Enabled where | What the precheck does | Who reads the result | Pause |
 |------|-----------------|---------------|------------------------|----------------------|-------|
-| `fleet-watch` | `*/5 * * * *` | Coordinator only | `script/automation-precheck-wrapper.sh` runs `script/fleet-watch.py` once | `~/.orca/logs/fleet-watch.log` (override `FLEET_WATCH_AUTOMATION_LOG`) | Same |
+| `fleet-watch` | `*/5 * * * *` | Coordinator only | `script/automation-precheck-wrapper.sh` runs `script/fleet-watch.py` once (including the orphan terminal sweep and settled worktree sweep below) | `~/.orca/logs/fleet-watch.log` (override `FLEET_WATCH_AUTOMATION_LOG`) | Same |
 | `board-sweep` | `20 * * * *` | Coordinator only | Wrapper runs `script/board-sweep.py`: `board-done.py --fleet --apply` (240 s limit, `BOARD_SWEEP_DONE_TIMEOUT`), then `board-clean.py --fleet --apply` (300 s limit, `BOARD_SWEEP_CLEAN_TIMEOUT`). `board-clean` cleans both `completed` and `archived` cards after 30 minutes under the keep guards. It works on all hosts at the same time and cleans one card at a time per host, so a slow or unreachable host holds up only its own cards. A card listed on one host but dispatched to another is cleaned last, after every host is done. The lifecycle table is in [Fleet watch](fleet-watch.md), Board status table | `~/.local/state/agent-team/board-sweep.log` (override `BOARD_SWEEP_LOG`) | Same |
 | `wrap-up-daily` | `0 10,22 * * *` | Every Orca host | Wrapper runs `script/wrap-up.sh --daily`: the prune per repo (#1853), build caches, old logs, `brew cleanup -s`, `bun pm cache rm`, a git gc per repo (#2625), free space before and after (see "Daily disk cleanup") | `~/.orca/logs/wrap-up-daily.log` (override `WRAP_UP_DAILY_LOG`); detail in `wrap-up-daily-detail.log` | Same |
 | `sync-team-skills-drift` | `0 6 * * *` | Coordinator only | Wrapper runs `script/automation-precheck-sync-drift.sh`, which runs `script/agent-team.sh check <project>` for each project root | `SYNC_DRIFT_LOG` (default `~/.local/state/agent-team/sync-team-skills-drift.log`) | Same |
@@ -53,6 +53,19 @@ On macOS, `script/install-fleet-automations.sh` installs OS-native LaunchAgents 
 | `com.dotfiles.fleet-health-medium` | Every 3600 s (`RunAtLoad`) | Coordinator | `fleet-health-check.sh --tier medium --auto-heal --alert --out-dir <state>` (writes `fleet-health-medium.{json,md}`, gets `FLEET_HEALTH_DB_PROBE`) |
 | `com.dotfiles.fleet-health-deep` | Daily at 04:00 | Coordinator | `fleet-health-check.sh --tier deep --auto-heal --alert --out-dir <state>` (writes `fleet-health-daily.{json,md}` with 7-day trends, gets `FLEET_HEALTH_DB_PROBE`) |
 | `com.dotfiles.coordinator-watch` | Every 300 s (`RunAtLoad`) | `backup` hosts in `coordinator.conf` | `fleet-health-check.sh --tier fast --alert --out-dir <state>` with `FLEET_HEALTH_HOSTS=<coordinator>` |
+
+## Automatic orphan terminal and settled worktree sweep
+
+Each `fleet-watch.py` pass (and `--sweep-dry-run` in read only mode) runs two cleanup sweeps across all fleet hosts (#3230):
+
+1. **Orphan terminal sweep (`orphan_terminal_sweep`)**: closes unheld worker (`#N|role`) and automation run terminals idle for 15 minutes (finished automation runs close without waiting), and also closes idle (15 minute) `Setup` and worktree-named shell terminals on linked non-main, non-protected worker worktrees with no live dispatch and no live agent terminal. Every close goes through `close_guard`, so coordinator, lead, and live terminals stay open.
+2. **Settled worktree sweep (`finished_worktree_sweep`)**: removes settled linked worker worktrees across all fleet hosts via `orca worktree rm [--environment <host>] --worktree path:<path> --delete-branch` (without `--force`, so Orca itself fails safe if files changed or terminals have not exited). Before removal, every guard must pass:
+   - Linked non-main, non-bare, non-pinned Git worktree, not in `repo_roots`, not under `orca-rh` (`wrap-up.sh` handles `orca-rh` under its own 24 hour rule), not matching protected names or prefixes (`_checks*`, `spookfish`, `sailfish`, `walk-*`, `slot-*`, `muggle-*`, `lead-*`, `_live-check`, `evidence`, `shots`, `wt`), and not on a protected or `archive/*` branch (`main`, `master`, `staging`, `production`, `HEAD`, `archive/*`).
+   - No live dispatch (including pending stall restarts), no live agent, worker, run, or guarded terminal, and no terminal with recent or unknown output age.
+   - GitHub open PR list is readable and under the 50 row cap, with no open PR matching the branch or commit SHA.
+   - Past the 5 minute grace window since `lastActivityAt`, terminal output, and PR update.
+   - On-host git and lock probe confirms no `.lock` file (`<path>.lock` or `<path>/.lock`), a clean working tree (including untracked files), and no unmerged local commits (on-disk `HEAD` is an ancestor of `origin/main` or `origin/master`, or matches a `MERGED` PR's `headRefOid`). Unmerged commits on closed, completed, post-merge, or detached worktrees are always kept. Each removal logs path, host, branch, full commit SHA, and reason.
+   - Fail closed: any host or repo whose worker list, terminal list, worktree list, git probe, or GitHub PR list cannot be read (or hits the open PR cap) performs zero deletions.
 
 ## Scheduled worktree cleanup round (not installed)
 

@@ -18,6 +18,7 @@ once per head (babysit.per_pass_cap, default 2). Fix workers and shipping runs s
 Counts every active Dispatch, including descendants. Restarts a stalled worker only when this pass started it.
 """
 import argparse
+import base64
 import calendar
 import collections
 import contextlib
@@ -5175,10 +5176,327 @@ def host_workers(rpc_call, on):
 
 
 ORPHAN_IDLE_SECONDS = 15 * 60
+WORKTREE_SWEEP_GRACE_SECONDS = 5 * 60
+_PR_OPEN_TRUNCATION_LIMIT = 50
 _WORKER_TITLE_RE = re.compile(r'^#\d+\|[\w-]+')
 _RUN_TITLE_RE = re.compile(r'^([\w.-]+) run \d+\b')
 _RUN_WORKTREE_RE = re.compile(r'^auto-([\w.-]+)-run-\d+')
 RUN_ENDED_STATUSES = frozenset({'completed'})  # automation run records; other statuses are not known to end a run
+_PROTECTED_WORKTREE_NAMES = frozenset({
+    'spookfish', 'sailfish', 'muggle-scratch', 'muggle-live',
+    '_live-check', 'evidence', 'shots', 'wt', 'orca-rh',
+})
+_PROTECTED_WORKTREE_PREFIXES = ('_checks', 'walk-', 'slot-', 'muggle-', '_live-check', 'lead-')
+_PROTECTED_WORKTREE_BRANCHES = frozenset({'main', 'master', 'staging', 'production', 'head'})
+_WTCHK_RE = re.compile(r'WTCHK\|(\d+)\|([01])\|([01u])\|([01u])\|([0-9a-f]{40,64}|u)\|EOR')
+_COMMIT_SHA_RE = re.compile(r'^[0-9a-f]{40,64}$')
+_REMOTE_WT_SAFETY_PY = '\n'.join((
+    'import base64, json, os, subprocess, sys',
+    'paths = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))',
+    'def g(p, *a):',
+    '    try:',
+    '        return subprocess.run(["git", "-C", p, "--no-optional-locks", *a], capture_output=True, text=True, timeout=10)',
+    '    except Exception:',
+    '        return None',
+    'for i, p in enumerate(paths):',
+    '    lk = 1 if (os.path.exists(p + ".lock") or os.path.exists(os.path.join(p, ".lock"))) else 0',
+    '    d, m, h = "u", "u", "u"',
+    '    if os.path.isdir(p):',
+    '        r = g(p, "status", "--porcelain", "--untracked-files=all")',
+    '        if r is not None and r.returncode == 0:',
+    '            d = "1" if r.stdout.strip() else "0"',
+    '        rh = g(p, "rev-parse", "HEAD")',
+    '        if rh is not None and rh.returncode == 0:',
+    '            h = rh.stdout.strip()',
+    '        m = "0"',
+    '        for ref in ("refs/remotes/origin/main", "refs/remotes/origin/master"):',
+    '            rv = g(p, "rev-parse", "--verify", "-q", ref)',
+    '            if rv is not None and rv.returncode == 0:',
+    '                rm = g(p, "merge-base", "--is-ancestor", "HEAD", ref)',
+    '                m = "1" if (rm is not None and rm.returncode == 0) else ("0" if (rm is not None and rm.returncode == 1) else "u")',
+    '                break',
+    '    print("WTCHK|%d|%d|%s|%s|%s|EOR" % (i, lk, d, m, h))',
+))
+
+
+def _norm_worktree_path(path):
+    if not isinstance(path, str):
+        return ''
+    cleaned = path.strip()
+    return '/' if cleaned == '/' else cleaned.rstrip('/')
+
+
+def _path_overlaps(path, targets):
+    if not path:
+        return False
+    for target in targets:
+        if not target:
+            continue
+        if path == target or path.startswith(target + '/') or target.startswith(path + '/'):
+            return True
+    return False
+
+
+def _is_idle_ms(last, now, threshold):
+    return (not isinstance(last, bool) and isinstance(last, (int, float)) and last > 0
+            and now - last / 1000.0 >= threshold)
+
+
+def _is_protected_worktree_path(path):
+    """True when `path` is empty, root, or matches a protected workspace name or prefix (#3230)."""
+    norm = _norm_worktree_path(path)
+    if not norm or norm == '/':
+        return True
+    parts = [p for p in norm.split('/') if p]
+    if not parts:
+        return True
+    base = parts[-1]
+    if base in _PROTECTED_WORKTREE_NAMES or any(base.startswith(p) for p in _PROTECTED_WORKTREE_PREFIXES):
+        return True
+    for seg in parts[:-1]:
+        if (seg in ('spookfish', 'sailfish', 'muggle-scratch', 'muggle-live', 'orca-rh')
+                or seg.startswith(('muggle-', 'walk-', 'slot-', '_checks', 'lead-'))):
+            return True
+    return False
+
+
+def _is_protected_worktree_branch(branch):
+    low = (branch or '').strip().lower()
+    if not low:
+        return False
+    return low in _PROTECTED_WORKTREE_BRANCHES or low.startswith('archive/')
+
+
+def _host_worktrees(rpc_call, env):
+    """List worktree dicts on `env`, or None when unreadable or truncated (fail closed)."""
+    try:
+        listed = rpc_call('worktree', 'list', *_env_args(env))
+    except SEND_ERRORS:
+        return None
+    if not isinstance(listed, dict) or listed.get('truncated') is True:
+        return None
+    rows = listed.get('worktrees')
+    if not isinstance(rows, list):
+        return None
+    return [w for w in rows if isinstance(w, dict)]
+
+
+def _main_worktree_paths(config, worktrees):
+    """Normalized main checkout paths from config repo_roots and Orca worktree list entries."""
+    mains = set()
+    cfg = config if isinstance(config, dict) else {}
+    for source in (cfg.get('repo_roots'), (cfg.get('babysit') or {}).get('repo_roots'),
+                   (cfg.get('issue_scan') or {}).get('repo_roots')):
+        for p in iter_repo_root_paths(source):
+            norm = _norm_worktree_path(p)
+            if norm:
+                mains.add(norm)
+    for wt in worktrees or ():
+        if not isinstance(wt, dict):
+            continue
+        git_info = wt.get('git') if isinstance(wt.get('git'), dict) else {}
+        if wt.get('isMainWorktree') is True or git_info.get('isMainWorktree') is True:
+            norm = _norm_worktree_path(wt.get('path') or git_info.get('path') or '')
+            if norm:
+                mains.add(norm)
+    return mains
+
+
+def _is_linked_worker_worktree(wt, main_paths):
+    """True only for a linked non-main, non-bare, non-pinned, non-protected Git worker worktree (#3230)."""
+    if not isinstance(wt, dict) or wt.get('isArchived') or wt.get('isPinned'):
+        return False
+    git_info = wt.get('git') if isinstance(wt.get('git'), dict) else {}
+    is_main = wt.get('isMainWorktree')
+    if is_main is None:
+        is_main = git_info.get('isMainWorktree')
+    if is_main is not False or git_info.get('isMainWorktree') is True:
+        return False
+    if wt.get('isBare') or git_info.get('isBare'):
+        return False
+    project_id = str(wt.get('projectId') or '').strip()
+    if project_id.startswith(('folder:', 'repo:')):
+        return False
+    path = _norm_worktree_path(wt.get('path') or '')
+    if not path or _is_protected_worktree_path(path) or _path_overlaps(path, main_paths):
+        return False
+    branch = _git_branch_short_from_ref(wt.get('branch') or git_info.get('branch') or '')
+    if _is_protected_worktree_branch(branch):
+        return False
+    return True
+
+
+def _local_worktree_git_safety(path, run=subprocess.run):
+    """Inspect a local worktree for lock files, dirty state, HEAD SHA, and origin/main ancestry (#3230).
+
+    Returns {'locked': bool, 'dirty': bool, 'in_main': bool, 'head': sha} or None when unreadable (fail closed)."""
+    norm = _norm_worktree_path(path)
+    if not norm or not os.path.isdir(norm):
+        return None
+    locked = os.path.exists(norm + '.lock') or os.path.exists(os.path.join(norm, '.lock'))
+
+    def git_call(*args):
+        try:
+            return run(['git', '-C', norm, '--no-optional-locks', *args], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    st = git_call('status', '--porcelain', '--untracked-files=all')
+    if st is None or getattr(st, 'returncode', 1) != 0:
+        return None
+    dirty = bool((getattr(st, 'stdout', '') or '').strip())
+    hd = git_call('rev-parse', 'HEAD')
+    if hd is None or getattr(hd, 'returncode', 1) != 0:
+        return None
+    head = (getattr(hd, 'stdout', '') or '').strip()
+    if not _COMMIT_SHA_RE.match(head):
+        return None
+    in_main = False
+    for ref in ('refs/remotes/origin/main', 'refs/remotes/origin/master'):
+        rv = git_call('rev-parse', '--verify', '-q', ref)
+        if rv is not None and getattr(rv, 'returncode', 1) == 0:
+            rm = git_call('merge-base', '--is-ancestor', 'HEAD', ref)
+            if rm is None:
+                return None
+            rc = getattr(rm, 'returncode', 2)
+            if rc == 0:
+                in_main = True
+            elif rc == 1:
+                in_main = False
+            else:
+                return None
+            break
+    return {'locked': locked, 'dirty': dirty, 'in_main': in_main, 'head': head}
+
+
+def _parse_remote_worktree_safety(lines, paths):
+    """Parse batched WTCHK lines from a remote probe terminal into {path: safety_dict_or_None} (#3230)."""
+    if not any(str(line).strip() == PROBE_END_LINE for line in lines or ()):
+        return {}
+    out = {}
+    for line in lines or ():
+        match = _WTCHK_RE.search(str(line))
+        if not match:
+            continue
+        idx = int(match.group(1))
+        if idx < 0 or idx >= len(paths):
+            continue
+        locked = match.group(2) == '1'
+        d_tok, m_tok, h_tok = match.group(3), match.group(4), match.group(5)
+        if d_tok == 'u' or m_tok == 'u' or h_tok == 'u':
+            out[paths[idx]] = None
+        else:
+            out[paths[idx]] = {
+                'locked': locked,
+                'dirty': d_tok == '1',
+                'in_main': m_tok == '1',
+                'head': h_tok,
+            }
+    return out
+
+
+def _remote_worktrees_git_safety(rpc_call, env, paths, worktrees):
+    """Probe candidate worktrees on remote host `env` in one temporary probe terminal (#3230). Fail closed on error."""
+    if not paths:
+        return {}
+    rows = [r for r in worktrees or () if isinstance(r, dict) and r.get('path') and not r.get('isArchived')]
+    rows.sort(key=lambda r: not r.get('isMainWorktree'))
+    if not rows:
+        return {}
+    script_b64 = base64.b64encode(_REMOTE_WT_SAFETY_PY.encode('utf-8')).decode('ascii')
+    paths_b64 = base64.b64encode(json.dumps(list(paths)).encode('utf-8')).decode('ascii')
+    cmd = 'python3 -c "import base64,sys;exec(base64.b64decode(sys.argv[1]))" %s %s; echo %s' % (
+        script_b64, paths_b64, PROBE_END_LINE,
+    )
+    try:
+        created = rpc_call('terminal', 'create', '--environment', env,
+                           '--worktree', 'path:%s' % rows[0]['path'], '--command', cmd)
+    except SEND_ERRORS:
+        return {}
+    handle = ((created or {}).get('terminal') or {}).get('handle')
+    if not handle:
+        return {}
+    try:
+        read = _probe_output_until_end(rpc_call, env, handle, PROBE_DEADLINE_SECONDS)
+    except SEND_ERRORS:
+        return {}
+    finally:
+        close_worker_terminal(rpc_call, handle, env)
+    tail = ((read or {}).get('terminal') or {}).get('tail') or []
+    return _parse_remote_worktree_safety(tail, paths)
+
+
+def _worktrees_git_safety(rpc_call, env, paths, worktrees):
+    """Map each candidate worktree path on `env` to its git+lock safety dict, or None when unreadable."""
+    if not env:
+        return {p: _local_worktree_git_safety(p) for p in paths}
+    return _remote_worktrees_git_safety(rpc_call, env, paths, worktrees)
+
+
+def _worktree_github_repo(wt, config):
+    """owner/repo for a worktree from Orca projectId (`github:owner/repo`), else config repo_roots."""
+    if isinstance(wt, dict):
+        pid = str(wt.get('projectId') or '').strip()
+        if pid.startswith('github:'):
+            repo = pid[len('github:'):].strip()
+            if '/' in repo:
+                return repo
+        path = _norm_worktree_path(wt.get('path') or '')
+        if path:
+            return repo_for_worker({'workspace': path}, config) or ''
+    return ''
+
+
+def _is_setup_or_worktree_shell(title, path):
+    """True for an Orca `Setup` terminal or a default shell terminal titled after its worktree folder."""
+    if not path:
+        return False
+    stripped = title.strip()
+    if stripped == 'Setup':
+        return True
+    base = path.split('/')[-1]
+    return bool(base) and stripped == base
+
+
+def _terminal_holds_worktree(t, live_handles):
+    """True when terminal `t` is a live agent, active worker/run, or guarded terminal holding its worktree."""
+    handle = t.get('handle') or ''
+    if not handle or handle in live_handles or close_guard(handle):
+        return True
+    if t.get('connected') is False:
+        return False
+    if t.get('agentIdentity'):
+        return True
+    title = str(t.get('title') or '')
+    return bool(_WORKER_TITLE_RE.match(title) or _RUN_TITLE_RE.match(title))
+
+
+def _sweep_live_state(rows, hosts, state=None):
+    """Return (unread_envs, live_handles, live_paths) for terminal and worktree sweeps."""
+    names = environment_name_by_id() if any(hosts or ()) else {}
+    unread, live_handles, live_paths = set(_UNREAD_WORKER_HOSTS), set(), set()
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        host = row.get('_host') or ''
+        if row.get('_host_read') is False:
+            unread.add(names.get(host) or host)
+        if not holds_pass_terminal(row):
+            continue
+        live_handles.add(row.get('_host_terminal') or worker_terminal_handle(row))
+        ws = row.get('_host_workspace') or worker_checkout_path(row)
+        live_paths.add(_norm_worktree_path(ws.split('::', 1)[1] if '::' in ws else ws))
+    if isinstance(state, dict):
+        for pend in (state.get('stall_pending_start') or {}).values():
+            if not isinstance(pend, dict) or pend.get('started') or pend.get('gave_up'):
+                continue
+            snap = pend.get('row_snapshot')
+            if isinstance(snap, dict):
+                ws = snap.get('_host_workspace') or worker_checkout_path(snap)
+                live_paths.add(_norm_worktree_path(ws.split('::', 1)[1] if '::' in ws else ws))
+    live_handles.discard('')
+    live_paths.discard('')
+    return unread, live_handles, live_paths
 
 
 def run_terminal_job(title, path):
@@ -5213,31 +5531,19 @@ def run_tail_finished(rpc_call, handle, env, job):
 
 
 def orphan_terminal_sweep(config, now, rpc_call, hosts, rows, dry_run=None):
-    """Close a worker (`#N|role`), automation run (`<job> run N`) or `auto-<job>-run-<n>` worktree terminal that no
-    live row holds on each fleet host (#1963). It closes when idle 15 minutes or more. A run terminal whose job has
-    finished closes without that wait (#2002): its Orca run record is `completed`, or its tail has the job's
-    `ok <job>` or `FAILED <job>` reply line. Workers never use the finished test. `hosts` are environment names,
-    '' for this host; `rows` are the pass's fleet_rows. A host whose terminal list cannot be read, whose rows carry
-    `_host_read: False`, or whose worker list fleet_rows could not read, is skipped. A terminal with no
-    lastOutputAt counts as not idle. Closing goes through close_worker_terminal, so close_guard keeps the
-    coordinator's and live terminals. With `dry_run`, each terminal it would close is passed to dry_run as one line
-    and nothing is closed. Returns the handles closed."""
-    names = environment_name_by_id() if any(hosts or ()) else {}
+    """Close orphaned worker (`#N|role`), automation run (`<job> run N` or `auto-<job>-run-<n>`), `Setup`, and
+    default worktree-named shell terminals that no live row holds on each fleet host (#1963, #3230). Worker, `Setup`,
+    and worktree-named shell terminals close when idle 15 minutes or more; `Setup` and worktree-named shell terminals
+    also require a linked non-main, non-protected worker worktree with no live dispatch and no live agent terminal
+    (failing closed if `worktree list` cannot be read). A run terminal whose job has finished closes without that
+    wait (#2002): its Orca run record is `completed`, or its tail has the job's `ok <job>` or `FAILED <job>` reply
+    line. `hosts` are environment names, '' for this host; `rows` are the pass's fleet_rows. A host whose terminal
+    list cannot be read, whose rows carry `_host_read: False`, or whose worker list fleet_rows could not read, is
+    skipped. A terminal with no lastOutputAt counts as not idle. Closing goes through close_worker_terminal, so
+    close_guard keeps the coordinator's and live terminals. With `dry_run`, each terminal it would close is passed
+    to dry_run as one line and nothing is closed. Returns the handles closed."""
     ended_by_env = {}
-    unread, live_handles, live_paths = set(_UNREAD_WORKER_HOSTS), set(), set()
-    for row in rows or ():
-        if not isinstance(row, dict):
-            continue
-        host = row.get('_host') or ''
-        if row.get('_host_read') is False:
-            unread.add(names.get(host) or host)
-        if not holds_pass_terminal(row):
-            continue
-        live_handles.add(row.get('_host_terminal') or worker_terminal_handle(row))
-        ws = row.get('_host_workspace') or worker_checkout_path(row)
-        live_paths.add(ws.split('::', 1)[1] if '::' in ws else ws)
-    live_handles.discard('')
-    live_paths.discard('')
+    unread, live_handles, live_paths = _sweep_live_state(rows, hosts)
     closed = []
     for env in hosts or ():
         if env in unread:
@@ -5248,28 +5554,252 @@ def orphan_terminal_sweep(config, now, rpc_call, hosts, rows, dry_run=None):
             continue
         if not isinstance(terms, list):
             continue
+        closing_handles = set()
+        shell_candidates = []
         for t in terms:
             if not isinstance(t, dict) or not t.get('handle'):
                 continue
             handle, title = t['handle'], str(t.get('title') or '')
-            path = str(t.get('worktreePath') or '').rstrip('/')
+            path = _norm_worktree_path(t.get('worktreePath') or '')
             if not (_WORKER_TITLE_RE.match(title) or _RUN_TITLE_RE.match(title)
                     or _RUN_WORKTREE_RE.match(path.split('/')[-1])):
+                if _is_setup_or_worktree_shell(title, path) and not t.get('agentIdentity'):
+                    shell_candidates.append((t, handle, title, path))
                 continue
-            if handle in live_handles or (path and path in live_paths) or close_guard(handle):
+            if handle in live_handles or _path_overlaps(path, live_paths) or close_guard(handle):
                 continue
             last = t.get('lastOutputAt')  # ms; 0 or a bool is no known output time
-            idle = (not isinstance(last, bool) and isinstance(last, (int, float)) and last > 0
-                    and now - last / 1000.0 >= ORPHAN_IDLE_SECONDS)
+            idle = _is_idle_ms(last, now, ORPHAN_IDLE_SECONDS)
             job = '' if _WORKER_TITLE_RE.match(title) else run_terminal_job(title, path)
             if not idle and not (job and _run_job_finished(rpc_call, env, handle, path, job, ended_by_env)):
                 continue
             if dry_run is not None:
                 how = 'idle %dm' % ((now - last / 1000.0) // 60) if idle else 'run finished'
                 dry_run('orphan sweep: would close %s (%s) on %s, %s' % (handle, title, env or 'this host', how))
+                closing_handles.add(handle)
+            elif close_worker_terminal(rpc_call, handle, env) == 'closed':
+                closed.append(handle)
+                closing_handles.add(handle)
+        if not shell_candidates:
+            continue
+        worktrees = _host_worktrees(rpc_call, env)
+        if worktrees is None:
+            continue
+        main_paths = _main_worktree_paths(config, worktrees)
+        linked_paths = {
+            _norm_worktree_path(wt.get('path') or '')
+            for wt in worktrees if _is_linked_worker_worktree(wt, main_paths)
+        }
+        held_paths = set(live_paths)
+        for other in terms:
+            if not isinstance(other, dict) or not other.get('handle') or other['handle'] in closing_handles:
+                continue
+            if _terminal_holds_worktree(other, live_handles):
+                op = _norm_worktree_path(other.get('worktreePath') or '')
+                if op:
+                    held_paths.add(op)
+        for t, handle, title, path in shell_candidates:
+            if handle in live_handles or close_guard(handle):
+                continue
+            if path not in linked_paths or _path_overlaps(path, held_paths):
+                continue
+            last = t.get('lastOutputAt')
+            if not _is_idle_ms(last, now, ORPHAN_IDLE_SECONDS):
+                continue
+            if dry_run is not None:
+                dry_run('orphan sweep: would close %s (%s) on %s, idle %dm' % (
+                    handle, title, env or 'this host', (now - last / 1000.0) // 60))
             elif close_worker_terminal(rpc_call, handle, env) == 'closed':
                 closed.append(handle)
     return closed
+
+
+def finished_worktree_sweep(config, state, now, rpc_call, hosts, rows,
+                            pr_fetch=None, open_pr_fetch=None, git_safety=None, dry_run=None):
+    """Remove settled linked worker worktrees across fleet hosts via `orca worktree rm --delete-branch` (#3230).
+
+    Removes a worktree only when all hold: it is a linked non-main worker worktree (not protected, not `lead-*`,
+    not under `orca-rh`, not pinned, not on a protected or `archive/*` branch), no live dispatch or live
+    agent/guarded terminal holds it, GitHub open PRs for its repo were read cleanly and none matches its branch
+    or head, it is past WORKTREE_SWEEP_GRACE_SECONDS (5 min), and the host git+lock check confirms no `.lock`
+    file, a clean working tree (including untracked files), and no unmerged local commits (on-disk HEAD is an
+    ancestor of `origin/main` or `origin/master`, OR matches a `MERGED` PR's `headRefOid`). Runs without
+    `--force` so Orca also fails safe. Fails closed with zero deletions when any worker, terminal, worktree, git
+    probe, or GitHub PR list cannot be read. Returns `[(env, path), ...]` removed (empty under `dry_run`)."""
+    pr_fetch = pr_fetch or fetch_prs
+    open_pr_fetch = open_pr_fetch or fetch_open_prs
+    git_safety = git_safety or _worktrees_git_safety
+    hosts = sweep_hosts(config) if hosts is None else hosts
+    unread, live_handles, live_paths = _sweep_live_state(rows, hosts, state)
+    seen = state.setdefault('worktree_sweep_seen', {}) if isinstance(state, dict) else None
+    open_prs_by_repo, all_prs_by_repo = {}, {}
+
+    def get_open_prs(repo):
+        if repo not in open_prs_by_repo:
+            try:
+                res = open_pr_fetch(repo)
+            except (*SEND_ERRORS, OSError, subprocess.SubprocessError, ValueError):
+                res = None
+            if isinstance(res, list) and len(res) >= _PR_OPEN_TRUNCATION_LIMIT:
+                log_fleet_watch('worktree sweep: skipping %s (open PR list hit %d row cap)' % (
+                    repo, _PR_OPEN_TRUNCATION_LIMIT))
+                res = None
+            open_prs_by_repo[repo] = res if isinstance(res, list) else None
+        return open_prs_by_repo[repo]
+
+    def get_all_prs(repo):
+        if repo not in all_prs_by_repo:
+            try:
+                res = pr_fetch(repo)
+            except (*SEND_ERRORS, OSError, subprocess.SubprocessError, ValueError):
+                res = None
+            all_prs_by_repo[repo] = res if isinstance(res, list) else None
+        return all_prs_by_repo[repo]
+
+    removed = []
+    for env in hosts or ():
+        if pass_deadline_reached():
+            break
+        if env in unread:
+            continue
+        try:
+            terms = (rpc_call('terminal', 'list', *_env_args(env)) or {}).get('terminals')
+        except SEND_ERRORS:
+            continue
+        if not isinstance(terms, list):
+            continue
+        worktrees = _host_worktrees(rpc_call, env)
+        if worktrees is None:
+            continue
+        main_paths = _main_worktree_paths(config, worktrees)
+        listed_paths = {_norm_worktree_path(wt.get('path') or '') for wt in worktrees}
+        listed_paths.discard('')
+        if seen is not None and dry_run is None:
+            prefix = env + '::'
+            for key in list(seen):
+                if key.startswith(prefix) and key[len(prefix):] not in listed_paths:
+                    seen.pop(key, None)
+        candidates = []
+        for wt in worktrees:
+            if pass_deadline_reached():
+                break
+            if not _is_linked_worker_worktree(wt, main_paths):
+                continue
+            path = _norm_worktree_path(wt.get('path') or '')
+            if _path_overlaps(path, live_paths):
+                continue
+            grace = WORKTREE_SWEEP_GRACE_SECONDS
+            held = False
+            for t in terms:
+                if not isinstance(t, dict):
+                    continue
+                t_path = _norm_worktree_path(t.get('worktreePath') or '')
+                if not t_path or not (t_path == path or t_path.startswith(path + '/')):
+                    continue
+                if _terminal_holds_worktree(t, live_handles):
+                    held = True
+                    break
+                if not _is_idle_ms(t.get('lastOutputAt'), now, grace):
+                    held = True
+                    break
+            if held:
+                continue
+            git_info = wt.get('git') if isinstance(wt.get('git'), dict) else {}
+            branch = _git_branch_short_from_ref(wt.get('branch') or git_info.get('branch') or '')
+            head = str(wt.get('head') or git_info.get('head') or '').strip()
+            repo = _worktree_github_repo(wt, config)
+            if not repo:
+                continue
+            open_prs = get_open_prs(repo)
+            if open_prs is None:
+                continue
+            if any(isinstance(p, dict) and ((branch and p.get('headRefName') == branch)
+                                            or (head and p.get('headRefOid') == head))
+                   for p in open_prs):
+                continue
+            settled_prs = []
+            if branch:
+                all_prs = get_all_prs(repo)
+                if all_prs is None:
+                    continue
+                if any(isinstance(p, dict) and p.get('state') == 'OPEN' and p.get('headRefName') == branch
+                       for p in all_prs):
+                    continue
+                settled_prs = [
+                    p for p in all_prs
+                    if isinstance(p, dict)
+                    and p.get('state') in ('MERGED', 'CLOSED')
+                    and (p.get('headRefName') == branch or (head and p.get('headRefOid') == head))
+                ]
+                if not settled_prs and str(wt.get('workspaceStatus') or '').strip() != 'completed':
+                    continue
+            pr_timestamps = [ts for p in settled_prs for ts in (_parse_iso_ts(p.get('updatedAt')),) if ts is not None]
+            if pr_timestamps and now - max(pr_timestamps) < grace:
+                continue
+            last_act = wt.get('lastActivityAt')
+            if not isinstance(last_act, bool) and isinstance(last_act, (int, float)) and last_act > 0:
+                if now - last_act / 1000.0 < grace:
+                    continue
+            else:
+                if seen is None:
+                    continue
+                skey = '%s::%s' % (env, path)
+                first_seen = seen.get(skey)
+                if isinstance(first_seen, bool) or not isinstance(first_seen, (int, float)):
+                    if dry_run is None:
+                        seen[skey] = now
+                    continue
+                if now - first_seen < grace:
+                    continue
+            candidates.append((path, branch, repo, open_prs))
+        if not candidates or pass_deadline_reached():
+            continue
+        safety_map = git_safety(rpc_call, env, [c[0] for c in candidates], worktrees)
+        if not isinstance(safety_map, dict):
+            continue
+        for path, branch, repo, open_prs in candidates:
+            if pass_deadline_reached():
+                break
+            safety = safety_map.get(path)
+            if not isinstance(safety, dict):
+                continue
+            if safety.get('locked') is not False or safety.get('dirty') is not False:
+                continue
+            disk_head = str(safety.get('head') or '').strip()
+            if not _COMMIT_SHA_RE.match(disk_head):
+                continue
+            if any(isinstance(p, dict) and p.get('headRefOid') == disk_head for p in open_prs):
+                continue
+            reason = ''
+            if safety.get('in_main') is True:
+                reason = 'in_main'
+            else:
+                all_prs = get_all_prs(repo)
+                if all_prs is None:
+                    continue
+                merged_match = next(
+                    (p for p in all_prs
+                     if isinstance(p, dict) and p.get('state') == 'MERGED' and p.get('headRefOid') == disk_head),
+                    None,
+                )
+                if merged_match is None:
+                    continue
+                reason = 'PR #%s MERGED' % merged_match.get('number')
+            if dry_run is not None:
+                dry_run('worktree sweep: would remove %s (%s) on %s' % (path, reason, env or 'this host'))
+            else:
+                try:
+                    rpc_call('worktree', 'rm', *_env_args(env), '--worktree', 'path:' + path, '--delete-branch')
+                except SEND_ERRORS as error:
+                    log_fleet_watch('worktree sweep: failed to remove %s on %s: %r' % (
+                        path, env or 'this host', error))
+                    continue
+                log_fleet_watch('worktree sweep: removed %s on %s branch=%s commit=%s reason=%s' % (
+                    path, env or 'local', branch or '(detached)', disk_head, reason))
+                if seen is not None:
+                    seen.pop('%s::%s' % (env, path), None)
+                removed.append((env, path))
+    return removed
 
 
 def _run_job_finished(rpc_call, env, handle, path, job, ended_by_env):
@@ -17676,7 +18206,9 @@ def _main():
         hosts = sweep_hosts(config)
         workers = fleet_rows(config, workers, hosts, rpc, state)
         protect_pass_terminals(config, workers)
-        orphan_terminal_sweep(config, time.time(), rpc, hosts, workers, dry_run=print)
+        now_dry = time.time()
+        orphan_terminal_sweep(config, now_dry, rpc, hosts, workers, dry_run=print)
+        finished_worktree_sweep(config, state, now_dry, rpc, hosts, workers, dry_run=print)
         return 0
 
     if not args.state:
@@ -17983,6 +18515,15 @@ def _main():
     notices += run_phase('local_network', local_network_phase, [])
     idle_extra, idle_log = run_phase('idle_seat', idle_seat, ([], []))
     notices += idle_extra
+    open_prs_cache = {}
+
+    def fetch_open_once(repo):
+        if gh_read_only:
+            return None
+        if repo not in open_prs_cache:
+            open_prs_cache[repo] = fetch_open_prs(repo)
+        return open_prs_cache[repo]
+
     if inventory_ok:
         # Without the pass rows every worker looks gone: no reap, no sweep, and the reaper book is kept.
         notices += run_phase('reap', lambda: start_unknown_reaper(config, state, now, workers, rpc, _release_row), [])
@@ -17991,6 +18532,19 @@ def _main():
         swept = run_phase('sweep', lambda: orphan_terminal_sweep(config, now, rpc, sweep_hosts(config), workers), [])
         if swept:
             print('fleet-watch: closed %d orphan terminal(s): %s' % (len(swept), ' '.join(swept)))
+        if not gh_read_only:
+            removed_wts = run_phase(
+                'worktree_sweep',
+                lambda: finished_worktree_sweep(
+                    config, state, now, rpc, sweep_hosts(config), workers,
+                    pr_fetch=fetch_once, open_pr_fetch=fetch_open_once,
+                ),
+                [],
+                catch=True,
+            )
+            if removed_wts:
+                print('fleet-watch: removed %d finished worktree(s): %s' % (
+                    len(removed_wts), ' '.join('%s:%s' % (e or 'local', p) for e, p in removed_wts)))
 
     pass_phase('babysit')
     if gh_read_only:
@@ -18041,17 +18595,15 @@ def _main():
                 return []
 
         notices += run_phase('tracking_epics', tracking_epics, [])
-        open_prs_cache = {}
 
         def handoff_pr(repo, number):
             row = next((r for r in (fetch_once(repo) or []) if isinstance(r, dict) and r.get('number') == number), None)
             if row is not None:
                 return row
-            if repo not in open_prs_cache:
-                open_prs_cache[repo] = fetch_open_prs(repo)
-            if not isinstance(open_prs_cache[repo], list):
+            listed_open = fetch_open_once(repo)
+            if not isinstance(listed_open, list):
                 return None
-            return next((r for r in open_prs_cache[repo] if isinstance(r, dict) and r.get('number') == number), False)
+            return next((r for r in listed_open if isinstance(r, dict) and r.get('number') == number), False)
 
         def handoff_closed_issues(repo):
             return {r.get('number') for r in fetch_closed_issue_rows(repo) or [] if isinstance(r, dict)}
