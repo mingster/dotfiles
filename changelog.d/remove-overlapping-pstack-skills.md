@@ -1,0 +1,1 @@
+- Skills: delete 11 overlapping self-built Tier-1 skills in `.agents/skills/` now superseded by native pstack and cursor-team-kit skills, and drop the `rename=tdd tdd-bugfix` workaround in `script/.pstack-template-upstream` so upstream pstack `tdd` is used directly (#3177).
