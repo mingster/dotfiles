@@ -1,0 +1,1 @@
+- `script/worker-startup.sh`: query only non-released `--terminal-state` buckets (`active`, `reclaimable`, `retained`, `release_pending`, `release_unknown`) in `fleet_worker_pages()` and deduplicate by `dispatchId`, skipping closed `released` history so dispatch avoids the 50-page cap while keeping fail-closed error handling (#3210).

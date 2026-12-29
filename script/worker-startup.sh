@@ -2491,65 +2491,80 @@ def worker_is_live(w):
     return True
 '
 
-# Read every page of fleet-wide workers (limit 100, following nextCursor up to 50 pages) with ORCA_TERMINAL_HANDLE cleared
-# so Orca does not scope results to the caller's run (#3185). Prints one {"ok":true,"result":{"workers":[...]}} on stdout;
-# returns non-zero with no partial output on any failure, bad JSON, ok:false, missing workers list, repeating cursor,
-# or cursor still remaining after page 50.
+# Read every page of fleet-wide non-released workers (limit 100, following nextCursor up to 50 pages per state) with
+# ORCA_TERMINAL_HANDLE cleared so Orca does not scope results to the caller's run (#3185, #3210). Skips `released`
+# history whose terminals are already closed and deduplicates by dispatchId across state queries. Prints one
+# {"ok":true,"result":{"workers":[...]}} on stdout; returns non-zero with no partial output on any failure, bad JSON,
+# ok:false, missing workers list, repeating cursor, or cursor still remaining after page 50 for any state.
 fleet_worker_pages() {
   "$python3" - "$orca" <<'PY'
 import json, os, subprocess, sys
 
 orca = sys.argv[1]
 env = dict(os.environ, ORCA_TERMINAL_HANDLE='')
+states = ('active', 'reclaimable', 'retained', 'release_pending', 'release_unknown')
 all_workers = []
-cursor = ''
-seen_cursors = set()
+seen_dispatches = set()
 max_pages = 50
 
-for page_num in range(1, max_pages + 1):
-    cmd = [orca, 'orchestration', 'worker-list', '--include-remote', '--limit', '100', '--json']
-    if cursor:
-        cmd.extend(['--cursor', cursor])
-    try:
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
-    except Exception as exc:
-        print(f'worker-startup: fleet worker-list page {page_num} failed: {exc}', file=sys.stderr)
-        sys.exit(1)
-    if proc.returncode != 0:
-        print(f'worker-startup: fleet worker-list page {page_num} exited {proc.returncode}', file=sys.stderr)
-        sys.exit(1)
-    try:
-        data = json.loads(proc.stdout)
-    except Exception:
-        print(f'worker-startup: fleet worker-list page {page_num} returned invalid JSON', file=sys.stderr)
-        sys.exit(1)
-    if not isinstance(data, dict) or data.get('ok') is False:
-        print(f'worker-startup: fleet worker-list page {page_num} returned ok:false or non-object', file=sys.stderr)
-        sys.exit(1)
-    res = data.get('result') if isinstance(data.get('result'), dict) else data
-    workers = res.get('workers')
-    if not isinstance(workers, list):
-        print(f'worker-startup: fleet worker-list page {page_num} missing workers list', file=sys.stderr)
-        sys.exit(1)
-    all_workers.extend(workers)
-    page_obj = res.get('page') if isinstance(res.get('page'), dict) else {}
-    next_cursor = res.get('nextCursor')
-    if next_cursor is None or next_cursor == '':
-        next_cursor = page_obj.get('nextCursor')
-    if next_cursor is None or next_cursor == '':
-        print(json.dumps({'ok': True, 'result': {'workers': all_workers}}, separators=(',', ':')))
-        sys.exit(0)
-    if not isinstance(next_cursor, str):
-        print(f'worker-startup: fleet worker-list page {page_num} returned non-string nextCursor', file=sys.stderr)
-        sys.exit(1)
-    if next_cursor in seen_cursors:
-        print(f'worker-startup: fleet worker-list cursor repeated on page {page_num}', file=sys.stderr)
-        sys.exit(1)
-    if page_num == max_pages:
-        print(f'worker-startup: fleet worker-list exceeded {max_pages} pages', file=sys.stderr)
-        sys.exit(1)
-    seen_cursors.add(next_cursor)
-    cursor = next_cursor
+for state in states:
+    cursor = ''
+    seen_cursors = set()
+    for page_num in range(1, max_pages + 1):
+        cmd = [
+            orca, 'orchestration', 'worker-list',
+            '--include-remote', '--terminal-state', state,
+            '--limit', '100', '--json',
+        ]
+        if cursor:
+            cmd.extend(['--cursor', cursor])
+        try:
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        except Exception as exc:
+            print(f'worker-startup: fleet worker-list ({state}) page {page_num} failed: {exc}', file=sys.stderr)
+            sys.exit(1)
+        if proc.returncode != 0:
+            print(f'worker-startup: fleet worker-list ({state}) page {page_num} exited {proc.returncode}', file=sys.stderr)
+            sys.exit(1)
+        try:
+            data = json.loads(proc.stdout)
+        except Exception:
+            print(f'worker-startup: fleet worker-list ({state}) page {page_num} returned invalid JSON', file=sys.stderr)
+            sys.exit(1)
+        if not isinstance(data, dict) or data.get('ok') is False:
+            print(f'worker-startup: fleet worker-list ({state}) page {page_num} returned ok:false or non-object', file=sys.stderr)
+            sys.exit(1)
+        res = data.get('result') if isinstance(data.get('result'), dict) else data
+        workers = res.get('workers')
+        if not isinstance(workers, list):
+            print(f'worker-startup: fleet worker-list ({state}) page {page_num} missing workers list', file=sys.stderr)
+            sys.exit(1)
+        for w in workers:
+            did = w.get('dispatchId') if isinstance(w, dict) else None
+            if isinstance(did, str) and did:
+                if did in seen_dispatches:
+                    continue
+                seen_dispatches.add(did)
+            all_workers.append(w)
+        page_obj = res.get('page') if isinstance(res.get('page'), dict) else {}
+        next_cursor = res.get('nextCursor')
+        if next_cursor is None or next_cursor == '':
+            next_cursor = page_obj.get('nextCursor')
+        if next_cursor is None or next_cursor == '':
+            break
+        if not isinstance(next_cursor, str):
+            print(f'worker-startup: fleet worker-list ({state}) page {page_num} returned non-string nextCursor', file=sys.stderr)
+            sys.exit(1)
+        if next_cursor in seen_cursors:
+            print(f'worker-startup: fleet worker-list ({state}) cursor repeated on page {page_num}', file=sys.stderr)
+            sys.exit(1)
+        if page_num == max_pages:
+            print(f'worker-startup: fleet worker-list ({state}) exceeded {max_pages} pages', file=sys.stderr)
+            sys.exit(1)
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+print(json.dumps({'ok': True, 'result': {'workers': all_workers}}, separators=(',', ':')))
 PY
 }
 
@@ -2887,7 +2902,7 @@ refuse_live_duplicate() { # <spec_file> <title> <run> <allow_reason> [<repo_sel>
   ref=$(started_issue_ref "$spec_file" "$title")
   cand_repo=${ref%%#*}
   [ -n "$cand_repo" ] || cand_repo=$(start_repo_slug "$start_repo" "$start_wt")
-  # Omit --terminal-state active so completed cross-run workers still expose their terminal handles for dead-pane filtering (#3185).
+  # Query non-released terminal states so finished cross-run workers with open terminals still expose their handles while skipping closed released history (#3185, #3210).
   if ! fleet_workers=$(fleet_worker_pages); then
     if [ -n "$allow" ] && [ "${FLEET_WATCH:-}" != 1 ]; then
       echo "worker-startup: --allow-overlap: cannot read the fleet worker list, checking active run and terminals only ($allow)" >&2
