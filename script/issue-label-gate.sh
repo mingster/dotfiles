@@ -9,7 +9,8 @@
 #                                                                              -> remove needs-triage
 #   status:進行中 beats a leftover ready-for-agent                              -> remove ready-for-agent
 #   ready-for-agent without a hold label  <-> status:接下來; owner <-> status:等你決定
-#   --issue N --add-label ready-for-agent runs check-issue-overlap.sh and brief-lint.sh first and fails closed (exit 1) if either fails.
+#   --issue N --add-label ready-for-agent checks overlap against open status:進行中, ready-for-agent issues, and open PRs
+#   (plus brief-lint.sh) and fails closed (exit 1) naming the exact blocker #<N> so the caller uses blocked + Blocked by: #<N>.
 # One line per changed issue on stdout. In repo sweep mode a failed gh call warns and exits 0; in --issue mode failures exit 1.
 set -uo pipefail
 apply=0 repo=${DOTFILES_REPO:-} issue="" repo_dir=""
@@ -109,12 +110,85 @@ if [ -n "$issue" ]; then
     final_labels_csv=$(join_csv ${final_labels[@]+"${final_labels[@]}"})
 
     body_file=$(mktemp)
-    trap 'rm -f "$body_file"' EXIT
+    overlap_err=$(mktemp)
+    trap 'rm -f "$body_file" "$overlap_err"' EXIT
     printf '%s' "$issue_json" | jq -r '.body' >"$body_file"
 
-    if ! bash "$here/check-issue-overlap.sh" --repo "$repo" "$issue"; then
-      echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check-issue-overlap.sh failed" >&2
+    if ! bash "$here/check-issue-overlap.sh" --repo "$repo" "$issue" 2>"$overlap_err"; then
+      cat "$overlap_err" >&2
+      blocker=$(grep -oE '#[0-9]+' "$overlap_err" | head -n1 || true)
+      if [ -n "$blocker" ]; then
+        echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check-issue-overlap.sh failed (overlaps $blocker. Use label 'blocked' and add 'Blocked by: $blocker' to the issue body instead.)" >&2
+      else
+        echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check-issue-overlap.sh failed" >&2
+      fi
       exit 1
+    fi
+
+    # Also check open ready-for-agent issues in the same repo so two overlapping queued issues never both become ready.
+    ready_allowed_files() {
+      awk '
+        { sub(/\r$/, "") }
+        /^## Allowed files/ { sec = 1; next }
+        /^\*\*Allowed files:\*\*|^Allowed files:/ { sec = 1; line = $0; sub(/^\*\*Allowed files:\*\*|^Allowed files:/, "", line); print line; next }
+        /^#+ / || /^\*\*[^*]+:\*\*/ { sec = 0 }
+        sec { print }
+      ' | sed -E 's#locales/\{[^}]*\}/translation\.json#locales/*/translation.json#g' \
+        | tr '`",'"'"'' '    ' | tr -s '[:space:]' '\n' | sed -e 's/[.;:)]*$//' -e 's|^\./||' \
+        | grep -E '/|\.[A-Za-z0-9]+$' | awk '!seen[$0]++' || true
+    }
+    ready_shared=('locales/*/translation.json' '*/locales/*/translation.json' 'changelog.d/' '*/changelog.d/')
+    fw_cfg=${FLEET_WATCH_CONFIG:-$HOME/.config/fleet-watch/config.json}
+    if [ -f "$fw_cfg" ]; then
+      while IFS= read -r g; do [ -n "$g" ] && ready_shared+=("$g"); done < <(jq -r '.overlap_shared_paths[]? // empty' "$fw_cfg" 2>/dev/null || true)
+    fi
+    ready_is_shared() {
+      local g
+      for g in "${ready_shared[@]}"; do
+        # shellcheck disable=SC2254
+        case "$1" in $g) return 0 ;; esac
+      done
+      return 1
+    }
+    ready_covers() {
+      [ "$1" = "$2" ] && return 0
+      case "$1" in */) case "$2" in "$1"*) return 0 ;; esac ;; esac
+      case "$2" in */) case "$1" in "$2"*) return 0 ;; esac ;; esac
+      return 1
+    }
+    mine_files=$(ready_allowed_files <"$body_file")
+    if [ -n "$mine_files" ]; then
+      ready_list=$(gh issue list --repo "$repo" --state open --label ready-for-agent --limit 100 --json number,body,labels 2>/dev/null) || {
+        echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: could not list ready-for-agent issues" >&2
+        exit 1
+      }
+      if ! printf '%s' "$ready_list" | jq -e 'type == "array"' >/dev/null 2>&1; then
+        echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: malformed ready-for-agent list JSON" >&2
+        exit 1
+      fi
+      while IFS= read -r other_num; do
+        [ -n "$other_num" ] && [ "$other_num" != "$issue" ] || continue
+        if jq -e --argjson n "$other_num" '.[] | select(.number == $n) | any(.labels[]?; .name == "tracking")' <<<"$ready_list" >/dev/null 2>&1; then
+          continue
+        fi
+        theirs_files=$(jq -r --argjson n "$other_num" '.[] | select(.number == $n) | .body // ""' <<<"$ready_list" | ready_allowed_files)
+        [ -n "$theirs_files" ] || continue
+        while IFS= read -r a; do
+          [ -n "$a" ] || continue
+          case "$a" in *'<issue>'*) continue ;; esac
+          ready_is_shared "$a" && continue
+          while IFS= read -r b; do
+            [ -n "$b" ] || continue
+            case "$b" in *'<issue>'*) continue ;; esac
+            ready_is_shared "$b" && continue
+            if ready_covers "$a" "$b"; then
+              echo "overlap: $a is also in the Allowed files of ready-for-agent issue #$other_num" >&2
+              echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: overlaps #$other_num. Use label 'blocked' and add 'Blocked by: #$other_num' to the issue body instead." >&2
+              exit 1
+            fi
+          done <<<"$theirs_files"
+        done <<<"$mine_files"
+      done < <(jq -r '.[].number // empty' <<<"$ready_list")
     fi
     lint_args=(--issue-body --labels "$final_labels_csv" "$body_file")
     [ -z "$repo_dir" ] || lint_args+=("$repo_dir")

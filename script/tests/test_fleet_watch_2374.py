@@ -104,7 +104,7 @@ class BuilderStartsMakeZeroPickCalls(unittest.TestCase):
             **failing_review_pr(70, HEAD),
             'title': 'Wallet balance check',
             'body': 'Closes #70',
-            'files': [{'path': 'src/a.sh'}],
+            'files': [{'path': 'src/wallet.sh'}],
             'labels': [{'name': 'size:L'}],
         }
         starts = []

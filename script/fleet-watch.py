@@ -23,6 +23,7 @@ import collections
 import contextlib
 import copy
 import datetime
+import fnmatch
 import hashlib
 import importlib.util
 import json
@@ -74,9 +75,9 @@ def _sibling(name, filename):
     return module
 
 
-def _with_preamble(text, role):
+def _with_preamble(text, role, repo=None):
     brief_role = 'fullstack-dev' if role in (None, '', 'builder') else role
-    return _sibling('worker_preamble', 'worker-preamble.py').prepend(text, brief_role)
+    return _sibling('worker_preamble', 'worker-preamble.py').prepend(text, brief_role, repo=repo)
 
 
 class Urgent(str):
@@ -3560,6 +3561,39 @@ def terminal_branch_map(result):
     return out
 
 
+_TERMINAL_ISSUE_TITLE_RE = re.compile(r'^#(\d+)\|')
+
+
+def terminal_title_set(result):
+    """Set of live terminal titles from `terminal list --json`."""
+    terminals = (result or {}).get('terminals') or []
+    out = set()
+    for t in terminals:
+        if not isinstance(t, dict):
+            continue
+        title = str(t.get('title') or '').strip()
+        if title:
+            out.add(title)
+    return out
+
+
+def live_terminal_issue_numbers(workers=None, terminal_titles=None):
+    """Issue numbers currently held by any live worker or terminal titled `#<issue>|...`, regardless of role."""
+    nums = set()
+    for title in (terminal_titles or ()):
+        match = _TERMINAL_ISSUE_TITLE_RE.match(str(title or '').strip())
+        if match:
+            nums.add(int(match.group(1)))
+    for w in (workers or ()):
+        if not isinstance(w, dict) or not worker_row_is_live(w):
+            continue
+        for key in ('_task_title', 'title', 'name'):
+            match = _TERMINAL_ISSUE_TITLE_RE.match(str(w.get(key) or '').strip())
+            if match:
+                nums.add(int(match.group(1)))
+    return nums
+
+
 def stall_state_key(w):
     """Persist one restart per task; fall back to dispatch when task id is missing."""
     tid = worker_task_id(w)
@@ -6729,6 +6763,52 @@ def issue_scan_queue_key(repo, issue, config=None, repos=()):
     return (main_red_first, urgent_first, group, issue_repo_rank(repo, repos), priority, issue_platform_rank(repo, issue), *rest)
 
 
+def order_candidates_multilane(candidates, config=None, repos=()):
+    """Keep red-main and P0 urgent fixes at the top, then interleave remaining candidates round-robin by lane.
+
+    With ``work_order.queue_groups`` configured, each ``(group, repo_rank, repo)`` is a lane so lane 0 (dotfiles)
+    gets the first slot of each round while filling remaining slots across all other independent lanes. Without
+    ``queue_groups``, distinct repos form lanes (or distinct platforms when only one repo is present)."""
+    ordered = sorted(candidates, key=lambda pair: issue_scan_queue_key(*pair, config, repos))
+    if len(ordered) <= 1:
+        return ordered
+    urgent = []
+    rest = []
+    for pair in ordered:
+        key = issue_scan_queue_key(*pair, config, repos)
+        if key[0] == 0 or key[1] == 0:
+            urgent.append(pair)
+        else:
+            rest.append(pair)
+    if len(rest) <= 1:
+        return urgent + rest
+    block = config.get('work_order') if isinstance(config, dict) else None
+    groups = block.get('queue_groups') if isinstance(block, dict) else None
+    has_groups = isinstance(groups, list) and bool(groups)
+    distinct_repos = {repo for repo, _row in rest}
+    lanes = collections.OrderedDict()
+    for pair in rest:
+        repo, row = pair
+        group = issue_queue_group(repo, row, config)
+        if has_groups or len(distinct_repos) > 1:
+            lane_key = (group, issue_repo_rank(repo, repos), repo)
+        else:
+            lane_key = (group, issue_platform_rank(repo, row))
+        lanes.setdefault(lane_key, []).append(pair)
+    interleaved = []
+    depth = 0
+    while True:
+        added = False
+        for items in lanes.values():
+            if depth < len(items):
+                interleaved.append(items[depth])
+                added = True
+        if not added:
+            break
+        depth += 1
+    return urgent + interleaved
+
+
 def next_ready_issue(repos, list_issues, config=None):
     """(repo, issue) an eligible ready issue first in queue order across ``repos``, or None. Same key as the issue scan."""
     pairs = [(repo, row) for repo in repos for row in (list_issues(repo) or []) if issue_scan_eligible(row)]
@@ -7790,7 +7870,7 @@ def fetch_claimed_issues(repo, run=subprocess.run):
     """Open issues that carry the in-progress status label worker-startup's claim sets (#1811)."""
     command = [
         'gh', 'issue', 'list', '--repo', repo, '--label', ISSUE_CLAIM_LABEL, '--state', 'open',
-        '--limit', '100', '--json', 'number,labels',
+        '--limit', '100', '--json', 'number,title,body,labels',
     ]
     try:
         output = run(command, capture_output=True, text=True, timeout=30, check=True)
@@ -8008,11 +8088,15 @@ def local_repo_selector(root):
     return 'path:' + root
 
 
-def live_start_title(command, workers):
-    """True when a live worker already carries this start's #<issue or PR>| prefix, whatever its role or suffix."""
+def live_start_title(command, workers, terminal_titles=None):
+    """True when a live worker or terminal already carries this start's #<issue or PR>| prefix, whatever its role or suffix."""
     title = command[command.index('--title') + 1] if '--title' in command else ''
     prefix = title.split('|', 1)[0] + '|' if '|' in title else title
-    return bool(prefix) and any(
+    if not prefix:
+        return False
+    if any(str(t or '').strip().startswith(prefix) for t in (terminal_titles or ())):
+        return True
+    return any(
         isinstance(w, dict) and str(w.get('_task_title') or '').startswith(prefix) and worker_row_is_live(w)
         for w in workers or []
     )
@@ -8109,6 +8193,76 @@ def _paths_meet(one, other):
     return a == b or (a_open and b.startswith(a)) or (b_open and a.startswith(b))
 
 
+_DEFAULT_OVERLAP_SHARED_PATHS = (
+    'locales/*/translation.json',
+    '*/locales/*/translation.json',
+    'changelog.d/',
+    '*/changelog.d/',
+)
+
+
+def _is_overlap_shared_path(path, config=None):
+    """True when ``path`` matches a shared append-only glob (locales, changelog.d/, or overlap_shared_paths)."""
+    norm = str(path or '').lstrip('./')
+    globs = list(_DEFAULT_OVERLAP_SHARED_PATHS)
+    configured = config.get('overlap_shared_paths') if isinstance(config, dict) else None
+    if isinstance(configured, list):
+        globs.extend(str(g) for g in configured if isinstance(g, str) and g.strip())
+    for glob in globs:
+        if fnmatch.fnmatchcase(norm, glob):
+            return True
+    return False
+
+
+def _paths_overlap_ignoring_shared(mine, theirs, config=None):
+    """True when any non-placeholder, non-shared allowed file entry overlaps across two lists."""
+    for a in mine or ():
+        if not a or '<issue>' in a:
+            continue
+        if _is_overlap_shared_path(a, config):
+            continue
+        for b in theirs or ():
+            if not b or '<issue>' in b:
+                continue
+            if _is_overlap_shared_path(b, config):
+                continue
+            if _paths_meet(a, b):
+                return True
+    return False
+
+
+def cross_pass_overlap_blocker(repo, row, claimed_issues=None, pr_rows=None, config=None):
+    """Return blocking issue/PR number if ``row``'s Allowed files overlap an active issue or open PR in ``repo``."""
+    mine = issue_scan_allowed_paths(row)
+    if not mine:
+        return None
+    own_num = row.get('number')
+    for claimed in claimed_issues or ():
+        if not isinstance(claimed, dict):
+            continue
+        other_num = claimed.get('number')
+        if other_num is None or other_num == own_num:
+            continue
+        if 'tracking' in _issue_label_names(claimed):
+            continue
+        theirs = issue_scan_allowed_paths(claimed)
+        if theirs and _paths_overlap_ignoring_shared(mine, theirs, config):
+            return int(other_num)
+    own_pat = re.compile(r'#%s(?![0-9])' % re.escape(str(own_num))) if own_num is not None else None
+    for pr_row in pr_rows or ():
+        if not isinstance(pr_row, dict):
+            continue
+        if str(pr_row.get('state') or 'OPEN').upper() != 'OPEN':
+            continue
+        if own_pat and own_pat.search(str(pr_row.get('body') or '')):
+            continue
+        files = pr_file_paths(pr_row)
+        if files and _paths_overlap_ignoring_shared(mine, files, config):
+            pr_num = pr_row.get('number')
+            return int(pr_num) if pr_num is not None else -1
+    return None
+
+
 def issue_starts_conflict(repo, row, other_repo, other_row):
     """True when two issue starts must not overlap (#2702): worker-startup's own checks read the labels and live workers
     the first start leaves behind. Same repo: shared files, a shared bundle issue, or a file list that names nothing.
@@ -8162,7 +8316,7 @@ def build_issue_start_command(config, repo, issue_row, placement=None, route=Non
         'Self-review, push, open the PR, wait until gh pr checks <n> --watch --fail-fast (or gh run list --branch <branch> --limit 3) passes at the final head, run orca worktree set --worktree active --workspace-status in-review, then worker_done.\n'
         % (repo, issue_row['number'], issue_scan_brief_text(issue_row).rstrip()
            + (TIER0_SAME_FAMILY_NOTE if route and len(route) > 3 and route[3] else ''), verify),
-        role))
+        role, repo=root))
     title = '#%d|%s' % (issue_row['number'], role)
     command = [
         'bash', _issue_scan_startup_script(config),
@@ -8230,7 +8384,7 @@ def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=
         'Self-review, run orca worktree set --worktree active --workspace-status in-review, then worker_done.\n'
         % (repo, pr_row['number'], repo, pr_row['number'], head, excerpt, _allowed_file_lines(pr_row),
            pr_row['number'], verify),
-        'fullstack-dev'))
+        'fullstack-dev', repo=root))
     title = '#%d|fullstack-dev' % pr_row['number']
     agent, model = (route[0], route[1]) if route else (None, None)
     if sensitive_pick:
@@ -8676,6 +8830,9 @@ def fetch_ref_state(repo, number, run=subprocess.run):
 
 # Fleet floor, fill ceiling and fleet ceiling when the config leaves a key out (owner 2026-12-19, #2695).
 WORK_ORDER_DEFAULTS = {'min_active': 12, 'target_workers': 18, 'max_workers': 18}
+HARDWARE_LOAD_PER_WORKER = 1.0
+HARDWARE_MEM_GB_PER_WORKER = 2.0
+_HIGH_MEM_PRESSURES = frozenset({'warn', 'high', 'critical', 'red'})
 _WORK_ORDER_WARNED = set()
 
 
@@ -8686,12 +8843,155 @@ def _work_order_warn(message):
         print('fleet-watch: work_order: ' + message, file=sys.stderr)
 
 
-def work_order_limits(config):
+def _is_auto_value(raw):
+    return isinstance(raw, str) and raw.strip().lower() == 'auto'
+
+
+def work_order_is_auto(config):
+    """(target_is_auto, max_is_auto) for ``work_order``."""
+    block = config.get('work_order') if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return False, False
+    return _is_auto_value(block.get('target_workers')), _is_auto_value(block.get('max_workers'))
+
+
+def _parse_host_load_sample(sample):
+    """Normalize a host load sample from ``worker-placement.read_loads`` or a dict into a uniform dict, or None."""
+    if sample is None:
+        return None
+    if isinstance(sample, dict):
+        load_1m = sample.get('load_1m', sample.get('load'))
+        cores = sample.get('cores')
+        free_gb = sample.get('free_gb', sample.get('mem_free_gb'))
+        pressure = str(sample.get('mem_pressure') or '').strip().lower() or None
+        try:
+            load_val = float(load_1m) if load_1m is not None else None
+        except (TypeError, ValueError):
+            load_val = None
+        try:
+            cores_val = max(1, int(cores)) if cores is not None else None
+        except (TypeError, ValueError):
+            cores_val = None
+        try:
+            mem_val = float(free_gb) if free_gb is not None else None
+        except (TypeError, ValueError):
+            mem_val = None
+        return {'load_1m': load_val, 'cores': cores_val, 'free_gb': mem_val, 'mem_pressure': pressure}
+    if isinstance(sample, (tuple, list)) and len(sample) >= 2:
+        try:
+            load_val = float(sample[0]) if sample[0] is not None else None
+            cores_val = max(1, int(sample[1])) if sample[1] is not None else None
+            mem_val = float(sample[3]) if len(sample) >= 4 and sample[3] is not None else None
+        except (TypeError, ValueError):
+            return None
+        return {'load_1m': load_val, 'cores': cores_val, 'free_gb': mem_val, 'mem_pressure': None}
+    return None
+
+
+def _host_occupied_count(host, config, workers):
+    if not workers:
+        return 0
+    local_host = (config or {}).get('local_host')
+    is_local = _is_local_coordinator_host(host, config)
+    local_names = {'local', host}
+    if is_local and isinstance(local_host, str) and local_host.strip():
+        local_names.add(local_host.strip())
+    count = 0
+    for w in workers:
+        if not isinstance(w, dict) or not worker_row_is_live(w):
+            continue
+        raw_host = projection_host_id(w)
+        mapped = host_cap_name(raw_host, config, {})
+        if (mapped in local_names) if is_local else (mapped == host):
+            count += 1
+    return count
+
+
+def read_fleet_host_loads(config, host_loads=None):
+    """Return explicit ``host_loads``, else read via worker-placement's load sensor (failing soft to None)."""
+    if host_loads is not None:
+        return host_loads
+    try:
+        placement = _sibling('worker_placement', 'worker-placement.py')
+        sensor = placement.load_sensor_path(config or {})
+        if sensor.is_file():
+            return placement.read_loads(sensor, timeout=15.0)
+    except Exception:
+        pass
+    return None
+
+
+def hardware_host_headroom(host, config, host_loads=None, occupied=0):
+    """Compute live CPU load & memory pressure headroom for ``host``."""
+    config = config or {}
+    loads = read_fleet_host_loads(config, host_loads)
+    if not isinstance(loads, dict) or host not in loads:
+        return {'online': False, 'breached': False, 'reason': 'no_load_data', 'addable': None, 'total_cap': None,
+                'load_1m': None, 'ceiling': None, 'free_gb': None}
+    sample = _parse_host_load_sample(loads.get(host))
+    if sample is None:
+        return {'online': False, 'breached': True, 'reason': 'unreachable', 'addable': 0, 'total_cap': occupied,
+                'load_1m': None, 'ceiling': None, 'free_gb': None}
+    load_1m = sample['load_1m']
+    cores = sample['cores']
+    free_gb = sample['free_gb']
+    pressure = sample['mem_pressure']
+    ceilings = config.get('host_load_ceilings') if isinstance(config.get('host_load_ceilings'), dict) else {}
+    raw_ceiling = ceilings.get(host)
+    if raw_ceiling is not None:
+        ceiling = float(raw_ceiling)
+    elif cores is not None:
+        ceiling = max(1.0, cores * COORDINATOR_MAX_LOAD_PER_CORE)
+    else:
+        ceiling = None
+    min_free_gb = float(config.get('min_free_gb', COORDINATOR_MIN_FREE_GB))
+    load_breached = load_1m is not None and ceiling is not None and load_1m >= ceiling
+    mem_breached = (free_gb is not None and free_gb < min_free_gb) or (pressure in _HIGH_MEM_PRESSURES)
+    if load_breached or mem_breached:
+        reason = 'load_ceiling' if load_breached else 'memory_pressure'
+        return {'online': True, 'breached': True, 'reason': reason, 'addable': 0, 'total_cap': occupied,
+                'load_1m': load_1m, 'ceiling': ceiling, 'free_gb': free_gb}
+    bounds = []
+    if load_1m is not None and ceiling is not None:
+        bounds.append(max(0, int((ceiling - load_1m) / HARDWARE_LOAD_PER_WORKER)))
+    if free_gb is not None:
+        bounds.append(max(0, int((free_gb - min_free_gb) / HARDWARE_MEM_GB_PER_WORKER)))
+    host_caps = config.get('host_caps') if isinstance(config.get('host_caps'), dict) else {}
+    if host in host_caps and isinstance(host_caps[host], int) and not isinstance(host_caps[host], bool):
+        bounds.append(max(0, host_caps[host] - occupied))
+    if not bounds:
+        return {'online': True, 'breached': False, 'reason': 'no_headroom_bounds', 'addable': None, 'total_cap': None,
+                'load_1m': load_1m, 'ceiling': ceiling, 'free_gb': free_gb}
+    addable = min(bounds)
+    return {'online': True, 'breached': False, 'reason': '', 'addable': addable, 'total_cap': occupied + addable,
+            'load_1m': load_1m, 'ceiling': ceiling, 'free_gb': free_gb}
+
+
+def hardware_fleet_capacity(config, host_loads=None, workers=None):
+    """Dynamic fleet worker capacity derived from live online hosts' CPU load and memory headroom, or None."""
+    config = config or {}
+    loads = read_fleet_host_loads(config, host_loads)
+    if not isinstance(loads, dict) or not loads:
+        return None
+    hosts = list(loads.keys())
+    total = 0
+    seen_data = False
+    for host in hosts:
+        occupied = _host_occupied_count(host, config, workers)
+        info = hardware_host_headroom(host, config, loads, occupied=occupied)
+        if info['total_cap'] is not None:
+            total += info['total_cap']
+            seen_data = True
+    return total if seen_data else None
+
+
+def work_order_limits(config, host_loads=None, workers=None):
     """(min_active, target_workers, max_workers), or None when the config sets `work_order` to null or false (#2695).
 
-    A missing block or key takes WORK_ORDER_DEFAULTS, kept between the explicit neighbours so a default never
-    raises a ceiling the config set. A value that is not a positive integer is ignored with a warning. Explicit
-    values out of order (min_active over target_workers, target_workers over max_workers) clamp down."""
+    Supports ``"auto"`` for ``target_workers`` and/or ``max_workers`` to derive capacity from live host CPU load
+    and memory pressure headroom. A missing block or key takes WORK_ORDER_DEFAULTS, kept between the explicit
+    neighbours so a default never raises a ceiling the config set. A value that is not a positive integer (or
+    ``"auto"``) is ignored with a warning. Explicit values out of order clamp down."""
     if not isinstance(config, dict):
         config = {}
     block = config.get('work_order', {})
@@ -8701,31 +9001,51 @@ def work_order_limits(config):
         _work_order_warn('block is not an object; using defaults')
         block = {}
     given = {}
+    auto_keys = set()
     for key in WORK_ORDER_DEFAULTS:
         if key not in block:
             continue
         raw = block[key]
+        if key in ('target_workers', 'max_workers') and _is_auto_value(raw):
+            auto_keys.add(key)
+            continue
         if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
             _work_order_warn('%s=%r is not a positive integer; ignored' % (key, raw))
             continue
         given[key] = raw
-    high = given.get('max_workers') or max(WORK_ORDER_DEFAULTS['max_workers'], given.get('target_workers', 0), given.get('min_active', 0))
-    target = given.get('target_workers') or min(max(WORK_ORDER_DEFAULTS['target_workers'], given.get('min_active', 0)), high)
-    if target > high:
-        _work_order_warn('target_workers %d is over max_workers %d; using %d' % (target, high, high))
-        target = high
-    floor = given.get('min_active') or min(WORK_ORDER_DEFAULTS['min_active'], target)
-    if floor > target:
-        _work_order_warn('min_active %d is over target_workers %d; using %d' % (floor, target, target))
-        floor = target
+    auto_cap = hardware_fleet_capacity(config, host_loads=host_loads, workers=workers) if auto_keys else None
+    if 'max_workers' in given:
+        high = given['max_workers']
+    elif 'max_workers' in auto_keys and auto_cap is not None:
+        high = auto_cap
+    else:
+        high = max(WORK_ORDER_DEFAULTS['max_workers'], given.get('target_workers', 0), given.get('min_active', 0))
+    if 'target_workers' in given:
+        target = given['target_workers']
+        if target > high and 'max_workers' not in auto_keys:
+            _work_order_warn('target_workers %d is over max_workers %d; using %d' % (target, high, high))
+            target = high
+        elif target > high:
+            target = high
+    elif 'target_workers' in auto_keys and auto_cap is not None:
+        target = min(auto_cap, high)
+    else:
+        target = min(max(WORK_ORDER_DEFAULTS['target_workers'], given.get('min_active', 0)), high)
+    if 'min_active' in given:
+        floor = given['min_active']
+        if floor > target and not auto_keys:
+            _work_order_warn('min_active %d is over target_workers %d; using %d' % (floor, target, target))
+            floor = target
+    else:
+        floor = min(WORK_ORDER_DEFAULTS['min_active'], target) if not auto_keys else WORK_ORDER_DEFAULTS['min_active']
     return floor, target, high
 
 
-def work_order_settings(config, now=None):
+def work_order_settings(config, now=None, host_loads=None, workers=None):
     """(min_active, target_workers) from work_order_limits, or None when work_order is null or false (#1281, #2695).
 
     Given `now`, keep_target_until_go_live raises min_active to target_workers before go_live_date (#1655)."""
-    limits = work_order_limits(config)
+    limits = work_order_limits(config, host_loads=host_loads, workers=workers)
     if limits is None:
         return None
     floor, target, _high = limits
@@ -8737,9 +9057,9 @@ def work_order_settings(config, now=None):
 MAX_WORKERS_REASON = 'max_workers'
 
 
-def work_order_max_workers(config):
+def work_order_max_workers(config, host_loads=None, workers=None):
     """The fleet wide ceiling on live workers from work_order_limits, or None when work_order is null or false (#1957, #2695)."""
-    limits = work_order_limits(config)
+    limits = work_order_limits(config, host_loads=host_loads, workers=workers)
     return None if limits is None else limits[2]
 
 
@@ -8748,13 +9068,13 @@ def fleet_live_count(workers):
     return active_worker_count(workers) + (_PASS.worker_starts if _PASS is not None else 0)
 
 
-def at_max_workers(config, workers, slack=0):
+def at_max_workers(config, workers, slack=0, host_loads=None):
     """True when the fleet holds work_order.max_workers live workers (plus `slack`); never with work_order null or false."""
-    cap = work_order_max_workers(config)
+    cap = work_order_max_workers(config, host_loads=host_loads, workers=workers)
     return cap is not None and fleet_live_count(workers) >= cap + slack
 
 
-ISSUE_STARTS_PER_PASS = 6
+ISSUE_STARTS_PER_PASS = 10
 
 
 def issue_starts_per_pass(config):
@@ -9857,7 +10177,7 @@ def babysit_settings(config):
 START_FINISH_BY = 140.0  # a start may begin only if it can end before this many seconds into the pass (#1820); not the issue start (#2009) or the backlog refill (#2943)
 START_COST_AGY = 105.0  # an antigravity start that keeps worker-startup's 60 s sign in screen wait
 START_COST_OTHER = 45.0  # any other start
-ISSUE_START_WAVE = 3  # ready issue starts that run at the same time (#2702)
+ISSUE_START_WAVE = 6  # ready issue starts that run at the same time (#2702, #3184)
 START_COST_SHARED = 15.0  # added to each start after the first in a wave: the wave lasts as long as its slowest start
 START_TAIL = 25.0  # work after the last start (audit, issue scan, deliver, save, process exit) took 10 to 22 s in the #1820 live check
 _PASS_BEGAN = None
@@ -9927,11 +10247,18 @@ def pass_deadline_line():
     return 'pass deadline %ds: skipped %s' % (PASS_HARD_END, ','.join(_DEADLINE_SKIPPED)) if _DEADLINE_SKIPPED else ''
 
 
-def start_fits_pass(cost):
+def start_fits_pass(cost, floor_wave=False):
     """True while elapsed + cost + START_TAIL fits PASS_HARD_END, so a start and the work after it end by the hard
     end (#1820). Without the tail, two starts of about 100 s ended passes at 252 and 258 s. Verifier and fixer
-    starts skip START_FINISH_BY (#1838) but not this. With no clock (tests, direct use) True."""
-    return _PASS_BEGAN is None or time.time() - _PASS_BEGAN + cost + START_TAIL <= PASS_HARD_END
+    starts skip START_FINISH_BY (#1838) but not this. When ``floor_wave`` is True (under ``min_active`` and no wave
+    started yet this pass), guarantee at least one parallel wave while elapsed + START_COST_OTHER + START_TAIL fits
+    PASS_HARD_END (#3184). With no clock (tests, direct use) True."""
+    if _PASS_BEGAN is None:
+        return True
+    elapsed = time.time() - _PASS_BEGAN
+    if elapsed + cost + START_TAIL <= PASS_HARD_END:
+        return True
+    return bool(floor_wave and elapsed + START_COST_OTHER + START_TAIL <= PASS_HARD_END)
 
 
 def start_allowed(cost):
@@ -14135,7 +14462,7 @@ def _issue_scan_pass(
     babysit_repos=None, repo_id_lookup=None, pick_fn=None, list_backlog=None, red_gates=None,
     issue_state=None,
     deferred=None, list_claimed=None, notify_worker=None, fetch_issue=None, list_blocked=None,
-    rate_limit_check=None, github_read_only=False,
+    rate_limit_check=None, github_read_only=False, terminal_titles=None, host_loads=None,
 ):
     """Start every eligible ready issue the host caps and the usage gate allow, and one rework worker per new failing review head."""
     notices = []
@@ -14685,6 +15012,8 @@ def _issue_scan_pass(
     body_lint = {}  # (repo, number) -> this pass's settle_body_lint outcome, read again by the start path (#2310)
     ready_numbers = {}  # repo -> numbers on this pass's ready list, for the lint sweep
     ready_rows = []  # every (repo, row) listed this pass, for the backlog floor (#2920)
+    claimed_by_repo = {}  # repo -> open status:進行中 issues for cross-pass overlap exclusion (#3184)
+    live_term_issues = live_terminal_issue_numbers(workers, terminal_titles)
     for repo in repos:
         if deadline_hit(log_bits, 'issue_scan_deadline'):
             note_scan_stop(state, now, 'deadline')
@@ -14694,6 +15023,7 @@ def _issue_scan_pass(
             log_bits.append('issue_scan_list_failed')
             list_failed = True
             continue
+        claimed_by_repo[repo] = list_claimed(repo) or []
         ready_queue_count += len(issues)
         ready_rows += [(repo, row) for row in issues]
         for row in issues:
@@ -14721,9 +15051,14 @@ def _issue_scan_pass(
                 if held.startswith(('brief_lint_comment_failed', 'brief_lint_tool_failed')):
                     clear_issue_deferral(state, repo, row['number'])
             live_ref = issue_live_ref(workers, row)
+            if live_ref is None:
+                for ref_num in [row['number']] + sorted(issue_bundle_numbers(row) - {row['number']}):
+                    if ref_num in live_term_issues:
+                        live_ref = ref_num
+                        break
             if live_ref is not None:
                 log_bits.append('issue_live=%d' % row['number'] + ('' if live_ref == row['number'] else ':ref=%d' % live_ref))
-                if live_ref != row['number'] and issue_scan_eligible(row) and not at_max_workers(config, workers):
+                if live_ref != row['number'] and issue_scan_eligible(row) and not at_max_workers(config, workers, host_loads=host_loads):
                     deferred.append('live_ref')  # only the fill gap line: a bundle waiting is not a stuck start (#2104)
                 continue
             if not issue_scan_eligible(row):
@@ -14772,12 +15107,18 @@ def _issue_scan_pass(
                 # check-issue-overlap refused this brief against these PRs: no start time until either changes (#2062).
                 defer_issue(state, now, repo, row['number'], 'overlap_held', deferred, notices, log_bits, persist_state)
                 continue
+            overlap_blocker = cross_pass_overlap_blocker(repo, row, claimed_by_repo.get(repo, []), listed.get(repo), config)
+            if overlap_blocker is not None:
+                log_bits.append('issue_start_overlap=%d' % overlap_blocker)
+                note_issue_skip(state, now, repo, row['number'], 'overlap #%d' % overlap_blocker)
+                defer_issue(state, now, repo, row['number'], 'overlap_held', deferred, notices, log_bits, persist_state)
+                continue
             if restart:
                 restart_started(repo, row['number'], 'ready')
             candidates.append((repo, row))
         listed_numbers = ready_numbers[repo] = {r['number'] for r in issues}
         if started.get(repo):
-            for claimed in list_claimed(repo) or []:
+            for claimed in claimed_by_repo[repo]:
                 number = claimed.get('number')
                 if number not in started[repo] or number in listed_numbers or not started_is_stale(repo, number):
                     continue
@@ -14841,19 +15182,29 @@ def _issue_scan_pass(
     # The workers inventory is a snapshot from before this pass, so count this pass's starts per host.
     pass_starts = {}
     attempts = 0
+    auto_target, auto_max = work_order_is_auto(config)
+    effective_loads = read_fleet_host_loads(config, host_loads) if (host_loads is not None or auto_target or auto_max) else None
 
     def host_has_room(candidate, waiting_there=0):
-        """True when a remote host admits one more start under its cap. Logs and counts why not."""
+        """True when a remote host admits one more start under its cap and hardware headroom. Logs and counts why not."""
         receipt = admit_fn(candidate, config, workers)
         if not receipt.get('admitted'):
             why = re.sub(r'[,;\s]+', ' ', str(receipt.get('reason') or 'unknown')).strip()
             log_bits.append('issue_scan_refused_%s=%s' % (candidate, why))
             count_refused(refusal_token(why))
             return False
+        occupied_now = (receipt.get('occupied') or 0) + pass_starts.get(candidate, 0) + waiting_there
+        if isinstance(effective_loads, dict) and candidate in effective_loads:
+            hw = hardware_host_headroom(candidate, config, effective_loads, occupied=occupied_now)
+            if hw['breached'] or (hw['addable'] is not None and hw['addable'] <= 0):
+                why = hw['reason'] or 'load_ceiling'
+                log_bits.append('issue_scan_refused_%s=%s' % (candidate, why))
+                count_refused(why)
+                return False
         host_cap = receipt.get('cap')
         if host_cap is None:
             host_cap = config.get('host_caps', {}).get(candidate, 4)
-        if (receipt.get('occupied') or 0) + pass_starts.get(candidate, 0) + waiting_there >= host_cap:
+        if occupied_now >= host_cap:
             log_bits.append('issue_scan_full_%s' % candidate)
             count_refused('host_cap')
             return False
@@ -14904,8 +15255,8 @@ def _issue_scan_pass(
             log_bits.append('issue_scan_none')
         return notices, log_bits
 
-    candidates.sort(key=lambda pair: issue_scan_queue_key(*pair, config, repos))
-    if at_max_workers(config, workers):
+    candidates = order_candidates_multilane(candidates, config, repos)
+    if at_max_workers(config, workers, host_loads=effective_loads):
         count_refused(MAX_WORKERS_REASON)
         for repo, row in candidates:
             defer_issue(state, now, repo, row['number'], MAX_WORKERS_REASON, deferred, notices, log_bits, persist_state)
@@ -14915,10 +15266,23 @@ def _issue_scan_pass(
         for repo, row in candidates:
             defer_issue(state, now, repo, row['number'], 'host_cap', deferred, notices, log_bits, persist_state)
         return notices, log_bits
+    if not spill_hosts and isinstance(effective_loads, dict) and host in effective_loads:
+        local_hw = hardware_host_headroom(host, config, effective_loads, occupied=(admission.get('occupied') or 0) + extra_starts)
+        if local_hw['breached']:
+            why = local_hw['reason'] or 'load_ceiling'
+            count_refused(why)
+            log_bits.append('issue_scan_refused_%s=%s' % (host, why))
+            for repo, row in candidates:
+                defer_issue(state, now, repo, row['number'], why, deferred, notices, log_bits, persist_state)
+            return notices, log_bits
 
     per_pass = issue_starts_per_pass(config)
     # Starts prepared but not yet run. Every count below includes them, so a wave never goes over a cap.
     waiting = []
+
+    def under_floor_first_wave():
+        order = work_order_settings(config, now=now, host_loads=effective_loads, workers=workers)
+        return order is not None and attempts == 0 and active_worker_count(workers) < order[0]
 
     def hold_for_budget(repo, row):
         log_bits.append('issue_start_budget=%d' % row['number'])
@@ -14927,7 +15291,7 @@ def _issue_scan_pass(
     def at_target():
         # target_workers is the issue-scan fill ceiling; stop before max_workers (#2454).
         # Count babysit starts from _PASS.worker_starts so the ceiling includes verifiers started earlier this pass.
-        order = work_order_settings(config)
+        order = work_order_settings(config, host_loads=effective_loads, workers=workers)
         if order is None:
             return False
         tally = sum(1 for bit in log_bits if bit.startswith(('issue_start=', 'rework_start=')))
@@ -14936,6 +15300,13 @@ def _issue_scan_pass(
 
     def local_is_full():
         local_waiting = sum(1 for item in waiting if not item.placement)
+        if not remote_hosts and isinstance(effective_loads, dict) and host in effective_loads:
+            local_hw = hardware_host_headroom(
+                host, config, effective_loads,
+                occupied=(admission.get('occupied') or 0) + extra_starts + local_waiting,
+            )
+            if local_hw['breached'] or (local_hw['addable'] is not None and local_hw['addable'] <= 0):
+                return True
         return not remote_hosts and not _issue_scan_has_slot(host, config, admission, extra_starts + local_waiting)
 
     def must_run_first(repo, row):
@@ -14943,7 +15314,7 @@ def _issue_scan_pass(
         labelled = issue_scan_route(row)
         picks_here = labelled is not None and not is_builder_scan_role(labelled[0])
         return (len(waiting) >= ISSUE_START_WAVE or attempts + len(waiting) >= per_pass
-                or at_max_workers(config, workers, slack=-len(waiting)) or at_target()
+                or at_max_workers(config, workers, slack=-len(waiting), host_loads=effective_loads) or at_target()
                 # worker-startup places a local start itself, so it never shares a wave with one sent to a named host.
                 or (local_is_full() and any(not item.placement for item in waiting))
                 # This pick reads the live Grok workers, which a waiting start may still add to.
@@ -15028,9 +15399,10 @@ def _issue_scan_pass(
         nonlocal attempts
         wave, waiting[:] = list(waiting), []
         ready = []
+        floor_wave = under_floor_first_wave()
         for item in wave:
             # Preparing the later starts of the wave took time, so check again.
-            if start_fits_pass(item.cost):
+            if start_fits_pass(item.cost, floor_wave=floor_wave):
                 ready.append(item)
             else:
                 hold_for_budget(item.repo, item.row)
@@ -15066,7 +15438,7 @@ def _issue_scan_pass(
             for rest_repo, rest_row in candidates[first:]:
                 defer_issue(state, now, rest_repo, rest_row['number'], reason, deferred, notices, log_bits, persist_state)
 
-        if at_max_workers(config, workers):
+        if at_max_workers(config, workers, host_loads=effective_loads):
             count_refused(MAX_WORKERS_REASON)
             defer_rest(MAX_WORKERS_REASON)
             break
@@ -15163,17 +15535,24 @@ def _issue_scan_pass(
         builder_avoid_prov = None
         if is_builder_issue:
             builder_avoid_prov = 'grok' if 'grok' in refused_providers else None
-        command = build_issue_start_command(
-            config, repo, row, placement, route,
-            **({'avoid_provider': builder_avoid_prov} if builder_avoid_prov else {}),
-        )
+        missing_kickoff_err = _sibling('worker_preamble', 'worker-preamble.py').MissingKickoffFileError
+        try:
+            command = build_issue_start_command(
+                config, repo, row, placement, route,
+                **({'avoid_provider': builder_avoid_prov} if builder_avoid_prov else {}),
+            )
+        except missing_kickoff_err as error:
+            log_bits.append('issue_start_kickoff_missing=%d' % row['number'])
+            note_issue_skip(state, now, repo, row['number'], 'missing_kickoff: %s' % one_line_reason(str(error)))
+            defer_issue(state, now, repo, row['number'], 'missing_kickoff', deferred, notices, log_bits, persist_state)
+            continue
         if command and any(start_may_take_grok(item.command) for item in waiting) and start_may_take_grok(command):
             command += ['--avoid-provider', 'grok']  # two overlapping picks could both take the last Grok slot
         if command is None:
             log_bits.append('issue_scan_skip')
             note_issue_skip(state, now, repo, row['number'], 'no_checkout')
             continue
-        if live_start_title(command, workers):
+        if live_start_title(command, workers, terminal_titles=terminal_titles):
             log_bits.append('issue_live=%d' % row['number'])
             note_issue_skip(state, now, repo, row['number'], 'live_title')
             continue
@@ -15204,7 +15583,7 @@ def _issue_scan_pass(
         # PASS_HARD_END, not START_FINISH_BY: the notice, PR and scan steps before this use about 110 s, so no start
         # fit 140 s and the fleet filled at 0 or 1 per pass (#2009). Supply made the same change (#1889).
         cost = start_cost(command) + (START_COST_SHARED if waiting else 0.0)
-        if not start_fits_pass(cost):
+        if not start_fits_pass(cost, floor_wave=under_floor_first_wave()):
             hold_for_budget(repo, row)
             continue
         waiting.append(IssueStart(repo, row, command, placement, start_agent, cost))
@@ -17030,12 +17409,14 @@ def _main():
             print('fleet-watch: owner answer check skipped: %s' % (repr(error),), file=sys.stderr)
     term_times = {}
     term_branches = {}
+    term_titles = set()
     terminal_list_ok = True
     pass_phase('terminals')
     try:
         term_out = rpc('terminal', 'list', '--json')
         term_times = terminal_last_output_map(term_out)
         term_branches = terminal_branch_map(term_out)
+        term_titles = terminal_title_set(term_out)
     except SEND_ERRORS:
         terminal_list_ok = False
     pass_prs = {}
@@ -17217,6 +17598,7 @@ def _main():
             persist_state=persist_scan_state,
             workflow_watch_prior=workflow_watch_prior,
             babysit_repos=babysit_dispatch_repos(config),
+            terminal_titles=term_titles,
         ), ([], []))
         notices += scan_extra
     if inventory_ok and not gh_read_only:
