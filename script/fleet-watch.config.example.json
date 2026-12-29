@@ -5,9 +5,9 @@
   "go_live_date": "2099-01-01",
   "work_order": {
     "min_active": 12,
-    "target_workers": 18,
-    "max_workers": 18,
-    "max_starts_per_pass": 6,
+    "target_workers": "auto",
+    "max_workers": "auto",
+    "max_starts_per_pass": 10,
     "keep_target_until_go_live": false,
     "queue_groups": [
       {"name": "dotfiles", "repo": "owner/dotfiles"},

@@ -184,7 +184,7 @@ class Refill(unittest.TestCase):
                 self.state = {}
                 starts, log = self.run_pass(ready(11), refused=refused)
                 self.assertIn('backlog_floor_low=11', log)
-                self.assertEqual(len(starts), 7, log)  # 6 issues, the per pass limit, then the refill
+                self.assertEqual(len(starts), 11, log)  # 10 issues, the per pass limit, then the refill
                 self.assertEqual(self.refills(starts), starts[-1:])
                 self.state = {}
                 starts, log = self.run_pass(ready(12), refused=refused)

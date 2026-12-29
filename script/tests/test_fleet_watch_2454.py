@@ -59,7 +59,10 @@ class WorkOrderSettingsDefault(unittest.TestCase):
 
     def test_example_config_records_the_same_defaults(self):
         example = json.loads((Path(__file__).parent.parent / 'fleet-watch.config.example.json').read_text())
-        self.assertEqual({k: example['work_order'][k] for k in fw.WORK_ORDER_DEFAULTS}, fw.WORK_ORDER_DEFAULTS)
+        self.assertEqual(
+            {k: example['work_order'][k] for k in fw.WORK_ORDER_DEFAULTS},
+            {'min_active': 12, 'target_workers': 'auto', 'max_workers': 'auto'},
+        )
         self.assertEqual(fw.WORK_ORDER_DEFAULTS, {'min_active': 12, 'target_workers': 18, 'max_workers': 18})
 
     def test_null_or_false_block_turns_the_work_order_off(self):

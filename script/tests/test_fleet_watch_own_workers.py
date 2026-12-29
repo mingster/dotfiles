@@ -388,12 +388,12 @@ class StartPass:
 
 
 class IssueStartBudget(unittest.TestCase):
-    """#2702: one pass starts up to 6 ready issues, in overlapping waves of 3."""
+    """#2702/#3184: one pass starts up to 10 ready issues, in overlapping waves of 6."""
 
     def test_an_idle_fleet_starts_six_in_one_pass_and_holds_the_rest(self):
-        run = StartPass([ready_issue(n) for n in range(101, 109)])
-        self.assertEqual(run.numbers('issue_start'), list(range(101, 107)), run.bits)
-        self.assertEqual(run.numbers('issue_start_budget'), [107, 108], run.bits)
+        run = StartPass([ready_issue(n) for n in range(101, 113)])
+        self.assertEqual(run.numbers('issue_start'), list(range(101, 111)), run.bits)
+        self.assertEqual(run.numbers('issue_start_budget'), [111, 112], run.bits)
         self.assertEqual(run.peak, fw.ISSUE_START_WAVE)
         self.assertLessEqual(run.elapsed, fw.PASS_HARD_END)
 
@@ -408,11 +408,11 @@ class IssueStartBudget(unittest.TestCase):
         self.assertEqual(run.numbers('issue_start_budget'), list(range(103, 109)), run.bits)
         for bad in (0, -1, True, '6', None):
             with self.subTest(bad=bad), mock.patch.object(fw, '_work_order_warn') as warn:
-                self.assertEqual(fw.issue_starts_per_pass({'work_order': {'max_starts_per_pass': bad}}), 6)
+                self.assertEqual(fw.issue_starts_per_pass({'work_order': {'max_starts_per_pass': bad}}), 10)
                 warn.assert_called_once()
-        self.assertEqual(fw.issue_starts_per_pass({'work_order': None}), 6)
+        self.assertEqual(fw.issue_starts_per_pass({'work_order': None}), 10)
         example = json.loads((Path(__file__).parent.parent / 'fleet-watch.config.example.json').read_text())
-        self.assertEqual(fw.issue_starts_per_pass(example), 6)
+        self.assertEqual(fw.issue_starts_per_pass(example), 10)
 
     def test_max_workers_stops_the_pass_inside_a_wave(self):
         run = StartPass([ready_issue(n) for n in range(101, 107)], live=16, max_workers=18, target_workers=18, min_active=12)
@@ -426,10 +426,10 @@ class IssueStartBudget(unittest.TestCase):
         self.assertEqual(run.numbers('issue_start'), [101, 102], run.bits)
 
     def test_a_late_pass_stops_before_the_hard_end(self):
-        run = StartPass([ready_issue(n) for n in range(101, 107)], elapsed=125.0)
+        run = StartPass([ready_issue(n) for n in range(101, 109)], elapsed=125.0)
         started, held = run.numbers('issue_start'), run.numbers('issue_start_budget')
-        self.assertEqual(started, [101, 102, 103, 104], run.bits)  # no second wave fits, one single start does
-        self.assertEqual(held, [105, 106], run.bits)
+        self.assertEqual(started, [101, 102, 103, 104, 105, 106, 107], run.bits)  # wave of 6, then one single start fits
+        self.assertEqual(held, [108], run.bits)
         self.assertLessEqual(run.elapsed + fw.START_TAIL, fw.PASS_HARD_END)
         spent = StartPass([ready_issue(n) for n in range(101, 104)], elapsed=200.0)
         self.assertEqual(spent.commands, [])
