@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # sync-pstack-template-skills.sh: copy whole upstream trees from cursor/plugins into the team template.
 #
-# Usage: ~/dotfiles/script/sync-pstack-template-skills.sh [--dry-run]
+# Usage: ~/dotfiles/script/sync-pstack-template-skills.sh [--dry-run] [--target-home <dir>]
 #
 # Reads script/.pstack-template-upstream. One cursor/plugins clone feeds every entry, so sha= is the
 # upstream sha of all of them. Hand edited keys:
@@ -12,32 +12,42 @@
 #                                        /name, **name**, `name` and name/SKILL.md in the copied Markdown follow)
 #   skip=<name>                          a skill (by local name) that is never vendored, and removed if it was
 # Written by the script: sha= and skills= (the vendored skill names, used to prune skills gone upstream).
-# Copies are exact (rsync --delete), so local files never live in a vendored directory. An upstream
-# skill that shares a name with a Tier 1 skill in .agents/skills replaces it: the Tier 1 copy is deleted
-# and dropped from .agents/skills/.mattpocock-upstream. An upstream skill named like a local template
-# skill (elon, team-audit, ...) stops the sync. Scripts are copied as files only.
+# Also syncs pstack docs/ and agents/ into $TARGET_HOME/.agents/{docs,agents} without --delete so
+# relative links (../../docs/harness/claude-code.md, ../../agents/comment-sicko.md) resolve while
+# unrelated local files stay untouched, and updates templates/agent-team/docs/agents/pstack-attribution.md
+# with the pinned upstream sha. An upstream skill that shares a name with a Tier 1 skill in .agents/skills
+# replaces it: the Tier 1 copy is deleted and dropped from .agents/skills/.mattpocock-upstream. An upstream
+# skill named like a local template skill (elon, team-audit, ...) stops the sync. Scripts are copied as files only.
 #
-# Env: DOTFILES, PLUGINS_REPO (default https://github.com/cursor/plugins).
+# Env: DOTFILES, PLUGINS_REPO (default https://github.com/cursor/plugins), TARGET_HOME (or PSTACK_TARGET_HOME, default $HOME).
 set -euo pipefail
 
 DOTFILES="${DOTFILES:-$HOME/dotfiles}"
 DOTFILES=$(cd "$DOTFILES" && pwd -P)
 PLUGINS_REPO="${PLUGINS_REPO:-https://github.com/cursor/plugins}"
+TARGET_HOME="${TARGET_HOME:-${PSTACK_TARGET_HOME:-$HOME}}"
 STATE="$DOTFILES/script/.pstack-template-upstream"
 TEMPLATE="$DOTFILES/templates/agent-team"
 TEMPLATE_SKILLS="$TEMPLATE/.agents/skills"
+ATTRIBUTION="$TEMPLATE/docs/agents/pstack-attribution.md"
 TIER1_SKILLS="$DOTFILES/.agents/skills"
 MP_STATE="$TIER1_SKILLS/.mattpocock-upstream"
 DRY=0
 
-case "${1:-}" in
-  --dry-run) DRY=1 ;;
-  -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
-  "") ;;
-  *) echo "sync-pstack-template-skills: unknown flag $1" >&2; exit 2 ;;
-esac
-
 die() { echo "sync-pstack-template-skills: $*" >&2; exit "${2:-1}"; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY=1; shift ;;
+    --target-home)
+      [ $# -ge 2 ] || die "--target-home needs a directory" 2
+      TARGET_HOME="$2"
+      shift 2
+      ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    *) die "unknown flag $1" 2 ;;
+  esac
+done
 
 [ -f "$STATE" ] || die "missing $STATE" 2
 trees=$(sed -n 's/^tree=//p' "$STATE")
@@ -111,14 +121,29 @@ if [ "$DRY" -eq 1 ]; then
   while read -r n from; do diff -rq "$from" "$TEMPLATE_SKILLS/$n" 2>/dev/null || true; done <"$tmp/skills"
   while read -r up dest; do
     diff -rq -x skills "$tmp/up/$up" "$TEMPLATE/$dest" 2>/dev/null || true
+    if [ "$dest" = ".agents" ] && [ -n "$TARGET_HOME" ]; then
+      for subdir in docs agents; do
+        [ -d "$tmp/up/$up/$subdir" ] || continue
+        diff -rq "$tmp/up/$up/$subdir" "$TARGET_HOME/.agents/$subdir" 2>/dev/null || true
+      done
+    fi
   done <"$tmp/rest"
   echo "sync-pstack-template-skills: dry run against upstream $new"
   exit 0
 fi
 
+# Non-destructive copy for tree roots outside skills/ so unrelated local files are never deleted.
 while read -r up dest; do
   mkdir -p "$TEMPLATE/$dest"
-  rsync -a --delete --exclude /skills/ "$tmp/up/$up/" "$TEMPLATE/$dest/"
+  rsync -a --exclude /skills/ "$tmp/up/$up/" "$TEMPLATE/$dest/"
+  if [ "$dest" = ".agents" ] && [ -n "$TARGET_HOME" ]; then
+    for subdir in docs agents; do
+      if [ -d "$tmp/up/$up/$subdir" ]; then
+        mkdir -p "$TARGET_HOME/.agents/$subdir"
+        rsync -a "$tmp/up/$up/$subdir/" "$TARGET_HOME/.agents/$subdir/"
+      fi
+    done
+  fi
 done <"$tmp/rest"
 
 while read -r n from; do
@@ -143,5 +168,14 @@ done
 sed -i.bak -e "s/^sha=.*/sha=$new/" -e "s/^skills=.*/skills=$new_names/" "$STATE"
 rm -f "$STATE.bak"
 grep -q '^skills=' "$STATE" || printf 'skills=%s\n' "$new_names" >>"$STATE"
+
+if [ -f "$ATTRIBUTION" ]; then
+  sed -i.bak -E \
+    -e "s#(cursor/plugins/tree/)[0-9a-f]{40}#\\1$new#g" \
+    -e "s#(pinned at \`)[0-9a-f]{40}(\`)#\\1$new\\2#g" \
+    "$ATTRIBUTION"
+  rm -f "$ATTRIBUTION.bak"
+fi
+
 echo "sync-pstack-template-skills: upstream $new"
 git -C "$DOTFILES" diff --stat -- templates/agent-team .agents/skills script/.pstack-template-upstream

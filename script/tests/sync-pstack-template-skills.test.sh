@@ -3,6 +3,8 @@
 here=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp/home"
+mkdir -p "$HOME/.agents/docs" "$HOME/.agents/agents"
 U="$tmp/up"
 D="$tmp/dotfiles"
 P="$U/harness/pstack/claude-code"
@@ -11,12 +13,14 @@ T="$D/templates/agent-team"
 mkdir -p "$P/skills/poteto-mode/playbooks" "$P/skills/poteto-mode/scripts" "$P/skills/tdd" "$P/agents" "$P/docs/harness" \
   "$C/skills/deslop" "$C/rules" "$C/agents" "$U/dyl-stack/skills/principle-the-algorithm" "$U/dyl-stack/skills/dyl-mode" \
   "$D/script" "$D/.agents/skills/tdd" "$D/.agents/skills/grilling" \
-  "$T/.agents/skills/poteto-mode" "$T/.agents/skills/gone" "$T/.agents/skills/orca-adapter" "$T/.agents/skills/elon"
+  "$T/.agents/skills/poteto-mode" "$T/.agents/skills/gone" "$T/.agents/skills/orca-adapter" "$T/.agents/skills/elon" \
+  "$T/docs/agents"
 printf 'upstream poteto\n' >"$P/skills/poteto-mode/SKILL.md"
 printf 'orchestrate\n' >"$P/skills/poteto-mode/playbooks/orchestrate.md"
 printf '#!/bin/sh\n' >"$P/skills/poteto-mode/scripts/worktree-audit.sh"
 printf -- '---\nname: tdd\n---\npstack tdd\n' >"$P/skills/tdd/SKILL.md"
 printf 'agent\n' >"$P/agents/poteto-agent.md"
+printf 'comment sicko\n' >"$P/agents/comment-sicko.md"
 printf 'run /tdd, see **tdd** and `tdd` and [t](../tdd/SKILL.md), not /tdd-bugfix or /tddx\n' >"$P/docs/harness/claude-code.md"
 printf 'MIT\n' >"$P/LICENSE"
 printf 'deslop\n' >"$C/skills/deslop/SKILL.md"
@@ -35,6 +39,10 @@ printf 'stale\n' >"$T/.agents/skills/poteto-mode/stale.md"
 printf 'gone\n' >"$T/.agents/skills/gone/SKILL.md"
 printf 'orca adapter\n' >"$T/.agents/skills/orca-adapter/ORCA-ADAPTER.md"
 printf 'elon\n' >"$T/.agents/skills/elon/SKILL.md"
+printf 'keep local doc\n' >"$HOME/.agents/docs/local-note.md"
+printf 'keep local agent\n' >"$HOME/.agents/agents/local-agent.md"
+printf 'keep home root\n' >"$HOME/.agents/local-root.txt"
+printf 'Vendored from [cursor/plugins](https://github.com/cursor/plugins/tree/6b0300214a09fd6029cfb7077043125758cd1fd2), pinned at `6b0300214a09fd6029cfb7077043125758cd1fd2`.\n' >"$T/docs/agents/pstack-attribution.md"
 printf 'tier1 tdd\n' >"$D/.agents/skills/tdd/SKILL.md"
 printf 'grilling\n' >"$D/.agents/skills/grilling/SKILL.md"
 printf 'sha=abc\nskills=grilling tdd wizard\n' >"$D/.agents/skills/.mattpocock-upstream"
@@ -71,6 +79,21 @@ t "Tier 1 tdd survives a pstack tdd" 'grep -q "tier1 tdd" "$D/.agents/skills/tdd
 t "Matt Pocock list keeps tdd" 'grep -qx "skills=grilling tdd wizard" "$D/.agents/skills/.mattpocock-upstream"'
 t "a second sync changes nothing" 'snap() { (cd "$D" && find . -path ./.git -prune -o -type f -exec cat {} + | cksum); }; a=$(snap); sync >/dev/null; [ "$a" = "$(snap)" ]'
 t "records the new sha" 'grep -q "^sha=$(git -C "$U" rev-parse HEAD)$" "$D/script/.pstack-template-upstream"'
+t "auto-syncs pinned upstream sha into pstack-attribution.md" 'sha=$(git -C "$U" rev-parse HEAD); grep -q "cursor/plugins/tree/$sha" "$T/docs/agents/pstack-attribution.md" && grep -q "pinned at \`$sha\`" "$T/docs/agents/pstack-attribution.md" && ! grep -q "6b030021" "$T/docs/agents/pstack-attribution.md"'
+t "installs pstack docs/ and agents/ into target home so relative links resolve" '[ -f "$HOME/.agents/docs/harness/claude-code.md" ] && grep -qx "comment sicko" "$HOME/.agents/agents/comment-sicko.md"'
+t "protects unrelated local files in target home from accidental --delete" 'grep -qx "keep local doc" "$HOME/.agents/docs/local-note.md" && grep -qx "keep local agent" "$HOME/.agents/agents/local-agent.md" && grep -qx "keep home root" "$HOME/.agents/local-root.txt"'
+# Verify --target-home flag and template-level local file protection without disturbing earlier diff check.
+alt_home="$tmp/alt-home"
+mkdir -p "$alt_home/.agents/docs"
+printf 'alt local\n' >"$alt_home/.agents/docs/alt-local.md"
+printf 'keep template local\n' >"$T/.agents/local-template.txt"
+sync --target-home "$alt_home" >/dev/null
+t "--target-home installs docs/ and agents/ and preserves unrelated local files" '[ -f "$alt_home/.agents/docs/harness/claude-code.md" ] && [ -f "$alt_home/.agents/agents/comment-sicko.md" ] && grep -qx "alt local" "$alt_home/.agents/docs/alt-local.md" && grep -qx "keep template local" "$T/.agents/local-template.txt"'
+rm -f "$T/.agents/local-template.txt"
+# Dry-run does not modify a fresh target home.
+dry_home="$tmp/dry-home"
+sync --dry-run --target-home "$dry_home" >/dev/null
+t "--dry-run does not write into target home" '[ ! -e "$dry_home/.agents/docs" ] && [ ! -e "$dry_home/.agents/agents" ]'
 t "records the vendored skill names" 'grep -qx "skills=deslop poteto-mode principle-the-algorithm tdd-bugfix" "$D/script/.pstack-template-upstream"'
 t "keeps the hand edited entries" '[ "$(grep -c "^tree=" "$D/script/.pstack-template-upstream")" = 2 ]'
 
