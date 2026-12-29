@@ -105,27 +105,49 @@ def check_pr_body_gate():
         "Builder: agent=antigravity model=gemini-helium-high\n\n"
         "## Acceptance\n"
         "- [x] invariant passes\n\n"
-        "## Self-check\n"
+        "## Verification\n"
+        "- invariant passes: `python3 -m unittest script/tests/test_example.py` -> Ran 1 test in 0.01s, OK\n"
+    )
+    res_ok = run_gate(valid_body, ["--issue", "42"])
+    if res_ok.returncode != 0:
+        return record(name, False, f"valid body rejected: {res_ok.stdout.strip()}")
+
+    missing_proof_body = (
+        "Closes #42\n"
+        "Builder: agent=antigravity model=gemini-helium-high\n\n"
+        "## Acceptance\n"
+        "- [x] invariant passes\n\n"
+        "## Verification\n"
         "```sh\n"
         "python3 -m unittest script/tests/test_example.py\n"
         "Ran 1 test in 0.01s\n"
         "OK\n"
         "```\n"
     )
-    res_ok = run_gate(valid_body, ["--issue", "42"])
-    if res_ok.returncode != 0:
-        return record(name, False, f"valid body rejected: {res_ok.stdout.strip()}")
+    unproved_entry_body = (
+        "Closes #42\n"
+        "Builder: agent=antigravity model=gemini-helium-high\n\n"
+        "## Acceptance\n"
+        "- [x] invariant passes\n\n"
+        "## Verification\n"
+        "- invariant passes: done\n"
+        "- `python3 -m unittest script/tests/test_example.py` -> Ran 1 test in 0.01s, OK\n"
+    )
 
     malformed_cases = [
         ("missing self-check", "Closes #42\nBuilder: agent=antigravity model=gemini-helium-high\n"),
         ("missing builder", "Closes #42\n## Self-check\npython3 -m unittest x.py\nOK\n"),
         ("unchecked acceptance", valid_body.replace("- [x]", "- [ ]")),
         ("missing issue link", valid_body.replace("Closes #42", "No link here")),
+        ("missing acceptance proof", missing_proof_body),
+        ("unproved acceptance entry", unproved_entry_body),
     ]
     for label, body in malformed_cases:
         res = run_gate(body, ["--issue", "42"])
         if res.returncode == 0:
             return record(name, False, f"malformed body accepted ({label})")
+        if not res.stdout.strip():
+            return record(name, False, f"malformed body rejected without reason ({label})")
 
     diff_file = tmp / "change.diff"
     diff_file.write_text(
