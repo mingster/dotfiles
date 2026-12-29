@@ -760,7 +760,7 @@ for preset in fullstack-dev fullstack-dev-small fullstack-dev-strong fullstack-d
   role_stamp_start "preset $preset" "$preset" --run run_x --spec "$spec_file" --title "#1|$preset" --agent claude \
     --model claude-sonnet-5-5-medium --from term_coord --name n1 --repo "path:$clean"
 done
-role_stamp_start "sweep" architect-pm --run run_x --spec "$spec_file" --title "#0|architect-pm" --agent claude \
+COORDINATOR_FAMILY=gemini role_stamp_start "sweep" architect-pm --run run_x --spec "$spec_file" --title "#0|architect-pm" --agent claude \
   --model claude-sonnet-5-5-medium --from term_coord --name n1 --repo "path:$clean"
 
 # #2501: a non-builder start without --agent and --model names the reason instead of printing the usage block.

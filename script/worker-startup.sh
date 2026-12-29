@@ -5,9 +5,9 @@
 #   worker-startup.sh --host-check
 #   worker-startup.sh --pick-host-only --spec FILE
 #   worker-startup.sh --close-after-fails --repo owner/name --pr N --comment-file FILE
-#   worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV]
+#   worker-startup.sh --run ID --spec FILE --title TEXT [--role ROLE] [--agent NAME --model ID] [--from HANDLE] [--on ENV]
 #         [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER]
-#         [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON]
+#         [--allow-delivered REASON] [--allow-overlap REASON] [--allow-unreviewed REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON]
 #         [--force-pull] [--local-only] [--walk-id ID]
 #         (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF] | --name NAME --repo SELECTOR --pr N)
 # One start per "<repo>#<issue>|<role>" at a time: a mkdir lock under WORKER_STARTUP_LOCK_DIR (default
@@ -948,10 +948,413 @@ with_refs_line() { # <spec_file> <title>
 }
 
 usage_run() {
-  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON] [--owner-named-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON] [--force-pull] [--local-only]" >&2
+  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--role ROLE] [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON] [--owner-named-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--allow-unreviewed REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON] [--force-pull] [--local-only]" >&2
   echo "          (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF] | --name NAME --repo SELECTOR --pr N)" >&2
   echo "       worker-startup.sh --run ID --task ID --retry-of DISPATCH_ID --worktree SELECTOR --agent NAME --from HANDLE [--model ID]" >&2
   exit 2
+}
+
+# R10 (#3181): sales-marketing is retired as a one-off worker role; route all sales work to bot:sales-agent.
+refuse_retired_role() { # <explicit_role> <title>
+  local r=${1:-} tr=''
+  [ -z "${2:-}" ] || tr=$(role_from_title "$2" || true)
+  if [ "$r" = sales-marketing ] || [ "$tr" = sales-marketing ]; then
+    echo "worker-startup: refused: role sales-marketing is retired; send a handoff to bot:sales-agent instead (orca orchestration send --to bot:sales-agent --type handoff)" >&2
+    exit 2
+  fi
+}
+
+# Same model-family map as usage-gate.py family().
+model_family_of() { # <agent> <model> -> claude|gpt|composer|grok|gemini|""
+  local a=${1:-} m=${2:-}
+  case "$m" in
+    claude-*|sonnet*|opus*|fable*|haiku*) printf 'claude' ;;
+    gpt-*) printf 'gpt' ;;
+    composer*) printf 'composer' ;;
+    grok*) printf 'grok' ;;
+    gemini-*) printf 'gemini' ;;
+    *) [ "$a" = claude ] && printf 'claude' || true ;;
+  esac
+}
+
+# Resolve the coordinator's model family for cross-family architect-pm enforcement (R11, #3181).
+resolve_coordinator_family() {
+  local fam cfg presets prov mod
+  if [ -n "${COORDINATOR_FAMILY:-}" ]; then
+    printf '%s' "$COORDINATOR_FAMILY" | tr '[:upper:]' '[:lower:]'
+    return 0
+  fi
+  if [ -n "${COORDINATOR_AGENT:-}" ] || [ -n "${COORDINATOR_MODEL:-}" ]; then
+    model_family_of "${COORDINATOR_AGENT:-}" "${COORDINATOR_MODEL:-}"
+    return 0
+  fi
+  cfg=$(resolve_placement_config)
+  if [ -f "$cfg" ]; then
+    fam=$(jq -r '.coordinator_family // empty' "$cfg" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
+    if [ -n "$fam" ]; then
+      printf '%s' "$fam"
+      return 0
+    fi
+  fi
+  if [ "${CLAUDECODE:-}" = 1 ] || [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] || [ -n "${CLAUDE_SESSION_ID:-}" ]; then
+    printf 'claude'
+    return 0
+  fi
+  if [ -n "${ANTIGRAVITY_AGENT:-}" ]; then
+    printf 'gemini'
+    return 0
+  fi
+  presets=$(resolve_presets_file)
+  if [ -f "$presets" ]; then
+    prov=$(jq -r '.roles.elon.chain[0].provider // empty' "$presets" 2>/dev/null || true)
+    mod=$(jq -r '.roles.elon.chain[0].model // empty' "$presets" 2>/dev/null || true)
+    model_family_of "$prov" "$mod"
+  fi
+}
+
+# R11 (#3181): architect-pm must run on a different model family than the coordinator.
+# Sets caller avoid_family when unset and refuses same-family models unless --route-override is given.
+enforce_architect_pm_cross_family() { # <agent> <model> <route_override>
+  local req_agent=$1 req_model=$2 override=${3:-} coord_fam req_fam
+  coord_fam=$(resolve_coordinator_family)
+  if [ -z "${avoid_family:-}" ] && [ -n "$coord_fam" ]; then
+    avoid_family=$coord_fam
+  fi
+  req_fam=$(model_family_of "$req_agent" "$req_model")
+  [ -n "$req_fam" ] || return 0
+  if [ -n "$coord_fam" ] && [ "$req_fam" = "$coord_fam" ]; then
+    if [ -n "$override" ]; then
+      log_route_override "architect-pm" "$req_agent" "$override"
+      return 0
+    fi
+    echo "worker-startup: refused: architect-pm model $req_agent/$req_model is in the same family ($req_fam) as coordinator ($coord_fam); pick a cross-family model with usage-gate.py pick --role architect-pm --avoid-family $coord_fam" >&2
+    exit 2
+  fi
+  if [ -n "${avoid_family:-}" ] && [ "$req_fam" = "$avoid_family" ]; then
+    if [ -n "$override" ]; then
+      log_route_override "architect-pm" "$req_agent" "$override"
+      return 0
+    fi
+    echo "worker-startup: refused: architect-pm model $req_agent/$req_model matches --avoid-family $avoid_family; pick a cross-family model with usage-gate.py pick --role architect-pm --avoid-family $avoid_family" >&2
+    exit 2
+  fi
+}
+
+# R12(3) (#3181): refuse --spec paths under /tmp/ (or /private/tmp/), requiring ~/agent-state/briefs/.
+refuse_tmp_spec() { # <spec_path>
+  local raw=$1 exp real_path dir base home_real home_parent is_tmp=0
+  exp=$(expand_tilde "$raw")
+  real_path=$exp
+  if [ -e "$exp" ] || [ -L "$exp" ]; then
+    real_path=$("$python3" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$exp" 2>/dev/null || printf '%s' "$exp")
+  else
+    dir=$(dirname "$exp")
+    base=$(basename "$exp")
+    if [ -d "$dir" ]; then
+      real_path="$(cd -P "$dir" 2>/dev/null && pwd -P)/$base"
+    fi
+  fi
+  case "$exp" in /tmp|/tmp/*|/private/tmp|/private/tmp/*) is_tmp=1 ;; esac
+  case "$real_path" in /tmp|/tmp/*|/private/tmp|/private/tmp/*) is_tmp=1 ;; esac
+  [ "$is_tmp" = 1 ] || return 0
+  if [ "${FLEET_WATCH:-}" = 1 ]; then
+    case "$(basename "$exp")" in fleet-watch-spec-*) return 0 ;; esac
+  fi
+  if [ "${WORKER_STARTUP_STRICT_SPEC_DIR:-0}" != 1 ] && [ -n "${HOME:-}" ]; then
+    home_real=$("$python3" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$HOME" 2>/dev/null || printf '%s' "$HOME")
+    home_parent=$(dirname "$home_real")
+    case "$home_parent" in
+      /tmp/?*|/private/tmp/?*)
+        case "$real_path" in
+          "$home_parent"/*) return 0 ;;
+        esac ;;
+    esac
+  fi
+  echo "worker-startup: refused: --spec $raw is under /tmp/; save briefs under ~/agent-state/briefs/ instead" >&2
+  exit 2
+}
+
+# R12(4) (#3181): df disk-space preflight check on the target host/worktree root; fails closed below WORKER_STARTUP_MIN_FREE_MB (default 2048 MB).
+disk_preflight_probe() { # <path> <min_mb>
+  local target=$1 min_mb=$2 dir=$1 kb avail_mb
+  while [ -n "$dir" ] && [ ! -d "$dir" ] && [ "$dir" != "/" ]; do
+    dir=$(dirname "$dir")
+  done
+  [ -d "$dir" ] || dir=$HOME
+  kb=$(df -Pk "$dir" 2>/dev/null | awk 'NR == 2 { print $4 }') || kb=''
+  case "$kb" in
+    ''|*[!0-9]*)
+      echo "worker-startup: refused: disk-space preflight could not read free space on $dir" >&2
+      return 4 ;;
+  esac
+  avail_mb=$((kb / 1024))
+  if [ "$avail_mb" -lt "$min_mb" ]; then
+    echo "worker-startup: refused: low disk space on $(hostname -s 2>/dev/null || echo host) ($dir): ${avail_mb}MB free < ${min_mb}MB minimum" >&2
+    return 4
+  fi
+  return 0
+}
+
+check_disk_space_preflight() { # <target_dir> [environment]
+  local target=${1:-$HOME} env=${2:-} min_mb=${WORKER_STARTUP_MIN_FREE_MB:-2048} rc=0
+  case "$min_mb" in
+    ''|*[!0-9]*)
+      unrecord_placed_claim
+      echo "worker-startup: refused: disk-space preflight invalid WORKER_STARTUP_MIN_FREE_MB=$min_mb" >&2
+      exit 4 ;;
+  esac
+  min_mb=$((10#$min_mb))
+  [ "$min_mb" -gt 0 ] || return 0
+  if ! is_other_host "$env"; then
+    disk_preflight_probe "$target" "$min_mb" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      unrecord_placed_claim
+      exit "$rc"
+    fi
+    return 0
+  fi
+  local cmd term_json handle wait_json read_json rrc
+  cmd="bash -c $(printf '%q' "$(declare -f disk_preflight_probe); disk_preflight_probe $(printf '%q' "$target") $min_mb")"
+  cmd="$cmd; rc=\$?; echo DISK_PREFLIGHT_RC=\$rc; exit \$rc"
+  term_json=$("$orca" terminal create --environment "$env" --worktree "path:$target" --json --command "$cmd" 2>/dev/null) || term_json=
+  handle=$(jq -r '.result.terminal.handle // empty' <<<"$term_json" 2>/dev/null || true)
+  if [ -z "$handle" ]; then
+    echo "worker-startup: warning: could not open a terminal on $env for disk-space preflight" >&2
+    return 0
+  fi
+  wait_json=$("$orca" terminal wait --environment "$env" --terminal "$handle" --for exit --timeout-ms 30000 --json 2>/dev/null) || wait_json=
+  read_json=$("$orca" terminal read --environment "$env" --terminal "$handle" --json 2>/dev/null) || read_json=
+  rrc=$(jq -r '[.result.terminal.tail[]? | capture("^DISK_PREFLIGHT_RC=(?<rc>[0-9]+)$").rc] | first // empty' <<<"$read_json" 2>/dev/null || true)
+  [ -n "$rrc" ] || rrc=$(jq -r '.result.wait | select(.satisfied == true and .status == "exited") | .exitCode // empty' <<<"$wait_json" 2>/dev/null || true)
+  "$orca" terminal close --environment "$env" --terminal "$handle" --json >/dev/null 2>&1 || true
+  case "$rrc" in
+    0) return 0 ;;
+    ''|*[!0-9]*)
+      echo "worker-startup: warning: disk-space preflight on $env reported no result" >&2
+      return 0 ;;
+    *)
+      echo "worker-startup: refused: disk-space preflight failed on $env ($target, exit $rrc)" >&2
+      return 4 ;;
+  esac
+}
+
+# R12(1) (#3181): before starting --pr <n> for a builder/rework worker, refuse if a live qa-sdet verifier still holds that PR.
+refuse_pr_held_by_live_verifier() { # <run> <pr> <branch>
+  local run=$1 pr=$2 branch=${3:-} workers='' tasks='' hit=''
+  workers=$("$orca" orchestration worker-list --run "$run" --include-remote --json 2>/dev/null) || {
+    echo "worker-startup: refused: cannot read live workers to check if a qa-sdet verifier holds PR #$pr" >&2
+    exit 2
+  }
+  tasks=$("$orca" orchestration task-list --run "$run" --full --json 2>/dev/null) || tasks='{"result":{"tasks":[]}}'
+  hit=$(WORKER_LIVENESS_PY=$worker_liveness_py "$python3" - "$pr" "$branch" 3<<<"$workers" 4<<<"$tasks" <<'PY'
+import json, os, re, sys
+exec(os.environ['WORKER_LIVENESS_PY'])
+pr, branch = sys.argv[1], sys.argv[2]
+def rows(fd, key):
+    try:
+        with os.fdopen(fd) as f:
+            d = json.load(f)
+        if not isinstance(d, dict) or d.get('ok') is False:
+            return []
+        r = d.get('result') if isinstance(d.get('result'), dict) else d
+        return r.get(key) if isinstance(r.get(key), list) else []
+    except Exception:
+        return []
+workers = rows(3, 'workers')
+tasks = {t.get('id'): t for t in rows(4, 'tasks') if isinstance(t, dict) and t.get('id')}
+dead = re.compile(r'^(completed|succeeded|failed|stopped|cancelled|abandoned|released|rejected)$')
+pr_re = re.compile(r'(?:^|[^0-9A-Za-z/.-])(?:#|PRs?\s*#?|pull/|verify-?)' + re.escape(pr) + r'(?:[^0-9A-Za-z.-]|$)')
+for w in workers:
+    if dead.match(str(w.get('dispatchStatus') or w.get('workerState') or w.get('state') or '').lower()):
+        continue
+    if not worker_is_live(w):
+        continue
+    if re.match(r'^(released|release_unknown)$', str(w.get('terminalState') or 'active')):
+        continue
+    t = tasks.get(w.get('taskId')) or {}
+    title = t.get('title') or t.get('task_title') or t.get('display_name') or w.get('title') or ''
+    spec = t.get('spec') or ''
+    is_qa = bool(re.match(r'^(?:#[0-9]+\|)?qa-sdet(?:\||$|\s)', title) or re.search(r'^Role:\s*qa-sdet\b', spec, re.M))
+    if not is_qa:
+        continue
+    ws = str(w.get('workspace') or '')
+    wb = str(w.get('branch') or '')
+    wb_short = wb[len('refs/heads/'):] if wb.startswith('refs/heads/') else wb
+    if (re.match(r'^#' + re.escape(pr) + r'\|qa-sdet(?:\||$)', title)
+            or pr_re.search(title)
+            or pr_re.search(spec)
+            or (branch and wb_short and wb_short == branch)
+            or re.search(r'(?:^|/|::)verify-?' + re.escape(pr) + r'(?:$|[^0-9])', ws)):
+        print('%s\t%s' % (w.get('dispatchId') or w.get('taskId') or 'unknown', title))
+        break
+PY
+  ) || hit=''
+  [ -n "$hit" ] || return 0
+  local vid vtitle
+  IFS=$'\t' read -r vid vtitle <<<"$hit"
+  echo "worker-startup: refused: live qa-sdet verifier $vid (${vtitle:-PR #$pr}) still holds PR #$pr; release it first with ~/dotfiles/script/release-worker.sh --live $vid" >&2
+  exit 2
+}
+
+# R12(2) (#3181): before starting a manual verifier (qa-sdet --pr <n>), refuse unless the PR head already has a passing cold Review: PASS.
+refuse_unreviewed_verifier_pr() { # <pr> <repo_slug> <allow_unreviewed_reason>
+  local pr=$1 slug=$2 allow=${3:-} json status head_oid
+  if [ -n "$allow" ]; then
+    echo "worker-startup: --allow-unreviewed: starting qa-sdet on PR #$pr without Review: PASS ($allow)" >&2
+    return 0
+  fi
+  command -v gh >/dev/null 2>&1 || die "--pr verifier gate needs gh to read Review: PASS on PR #$pr"
+  json=$(gh pr view "$pr" --repo "$slug" --json headRefOid,comments 2>/dev/null) || {
+    echo "worker-startup: refused: cannot read PR #$pr comments in $slug to confirm Review: PASS; pass --allow-unreviewed REASON for walk/repro" >&2
+    exit 2
+  }
+  status=$("$python3" - 3<<<"$json" <<'PY'
+import json, os, re, sys
+try:
+    with os.fdopen(3) as handle:
+        doc = json.load(handle)
+except Exception:
+    print("ERROR\t")
+    raise SystemExit(0)
+head = (doc.get("headRefOid") or "").strip().lower()
+if not head:
+    print("NOHEAD\t")
+    raise SystemExit(0)
+latest = None
+for c in doc.get("comments") or []:
+    body = (c.get("body") or "").strip() if isinstance(c, dict) else ""
+    first = body.splitlines()[0].strip() if body else ""
+    m = re.match(r"^Review:\s+(PASS|FAIL)\b(.*)$", first)
+    if not m:
+        continue
+    verdict, rest = m.group(1), m.group(2)
+    if re.search(r"\bmodel=none\b", rest):
+        continue
+    hm = re.search(r"\bhead=([0-9a-fA-F]{7,40})\b", rest)
+    if not hm:
+        continue
+    ch = hm.group(1).lower()
+    if head.startswith(ch) or ch.startswith(head):
+        latest = verdict
+print("%s\t%s" % (latest or "NONE", head))
+PY
+  ) || status="ERROR	"
+  head_oid=${status#*$'\t'}
+  status=${status%%$'\t'*}
+  if [ "$status" = PASS ]; then
+    return 0
+  fi
+  echo "worker-startup: refused: PR #$pr head ${head_oid:0:12} has no passing cold Review: PASS (found: ${status:-NONE}); run ~/dotfiles/script/pr-review.sh $pr ${head_oid:-<head>} first, or pass --allow-unreviewed REASON for walk/repro" >&2
+  exit 2
+}
+
+# Deferred fix (#3181): verify branch ancestry when reusing an existing PR branch so stale or diverged refs fail early.
+check_pr_branch_ancestry() { # <git_dir> <branch> <pr_number>
+  local dir=$1 branch=$2 pr=$3 remote_sha local_sha
+  remote_sha=$(git -C "$dir" rev-parse --verify -q "refs/remotes/origin/$branch" 2>/dev/null || true)
+  [ -n "$remote_sha" ] || die "cannot verify origin/$branch after fetch for PR #$pr"
+  if local_sha=$(git -C "$dir" rev-parse --verify -q "refs/heads/$branch" 2>/dev/null); then
+    if [ "$local_sha" != "$remote_sha" ]; then
+      if git -C "$dir" merge-base --is-ancestor "$local_sha" "$remote_sha" 2>/dev/null; then
+        echo "worker-startup: refused: local branch $branch (${local_sha:0:7}) is stale behind origin/$branch (${remote_sha:0:7}) for PR #$pr; fast-forward or delete the stale local branch before reusing it" >&2
+        exit 2
+      elif git -C "$dir" merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+        echo "worker-startup: refused: local branch $branch (${local_sha:0:7}) is ahead of origin/$branch (${remote_sha:0:7}) for PR #$pr; push or clean up the local branch before reusing it" >&2
+        exit 2
+      else
+        echo "worker-startup: refused: local branch $branch (${local_sha:0:7}) has diverged from origin/$branch (${remote_sha:0:7}) for PR #$pr; inspect or delete the diverged branch before reusing it" >&2
+        exit 2
+      fi
+    fi
+  fi
+  if git -C "$dir" rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
+    if ! git -C "$dir" merge-base "$remote_sha" refs/remotes/origin/main >/dev/null 2>&1; then
+      echo "worker-startup: refused: origin/$branch (${remote_sha:0:7}) for PR #$pr shares no common ancestor with origin/main" >&2
+      exit 2
+    fi
+  fi
+}
+
+check_worktree_branch_ancestry() { # <worktree_dir>
+  local wt=$1 branch remote_sha local_sha
+  [ -e "$wt/.git" ] || return 0
+  branch=$(git -C "$wt" branch --show-current 2>/dev/null || true)
+  [ -n "$branch" ] && [ "$branch" != main ] && [ "$branch" != master ] || return 0
+  git -C "$wt" rev-parse --verify -q "refs/remotes/origin/$branch" >/dev/null 2>&1 || return 0
+  git -C "$wt" fetch --quiet origin "$branch" 2>/dev/null || true
+  remote_sha=$(git -C "$wt" rev-parse --verify -q "refs/remotes/origin/$branch" 2>/dev/null || true)
+  local_sha=$(git -C "$wt" rev-parse --verify -q HEAD 2>/dev/null || true)
+  [ -n "$remote_sha" ] && [ -n "$local_sha" ] && [ "$local_sha" != "$remote_sha" ] || return 0
+  if git -C "$wt" merge-base --is-ancestor "$local_sha" "$remote_sha" 2>/dev/null; then
+    echo "worker-startup: refused: worktree branch $branch (${local_sha:0:7}) is stale behind origin/$branch (${remote_sha:0:7}); pull or reset before reusing it" >&2
+    exit 2
+  elif ! git -C "$wt" merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+    echo "worker-startup: refused: worktree branch $branch (${local_sha:0:7}) has diverged from origin/$branch (${remote_sha:0:7}); inspect or reset before reusing it" >&2
+    exit 2
+  fi
+}
+
+# Deferred fix (#3181): when bootstrapping a JS/Bun worktree whose web/package.json defines a postinstall script
+# (e.g. Prisma generate), run bun run postinstall if generated client files are absent.
+dir_has_files() { # <dir>
+  [ -d "$1" ] && [ -n "$(find "$1" -maxdepth 2 -type f 2>/dev/null | head -1)" ]
+}
+
+prisma_output_dir() { # <pkg_dir>: prints resolved generator output dir from prisma/schema.prisma, or empty
+  local schema="$1/prisma/schema.prisma" raw
+  [ -f "$schema" ] || return 0
+  raw=$("$python3" - "$schema" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+for m in re.finditer(r"generator\s+\w+\s*\{([^}]*)\}", text, re.S):
+    om = re.search(r'\boutput\s*=\s*"([^"]+)"', m.group(1))
+    if om:
+        print(om.group(1))
+        break
+PY
+  ) || raw=''
+  [ -n "$raw" ] || return 0
+  case "$raw" in
+    /*) printf '%s\n' "$raw" ;;
+    *) "$python3" -c 'import os, sys; print(os.path.normpath(os.path.join(sys.argv[1], sys.argv[2])))' "$1/prisma" "$raw" 2>/dev/null || printf '%s/%s\n' "$1/prisma" "$raw" ;;
+  esac
+}
+
+ensure_worktree_postinstall() { # <worktree_dir>
+  local wt=$1 pkg_dir="$1/web" out_dir log rc=0 need=0
+  [ -f "$pkg_dir/package.json" ] || return 0
+  jq -e '(.scripts.postinstall // "") | (type == "string" and length > 0)' "$pkg_dir/package.json" >/dev/null 2>&1 || return 0
+  if [ -f "$pkg_dir/prisma/schema.prisma" ]; then
+    out_dir=$(prisma_output_dir "$pkg_dir")
+    if [ -n "$out_dir" ]; then
+      dir_has_files "$out_dir" || need=1
+    else
+      dir_has_files "$pkg_dir/node_modules/.prisma/client" || need=1
+    fi
+  else
+    if ! dir_has_files "$pkg_dir/src/generated" \
+      && ! dir_has_files "$pkg_dir/node_modules/.prisma/client" \
+      && [ ! -f "$pkg_dir/node_modules/.postinstall-done" ]; then
+      need=1
+    fi
+  fi
+  [ "$need" = 1 ] || return 0
+  export PATH="$HOME/.bun/bin:$PATH"
+  command -v bun >/dev/null 2>&1 || { echo "worker-startup: bun not on PATH; cannot run postinstall in $pkg_dir" >&2; return 1; }
+  log=$(mktemp) || return 1
+  (cd "$pkg_dir" && DATABASE_URL="${DATABASE_URL:-postgresql://placeholder:x@127.0.0.1:5432/placeholder}" \
+    bun run postinstall) >"$log" 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "worker-startup: bun run postinstall failed in $pkg_dir (exit $rc)" >&2
+    tail -20 "$log" >&2
+    rm -f "$log"
+    return "$rc"
+  fi
+  rm -f "$log"
+  if [ -d "$pkg_dir/node_modules" ]; then
+    : >"$pkg_dir/node_modules/.postinstall-done" 2>/dev/null || true
+  fi
+  return 0
 }
 
 # Owner rule 2026-11-18: every worker title is "#<issue>|<role>".
@@ -2724,6 +3127,7 @@ resolve_pr_branch() { # <number> <repo selector>
   esac
   PR_START_NUMBER=$number
   PR_START_BRANCH=$head
+  PR_START_SLUG=$slug
 }
 
 # A live worker whose worktree is on this branch, or any checkout of it on the target host.
@@ -2909,9 +3313,9 @@ fetch_pr_branch_on_host() { # <environment> <repo selector> <branch> <pr number>
       ;;
   esac
   [ -n "$dir" ] || die "cannot find a checkout of $sel on $env to fetch PR #$pr"
-  cmd="git -C $(printf '%q' "$dir") fetch --quiet origin $(printf '%q' "$branch"); echo PR_FETCH_RC=\$?"
+  cmd="git -C $(printf '%q' "$dir") fetch --quiet origin $(printf '%q' "$branch") && { if l=\$(git -C $(printf '%q' "$dir") rev-parse --verify -q refs/heads/$(printf '%q' "$branch") 2>/dev/null); then r=\$(git -C $(printf '%q' "$dir") rev-parse --verify -q refs/remotes/origin/$(printf '%q' "$branch")); [ \"\$l\" = \"\$r\" ]; fi; }; echo PR_FETCH_RC=\$?"
   rc=$(remote_marker_rc "$env" "$dir" "$cmd" PR_FETCH_RC) || die "cannot fetch origin/$branch for PR #$pr on $env"
-  [ "$rc" = 0 ] || die "cannot fetch origin/$branch for PR #$pr on $env"
+  [ "$rc" = 0 ] || die "cannot fetch or verify branch ancestry of origin/$branch for PR #$pr on $env"
 }
 
 # Point the pull request branch at origin when the checkout has no upstream yet.
@@ -2935,19 +3339,20 @@ set_pr_upstream() { # <worktree> <branch> [environment]
 }
 
 run_mode() {
-  local run='' spec='' title='' agent='' model='' environment='' from=${ORCA_TERMINAL_HANDLE:-}
+  local run='' spec='' title='' explicit_role='' agent='' model='' environment='' from=${ORCA_TERMINAL_HANDLE:-}
   local wt='' worktree_sel='' name='' repo='' base='' pr_number='' task='' retry_of='' route_override='' sensitive='' start_out=''
   local bounded='' no_ui='' avoid_family='' avoid_provider='' tier='' force_pull='' local_only='' walk_id=''
-  local explicit_on=0 force_host='' owner_named_host='' on_raw='' allow_delivered='' allow_overlap='' skip_dotfiles='' force_over_cap='' allow_large=''
+  local explicit_on=0 force_host='' owner_named_host='' on_raw='' allow_delivered='' allow_overlap='' allow_unreviewed='' skip_dotfiles='' force_over_cap='' allow_large=''
   local agy_swapped='' effort_args=() effort_for='' # the pick's cli_args after its model pair, and the agent/model it was picked for (#2509, #2534)
   while [ $# -gt 0 ]; do
     case "$1" in
-      --run|--spec|--title|--agent|--model|--from|--on|--worktree-path|--worktree|--name|--repo|--base-branch|--pr|--task|--retry-of|--route-override|--force-host|--owner-named-host|--allow-delivered|--allow-overlap|--skip-dotfiles-first|--force-over-cap|--allow-large|--avoid-family|--avoid-provider|--tier|--walk-id)
+      --run|--spec|--title|--role|--agent|--model|--from|--on|--worktree-path|--worktree|--name|--repo|--base-branch|--pr|--task|--retry-of|--route-override|--force-host|--owner-named-host|--allow-delivered|--allow-overlap|--allow-unreviewed|--skip-dotfiles-first|--force-over-cap|--allow-large|--avoid-family|--avoid-provider|--tier|--walk-id)
         [ $# -ge 2 ] || usage_run
         case "$1" in
           --run) run=$2 ;;
           --spec) spec=$2 ;;
           --title) title=$2 ;;
+          --role) explicit_role=$2 ;;
           --agent) agent=$2 ;;
           --model) model=$2 ;;
           --from) from=$2 ;;
@@ -2965,6 +3370,7 @@ run_mode() {
           --owner-named-host) owner_named_host=$2; [ -n "$owner_named_host" ] || { echo "worker-startup: owner-named-host needs a reason" >&2; exit 2; } ;;
           --allow-overlap) allow_overlap=$2; [ -n "$allow_overlap" ] || die "allow-overlap needs a reason" ;;
           --allow-delivered) allow_delivered=$2; [ -n "$allow_delivered" ] || die "allow-delivered needs a reason" ;;
+          --allow-unreviewed) allow_unreviewed=$2; [ -n "$allow_unreviewed" ] || die "allow-unreviewed needs a reason" ;;
           --skip-dotfiles-first) skip_dotfiles=$2; [ -n "$skip_dotfiles" ] || die "skip-dotfiles-first needs a reason" ;;
           --allow-large) allow_large=$2; [ -n "$allow_large" ] || die "allow-large needs a reason" ;;
           --force-over-cap) force_over_cap=$2; [ -n "$force_over_cap" ] || die "force-over-cap needs a reason" ;;
@@ -2982,6 +3388,8 @@ run_mode() {
       *) usage_run ;;
     esac
   done
+  refuse_retired_role "$explicit_role" "$title"
+  [ -z "$spec" ] || refuse_tmp_spec "$spec"
   [ -n "$force_pull" ] || fleet_pull_cache=1
   if [ -n "$environment" ]; then
     local me want
@@ -3070,6 +3478,12 @@ run_mode() {
   [ -n "$(tr -d '[:space:]' <"$spec" || true)" ] || die "spec file is empty: $spec"
   local start_role start_kind start_is_builder=0
   start_role=$(role_from_title "$title" || true)
+  if [ -n "$explicit_role" ] && [ -n "$start_role" ] && [ "$explicit_role" != "$start_role" ]; then
+    echo "worker-startup: refused: --role $explicit_role disagrees with --title role $start_role" >&2
+    exit 2
+  fi
+  [ -n "$start_role" ] || start_role=$explicit_role
+  refuse_retired_role "$start_role" "$title"
   if [ -n "$start_role" ] && [ "$start_role" != qa-sdet ]; then
     start_kind=$(role_class "$start_role") || die "cannot classify role $start_role"
     [ "$start_kind" != builder ] || start_is_builder=1
@@ -3082,6 +3496,9 @@ run_mode() {
     # #2501: a non-builder role has no preset pick, so name the missing pair instead of printing usage.
     [ -n "$agent" ] && [ -n "$model" ] \
       || die "$start_role is not a builder: pass --agent and --model (see .orca/presets.json)"
+    if [ "$start_role" = architect-pm ]; then
+      enforce_architect_pm_cross_family "$agent" "$model" "$route_override"
+    fi
     if [ "$start_role" = muggle ]; then
       resolve_muggle_preset
       muggle_resolve_walk_id "$title" "$walk_id"
@@ -3093,6 +3510,9 @@ run_mode() {
   elif { [ -n "$agent" ] && [ -z "$model" ]; } || { [ -z "$agent" ] && [ -n "$model" ]; }; then
     usage_run
   fi
+  if [ -n "${PR_START_NUMBER:-}" ] && [ "$start_role" = qa-sdet ]; then
+    refuse_unreviewed_verifier_pr "$PR_START_NUMBER" "${PR_START_SLUG:-}" "$allow_unreviewed"
+  fi
   if [ "$start_role" != muggle ] && [ -n "$wt" ]; then
     refuse_main_checkout_worktree "$wt" "$environment"
   fi
@@ -3102,6 +3522,9 @@ run_mode() {
   refuse_delivered_issue "$spec" "$title" "$allow_delivered" "$repo" "$wt"
   refuse_overlapping_issue "$spec" "$title" "$allow_overlap" "$run"
   refuse_live_duplicate "$spec" "$title" "$run" "$allow_overlap"
+  if [ -n "${PR_START_NUMBER:-}" ] && [ "$start_role" != qa-sdet ]; then
+    refuse_pr_held_by_live_verifier "$run" "$PR_START_NUMBER" "${PR_START_BRANCH:-}"
+  fi
   refuse_over_max_workers "$title" "$force_over_cap"
   refuse_after_two_fails "$spec" "$title"
   run_label_gate
@@ -3215,6 +3638,9 @@ run_mode() {
     fi
     host_check "${required_repos[@]}"
   fi
+  if ! is_other_host "$environment"; then
+    check_disk_space_preflight "${wt:-${target_repo_dir:-$HOME}}" ""
+  fi
 
   local placed_host=${environment:-${WORKER_STARTUP_PLACED_HOST:-${on_raw:-$(this_host_name)}}}
   resolve_builder_provider "$placed_host" "$agy_swapped"
@@ -3314,9 +3740,18 @@ run_mode() {
       refuse_pr_branch_in_use "$run" "$PR_START_NUMBER" "$PR_START_BRANCH" "$environment"
       if [ -n "$environment" ]; then
         fetch_pr_branch_on_host "$environment" "$repo_selector" "$PR_START_BRANCH" "$PR_START_NUMBER"
-      elif [ -n "${PR_GIT_DIR:-}" ]; then
-        git -C "$PR_GIT_DIR" fetch --quiet origin "$PR_START_BRANCH" \
-          || die "cannot fetch origin/$PR_START_BRANCH for PR #$PR_START_NUMBER"
+      else
+        local pr_local_dir=${PR_GIT_DIR:-}
+        if [ -z "$pr_local_dir" ] && [[ "$repo_selector" == path:* ]]; then
+          pr_local_dir=${repo_selector#path:}
+        elif [ -z "$pr_local_dir" ] && [ -n "${target_repo_dir:-}" ]; then
+          pr_local_dir=$target_repo_dir
+        fi
+        if [ -n "$pr_local_dir" ]; then
+          git -C "$pr_local_dir" fetch --quiet origin "$PR_START_BRANCH" \
+            || die "cannot fetch origin/$PR_START_BRANCH for PR #$PR_START_NUMBER"
+          check_pr_branch_ancestry "$pr_local_dir" "$PR_START_BRANCH" "$PR_START_NUMBER"
+        fi
       fi
       base="origin/$PR_START_BRANCH"
     elif [ -z "$base" ] && [ -z "$environment" ] && [[ "$repo_selector" == path:* ]]; then
@@ -3412,8 +3847,13 @@ run_mode() {
     start_failed "$2" "agy-signin: host=$host ${3:-unmarked}"
   }
   case "$wt" in /*) ;; *) die "worktree path must be absolute" ;; esac
+  if is_other_host "$environment"; then
+    check_disk_space_preflight "$wt" "$environment" || start_failed "$?"
+  fi
   if [ -n "${PR_START_BRANCH:-}" ]; then
     set_pr_upstream "$wt" "$PR_START_BRANCH" "$environment"
+  elif [ -z "$environment" ] && [ "$start_role" != muggle ]; then
+    check_worktree_branch_ancestry "$wt"
   fi
   if [ "${setup_mode:-}" = skip ]; then
     if [ -z "$environment" ]; then
@@ -3430,6 +3870,7 @@ run_mode() {
       nm_store_link "$(dirname "$lock_path")" \
         || { echo "worker-startup: node_modules store link failed in $(dirname "$lock_path")" >&2; start_failed 1; }
     done < <(lockfile_paths "$wt")
+    ensure_worktree_postinstall "$wt" || start_failed 1
   fi
 
   local brief
