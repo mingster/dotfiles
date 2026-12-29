@@ -250,6 +250,135 @@ class ReadersGateTests(unittest.TestCase):
             ['foo', 'count', 'metadata', 'label'],
         )
 
+    def test_python_top_level_edit_ignores_hunk_header_function(self):
+        top_level_diff = """diff --git a/templates/agent-team/.claude/hooks/guard-bash.py b/templates/agent-team/.claude/hooks/guard-bash.py
+--- a/templates/agent-team/.claude/hooks/guard-bash.py
++++ b/templates/agent-team/.claude/hooks/guard-bash.py
+@@ -6835,7 +6835,7 @@ def check_command(command):
+ MUGGLE_PATH_KEYS = {"Read": "file_path"}
+-MUGGLE_SKILLS = {"orca-emulator", "orca-emulator-android", "agent-browser"}
++MUGGLE_SKILLS = {"orca-emulator", "orca-emulator-android", "agent-browser", "unslop"}
+ MUGGLE_CODE_FETCHERS = ("gh", "git", "curl", "ssh")
+@@ -6900,3 +6900,5 @@ async def fetch_state(url):
+ STATE_VERSION = 1
++
++EXTRA_FLAG = True
+"""
+        self.assertEqual(gate.changed_definitions(top_level_diff), [])
+        self.assertIsNone(gate.finish_block_reason(GOOD, diff=top_level_diff))
+
+    def test_python_top_level_def_signature_edit_captures_removed_def_only(self):
+        sig_diff = """diff --git a/script/helper.py b/script/helper.py
+--- a/script/helper.py
++++ b/script/helper.py
+@@ -10,4 +10,4 @@ def prev_func():
+-def target(a):
++def target(a, b=1):
+     return a
+"""
+        self.assertEqual(gate.changed_definitions(sig_diff), ['target'])
+
+    def test_python_indented_edit_inside_function_still_requires_readers(self):
+        indented_diff = """diff --git a/templates/agent-team/.claude/hooks/guard-bash.py b/templates/agent-team/.claude/hooks/guard-bash.py
+--- a/templates/agent-team/.claude/hooks/guard-bash.py
++++ b/templates/agent-team/.claude/hooks/guard-bash.py
+@@ -100,6 +100,8 @@ def check_command(command):
+     text = command.strip()
++
++    if text == "blocked":
++        return "denied"
+     return ""
+"""
+        self.assertEqual(gate.changed_definitions(indented_diff), ['check_command'])
+        reason = gate.finish_block_reason(GOOD, diff=indented_diff) or ''
+        self.assertIn('Readers:', reason)
+        self.assertIn('check_command', reason)
+
+    def test_inline_readers_stops_at_sibling_metadata_labels_without_blank_line(self):
+        sibling_block = (
+            'Perf: n/a: no data reads changed\n'
+            'Mobile parity: n/a (dotfiles template)\n'
+            'Decisions: none\n'
+            'Builder: agent=claude model=sonnet\n'
+            'Tests: python3 -m unittest\n'
+            'Checks: bash script/checks-local.sh\n'
+        )
+        one_line = (
+            GOOD
+            + '\nReaders: classify_worker and plan have no other callers (reason: grep finds none)\n'
+            + sibling_block
+        )
+        self.assertIsNone(gate.finish_block_reason(one_line, diff=SHARED_DIFF))
+        bulleted = (
+            GOOD
+            + '\nReaders:\n'
+            + '- classify_worker: script/tests/test_fleet_watch.py\n'
+            + '- plan: web/src/lib/loader.test.ts\n'
+            + sibling_block
+        )
+        self.assertIsNone(gate.finish_block_reason(bulleted, diff=SHARED_DIFF))
+
+    def test_inline_readers_stops_at_each_sibling_label_individually(self):
+        for label_line in (
+            'Perf: n/a: no data reads changed',
+            'Mobile parity: n/a (dotfiles template)',
+            'Decisions: none',
+            'Builder: agent=claude model=sonnet',
+            'Tests: python3 -m unittest',
+            'Checks: bash script/checks-local.sh',
+        ):
+            with self.subTest(label=label_line):
+                body_text = (
+                    GOOD
+                    + '\nReaders: classify_worker and plan (reason: checked)\n'
+                    + label_line
+                    + '\n'
+                )
+                self.assertIsNone(gate.finish_block_reason(body_text, diff=SHARED_DIFF))
+
+    def test_readers_after_blank_stops_at_mobile_parity_without_truncation(self):
+        body_text = (
+            GOOD
+            + '\nReaders:\n'
+            + '- classify_worker: script/tests/test_fleet_watch.py\n'
+            + '\n'
+            + 'Mobile parity: n/a (plan page untouched)\n'
+        )
+        reason = gate.finish_block_reason(body_text, diff=SHARED_DIFF) or ''
+        self.assertIn('Readers:', reason)
+        self.assertIn('plan', reason)
+        self.assertNotIn('blank line', reason)
+
+    def test_bare_item_inside_inline_readers_before_sibling_labels_still_fails(self):
+        body_text = (
+            GOOD
+            + '\nReaders:\n'
+            + '- classify_worker: script/tests/test_fleet_watch.py\n'
+            + '- plan: billing page\n'
+            + 'Perf: n/a: no data reads changed\n'
+            + 'Mobile parity: n/a (dotfiles)\n'
+            + 'Decisions: none\n'
+        )
+        reason = gate.finish_block_reason(body_text, diff=SHARED_DIFF) or ''
+        self.assertIn('Readers:', reason)
+        self.assertIn('- plan: billing page', reason)
+        self.assertNotIn('Perf:', reason)
+        self.assertNotIn('Mobile parity:', reason)
+        self.assertNotIn('Decisions:', reason)
+
+        unbulleted_bare = (
+            GOOD
+            + '\nReaders: classify_worker (reason: single caller)\n'
+            + 'plan: billing page\n'
+            + 'Perf: n/a: no data reads changed\n'
+            + 'Mobile parity: n/a (dotfiles)\n'
+        )
+        reason2 = gate.finish_block_reason(unbulleted_bare, diff=SHARED_DIFF) or ''
+        self.assertIn('Readers:', reason2)
+        self.assertIn('plan: billing page', reason2)
+        self.assertNotIn('Perf:', reason2)
+        self.assertNotIn('Mobile parity:', reason2)
+
 
 class DecisionsGateTests(unittest.TestCase):
     """#1840 Part 3 item 3: a worker that sent no ask lists its choices under Decisions:."""
@@ -274,10 +403,10 @@ class DecisionsGateTests(unittest.TestCase):
 class PerfGateTests(unittest.TestCase):
     """#2065: a diff on a path the checkout marks perf relevant needs a Perf: line."""
 
-    WEB = 'diff --git a/web/src/page.tsx b/web/src/page.tsx\n+x\n'
+    WEB = 'diff --git a/web/src/page.ts b/web/src/page.ts\n+x\n'
     DOCS = 'diff --git a/docs/a.md b/docs/a.md\n+x\ndiff --git a/changelog.d/1-x.md b/changelog.d/1-x.md\n+x\n'
     NEED = ('PR body needs a Perf: line (Perf: <checked items> or Perf: n/a: no data reads changed) '
-            'because the diff touches web/src/page.tsx')
+            'because the diff touches web/src/page.ts')
 
     def setUp(self):
         import os
@@ -305,7 +434,7 @@ class PerfGateTests(unittest.TestCase):
         self.assertEqual(gate.finish_block_reason(GOOD + '\nPerf:\n\nmore\n', diff=self.WEB), self.NEED)
 
     def test_renamed_from_path_counts(self):
-        moved = 'diff --git a/web/src/page.tsx b/lib/page.tsx\n'
+        moved = 'diff --git a/web/src/page.ts b/lib/page.ts\n'
         self.assertEqual(gate.finish_block_reason(GOOD, diff=moved), self.NEED)
 
     def test_docs_and_changelog_only_needs_none(self):
