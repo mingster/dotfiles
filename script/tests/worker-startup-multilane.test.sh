@@ -602,12 +602,14 @@ set -e
 grep -q 'orchestration worker-start' "$tmp/orca-ml.log" && bad "6e: failed post-placement brief rebuild must not reach worker-start" || ok
 
 # 6f. HOME under /tmp (Linux CI layout) does NOT trigger brief-lint R16 /tmp/ scratch directive on injected kickoff paths.
-tmp_home=$(mktemp -d /tmp/ws-ci-home.XXXXXX)
+tmp_root=$(mktemp -d /tmp/ws-ci-root.XXXXXX)
+tmp_home="$tmp_root/pinned-home"
 mkdir -p "$tmp_home/.agents/skills/poteto-mode" "$tmp_home/.agents/skills/orca-adapter"
 printf 'worker\n' >"$tmp_home/.agents/skills/poteto-mode/worker.md"
 printf 'skill\n' >"$tmp_home/.agents/skills/poteto-mode/SKILL.md"
 printf 'adapter\n' >"$tmp_home/.agents/skills/orca-adapter/ORCA-ADAPTER.md"
-make_repo "$tmp_home/dotfiles" "$tmp/tmp-home-dotfiles.git"
+make_repo "$tmp_home/dotfiles" "$tmp_root/tmp-home-dotfiles.git"
+cp "$app_spec" "$tmp_root/app-spec.md"
 : >"$tmp/orca-ml.log"
 set +e
 env -u BASH_ENV \
@@ -618,13 +620,13 @@ env -u BASH_ENV \
   PICK_STUB_MODE=sonnet PICK_STUB_LOG="$tmp/pick-stub.log" \
   WORKER_STARTUP_STATE="$route_state" WORKER_STARTUP_AGY_WAIT=0 \
   WORKER_STARTUP_LOCK_DIR="$WORKER_STARTUP_LOCK_DIR" DOTFILES_REPO=off \
-  bash --noprofile --norc "$script" --run run_ml --spec "$app_spec" --title "#7950|fullstack-dev" \
+  bash --noprofile --norc "$script" --run run_ml --spec "$tmp_root/app-spec.md" --title "#7950|fullstack-dev" \
   --agent claude --model claude-sonnet-5-5-medium \
   --from term_coord --name ntmphome --repo "path:$clean" \
   >"$tmp/tmphome.out" 2>"$tmp/tmphome.err"
 ec_tmphome=$?
 set -e
-rm -rf "$tmp_home"
+rm -rf "$tmp_root"
 [ "$ec_tmphome" = 0 ] && ok || bad "6f: HOME under /tmp must not trigger brief-lint R16 on injected preamble (ec=$ec_tmphome) $(cat "$tmp/tmphome.err")"
 
 echo "worker-startup-multilane: $pass passed, $fail failed"
