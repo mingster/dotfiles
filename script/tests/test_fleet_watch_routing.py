@@ -1074,6 +1074,23 @@ class ClaudeModelLimitFailover(unittest.TestCase):
                 '2027-01-04T03:00:00+08:00',
             )
 
+            # Non-fleet longer existing pause is upgraded to fleet without shortening its expiry
+            longer_iso = '2027-01-10T00:00:00Z'
+            local_longer = Path(tmp) / 'local-longer-pauses.json'
+            local_longer.write_text(json.dumps({
+                'schema': 1,
+                'pauses': [{'provider': 'claude/fable', 'until': longer_iso, 'reason': 'manual longer pause'}],
+            }), encoding='utf-8')
+            res_long = fw.write_claude_model_runtime_pause(
+                'fable', '2027-01-04T03:00:00+08:00', 'shorter runtime',
+                now=self.NOW, path=local_longer,
+            )
+            self.assertTrue(res_long['ok'])
+            self.assertTrue(res_long['written'])
+            upgraded = json.loads(local_longer.read_text(encoding='utf-8'))['pauses'][0]
+            self.assertEqual(upgraded['scope'], 'fleet')
+            self.assertEqual(upgraded['until'], longer_iso)
+
             # Corrupt JSON is never overwritten (fail closed)
             corrupt = Path(tmp) / 'corrupt-pauses.json'
             corrupt.write_text('{corrupt', encoding='utf-8')
@@ -1153,6 +1170,10 @@ class ClaudeModelLimitFailover(unittest.TestCase):
     def test_non_quota_failures_never_write_pause_or_restart(self):
         cases = (
             ('test-failure', 'FAIL: test_checkout\nAssertionError: expected 200 got 500\nFAILED (failures=1)'),
+            ('quoted-weekly-limit', 'FAIL: banner should read "Weekly limit"\nFAILED (failures=1)'),
+            ('quoted-hit-limit', 'AssertionError: "You\'ve hit your limit" not found in output'),
+            ('quoted-usage-limit', 'E       assert "usageLimitReached" in response.text'),
+            ('diff-weekly-limit', '+    expected = "Weekly limit reached"'),
             ('syntax-error', '  File "app.py", line 14\nSyntaxError: invalid syntax'),
             ('auth-error', 'Error: 401 Unauthorized: authentication_error: invalid x-api-key'),
             ('empty-output', ''),
@@ -1174,7 +1195,9 @@ class ClaudeModelLimitFailover(unittest.TestCase):
                 self.assertFalse(pauses.exists(), name)
                 self.assertEqual(starts, [], name)
                 self.assertEqual(picks, [], name)
-                self.assertEqual(summary, {'paused': [], 'restarted': [], 'blocked': []}, name)
+                self.assertEqual(
+                    summary, {'paused': [], 'restarted': [], 'blocked': [], 'deferred': [], 'notices': []}, name,
+                )
 
     def test_live_succeeded_and_non_claude_workers_are_ignored(self):
         screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
@@ -1182,6 +1205,7 @@ class ClaudeModelLimitFailover(unittest.TestCase):
             self._worker(did='ctx_live', status='running', worker_state='ready'),
             self._worker(did='ctx_ok', status='completed', worker_state='succeeded'),
             self._worker(did='ctx_agy', agent='antigravity', model='claude-opus-4-6-thinking'),
+            self._worker(did='ctx_agy_slash', agent='antigravity/claude-opus-4-6-thinking', model=''),
             self._worker(did='ctx_grok', agent='grok', model='grok-4.7'),
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -1198,7 +1222,90 @@ class ClaudeModelLimitFailover(unittest.TestCase):
             self.assertEqual(reads, [])
             self.assertEqual(starts, [])
             self.assertFalse(pauses.exists())
-            self.assertEqual(summary, {'paused': [], 'restarted': [], 'blocked': []})
+            self.assertEqual(summary, {'paused': [], 'restarted': [], 'blocked': [], 'deferred': [], 'notices': []})
+
+    def test_claude_slash_model_agent_form_pauses_and_restarts_on_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            worker = {
+                'dispatchId': 'ctx_slash',
+                'taskId': 'task_slash',
+                'runId': 'run_1',
+                'dispatchStatus': 'failed',
+                'workerState': 'failed',
+                'agent': 'claude/claude-opus-5-6',
+                'terminal': 'term_slash',
+                'terminalState': 'active',
+                '_task_title': '#9|qa-sdet',
+                'resource': {'worktreeId': 'path:/tmp/wt-slash'},
+            }
+            self.assertEqual(fw._worker_claude_identity(worker), (True, 'claude-opus-5-6'))
+            rpc_calls = []
+            starts = []
+
+            def fake_rpc(*args):
+                rpc_calls.append(args)
+                if args[:2] == ('terminal', 'read'):
+                    return {'terminal': {'tail': ["You've hit your limit · resets Jan 4, 2027 at 3am (Asia/Taipei)"]}}
+                return {'ok': True}
+
+            summary = fw.claude_model_limit_watch(
+                self._config(), [worker], state={}, now=self.NOW,
+                rpc_call=fake_rpc,
+                pick=lambda _role, **_kw: {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}},
+                run_restart=lambda cmd: starts.append(cmd) or {'dispatchId': 'ctx_slash_backup'},
+                pauses_path=pauses,
+            )
+            self.assertIn(('terminal', 'read', '--terminal', 'term_slash', '--screen'), rpc_calls)
+            doc = json.loads(pauses.read_text(encoding='utf-8'))
+            self.assertEqual(doc['pauses'][0]['provider'], 'claude/opus')
+            self.assertEqual(doc['pauses'][0]['scope'], 'fleet')
+            self.assertEqual(len(starts), 1)
+            self.assertEqual(starts[0][starts[0].index('--agent') + 1], 'antigravity')
+            self.assertEqual(starts[0][starts[0].index('--model') + 1], 'gemini-4-neon-high')
+            self.assertEqual(summary['restarted'][0]['newDispatchId'], 'ctx_slash_backup')
+
+    def test_transient_start_refusal_defers_without_releasing_and_retries_next_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pauses = Path(tmp) / 'usage-gate-runtime-pauses.json'
+            screen = self._orca_screen("You've hit your Fable limit · resets Jan 4, 2027 at 3am (Asia/Taipei)")
+            worker = self._worker(did='ctx_defer', title='#7|secops-finops')
+            state = {'own_dispatches': {'ctx_defer': {'kind': 'secops'}}}
+            rpc_calls = []
+            attempts = []
+
+            def fake_restart(cmd):
+                attempts.append(cmd)
+                if len(attempts) == 1:
+                    return 3  # transient usage-gate / host deferral
+                return {'dispatchId': 'ctx_retry_ok'}
+
+            summary1 = fw.claude_model_limit_watch(
+                self._config(), [worker], state=state, now=self.NOW,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *a: rpc_calls.append(a) or {'ok': True},
+                pick=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                run_restart=fake_restart,
+                pauses_path=pauses,
+            )
+            self.assertEqual(len(summary1['deferred']), 1)
+            self.assertEqual(summary1['restarted'], [])
+            self.assertEqual(summary1['notices'], [])
+            self.assertNotIn('ctx_defer', state['claude_model_limit_handled'])
+            self.assertTrue(state['own_dispatches']['ctx_defer']['startup_handled'])
+            self.assertFalse(any(c[:2] == ('orchestration', 'worker-release') for c in rpc_calls))
+
+            summary2 = fw.claude_model_limit_watch(
+                self._config(), [worker], state=state, now=self.NOW + 60,
+                read=lambda _t, _e: screen,
+                rpc_call=lambda *a: rpc_calls.append(a) or {'ok': True},
+                pick=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                run_restart=fake_restart,
+                pauses_path=pauses,
+            )
+            self.assertEqual(len(summary2['restarted']), 1)
+            self.assertEqual(summary2['restarted'][0]['newDispatchId'], 'ctx_retry_ok')
+            self.assertTrue(any(c[:2] == ('orchestration', 'worker-release') for c in rpc_calls))
 
     def test_all_backups_blocked_exit_3_fails_closed_without_restarting_or_crashing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1232,6 +1339,9 @@ class ClaudeModelLimitFailover(unittest.TestCase):
             self.assertEqual(len(summary['paused']), 1)
             self.assertEqual(len(summary['blocked']), 1)
             self.assertEqual(summary['blocked'][0]['reason'], 'no_backup')
+            self.assertEqual(len(summary['notices']), 1)
+            self.assertIsInstance(summary['notices'][0], fw.Urgent)
+            self.assertIn('no backup model available', summary['notices'][0])
             self.assertTrue(state['own_dispatches']['ctx_fable_blocked']['startup_handled'])
             by_prov = {p['provider']: p for p in json.loads(pauses.read_text(encoding='utf-8'))['pauses']}
             self.assertIn('claude/fable', by_prov)
