@@ -1,0 +1,1 @@
+* fleet-watch: batch `needs-triage` and `ready-for-human` triage per repo with per-issue `issue_scan_triage_attempts` baselines, a 30 minute cooldown (`issue_scan.triage_cooldown_seconds`), GraphQL activity checks with the `<!-- fleet-triage -->` worker comment marker, and a `## Batch`-scoped triage worker brief (#3217).

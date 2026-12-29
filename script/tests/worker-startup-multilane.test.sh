@@ -14,6 +14,7 @@ setup_hand_start_fixtures
 set -e
 
 run_path="$ghbin:$run_path_saved"
+export FLEET_WATCH_LOG_PATH="$tmp/fleet-watch.log"
 export WORKER_STARTUP_LOCK_DIR="$tmp/multilane-locks"
 mkdir -p "$WORKER_STARTUP_LOCK_DIR"
 
