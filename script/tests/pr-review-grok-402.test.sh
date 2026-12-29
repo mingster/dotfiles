@@ -155,6 +155,8 @@ gate_env() {
   env USAGE_GATE_PRESETS="$real/presets.json" USAGE_GATE_PROJECT_PRESETS="" USAGE_GATE_ORCA="$tmp/orca" \
     USAGE_GATE_STATE="$real/state" USAGE_GATE_CONFIG="$real/script/usage-gate.config.json" \
     USAGE_GATE_BANNER_FILE="$real/banner.json" USAGE_GATE_GROK_FILE="$grok_file" \
+    USAGE_GATE_FLEET_PAUSES=/nonexistent USAGE_GATE_RUNTIME_PAUSES=/nonexistent \
+    HOST_TELEMETRY_FILE=/nonexistent FLEET_WATCH_CONFIG=/nonexistent PR_REVIEW_REMOTE_HOSTS="" \
     FLEET_PULL_CONFIG="$real/fleet-pull.json" \
     PATH="$tmp/nops:$tmp:$PATH" FAKE="$tmp" "$@"
 }
@@ -184,7 +186,7 @@ jq -e '.selected.provider == "claude" and .selected.same_family_fallback == true
   || fail "pick falls back to a Claude model (got $picked)"
 grep -q "same-family-different-model" "$tmp/pick.err" || fail "pick names the fallback on one line"
 picked=$(gate_env "$gate" pick --role reviewer --avoid-family claude --avoid-model sonnet --json 2>/dev/null) || true
-jq -e '.selected.provider == "claude" and .selected.model == "fable" and .selected.same_family_fallback == true' <<<"$picked" >/dev/null \
+jq -e '.selected.provider == "claude" and .selected.model == "opus" and .selected.same_family_fallback == true' <<<"$picked" >/dev/null \
   || fail "the fallback never reviews with the builder's model (got $picked)"
 picked=$(gate_env "$gate" pick --role reviewer --avoid-family claude --avoid-model opus --json 2>/dev/null) || true
 jq -e '.selected.model == "sonnet"' <<<"$picked" >/dev/null || fail "a sonnet fallback is allowed when opus built it (got $picked)"
@@ -222,11 +224,11 @@ gate_env FAKE_HEAD=$sha FAKE_LABEL_STRONG=1 FAKE_BUILDER_MODEL=opus GITHUB_REPOS
 [ "$rc" -eq 0 ] || { cat "$tmp/review.out"; fail "an opus build labelled review-strong still gets a review (rc=$rc)"; }
 grep -q -- '--model fable' "$tmp/calls-agent" || fail "an opus build is reviewed by fable (got $(cat "$tmp/calls-agent"))"
 grep -q -- '--model opus' "$tmp/calls-agent" && fail "an opus build is never reviewed by opus"
-# A sonnet build labelled review-strong is still raised to fable.
+# A sonnet build labelled review-strong is raised to opus (#3216: opus ahead of fable by default).
 rm -f "$tmp/calls-agent" "$tmp/posted"
 gate_env FAKE_HEAD=$sha FAKE_LABEL_STRONG=1 FAKE_BUILDER_MODEL=sonnet GITHUB_REPOSITORY=fake/o REVIEW_USAGE_GATE="$gate" AUTHOR_FAMILY=claude \
   bash "$real/script/pr-review.sh" 7 "$sha" >"$tmp/review.out" 2>&1 || { cat "$tmp/review.out"; fail "a sonnet build labelled review-strong gets a review"; }
-grep -q -- '--model fable' "$tmp/calls-agent" || fail "a sonnet build labelled review-strong is raised to fable (got $(cat "$tmp/calls-agent"))"
+grep -q -- '--model opus' "$tmp/calls-agent" || fail "a sonnet build labelled review-strong is raised to opus (got $(cat "$tmp/calls-agent"))"
 echo "pr-review-grok-402 strong: ok"
 
 # #2640: Copilot is retired. With Grok blocked the reviewer never calls a copilot CLI, even one on PATH.

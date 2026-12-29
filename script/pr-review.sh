@@ -27,9 +27,10 @@ review_diff_removes_contract() {
   local diff_file=$1 removed
   [ -f "$diff_file" ] && [ -r "$diff_file" ] && [ -s "$diff_file" ] || return 0
   removed=$(awk '
-    /^diff --git / { skip = 0; next }
-    /^--- \/dev\/null/ { skip = 1; next }
-    /^--- / {
+    /^diff --git / { in_hunk = 0; skip = 0; next }
+    !in_hunk && /^@@ / { in_hunk = 1; next }
+    !in_hunk && /^--- \/dev\/null/ { skip = 1; next }
+    !in_hunk && /^--- / {
       p = $0
       sub(/^--- /, "", p)
       sub(/\t.*$/, "", p)
@@ -45,8 +46,15 @@ review_diff_removes_contract() {
       }
       next
     }
-    /^\+\+\+ / { next }
-    /^-/ { if (!skip) print substr($0, 2) }
+    !in_hunk { next }
+    /^@@ / { next }
+    /^-/ {
+      if (skip) next
+      line = substr($0, 2)
+      if (line ~ /^[[:space:]]*import[[:space:]]/) next
+      gsub(/(^|[^A-Za-z0-9_])(class|className)[[:space:]]*=[[:space:]]*("[^"]*"|'\''[^'\'']*'\''|`[^`]*`|\{[[:space:]]*("[^"]*"|'\''[^'\'']*'\''|`[^`]*`)[[:space:]]*\})/, "", line)
+      print line
+    }
   ' "$diff_file") || return 0
   [ -n "$removed" ] || return 1
   LC_ALL=C grep -aqE "$REVIEW_REMOVED_CONTRACT" <<<"$removed"
@@ -1041,8 +1049,8 @@ names=$(review_extract_names "$pr_diff_file" "$pr_files_raw")
 # the full tree in head/ so the Kind (8) careless ripple check can Grep sibling producers and untouched consumers.
 REVIEW_VISUAL_BASELINE='stitch-baseline|^docs/MOBILE/|^docs/.*\.(png|jpe?g|webp|svg)$'
 REVIEW_DESIGN_TOKEN='Theme\.swift$|Theme\.kt$|Colors?\.kt$|[Tt]heme.*\.ts$|tokens|(^|/)globals\.css$'
-REVIEW_PRODUCER_OR_WORDING='(^|/|[-_.])(seed|import|backfill|cron|sync)(s|er|ers|ing|ed)?([/._-]|[A-Z]|$)|(Seed|Import|Backfill|Cron|Sync)(s|er|ers|ing|ed)?([/._-]|[A-Z]|$)|(^|/)(locales?|i18n|translations?)(/|\.)|\.(strings|xcstrings|stringsdict)$|(^|/)strings[^/]*\.xml$'
-REVIEW_REMOVED_CONTRACT='(^|[^A-Za-z0-9_])(t|getT|translate|NSLocalizedString|LocalizedStringKey|setError|toast(\.[a-z]+)?|alert|Text)[[:space:]]*\([[:space:]]*["'\''`]|(^|[^A-Za-z0-9_])i18nKey[[:space:]]*[:=][[:space:]]*["'\''`]|String\(localized:|R\.string\.[A-Za-z0-9_]+|([A-Za-z0-9_]*Error|\.error)[[:space:]]*\([[:space:]]*["'\''`]|(^|[^A-Za-z0-9_])(error|errorMessage|message|placeholder|aria-label|data-testid|accessibilityIdentifier|contentDescription|label|title)[[:space:]]*[:=][[:space:]]*["'\''`]|["'\''][a-z][a-z0-9_-]*([.:][a-z][a-z0-9_-]+)+["'\'']'
+REVIEW_PRODUCER_OR_WORDING='(^|/|[-_.])(seed|import|backfill|cron|sync)(s|er|ers|ing|ed)?([/._-]|[A-Z]|$)|(Seed|Import|Backfill|Cron|Sync)(s|er|ers|ing|ed)?([/._-]|[A-Z]|$)|(^|/)(locales?|lang|messages|i18n|translations?)(/|\.)|\.(strings|xcstrings|stringsdict)$|(^|/)strings[^/]*\.xml$'
+REVIEW_REMOVED_CONTRACT='[^[:cntrl:] -~]|"[^"]*[A-Za-z]+[[:space:]]+[A-Za-z][^"]*"|'\''[^'\'']*[A-Za-z]+[[:space:]]+[A-Za-z][^'\'']*'\''|`[^`]*[A-Za-z]+[[:space:]]+[A-Za-z][^`]*`|["'\''`][A-Z][A-Za-z]+[!?.,:]*["'\''`]|["'\''`][a-z][A-Za-z0-9_-]*([.:][A-Za-z0-9_-]+)+["'\''`]|R\.string\.[A-Za-z0-9_]+|(^|[^A-Za-z0-9_])<[A-Za-z][A-Za-z0-9_.-]*([[:space:]][^>]*)?>[[:space:]]*[A-Za-z]|>[[:space:]]*[A-Za-z][^<{}]*</[A-Za-z]|^[[:space:]]*[A-Z][a-z'\'']*[[:space:]]+[A-Za-z][A-Za-z0-9 ,.!?'\'':-]*[[:space:]]*$'
 visual_baseline=0
 if [ -n "$names" ] && grep -qE "$REVIEW_VISUAL_BASELINE" <<<"$names"; then visual_baseline=1; fi
 needs_full_head=$visual_baseline
@@ -1265,8 +1273,9 @@ REVIEW_MODEL_HAS_PROTECTED=$has_protected
 REVIEW_MODEL_IS_LIGHT=$is_light_tier
 review_role_pick
 
-# #2750: use fast sparse changed-file checkout for small safe diffs; use the full tree on Strong, dual,
-# protected, visual baseline, design token or large diffs.
+# #2750 / #3248: use fast sparse changed-file checkout for small safe diffs; use the full tree on Strong, dual,
+# protected, visual baseline, design token, producer/wording, removed human-readable text or i18n key,
+# empty/unreadable diff or large diffs.
 use_sparse=0
 if [ "$REVIEW_ROLE" != reviewer_strong ] && [ "${REVIEW_MODEL_DUAL:-0}" -eq 0 ] \
   && [ "$has_protected" -eq 0 ] && [ "$needs_full_head" -eq 0 ] && [ "$file_count" -gt 0 ] \

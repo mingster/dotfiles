@@ -320,7 +320,8 @@ for phrase in 'data loss or corruption' 'a security or permission hole' 'a main 
   "'Class: mechanical'" "'Class: repeat'" "'Class: design'" 'When unsure, design.' \
   "'Class: lazy-test'" 'unit test of a pure helper' 'mocks away the screen' 'empty or invalid state' \
   'collapses distinct failure causes' 'except blocker kind (6)' \
-  'silent spec overwrite' 'shared design token' 'superseded baseline' 'blocker kind (6), (7) or (8)' \
+  'silent spec overwrite' 'shared design token' 'superseded baseline' \
+  'is not an unmet acceptance line or blocker kind (6), (7) or (8)' \
   'a broad theme, cleanup or refactor approval is not owner sign-off' \
   'careless ripple' 'duplicate producer' 'two normal user actions that write the same table are never kind (8)' \
   'dropped source field' 'unmigrated consumer' 'even when the broken file is untouched' \
@@ -1417,37 +1418,87 @@ run
 one_file web/src/a.ts
 run
 used_sparse || fail "an ordinary 1-file code PR keeps the sparse checkout"
-# #3248: producer/wording paths, removed i18n/error contracts in non-test/non-doc files, and empty/unreadable diffs
-# get the full head checkout so kind (8) can Grep sibling producers and untouched consumers.
-one_file scripts/seed-customers.ts
+# #3248: producer/wording paths, removed human-readable text or i18n keys in non-test/non-doc files,
+# and empty/unreadable diffs get the full head checkout so kind (8) can Grep sibling producers and untouched consumers.
+one_file_diff() { # <path> <removed line> ...
+  local p=$1 line
+  shift
+  one_file "$p"
+  {
+    printf 'diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1,%d +1,1 @@\n' "$p" "$p" "$p" "$p" "$#"
+    for line in "$@"; do
+      printf -- '-%s\n' "$line"
+    done
+    printf '+// updated\n'
+  } > "$tmp/diff-patch"
+}
+printf '## Self-check\n```\nnpx playwright test checkout.spec.ts\n```\n1 passed (390x844 browser check)\n\nMobile parity: web-only (test fixture)\nCloses #41\nBuilder: agent=claude model=sonnet\n' > "$tmp/pr-body"
+one_file_diff scripts/seed-customers.ts 'const count = 1;'
 run
 used_sparse && fail "a 1-file seeder PR must use the full head checkout"
 grep -q '/tarball/' "$tmp/calls" || fail "a 1-file seeder PR fetches the tarball"
-for wording_path in web/src/app/i18n/locales/en/translation.json ios/App/Localizable.strings android/app/src/main/res/values/strings.xml; do
-  one_file "$wording_path"
+for wording_path in web/src/app/i18n/locales/en/translation.json ios/App/Localizable.strings android/app/src/main/res/values/strings.xml \
+  lang/en/checkout.php resources/lang/zh_TW.json messages/en.json; do
+  one_file_diff "$wording_path" 'const count = 1;'
   run
   used_sparse && fail "a 1-file locale/strings PR ($wording_path) must use the full head checkout"
   grep -q '/tarball/' "$tmp/calls" || fail "a 1-file locale/strings PR ($wording_path) fetches the tarball"
 done
-one_file web/src/a.ts
-printf 'diff --git a/web/src/a.ts b/web/src/a.ts\n--- a/web/src/a.ts\n+++ b/web/src/a.ts\n@@ -1 +1 @@\n-  return t("checkout.empty");\n+  return t("checkout.none");\n' > "$tmp/diff-patch"
+one_file_diff web/src/a.ts '  return t("checkout.empty");'
 run
 used_sparse && fail "a 1-file code PR removing an i18n key must use the full head checkout"
 grep -q '/tarball/' "$tmp/calls" || fail "a 1-file code PR removing an i18n key fetches the tarball"
-one_file web/src/a.ts
-printf 'diff --git a/web/src/a.ts b/web/src/a.ts\n--- a/web/src/a.ts\n+++ b/web/src/a.ts\n@@ -1 +1 @@\n-  throw new SafeError("Invalid phone number");\n+  throw new SafeError("Bad phone");\n' > "$tmp/diff-patch"
+# Error text across languages and multi-line forms must get the full head checkout.
+for case_pair in \
+  'web/src/a.ts|  throw new SafeError("Invalid phone number");' \
+  'app/Services/Customer.php|throw new InvalidArgumentException("Invalid phone number");' \
+  'android/app/Customer.kt|throw IllegalStateException("Invalid phone")' \
+  "app/Http/CheckoutController.php|'message' => 'Invalid phone'," \
+  'api/checkout.py|return {"error": "Invalid phone"}' \
+  'web/src/checkout.ts|"Invalid phone number",' \
+  "app/Http/CustomerController.php|abort(422, 'Phone taken');"; do
+  p=${case_pair%%|*}
+  removed_line=${case_pair#*|}
+  one_file_diff "$p" "$removed_line"
+  run
+  used_sparse && fail "a 1-file PR ($p) removing error text ($removed_line) must use the full head checkout"
+  grep -q '/tarball/' "$tmp/calls" || fail "a 1-file PR ($p) removing error text fetches the tarball"
+done
+# User-facing text (JSX, bare lines, SwiftUI, non-ASCII) must get the full head checkout.
+for case_pair in \
+  'web/src/Checkout.tsx|<button>Place order</button>' \
+  'web/src/Checkout.tsx|Place order' \
+  'ios/App/CheckoutView.swift|Button("Save order")' \
+  'ios/App/CheckoutView.swift|Button("Save")' \
+  'web/src/Checkout.tsx|<button>送出訂單</button>' \
+  'web/src/Checkout.tsx|送出訂單'; do
+  p=${case_pair%%|*}
+  removed_line=${case_pair#*|}
+  one_file_diff "$p" "$removed_line"
+  run
+  used_sparse && fail "a 1-file PR ($p) removing user-facing text ($removed_line) must use the full head checkout"
+  grep -q '/tarball/' "$tmp/calls" || fail "a 1-file PR ($p) removing user-facing text fetches the tarball"
+done
+# A removed SQL comment (-- docs/old.md note -> diff line '--- docs/old.md note') must not be read as a file header.
+one_file_diff sql/check_phone.sql '-- docs/old.md note' "RAISE EXCEPTION 'Invalid phone';"
 run
-used_sparse && fail "a 1-file code PR removing error text must use the full head checkout"
-grep -q '/tarball/' "$tmp/calls" || fail "a 1-file code PR removing error text fetches the tarball"
-# Test files removing i18n keys or error text and ordinary code diffs keep the sparse checkout.
-one_file web/src/a.test.ts
-printf 'diff --git a/web/src/a.test.ts b/web/src/a.test.ts\n--- a/web/src/a.test.ts\n+++ b/web/src/a.test.ts\n@@ -1 +1 @@\n-  expect(msg).toBe("checkout.empty");\n+  expect(msg).toBe("checkout.none");\n' > "$tmp/diff-patch"
-run
-used_sparse || fail "a 1-file test PR removing an i18n key keeps the sparse checkout"
-one_file web/src/a.ts
-printf 'diff --git a/web/src/a.ts b/web/src/a.ts\n--- a/web/src/a.ts\n+++ b/web/src/a.ts\n@@ -1 +1 @@\n-const count = 1;\n+const count = 2;\n' > "$tmp/diff-patch"
-run
-used_sparse || fail "an ordinary 1-file code PR with non-contract removal keeps the sparse checkout"
+used_sparse && fail "a .sql PR removing '-- docs/old.md note' then error text must use the full head checkout"
+grep -q '/tarball/' "$tmp/calls" || fail "a .sql PR removing '-- docs/old.md note' then error text fetches the tarball"
+# Test files removing i18n keys or text and ordinary code diffs keep the sparse checkout.
+for case_pair in \
+  'web/src/a.test.ts|  expect(msg).toBe("checkout.empty");' \
+  'web/src/Checkout.test.tsx|<button>送出訂單</button>' \
+  'web/src/a.ts|const count = 1;' \
+  'src/language.ts|const count = 1;' \
+  'web/src/a.ts|return total + tax;' \
+  'web/src/Checkout.tsx|import { x } from "react-dom";' \
+  'web/src/Checkout.tsx|className="flex items-center gap-2"'; do
+  p=${case_pair%%|*}
+  removed_line=${case_pair#*|}
+  one_file_diff "$p" "$removed_line"
+  run
+  used_sparse || fail "a 1-file PR ($p) removing ($removed_line) must keep the sparse checkout"
+done
 # Failure path: empty or unreadable diff falls back to the full tree.
 one_file web/src/a.ts
 : > "$tmp/diff-patch"
@@ -1463,7 +1514,7 @@ if ! ( . "$tmp/diff-helper.sh" && review_diff_removes_contract "$tmp/unreadable.
   fail "an unreadable diff must fail closed to the full tree"
 fi
 chmod 600 "$tmp/unreadable.patch"
-rm -f "$tmp/diff-patch" "$tmp/unreadable.patch" "$tmp/diff-helper.sh"
+rm -f "$tmp/diff-patch" "$tmp/unreadable.patch" "$tmp/diff-helper.sh" "$tmp/pr-body"
 one_file docs/a.md
 run
 [ ! -e "$tmp/claude-args" ] || fail "an ordinary 1-file docs PR stays docs_only"
