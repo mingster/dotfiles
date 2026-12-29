@@ -281,13 +281,18 @@ w = res.get("worker") if isinstance(res.get("worker"), dict) else res
 if not isinstance(w, dict):
     sys.exit(1)
 proj = w.get("projection") if isinstance(w.get("projection"), dict) else {}
+disp = w.get("dispatch") if isinstance(w.get("dispatch"), dict) else {}
 stage = proj.get("stage") if isinstance(proj.get("stage"), dict) else (w.get("stage") if isinstance(w.get("stage"), dict) else {})
 live = proj.get("liveness") if isinstance(proj.get("liveness"), dict) else w.get("liveness")
 live_verdict = live.get("verdict") if isinstance(live, dict) else live
-state = str(w.get("state") or w.get("workerState") or w.get("dispatchStatus") or proj.get("outcome") or "").lower()
+states = [
+    str(v or "").lower()
+    for v in (w.get("state"), w.get("workerState"), w.get("dispatchStatus"), disp.get("status"), proj.get("outcome"))
+]
 stage_val = str(stage.get("dispatch") or stage.get("worker") or (w.get("stage") if isinstance(w.get("stage"), str) else "") or "").lower()
-settled = {"succeeded", "completed", "failed", "cancelled", "canceled", "released"}
-if state in settled or stage_val == "released" or str(live_verdict or "").lower() == "exited":
+term_state = str(w.get("terminalState") or "").lower()
+settled = {"succeeded", "completed", "failed", "cancelled", "canceled", "released", "stopped"}
+if any(s in settled for s in states) or stage_val == "released" or term_state == "released" or str(live_verdict or "").lower() == "exited":
     sys.exit(0)
 sys.exit(1)
 ' "$out"

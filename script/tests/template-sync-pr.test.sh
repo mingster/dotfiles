@@ -179,7 +179,53 @@ else
 fi
 git -C "$PROJ" reset --hard HEAD~1 >/dev/null && git -C "$PROJ" push -q --force origin main
 
-# Failure path: if a template sync attempts to touch a project-owned file, template-sync-pr.sh refuses before committing.
+# Failure path: deleting a pack-managed file locally also fails closed with a conflict list.
+rm -f "$TMP/open-pr"
+: >"$GH_LOG"
+git -C "$PROJ" rm -q docs/agents/team.md && git -C "$PROJ" commit -qm "delete pack file" && git -C "$PROJ" push -q origin main
+run --no-ship
+if [ "$RC" -ne 0 ] && grep -q 'conflict in example-org/proj' <<<"$OUT" \
+  && grep -q 'docs/agents/team.md' <<<"$OUT" \
+  && ! grep -q 'pr create' "$GH_LOG"; then
+  ok "fails closed with conflict list when a pack-managed file was deleted locally"
+else
+  bad "deleted pack-managed file did not fail closed" "rc=$RC out=$OUT gh=$(cat "$GH_LOG")"
+fi
+git -C "$PROJ" reset --hard HEAD~1 >/dev/null && git -C "$PROJ" push -q --force origin main
+
+# Failure path: an unknown pin commit in .claude/agent-team-pin fails closed instead of skipping conflict check.
+rm -f "$TMP/open-pr"
+: >"$GH_LOG"
+printf '0000000000000000000000000000000000000000\n' >"$PROJ/.claude/agent-team-pin"
+git -C "$PROJ" commit -qam "unknown pin" && git -C "$PROJ" push -q origin main
+run --no-ship
+if [ "$RC" -ne 0 ] && grep -q 'conflict check blocked in example-org/proj' <<<"$OUT" \
+  && ! grep -q 'pr create' "$GH_LOG"; then
+  ok "fails closed when .claude/agent-team-pin names an unknown commit"
+else
+  bad "unknown pin did not fail closed" "rc=$RC out=$OUT gh=$(cat "$GH_LOG")"
+fi
+git -C "$PROJ" reset --hard HEAD~1 >/dev/null && git -C "$PROJ" push -q --force origin main
+
+# Intentional additive template ## heading on team-facts.md and seeding a missing deploy-facts.md are allowed.
+rm -f "$TMP/open-pr"
+: >"$GH_LOG"
+git -C "$PROJ" rm -q docs/agents/deploy-facts.md && git -C "$PROJ" commit -qm "drop deploy-facts" && git -C "$PROJ" push -q origin main
+printf '\n## Additive template section\n\nDefault note.\n' >>"$DF/templates/agent-team/docs/agents/team-facts.md"
+git -C "$DF" commit -qam Y3 && git -C "$DF" push -q origin main
+Y3=$(git -C "$DF" rev-parse HEAD)
+run --no-ship
+if [ "$RC" -eq 0 ] && grep -qx 'example-org/proj open 42' <<<"$OUT" \
+  && git -C "$TMP/proj.git" show "team-sync/$Y3:docs/agents/team-facts.md" | grep -q '## Additive template section' \
+  && git -C "$TMP/proj.git" show "team-sync/$Y3:docs/agents/team-facts.md" | grep -q 'Project team facts custom' \
+  && git -C "$TMP/proj.git" cat-file -e "team-sync/$Y3:docs/agents/deploy-facts.md" 2>/dev/null; then
+  ok "allows intentional seeding of missing deploy-facts.md and additive team-facts.md template headings"
+else
+  bad "intentional additive team-facts or seeding failed" "rc=$RC out=$OUT"
+fi
+git -C "$PROJ" reset --hard HEAD~1 >/dev/null && git -C "$PROJ" push -q --force origin main
+
+# Failure path: if a template sync attempts to clobber a project-owned file, template-sync-pr.sh refuses before committing.
 rm -f "$TMP/open-pr"
 : >"$GH_LOG"
 cat >"$DF/script/agent-team.sh" <<'ROGUE'

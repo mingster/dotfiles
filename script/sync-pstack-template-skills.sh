@@ -132,10 +132,10 @@ if [ "$DRY" -eq 1 ]; then
   exit 0
 fi
 
-# Non-destructive copy for tree roots outside skills/ so unrelated local files are never deleted.
+# Non-destructive install into TARGET_HOME/.agents/{docs,agents} while keeping template dirs exact upstream mirrors.
 while read -r up dest; do
   mkdir -p "$TEMPLATE/$dest"
-  rsync -a --exclude /skills/ "$tmp/up/$up/" "$TEMPLATE/$dest/"
+  rsync -a --delete --exclude /skills/ "$tmp/up/$up/" "$TEMPLATE/$dest/"
   if [ "$dest" = ".agents" ] && [ -n "$TARGET_HOME" ]; then
     for subdir in docs agents; do
       if [ -d "$tmp/up/$up/$subdir" ]; then
