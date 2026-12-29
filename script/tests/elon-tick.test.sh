@@ -736,18 +736,49 @@ for ws in /x/workspaces/other/issue-90 /x/GitHub/other; do
   expect "W4 another repo's #90 worker ($ws)" "$idle"
 done
 
-# The mistakes table: both copies identical, every row names a check id that elon-tick prints and this file tests.
-out=$(diff "$root/docs/agents/elon-mistakes.md" "$root/templates/agent-team/docs/agents/elon-mistakes.md" 2>&1) \
-  || fail 'docs and template elon-mistakes.md differ'
-ids=$(grep -oE '^\| [MWH][0-9]+ \|' "$root/docs/agents/elon-mistakes.md" | tr -d '| ')
-[[ -n $ids ]] || fail 'elon-mistakes.md has no check rows'
-for id in $ids; do
-  grep -q "'\[$id\]" "$root/script/elon-tick.py" || fail "row $id has no check in elon-tick.py"
-  grep -qE "[\"']\[$id\]" "$0" || fail "row $id has no case in this test"
-done
-for id in $(grep -oE "'\[[MWH][0-9]+\]" "$root/script/elon-tick.py" | tr -d "'[]" | sort -u); do
-  grep -q "^| $id |" "$root/docs/agents/elon-mistakes.md" || fail "check $id has no row in elon-mistakes.md"
-done
+# elon-tick check coverage and template guide contract (#3178):
+# 1. Every check id emitted by script/elon-tick.py has a test case in this file (no duplicated 14-row prose table).
+# 2. templates/agent-team/docs/agents/elon-mistakes.md points at script/elon-tick.py, keeps Checked stores:, and holds no duplicate table rows.
+# 3. Parser-locked lines survive verbatim in deploy-facts.md and team-facts.md.
+check_tick_coverage() {
+  local py=$1 test_file=$2 id
+  local ids
+  ids=$(grep -oE "'\[[MWH][0-9]+\]" "$py" | tr -d "'[]" | sort -u)
+  [[ -n $ids ]] || { echo 'no check ids found in elon-tick.py'; return 1; }
+  for id in $ids; do
+    grep -qE "[\"']\[$id\]" "$test_file" || { echo "check $id has no case in $test_file"; return 1; }
+  done
+}
+check_parser_locked_lines() {
+  local tpl=$1
+  grep -Fxq '* Production data: production holds only test data' "$tpl/docs/agents/deploy-facts.md" \
+    || { echo 'deploy-facts.md missing parser-locked Production data line'; return 1; }
+  grep -Fxq '* `team {{PROJECT_NAME}}`.' "$tpl/docs/agents/team-facts.md" \
+    || { echo 'team-facts.md missing parser-locked team shortcut line'; return 1; }
+}
+
+out=$(check_tick_coverage "$root/script/elon-tick.py" "$0" 2>&1) || fail "tick coverage: $out"
+tpl_mistakes="$root/templates/agent-team/docs/agents/elon-mistakes.md"
+grep -qF 'script/elon-tick.py' "$tpl_mistakes" || fail 'template elon-mistakes.md does not point at script/elon-tick.py'
+grep -qF 'Checked stores:' "$tpl_mistakes" || fail 'template elon-mistakes.md dropped Checked stores: relay gate'
+! grep -qE '^\| [MWH][0-9]+ \|' "$tpl_mistakes" || fail 'template elon-mistakes.md still duplicates the 14-row check table'
+out=$(check_parser_locked_lines "$root/templates/agent-team" 2>&1) || fail "parser-locked: $out"
+
+# Failure-path proof: an untested check id or a missing parser-locked line must fail.
+fake_py="$work/elon-tick-extra.py"
+synth_prefix="M"
+printf "%s\n'[%s99] synthetic untested check'\n" "$(cat "$root/script/elon-tick.py")" "$synth_prefix" > "$fake_py"
+! check_tick_coverage "$fake_py" "$0" >/dev/null 2>&1 || fail 'failure path: untested check id must fail coverage'
+
+fake_tpl="$work/tpl-missing"
+mkdir -p "$fake_tpl/docs/agents"
+grep -vFx '* Production data: production holds only test data' "$root/templates/agent-team/docs/agents/deploy-facts.md" > "$fake_tpl/docs/agents/deploy-facts.md"
+cp "$root/templates/agent-team/docs/agents/team-facts.md" "$fake_tpl/docs/agents/team-facts.md"
+! check_parser_locked_lines "$fake_tpl" >/dev/null 2>&1 || fail 'failure path: missing Production data line must fail'
+
+cp "$root/templates/agent-team/docs/agents/deploy-facts.md" "$fake_tpl/docs/agents/deploy-facts.md"
+grep -vFx '* `team {{PROJECT_NAME}}`.' "$root/templates/agent-team/docs/agents/team-facts.md" > "$fake_tpl/docs/agents/team-facts.md"
+! check_parser_locked_lines "$fake_tpl" >/dev/null 2>&1 || fail 'failure path: missing team shortcut line must fail'
 tests=$((tests + 1))
 
 echo "elon-tick: $tests tests passed"

@@ -260,21 +260,101 @@ owner_field() {
   sed -n "s/^$1=//p" "$lock_dir/owner" 2>/dev/null || true
 }
 
+dispatch_is_settled() { # <dispatch_id>
+  local dispatch="$1" orca_bin="${ORCA_CLI_COMMAND:-orca}" out=""
+  [ -n "$dispatch" ] || return 1
+  if ! command -v "$orca_bin" >/dev/null 2>&1 && [ ! -x "$orca_bin" ]; then
+    return 1
+  fi
+  out=$("$orca_bin" orchestration worker-show --dispatch "$dispatch" --json 2>/dev/null || true)
+  [ -n "$out" ] || return 1
+  python3 -c '
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict) or data.get("ok") is False:
+    sys.exit(1)
+res = data.get("result") or {}
+w = res.get("worker") if isinstance(res.get("worker"), dict) else res
+if not isinstance(w, dict):
+    sys.exit(1)
+proj = w.get("projection") if isinstance(w.get("projection"), dict) else {}
+disp = w.get("dispatch") if isinstance(w.get("dispatch"), dict) else {}
+stage = proj.get("stage") if isinstance(proj.get("stage"), dict) else (w.get("stage") if isinstance(w.get("stage"), dict) else {})
+live = proj.get("liveness") if isinstance(proj.get("liveness"), dict) else w.get("liveness")
+live_verdict = live.get("verdict") if isinstance(live, dict) else live
+states = [
+    str(v or "").lower()
+    for v in (w.get("state"), w.get("workerState"), w.get("dispatchStatus"), disp.get("status"), proj.get("outcome"))
+]
+stage_val = str(stage.get("dispatch") or stage.get("worker") or (w.get("stage") if isinstance(w.get("stage"), str) else "") or "").lower()
+term_state = str(w.get("terminalState") or "").lower()
+settled = {"succeeded", "completed", "failed", "cancelled", "canceled", "released", "stopped"}
+if any(s in settled for s in states) or stage_val == "released" or term_state == "released" or str(live_verdict or "").lower() == "exited":
+    sys.exit(0)
+sys.exit(1)
+' "$out"
+}
+
+lock_dir_is_orphaned() {
+  [ ! -f "$lock_dir/owner" ] && [ ! -f "$lock_dir/pid" ] && [ ! -f "$lock_dir/expires" ] || return 1
+  python3 -c '
+import os, sys, time
+try:
+    age = time.time() - os.path.getmtime(sys.argv[1])
+except OSError:
+    sys.exit(1)
+sys.exit(0 if age >= float(sys.argv[2]) else 1)
+' "$lock_dir" "${LIVE_CHECK_ORPHAN_GRACE_SECONDS:-5}"
+}
+
 lock_is_stale() {
-  local expires holder
-  if [ "$(owner_field mode)" = "run" ]; then
+  local mode expires holder dispatch
+  mode=$(owner_field mode)
+  if [ "$mode" = "run" ]; then
     holder=$(owner_field pid)
+    [ -n "$holder" ] || holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
     [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null || return 1
     echo "live-check-server: warning: reaping stale lock: run holder pid $holder is dead" >&2
     return 0
   fi
+  if [ "$mode" = "acquire" ]; then
+    dispatch=$(owner_field dispatch)
+    if [ -n "$dispatch" ] && dispatch_is_settled "$dispatch"; then
+      echo "live-check-server: warning: reaping stale lock: acquire dispatch $dispatch is settled" >&2
+      return 0
+    fi
+    expires=$(cat "$lock_dir/expires" 2>/dev/null || true)
+    if [ -n "$expires" ] && [ "$(date +%s)" -ge "$expires" ]; then
+      echo "live-check-server: warning: reaping stale lock: acquire lease expired" >&2
+      return 0
+    fi
+    return 1
+  fi
+  holder=$(owner_field pid)
+  [ -n "$holder" ] || holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
+  if [ -n "$holder" ]; then
+    if ! kill -0 "$holder" 2>/dev/null; then
+      echo "live-check-server: warning: reaping stale lock: holder pid $holder is dead" >&2
+      return 0
+    fi
+    return 1
+  fi
   expires=$(cat "$lock_dir/expires" 2>/dev/null || true)
   if [ -n "$expires" ]; then
-    [ "$(date +%s)" -ge "$expires" ]
-    return
+    if [ "$(date +%s)" -ge "$expires" ]; then
+      echo "live-check-server: warning: reaping stale lock: lease expired" >&2
+      return 0
+    fi
+    return 1
   fi
-  holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
-  [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null
+  if lock_dir_is_orphaned; then
+    echo "live-check-server: warning: reaping stale lock: orphaned lock directory without metadata" >&2
+    return 0
+  fi
+  return 1
 }
 
 # Removes the lock only when $1 matches the token stored in it.
@@ -301,7 +381,8 @@ acquire_lock() {
       rm -rf "$lock_dir" 2>/dev/null || true
       continue
     fi
-    holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
+    holder=$(owner_field pid)
+    [ -n "$holder" ] || holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
     if [ "$waited" -ge "$wait_seconds" ]; then
       echo "live-check-server: blocked: lock held${holder:+ by pid $holder} after ${wait_seconds}s (30m wait limit)" >&2
       exit 75
@@ -453,7 +534,8 @@ case "$action" in
   status)
     srv_pid=$(cat "$pid_file" 2>/dev/null || true)
     srv_sha=$(cat "$sha_file" 2>/dev/null || true)
-    holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
+    holder=$(owner_field pid)
+    [ -n "$holder" ] || holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
     if server_pid_alive && probe_url; then
       printf 'status=running pid=%s sha=%s url=%s lock_holder=%s\n' "$srv_pid" "${srv_sha:-none}" "$url" "${holder:-none}"
       exit 0

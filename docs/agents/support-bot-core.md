@@ -128,6 +128,17 @@ Lookups are read only. A reply may hold account, order, payment or expiry detail
 
 In every other case send the fixed reply from the script. It is the same whether the account belongs to someone else or does not exist, so it confirms nothing.
 
+## Thread safety, subagent isolation, rollback, and issue dedupe
+
+These operational rules bind every support bot adapter and `support-csm` triage run (adopted from `FOR_AGENTS.md`):
+
+* **Thread-coordinate freeze:** before starting investigation or drafting, freeze the immutable thread coordinates (`channel` plus `thread_id`, `UID`, or `event_id`). Verify the parent thread still exists immediately before sending, and confirm the sent message landed in that exact thread afterward. Never fall back to posting a new root message.
+* **Subagent credential and outbound-tool isolation:** only the main controller (coordinator or main bot process) holds outbound send credentials and tools. Read-only investigation subagents receive zero email, LINE, or Telegram credentials and zero outbound-send tools, and their briefs explicitly forbid sending external messages.
+* **Fail-closed compensating rollback:** if required thread coordinates or adapter config are missing or invalid, stop immediately with zero writes. If opening a GitHub issue succeeds but the downstream customer reply, Orca Item, or handoff fails, immediately close or mark that issue as compensated so no orphan issue remains.
+* **4-tier issue dedupe:** before filing a new bug issue, classify matches against open and recent issues into one of four tiers: `Confident duplicate` (comment and link on the existing issue, do not open a new issue), `Possibly related` (link only, do not open a new issue), `Weak resemblance`, or `No match`. Treat long-closed old issues as regression clues rather than duplicates.
+* **Facts vs hypotheses and factual titles:** separate observed customer facts from hypotheses; run bounded code and git history lookup (`/why`) before filing, and never put a speculated root cause in an issue title.
+* **Bot-comment non-claim:** comments from utility or automation bots (`fleet-watch`, `brief-lint`, or debug bots) count as evidence only and never mean someone has claimed a fix.
+
 ## Noise filter (Q12)
 
 Check the sender first, then the noise headers.

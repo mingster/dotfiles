@@ -13,6 +13,9 @@ Playbook `<name>` resolves to `playbooks/<name>.md` next to this adapter when it
 - A fallback without the needed machine or independent model family reports that gate blocked. A skipped or blocked check is not a pass. Source tests never stand in for a browser, device, provider, host or deployment check.
 - Keep review, security, money, tenancy, exact-head and release evidence requirements. Production (and a production rollback) needs the owner's go relayed by the coordinator once a real store is live; before that it runs after the Playground regression passes.
 - A verifier never becomes a production-code fixer without a new assignment.
+- Standing role gates belong to kickoff (`poteto-mode/worker.md` is injected on line 1 of non-muggle kickoffs alongside the role file) rather than being repeated in per-task specs.
+- Keep PR bodies concise at 40 to 60 lines; put long evidence logs, run histories and large tables in PR comments (or linked files).
+- Open a Ready PR for normal `ready-for-agent` tasks; open a Draft PR only for unsupervised external-report repros.
 
 ## Tool mappings
 
@@ -33,19 +36,19 @@ Read a skill before using it. Anything not listed here is not available: skip it
 | Item | Use |
 | --- | --- |
 | pstack skills under `.agents/skills/` and their `principle-*` leaves | As written, under the gates above. |
-| `poteto-mode/scripts/worktree-audit.sh`, `poteto-mode/scripts/check-plan.mjs`, `show-me-your-work/scripts/log.sh` | As written. |
+| `poteto-mode/scripts/worktree-audit.sh`, `show-me-your-work/scripts/log.sh` | As written. |
 | `poteto-mode/scripts/watch-pr` | Not allowed. |
-| `deslop`, `verify-this`, `check-compiler-errors`, `get-pr-comments`, `workflow-from-chats` | As written. |
+| `deslop`, `verify-this`, `check-compiler-errors`, `get-pr-comments`, `workflow-from-chats`, `fix-merge-conflicts` | As written. |
 | `loop-on-ci` | Fixes on the worker's own branch only. |
 | `ci-watcher` agent (`vendor/cursor-team-kit/agents/ci-watcher.md`) | As written. |
 | `control-ui`, `control-cli` | Browsers follow the `AGENTS.md` split: Orca embedded browser for local preview, `agent-browser --session` for QA, Chrome Dev on 9223 only under the `AGENTS.md` rule for test agents on the coordinator host, Playwright only for a project's own test suites. Heavy work through `heavy-gate.sh`. |
-| `new-branch-and-pr`, `review-and-ship`, `fix-merge-conflicts` | Not allowed. |
+| `new-branch-and-pr`, `review-and-ship` | Not allowed. |
 | Local team skills (`elon`, `ceo`, `deploy`, `grill-backlog`, `team-audit`) | As their own `SKILL.md` says. |
 
 ## Session skills
 
 - `recall` then `ketchup` run at every coordinator session start and handoff, read only: no code change, dispatch or message during the catch up. A source we do not have is skipped and named.
-- `show-me-your-work`: each user approval is one row in `.scratch/decisions.tsv` (outside git) naming the exact head sha it covers. A new head needs a new row before a gated merge. Cross model review with only Claude available is reported blocked, never self reviewed.
+- `show-me-your-work`: each user approval is one row in `~/.cache/agent-team/decisions.tsv` (outside git) naming the exact head sha it covers. A new head needs a new row before a gated merge. Cross model review with only Claude available is reported blocked, never self reviewed.
 - `correct`: the rule table lives in `~/dotfiles/templates/agent-team/docs/agents/team.md`, never in `AGENTS.md`. A hook or protected path change merges on a passing non-author Verdict with the coordinator's approval; it needs the owner only when it loosens a safety limit (`team.md`, Role changes).
 - Daily program: when the `daily-program-1900` automation wakes the coordinator, run `~/dotfiles/templates/agent-team/docs/agents/daily-run.md` as the kickoff.
 - `unslop` cuts wording, never a rule, gate or number. Our doc style wins over its rule 13: parentheses are allowed and dashes are never punctuation.

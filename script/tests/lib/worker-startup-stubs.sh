@@ -114,6 +114,11 @@ origin_commit() { # <bare.git> — second commit on main (clone may not check ou
 # Seed a clean bare-backed ~/dotfiles checkout so strict worker startup fast-forward passes in tests (#3097).
 make_repo "$HOME/dotfiles" "$tmp/dotfiles.git"
 export DOTFILES_DIR="$HOME/dotfiles"
+# Seed required pstack kickoff files in the pinned test HOME so fail-closed worker-preamble.py resolves them (#3176).
+mkdir -p "$HOME/.agents/skills/poteto-mode" "$HOME/.agents/skills/orca-adapter"
+printf 'worker kickoff\n' >"$HOME/.agents/skills/poteto-mode/worker.md"
+printf 'poteto skill\n' >"$HOME/.agents/skills/poteto-mode/SKILL.md"
+printf 'orca adapter\n' >"$HOME/.agents/skills/orca-adapter/ORCA-ADAPTER.md"
 
 # Orca stub, placement config and load sensor, and the good brief in $spec_file.
 setup_orca_fixtures() {
@@ -152,6 +157,14 @@ case " \$* " in
     ;;
   *" orchestration worker-start "*)
     printf '%s\n' '{"ok":true,"result":{"dispatchId":"ctx_9495d9c62de4","taskId":"task_bb8ffda3ea2e","runId":"run_4ab48cf93d6c","state":"ready","agent":"claude","model":"claude-sonnet-5-5-medium","mode":"terminal","terminal":"term_fixture4242","workspace":"repo::'"$wt_proof"'","next":"next"}}'
+    exit 0
+    ;;
+  *" terminal create "*disk_preflight_probe*)
+    printf '%s\n' '{"ok":true,"result":{"terminal":{"handle":"term_disk_stub"}}}'
+    exit 0
+    ;;
+  *" terminal read "*term_disk_stub*)
+    printf '%s\n' '{"ok":true,"result":{"terminal":{"handle":"term_disk_stub","status":"running","tail":["DISK_PREFLIGHT_RC=0"]}}}'
     exit 0
     ;;
   *" terminal read "*)
@@ -452,6 +465,14 @@ case " \$* " in
   *" terminal wait "*)
     rc=\$(cat "$tmp/rem-term.rc")
     printf '%s\n' "{\"ok\":true,\"result\":{\"wait\":{\"satisfied\":true,\"status\":\"exited\",\"exitCode\":\$rc}}}"
+    exit 0
+    ;;
+  *" terminal read "*)
+    if [ -f "$tmp/rem-term.out" ]; then
+      jq -Rsc '{ok:true,result:{terminal:{tail:split("\n")}}}' "$tmp/rem-term.out"
+    else
+      printf '%s\n' '{"ok":true,"result":{"terminal":{"tail":[]}}}'
+    fi
     exit 0
     ;;
   *" terminal close "*)

@@ -74,6 +74,15 @@ case "$*" in
   *"orchestration task-list"*|*"orchestration worker-list"*)
     printf '%s\n' '{"ok":true,"result":{"tasks":[],"workers":[]}}'
     ;;
+  *"terminal create"*disk_preflight_probe*)
+    printf '%s\n' '{"ok":true,"result":{"terminal":{"handle":"term_disk"}}}'
+    ;;
+  *"terminal close"*term_disk*)
+    printf '%s\n' '{"ok":true,"result":{}}'
+    ;;
+  *"terminal read"*term_disk*)
+    printf '%s\n' '{"ok":true,"result":{"terminal":{"handle":"term_disk","status":"running","tail":["DISK_PREFLIGHT_RC=0"]}}}'
+    ;;
   *"terminal read"*)
     python3 -c '
 import json, os
@@ -166,6 +175,9 @@ case "$*" in
     printf '%s\n' '{"ok":true}' ;;
   *"orchestration worker-release"*) printf '%s\n' '{"ok":true}' ;;
   *"orchestration task-list"*|*"orchestration worker-list"*) printf '%s\n' '{"ok":true,"result":{"tasks":[],"workers":[]}}' ;;
+  *"terminal create"*disk_preflight_probe*) printf '%s\n' '{"ok":true,"result":{"terminal":{"handle":"term_disk"}}}' ;;
+  *"terminal close"*term_disk*) printf '%s\n' '{"ok":true,"result":{}}' ;;
+  *"terminal read"*term_disk*) printf '%s\n' '{"ok":true,"result":{"terminal":{"handle":"term_disk","status":"running","tail":["DISK_PREFLIGHT_RC=0"]}}}' ;;
   *"terminal read"*)
     python3 -c '
 import json, os

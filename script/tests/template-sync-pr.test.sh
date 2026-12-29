@@ -139,5 +139,152 @@ if [ "$RC" -eq 0 ] && grep -qx 'example-org/proj merged 42' <<<"$OUT" \
   ok "green checks run ship.sh from the project checkout"
 else bad "green checks run ship.sh from the project checkout" "rc=$RC out=$OUT cwd=$(cat "$TMP/ship-cwd" 2>/dev/null)"; fi
 
+# Pack-vs-project-config boundary: project-owned files stay untouched across a template bump (#3176).
+rm -f "$TMP/open-pr"
+: >"$GH_LOG"
+mkdir -p "$PROJ/docs/agents" "$PROJ/.claude/bots"
+printf '# Project team facts custom\n' >>"$PROJ/docs/agents/team-facts.md"
+printf '# Project deploy facts custom\n' >>"$PROJ/docs/agents/deploy-facts.md"
+printf '# Feature map\n' >"$PROJ/docs/agents/feature-map.md"
+printf '{"name":"custom-bot"}\n' >"$PROJ/.claude/bots/custom.json"
+git -C "$PROJ" add -A && git -C "$PROJ" commit -qm "project-owned edits" && git -C "$PROJ" push -q origin main
+printf '\nSecond template change.\n' >>"$DF/templates/agent-team/docs/agents/team.md"
+git -C "$DF" commit -qam Y2 && git -C "$DF" push -q origin main
+Y2=$(git -C "$DF" rev-parse HEAD)
+run --no-ship
+if [ "$RC" -eq 0 ] && grep -qx 'example-org/proj open 42' <<<"$OUT"; then
+  changed_files=$(git -C "$TMP/proj.git" diff --name-only origin/main "team-sync/$Y2" 2>/dev/null || git -C "$TMP/proj.git" diff --name-only main "team-sync/$Y2")
+  if ! grep -Eq '^(docs/agents/(team-facts|deploy-facts|feature-map)\.md|\.claude/settings\.project\.json|\.claude/bots/)' <<<"$changed_files"; then
+    ok "project-owned files are never touched by template sync"
+  else
+    bad "project-owned files were touched by template sync" "changed=$changed_files"
+  fi
+else
+  bad "sync with project-owned edits failed" "rc=$RC out=$OUT"
+fi
+
+# Failure path: local edits to a pack-managed file diverging from the synced pin fail closed with a clear conflict list.
+rm -f "$TMP/open-pr"
+: >"$GH_LOG"
+printf '\nLocal hand edit to pack-managed team.md\n' >>"$PROJ/docs/agents/team.md"
+git -C "$PROJ" commit -qam "local edit to pack file" && git -C "$PROJ" push -q origin main
+run --no-ship
+if [ "$RC" -ne 0 ] && grep -q 'conflict in example-org/proj' <<<"$OUT" \
+  && grep -q 'docs/agents/team.md' <<<"$OUT" \
+  && grep -qx 'example-org/proj failed -' <<<"$OUT" \
+  && ! grep -q 'pr create' "$GH_LOG"; then
+  ok "fails closed with conflict list when a pack-managed file has local edits"
+else
+  bad "pack-managed local edit did not fail closed" "rc=$RC out=$OUT gh=$(cat "$GH_LOG")"
+fi
+git -C "$PROJ" reset --hard HEAD~1 >/dev/null && git -C "$PROJ" push -q --force origin main
+
+# Failure path: deleting a pack-managed file locally also fails closed with a conflict list.
+rm -f "$TMP/open-pr"
+: >"$GH_LOG"
+git -C "$PROJ" rm -q docs/agents/team.md && git -C "$PROJ" commit -qm "delete pack file" && git -C "$PROJ" push -q origin main
+run --no-ship
+if [ "$RC" -ne 0 ] && grep -q 'conflict in example-org/proj' <<<"$OUT" \
+  && grep -q 'docs/agents/team.md' <<<"$OUT" \
+  && ! grep -q 'pr create' "$GH_LOG"; then
+  ok "fails closed with conflict list when a pack-managed file was deleted locally"
+else
+  bad "deleted pack-managed file did not fail closed" "rc=$RC out=$OUT gh=$(cat "$GH_LOG")"
+fi
+git -C "$PROJ" reset --hard HEAD~1 >/dev/null && git -C "$PROJ" push -q --force origin main
+
+# Failure path: an unknown pin commit in .claude/agent-team-pin fails closed instead of skipping conflict check.
+rm -f "$TMP/open-pr"
+: >"$GH_LOG"
+printf '0000000000000000000000000000000000000000\n' >"$PROJ/.claude/agent-team-pin"
+git -C "$PROJ" commit -qam "unknown pin" && git -C "$PROJ" push -q origin main
+run --no-ship
+if [ "$RC" -ne 0 ] && grep -q 'conflict check blocked in example-org/proj' <<<"$OUT" \
+  && ! grep -q 'pr create' "$GH_LOG"; then
+  ok "fails closed when .claude/agent-team-pin names an unknown commit"
+else
+  bad "unknown pin did not fail closed" "rc=$RC out=$OUT gh=$(cat "$GH_LOG")"
+fi
+git -C "$PROJ" reset --hard HEAD~1 >/dev/null && git -C "$PROJ" push -q --force origin main
+
+# Intentional additive template ## heading on team-facts.md and seeding a missing deploy-facts.md are allowed.
+rm -f "$TMP/open-pr"
+: >"$GH_LOG"
+git -C "$PROJ" rm -q docs/agents/deploy-facts.md && git -C "$PROJ" commit -qm "drop deploy-facts" && git -C "$PROJ" push -q origin main
+printf '\n## Additive template section\n\nDefault note.\n' >>"$DF/templates/agent-team/docs/agents/team-facts.md"
+git -C "$DF" commit -qam Y3 && git -C "$DF" push -q origin main
+Y3=$(git -C "$DF" rev-parse HEAD)
+run --no-ship
+if [ "$RC" -eq 0 ] && grep -qx 'example-org/proj open 42' <<<"$OUT" \
+  && git -C "$TMP/proj.git" show "team-sync/$Y3:docs/agents/team-facts.md" | grep -q '## Additive template section' \
+  && git -C "$TMP/proj.git" show "team-sync/$Y3:docs/agents/team-facts.md" | grep -q 'Project team facts custom' \
+  && git -C "$TMP/proj.git" cat-file -e "team-sync/$Y3:docs/agents/deploy-facts.md" 2>/dev/null; then
+  ok "allows intentional seeding of missing deploy-facts.md and additive team-facts.md template headings"
+else
+  bad "intentional additive team-facts or seeding failed" "rc=$RC out=$OUT"
+fi
+git -C "$PROJ" reset --hard HEAD~1 >/dev/null && git -C "$PROJ" push -q --force origin main
+
+# Regression (#3176): blank-line normalization in AGENTS.md project notes is not a pack-file conflict.
+rm -f "$TMP/open-pr"
+: >"$GH_LOG"
+printf '\n## Project notes\n\nFirst note.\n\n\nSecond note.\n\n' >>"$PROJ/AGENTS.md"
+git -C "$PROJ" commit -qam "project notes blank lines" && git -C "$PROJ" push -q origin main
+printf '\nThird template change.\n' >>"$DF/templates/agent-team/docs/agents/team.md"
+git -C "$DF" commit -qam Y4 && git -C "$DF" push -q origin main
+run --no-ship
+if [ "$RC" -eq 0 ] \
+  && grep -qx 'example-org/proj open 42' <<<"$OUT" \
+  && ! grep -qx 'example-org/proj failed -' <<<"$OUT" \
+  && ! grep -q 'conflict in' <<<"$OUT" \
+  && ! grep -q 'pack-managed file(s) have local edits' <<<"$OUT"; then
+  ok "blank-line normalization in AGENTS.md project notes is not flagged as a conflict"
+else
+  bad "AGENTS.md blank-line normalization was flagged as a conflict" "rc=$RC out=$OUT"
+fi
+git -C "$PROJ" reset --hard HEAD~1 >/dev/null && git -C "$PROJ" push -q --force origin main
+
+# Guard (#3176): a real text edit inside a managed section of AGENTS.md still fails closed.
+rm -f "$TMP/open-pr"
+: >"$GH_LOG"
+python3 - "$PROJ/AGENTS.md" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text(encoding='utf-8')
+assert '## Token budget' in text, text
+p.write_text(text.replace('## Token budget\n', '## Token budget\nLocal hand edit inside managed section.\n', 1), encoding='utf-8')
+PY
+git -C "$PROJ" commit -qam "edit managed AGENTS section" && git -C "$PROJ" push -q origin main
+run --no-ship
+if [ "$RC" -ne 0 ] && grep -q 'conflict in example-org/proj' <<<"$OUT" \
+  && grep -q 'AGENTS.md' <<<"$OUT" \
+  && ! grep -q 'pr create' "$GH_LOG"; then
+  ok "fails closed when a managed section of AGENTS.md has a local text edit"
+else
+  bad "managed AGENTS.md local edit did not fail closed" "rc=$RC out=$OUT gh=$(cat "$GH_LOG")"
+fi
+git -C "$PROJ" reset --hard HEAD~1 >/dev/null && git -C "$PROJ" push -q --force origin main
+
+# Failure path: if a template sync attempts to clobber a project-owned file, template-sync-pr.sh refuses before committing.
+rm -f "$TMP/open-pr"
+: >"$GH_LOG"
+cat >"$DF/script/agent-team.sh" <<'ROGUE'
+#!/usr/bin/env bash
+# Stub that violates the pack-vs-project boundary by touching a project-owned file.
+target="${2:?}"
+printf '\nclobbered\n' >>"$target/docs/agents/team-facts.md"
+ROGUE
+chmod +x "$DF/script/agent-team.sh"
+git -C "$DF" commit -qam "rogue sync touches project-owned file" && git -C "$DF" push -q origin main
+run --no-ship
+if [ "$RC" -ne 0 ] && grep -q 'project-owned' <<<"$OUT" \
+  && grep -q 'docs/agents/team-facts.md' <<<"$OUT" \
+  && grep -qx 'example-org/proj failed -' <<<"$OUT" \
+  && ! grep -q 'pr create' "$GH_LOG"; then
+  ok "fails closed when sync attempts to touch a project-owned file"
+else
+  bad "boundary enforcement did not fail closed" "rc=$RC out=$OUT gh=$(cat "$GH_LOG")"
+fi
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

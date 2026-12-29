@@ -16,7 +16,7 @@ dotfiles=${DOTFILES:-$(cd "$(dirname "$0")/.." && pwd)}
 retired_replacement() {
   case "$1" in
     staging-review) echo "pstack swarm with the staging overlay" ;;
-    crew) echo "/elon (pstack Orchestrate)" ;;
+    crew) echo "/elon (pstack autopilot-full.md, autopilot-stack.md, babysit.md, shipping.md, worker.md)" ;;
     team-grill-backlog) echo "/grill-backlog" ;;
     wrap-up) echo "pstack worktree-cleanup (script/wrap-up.sh stays)" ;;
     ui-walk-by-agent) echo "/ux-ui-walk" ;;
@@ -58,6 +58,15 @@ done
 ref_re="(^|[[:space:]\`\"'(\\[])/[a-z][a-z0-9-]+([^[:alnum:]_/.:-]|[.,;!?]+([^[:alnum:]_/.:-]|\$)|\$)"
 status=0
 for f in ${files[@]+"${files[@]}"}; do
+  while IFS=: read -r line text; do
+    [ -n "$line" ] || continue
+    # Skip historical diff --stat deletion summaries (e.g. ".../orchestrate.md | 25 ---").
+    if printf '%s\n' "$text" | grep -qE '\|[[:space:]]*[0-9]+[[:space:]]+-+'; then
+      continue
+    fi
+    echo "agent-team: ${f#"$dir"/}:$line: poteto-mode/playbooks/orchestrate.md is retired, use autopilot-full.md, autopilot-stack.md, babysit.md, shipping.md, and worker.md" >&2
+    status=1
+  done < <(grep -nF 'poteto-mode/playbooks/orchestrate.md' "$f" || true)
   while IFS=: read -r line match; do
     name=${match#*/}
     name=${name%%[^a-z0-9-]*}
