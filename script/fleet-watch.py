@@ -2553,6 +2553,54 @@ def fetch_main_checks_run(repo):
         return None
 
 
+GITHUB_RATE_LIMIT_FLOOR = 500
+GITHUB_BUDGET_LOG = '[budget] GitHub core rate_limit < 500: pausing non-essential gh scans.'
+
+
+def github_rate_limit_remaining(run=subprocess.run):
+    """GitHub REST core rate_limit remaining count, or None when gh fails or is unparseable (R13, #3180)."""
+    try:
+        proc = run(['gh', 'api', 'rate_limit'], capture_output=True, text=True, timeout=15, check=False)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if getattr(proc, 'returncode', 1) != 0:
+        return None
+    raw = (getattr(proc, 'stdout', None) or '').strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        return int(raw)
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if isinstance(data, int) and not isinstance(data, bool):
+        return data
+    if not isinstance(data, dict):
+        return None
+    core = (data.get('resources') or {}).get('core') if isinstance(data.get('resources'), dict) else None
+    remaining = core.get('remaining') if isinstance(core, dict) else None
+    if remaining is None and isinstance(data.get('rate'), dict):
+        remaining = data['rate'].get('remaining')
+    return remaining if isinstance(remaining, int) and not isinstance(remaining, bool) else None
+
+
+def github_budget_read_only(remaining):
+    """True when core GitHub rate_limit remaining is strictly below GITHUB_RATE_LIMIT_FLOOR (R13, #3180)."""
+    return isinstance(remaining, int) and not isinstance(remaining, bool) and remaining < GITHUB_RATE_LIMIT_FLOOR
+
+
+def record_github_rate_limit(state, now, remaining):
+    """Persist the latest core rate_limit reading into fleet-watch state for elon-tick.py (R13, #3180)."""
+    if not isinstance(state, dict) or not isinstance(remaining, int) or isinstance(remaining, bool):
+        return
+    state['github_rate_limit'] = {
+        'remaining': remaining,
+        'at': now,
+        'read_only': github_budget_read_only(remaining),
+    }
+
+
 def run_gh(command):
     try:
         return subprocess.run(command, capture_output=True, timeout=30).returncode
@@ -6422,6 +6470,38 @@ MANUAL_DISPATCH_ROLE_LABELS = frozenset(('role:muggle',))
 MANUAL_DISPATCH_SKIP = 'muggle_hand_dispatch'
 MANUAL_DISPATCH_REPEAT_SECONDS = 6 * 60 * 60
 
+# R10 (#3180): role:growth routes exclusively to always-on bot:sales-agent, never retired one-shot sales-marketing workers.
+BOT_HANDOFF_ROLE_ROUTES = {
+    'role:growth': 'bot:sales-agent',
+}
+BOT_HANDOFF_ROLE_LABELS = frozenset(BOT_HANDOFF_ROLE_ROUTES)
+BOT_HANDOFF_SKIP = 'bot_sales_agent_handoff'
+BOT_HANDOFF_REPEAT_SECONDS = 6 * 60 * 60
+
+
+def issue_bot_handoff_target(issue):
+    """Bot target (such as 'bot:sales-agent') when the issue routes to an always-on bot instead of a one-shot worker."""
+    labels = _issue_label_names(issue)
+    if 'role:dev' in labels:
+        return None
+    for label, target in BOT_HANDOFF_ROLE_ROUTES.items():
+        if label in labels:
+            return target
+    return None
+
+
+def issue_needs_bot_handoff(issue):
+    """True for a ready, unheld, unclaimed issue that hands off to an always-on bot instead of one-shot dispatch (R10)."""
+    labels = _issue_label_names(issue)
+    return ('ready-for-agent' in labels and bool(issue_bot_handoff_target(issue))
+            and not labels & ISSUE_HOLD_LABELS and ISSUE_CLAIM_LABEL not in labels)
+
+
+def bot_handoff_line(repo, number, target='bot:sales-agent'):
+    """Clear handoff notice when skipping retired one-shot worker dispatch for a bot-owned role (R10, #3180)."""
+    return ('handoff %s#%d (role:growth) to %s: one-shot sales-marketing workers are retired; '
+            'route via orca orchestration send --to %s --type handoff' % (repo, number, target, target))
+
 
 def issue_needs_hand_dispatch(issue):
     """True for a ready, unheld, unclaimed issue that the scan must leave to the coordinator (#3045)."""
@@ -6441,6 +6521,8 @@ def issue_scan_eligible(issue):
     if 'ready-for-agent' not in labels or labels & ISSUE_HOLD_LABELS or ISSUE_CLAIM_LABEL in labels:
         return False
     if labels & MANUAL_DISPATCH_ROLE_LABELS:
+        return False
+    if issue_bot_handoff_target(issue):
         return False
     if issue_scan_blocked(issue):
         return False
@@ -6654,12 +6736,12 @@ def next_ready_issue(repos, list_issues, config=None):
 
 
 # role label -> (worker title role, usage-gate preset role). No role label means fullstack-dev.
+# R10 (#3180): role:growth is retired from one-shot worker dispatch and hands off to bot:sales-agent (BOT_HANDOFF_ROLE_ROUTES).
 ISSUE_ROLE_ROUTES = (
     ('role:pm', 'architect-pm', 'architect-pm'),
     ('role:qa', 'qa-sdet', 'qa-sdet'),
     ('role:ops', 'release-manager', 'release-manager'),
     ('role:secops', 'secops-finops', 'secops-finops'),
-    ('role:growth', 'sales-marketing', 'sales-marketing'),
     ('role:ux', 'ux-uat', 'ux-uat'),
     ('role:support', 'support-csm', 'support-csm'),
 )
@@ -6748,6 +6830,9 @@ def issue_scan_route(issue):
     labels = _issue_label_names(issue)
     if labels & MANUAL_DISPATCH_ROLE_LABELS:  # before role:dev and the sizes: never a builder (#3045)
         return 'muggle', 'muggle', None
+    bot_target = issue_bot_handoff_target(issue)
+    if bot_target:
+        return bot_target, bot_target, None
     large = 'size:L' in labels
     # role:dev is a build, whatever role:secops sits beside it: secops-finops never builds (#2359).
     for label, title_role, pick in () if 'role:dev' in labels else ISSUE_ROLE_ROUTES:
@@ -8707,7 +8792,8 @@ def ready_supply(rows, blocked):
     count = 0
     for repo, issue in rows:
         labels = _issue_label_names(issue)
-        if 'ready-for-agent' in labels and not labels & off and not issue_scan_blocked(issue) and not blocked(repo, issue):
+        if ('ready-for-agent' in labels and not labels & off and not issue_bot_handoff_target(issue)
+                and not issue_scan_blocked(issue) and not blocked(repo, issue)):
             count += 1
     return count
 
@@ -14049,6 +14135,7 @@ def _issue_scan_pass(
     babysit_repos=None, repo_id_lookup=None, pick_fn=None, list_backlog=None, red_gates=None,
     issue_state=None,
     deferred=None, list_claimed=None, notify_worker=None, fetch_issue=None, list_blocked=None,
+    rate_limit_check=None, github_read_only=False,
 ):
     """Start every eligible ready issue the host caps and the usage gate allow, and one rework worker per new failing review head."""
     notices = []
@@ -14065,6 +14152,17 @@ def _issue_scan_pass(
     if explicit_off and not (scan.get('pr_repos') or scan.get('repos')):
         note_scan_stop(state, now, 'issue_scan_off')
         return notices, ['issue_scan_off']
+
+    if rate_limit_check is not None:
+        gh_remaining = rate_limit_check()
+        record_github_rate_limit(state, now, gh_remaining)
+        if github_budget_read_only(gh_remaining):
+            github_read_only = True
+    if github_read_only:
+        print(GITHUB_BUDGET_LOG, file=sys.stderr)
+        notices.append(GITHUB_BUDGET_LOG)
+        note_scan_stop(state, now, 'github_rate_limit')
+        return notices, ['github_budget_read_only=1']
 
     if not inventory_ok:
         log_bits.append('issue_scan_inventory_failed')
@@ -14546,6 +14644,24 @@ def _issue_scan_pass(
             told[str(number)] = now
             notices.append(Relisted(hand_dispatch_line(repo, number), 'hand_dispatch|%s#%d' % (repo, number)))
 
+    def handoff_to_bot(repo, row):
+        # R10 (#3180): skip retired one-shot worker dispatch and emit a clear handoff notice to bot:sales-agent.
+        number = row['number']
+        target = issue_bot_handoff_target(row) or 'bot:sales-agent'
+        log_bits.append('issue_bot_handoff=%d:%s' % (number, target))
+        note_issue_skip(state, now, repo, number, BOT_HANDOFF_SKIP)
+        if _is_dotfiles_repo(repo):
+            state.setdefault('dotfiles_deferred', {})[str(number)] = now
+        if (issue_live_ref(workers, row) is not None or issue_scan_blocked(row)
+                or any(issue_open_blockers(row, repo, issue_state, blocker_states))):
+            return
+        told = state.setdefault('issue_bot_handoff_told', {}).setdefault(repo, {})
+        for key in [k for k, at in told.items() if now - float(at) >= BOT_HANDOFF_REPEAT_SECONDS]:
+            told.pop(key)
+        if str(number) not in told:
+            told[str(number)] = now
+            notices.append(Relisted(bot_handoff_line(repo, number, target), 'bot_handoff|%s#%d' % (repo, number)))
+
     started_at = state.setdefault('issue_scan_started_at', {})
 
     def started_is_stale(repo, number):
@@ -14590,6 +14706,10 @@ def _issue_scan_pass(
             if issue_needs_hand_dispatch(row):
                 ready_queue_count -= 1
                 leave_to_coordinator(repo, row)
+                continue
+            if issue_needs_bot_handoff(row):
+                ready_queue_count -= 1
+                handoff_to_bot(repo, row)
                 continue
             if 'ready-for-agent' in labels and not labels & ISSUE_HOLD_LABELS:
                 # One body lint per issue per pass, before eligibility: a bad body never starts uncommented (#2310).
@@ -14967,6 +15087,9 @@ def _issue_scan_pass(
         # Non-builder role labels (pm, qa, ops, secops, growth, support) keep their current pick path.
         route = None
         labelled = issue_scan_route(row)
+        if labelled is not None and (str(labelled[0]).startswith('bot:') or labelled[1] == 'sales-marketing'):
+            handoff_to_bot(repo, row)
+            continue
         is_builder_issue = labelled is None or is_builder_scan_role(labelled[0])
         refused_providers = issue_provider_refused_get(state, repo, row['number'], row.get('updatedAt') or '')
         if not is_builder_issue:
@@ -16878,6 +17001,12 @@ def _main():
         if not state.get('orca_inventory_skip_latched'):
             notices.append(ORCA_SKIP_NOTICE)
             state['orca_inventory_skip_latched'] = True
+    gh_remaining = github_rate_limit_remaining()
+    record_github_rate_limit(state, now, gh_remaining)
+    gh_read_only = github_budget_read_only(gh_remaining)
+    if gh_read_only:
+        print(GITHUB_BUDGET_LOG, file=sys.stderr)
+        notices.append(GITHUB_BUDGET_LOG)
     if inventory_ok:
         def _notify_bounce(terminal, text):
             if not terminal:
@@ -16887,13 +17016,14 @@ def _main():
             except SEND_ERRORS as error:
                 log_send_failed(terminal, error)
 
-        try:
-            for line in bounce_builder_dones(
-                inv['messages'], workers, fetch_pr_body, _notify_bounce, state, config, diff_of=fetch_pr_diff,
-            ):
-                print('fleet-watch: ' + line)
-        except Exception as error:
-            print('fleet-watch: builder bounce skipped: %s' % (repr(error),), file=sys.stderr)
+        if not gh_read_only:
+            try:
+                for line in bounce_builder_dones(
+                    inv['messages'], workers, fetch_pr_body, _notify_bounce, state, config, diff_of=fetch_pr_diff,
+                ):
+                    print('fleet-watch: ' + line)
+            except Exception as error:
+                print('fleet-watch: builder bounce skipped: %s' % (repr(error),), file=sys.stderr)
         try:
             notices += answered_owner_asks(inv['messages'], workers, state, config)
         except Exception as error:
@@ -16911,6 +17041,8 @@ def _main():
     pass_prs = {}
 
     def fetch_once(repo):
+        if gh_read_only:
+            return None
         if repo not in pass_prs:
             pass_prs[repo] = fetch_prs(repo)
         return pass_prs[repo]
@@ -16965,12 +17097,14 @@ def _main():
             print('fleet-watch: auto-release skipped: %s' % (repr(error),), file=sys.stderr)
 
     pass_phase('pr_notices')
-    notices += pr_notices(config, state, now, fetch=fetch_once)
+    if not gh_read_only:
+        notices += pr_notices(config, state, now, fetch=fetch_once)
     pass_phase('notices')
     notices += usage_notices(config)
     workflow_watch_prior = copy.deepcopy(state.get('workflow_watch') or {})
-    notices += workflow_notices(config, state, now)
-    notices += main_red_notices(config, state, now)
+    if not gh_read_only:
+        notices += workflow_notices(config, state, now)
+        notices += main_red_notices(config, state, now)
     backup_age = backup_age_seconds(config, now)
     notices += backup_notices(config, state, now)
     heavy_extra, heavy_log = heavy_gate_notices(config, state, now)
@@ -17048,38 +17182,44 @@ def _main():
             print('fleet-watch: closed %d orphan terminal(s): %s' % (len(swept), ' '.join(swept)))
 
     pass_phase('babysit')
-    babysit_notices, babysit_lines, babysit_log = babysit_pass(
-        config, state, workers, persist_state=persist_scan_state,
-        now=now, term_times=term_times, pr_fetch=fetch_once, closed_fetch=closed_from_pass,
-        pr_state_fetch=fetch_open_prs, sibling_fetch=sibling_run_workers,
-        review_runs_fetch=fetch_review_runs, review_run_meta_fetch=fetch_review_run_meta,
-        run_rerun=run_gh,
-    )
-    for line in babysit_lines:
-        print(line)
-    notices += babysit_notices
-    def audit():
-        try:
-            audit_lines, audit_log = tier0_audit_pass(config, state, now, persist_state=persist_scan_state)
-            for line in audit_lines:
-                print(line)
-            return audit_log
-        except Exception as error:
-            print('fleet-watch: tier 0 audit skipped: %s' % (repr(error),), file=sys.stderr)
-            return []
+    if gh_read_only:
+        babysit_notices, babysit_lines, babysit_log = [], [], ['github_budget_read_only=1']
+        note_scan_stop(state, now, 'github_rate_limit')
+        scan_extra, scan_log = [], ['github_budget_read_only=1']
+    else:
+        babysit_notices, babysit_lines, babysit_log = babysit_pass(
+            config, state, workers, persist_state=persist_scan_state,
+            now=now, term_times=term_times, pr_fetch=fetch_once, closed_fetch=closed_from_pass,
+            pr_state_fetch=fetch_open_prs, sibling_fetch=sibling_run_workers,
+            review_runs_fetch=fetch_review_runs, review_run_meta_fetch=fetch_review_run_meta,
+            run_rerun=run_gh,
+        )
+        for line in babysit_lines:
+            print(line)
+        notices += babysit_notices
 
-    # From here each phase is skipped once the pass is PASS_HARD_END old; deliver and save always run (#1838).
-    babysit_log = list(babysit_log) + run_phase('audit', audit, [])
-    scan_extra, scan_log = run_phase('issue_scan', lambda: issue_scan_pass(
-        config, state, now, workers,
-        pr_fetch=fetch_once,
-        inventory_ok=inventory_ok,
-        persist_state=persist_scan_state,
-        workflow_watch_prior=workflow_watch_prior,
-        babysit_repos=babysit_dispatch_repos(config),
-    ), ([], []))
-    notices += scan_extra
-    if inventory_ok:
+        def audit():
+            try:
+                audit_lines, audit_log = tier0_audit_pass(config, state, now, persist_state=persist_scan_state)
+                for line in audit_lines:
+                    print(line)
+                return audit_log
+            except Exception as error:
+                print('fleet-watch: tier 0 audit skipped: %s' % (repr(error),), file=sys.stderr)
+                return []
+
+        # From here each phase is skipped once the pass is PASS_HARD_END old; deliver and save always run (#1838).
+        babysit_log = list(babysit_log) + run_phase('audit', audit, [])
+        scan_extra, scan_log = run_phase('issue_scan', lambda: issue_scan_pass(
+            config, state, now, workers,
+            pr_fetch=fetch_once,
+            inventory_ok=inventory_ok,
+            persist_state=persist_scan_state,
+            workflow_watch_prior=workflow_watch_prior,
+            babysit_repos=babysit_dispatch_repos(config),
+        ), ([], []))
+        notices += scan_extra
+    if inventory_ok and not gh_read_only:
         def tracking_epics():
             try:
                 return tracking_epic_pass(config, state, now, workers)
@@ -17188,6 +17328,8 @@ def _main():
             return [], []
 
     def ci_hang():
+        if gh_read_only:
+            return [], []
         try:
             return ci_hang_pass(config, state, now, fetch=fetch_once)
         except Exception as error:
@@ -17252,18 +17394,19 @@ def _main():
     if scan_log:
         parts.append('scan ' + ','.join(scan_log))
     try:
-        for repo in babysit_repos(config):
-            if pass_deadline_reached():  # the next pass prunes; a fetch here could run past the timeout
-                break
-            if repo not in pass_prs and _state_tracks_repo(state, repo):
-                pass_prs[repo] = fetch_prs(repo)
-        prune_closed_maps(state, pass_prs, {})
-        prune_closed_issues(state, fetch_closed_issue_rows)
-        if not pass_deadline_reached():
-            try:
-                maybe_log_hourly_metrics(config, state, now)
-            except Exception as error:
-                print('fleet-watch: hourly metrics skipped: %s' % (repr(error),), file=sys.stderr)
+        if not gh_read_only:
+            for repo in babysit_repos(config):
+                if pass_deadline_reached():  # the next pass prunes; a fetch here could run past the timeout
+                    break
+                if repo not in pass_prs and _state_tracks_repo(state, repo):
+                    pass_prs[repo] = fetch_prs(repo)
+            prune_closed_maps(state, pass_prs, {})
+            prune_closed_issues(state, fetch_closed_issue_rows)
+            if not pass_deadline_reached():
+                try:
+                    maybe_log_hourly_metrics(config, state, now)
+                except Exception as error:
+                    print('fleet-watch: hourly metrics skipped: %s' % (repr(error),), file=sys.stderr)
         enqueue_handoffs(state, handoff_queue_path(args.state), now)
         deliver_notices(config, state, notices, rpc, pass_start)
         if notices:
