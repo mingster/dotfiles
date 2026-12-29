@@ -61,7 +61,7 @@ for role in ("qa-sdet", "reviewer_strong"):
     ], (role, roles[role]["chain"])
 for role, model in (("fullstack-dev", "gemini-helium-high"), ("fullstack-dev-sensitive", "gemini-4-neon-high"),
                     ("fullstack-dev-strong", "gemini-4-neon-high"), ("fullstack-dev-small", "gemini-helium-high"),
-                    ("release-manager", "gemini-helium-high"), ("support-csm", "gemini-helium-high"),
+                    ("release-manager", "gemini-helium-high"), ("support-csm", "gemini-4-neon-high"),
                     ("sales-marketing", "gemini-4-neon-high"), ("ux-uat", "gemini-4-neon-high")):
     first = roles[role]["chain"][0]
     assert (first["provider"], first["model"]) == ("antigravity", model), (role, first)
@@ -75,10 +75,13 @@ if grep -E '^\| architect-pm \|' "$mr" | grep -qF 'gemini-4-neon-high' \
   && grep -E '^\| architect-pm \|' "$mr" | grep -qF -- '--tier strong' \
   && grep -E '^\| architect-pm \|' "$mr" | grep -qF 'never Fable' \
   && grep -E '^\| qa-sdet \|' "$mr" | grep -qF '`opus` high ahead of `fable` high' \
+  && grep -E '^\| release-manager \|' "$mr" | grep -qF 'gemini-helium-high' \
+  && grep -E '^\| support-csm \|' "$mr" | grep -qF 'gemini-4-neon-high' \
+  && ! grep -E '^\| support-csm \|' "$mr" | grep -qF 'gemini-helium-high' \
   && ! grep -qF 'Claude/GPT' "$mr"; then
-  echo "ok: model-routing.md matches #3216 architect-pm and qa-sdet/reviewer_strong chains"
+  echo "ok: model-routing.md matches #3216/#3240 architect-pm, qa-sdet/reviewer_strong and support-csm chains"
 else
-  echo "FAIL: model-routing.md disagrees with #3216 routing"; fail=1
+  echo "FAIL: model-routing.md disagrees with #3216/#3240 routing"; fail=1
 fi
 if ! grep -qE 'Implementation workers run on Claude Opus, then Antigravity, then Grok|a Claude author gets Grok when a Grok slot is free|Grok only when Claude is blocked' "$oa" \
   && grep -qF 'Implementation workers walk Antigravity Gemini first, then Claude, never Grok' "$oa" \

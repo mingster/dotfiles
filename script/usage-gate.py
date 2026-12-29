@@ -14,11 +14,12 @@ worker_ceilings in the config caps every role but elon below its ceiling: check,
 automatic start is blocked by the daily cap; manual and coordinator starts never are, they
 get the note "pacing: prefer a lighter model".
 show [--json] includes the exact source and reading age; pick --role ROLE retains
-its existing flags. Owner decision 2026-12-27 (#3106): builder and work roles (fullstack-dev, fullstack-dev-medium,
-fullstack-dev-strong, fullstack-dev-sensitive, light, fullstack-dev-small, sales-marketing, ux-uat,
-muggle, release-manager, support-csm) walk Antigravity Gemini FIRST (gemini-helium-high for
-standard/bounded/light builds; gemini-4-neon-high for strong/sensitive/sales/ux-uat/muggle),
-falling back to Claude only when Antigravity Gemini is blocked or unavailable, and never Grok.
+its existing flags. Owner decision 2026-12-27 (#3106) and 2026-12-29 (#3240): builder and work roles
+(fullstack-dev, fullstack-dev-medium, fullstack-dev-strong, fullstack-dev-sensitive, light,
+fullstack-dev-small, sales-marketing, ux-uat, muggle, release-manager, support-csm) walk Antigravity
+Gemini FIRST (gemini-helium-high for standard/bounded/light builds and release-manager;
+gemini-4-neon-high for strong/sensitive/sales/ux-uat/muggle/support-csm), falling back to Claude only
+when Antigravity Gemini is blocked or unavailable, and never Grok.
 Owner decision 2026-12-29 (#3216): routine architect-pm walks Antigravity gemini-4-neon-high first,
 then Claude opus high, never fable; architect-pm --tier strong walks Claude opus high first, then
 Antigravity gemini-4-neon-high, never fable. qa-sdet and reviewer_strong default to Claude opus high
@@ -130,11 +131,11 @@ MUGGLE_CHAIN = ({"provider": "antigravity", "model": "gemini-4-neon-high"},
 MUGGLE_MODELS = tuple((e["provider"], e["model"], e.get("effort")) for e in MUGGLE_CHAIN)
 STRONG_TIER_ROLE = "fullstack-dev-strong"  # --tier strong walks this preset chain (#1396)
 SENSITIVE_ROLE = "fullstack-dev-sensitive"  # fullstack-dev --sensitive walks this preset chain, never Grok (#2509)
-# Owner 2026-12-27 (#3106): builder/work roles walk Antigravity Gemini first, then Claude.
-GEMINI_NEON_FIRST_ROLES = (STRONG_TIER_ROLE, SENSITIVE_ROLE, *SALES_ROLES)
+# Owner 2026-12-27 (#3106), 2026-12-29 (#3240): builder/work roles walk Antigravity Gemini first, then Claude.
+GEMINI_NEON_FIRST_ROLES = (STRONG_TIER_ROLE, SENSITIVE_ROLE, *SALES_ROLES, "support-csm")
 GEMINI_HELIUM_FIRST_ROLES = (
     "fullstack-dev", "fullstack-dev-medium", "light", "fullstack-dev-small",
-    "release-manager", "support-csm",
+    "release-manager",
 )
 GROK_MODEL = "grok-4.7"
 GROK_MAX_LIVE = 2  # Grok has no usage API: its gate is a live worker count per host (owner 2026-12-13, #2539)
@@ -2988,7 +2989,7 @@ def order_builder_chain(chain, sensitive=False, bounded=False, grok_last=False, 
                         promote_helium=False):
     """Antigravity Gemini first, then Claude (owner 2026-12-27, #3106; owner 2026-12-26, #3055:
     Grok omitted from automatic builder routing). Antigravity's Claude pool stays strictly last
-    when present. When promote_helium is True and gemini_model is gemini-4-neon-high (strong/sensitive
+    when present. When promote_helium is True and gemini_model is gemini-4-neon-high (strong/sensitive/support-csm
     presets that still list gemini-helium-high), that entry is promoted to gemini-4-neon-high.
     SALES_ROLES leave promote_helium False so downgraded presets are still rejected with exit 4."""
     target_gemini = gemini_model or ("gemini-4-neon-high" if sensitive else None)
@@ -3216,7 +3217,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     no_ui = no_ui and role in VERIFIER_ROLES and not builder
     gemini_first = gemini_first_model(role, sensitive=sensitive)
     if builder or gemini_first is not None:
-        promote_helium = role in (STRONG_TIER_ROLE, SENSITIVE_ROLE) or (sensitive and role == "fullstack-dev")
+        promote_helium = role in (STRONG_TIER_ROLE, SENSITIVE_ROLE, "support-csm") or (sensitive and role == "fullstack-dev")
         chain = order_builder_chain(chain, sensitive=sensitive, bounded=bounded, grok_last=False,
                                     gemini_model=gemini_first, promote_helium=promote_helium)
     elif role == "architect-pm":

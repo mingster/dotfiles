@@ -2853,7 +2853,7 @@ class StrongTierPick(unittest.TestCase):
         self.assertEqual(picked, {"fullstack-dev": "gemini-helium-high",
                                   "fullstack-dev-medium": "gemini-helium-high",
                                   "release-manager": "gemini-helium-high",
-                                  "support-csm": "gemini-helium-high",
+                                  "support-csm": "gemini-4-neon-high",
                                   "light": "gemini-helium-high",
                                   "fullstack-dev-small": "gemini-helium-high"})
 
@@ -3515,8 +3515,12 @@ class BuilderOrder2509(unittest.TestCase):
         self.assertEqual(self.chain("fullstack-dev-small", "--sensitive"), self.chain("fullstack-dev-small"))
         self.assertEqual(self.chosen("release-manager"), self.AGY)
         self.assertEqual(self.chosen("release-manager", agy="blocked"), ("claude", "sonnet"))
-        self.assertEqual(self.chosen("support-csm"), self.AGY)
+        self.assertEqual(self.chosen("support-csm"), ("antigravity", "gemini-4-neon-high"))
         self.assertEqual(self.chosen("support-csm", agy="blocked"), ("claude", "sonnet"))
+        self.assertEqual(self.chain("support-csm"), [self.NEON_HIGH, ("claude", "sonnet", "medium")])
+        self.assertNotIn("grok", [p for p, _m, _e in self.chain("support-csm")])
+        support_blocked = self.pick("support-csm", claude="blocked", agy="blocked")
+        self.assertEqual((support_blocked["selected"], support_blocked["queue"]), (None, True))
         self.assertEqual(self.chosen("architect-pm"), ("antigravity", "gemini-4-neon-high"))
         self.assertEqual(self.chosen("architect-pm", "--tier", "strong"), ("claude", "opus"))
         self.assertEqual(self.chosen("secops-finops"), ("claude", "fable"))
@@ -4164,8 +4168,8 @@ class AntigravityHelium2727(unittest.TestCase):
 
     PRESETS = BuilderCursorRoute.PRESETS
     NEON_ROLES = ("elon", "architect-pm", "secops-finops", "qa-sdet", "sales-marketing", "ux-uat", "muggle",
-                  "reviewer", "reviewer_strong", "fullstack-dev-sensitive", "fullstack-dev-strong")
-    HELIUM_ROLES = ("fullstack-dev", "fullstack-dev-small", "tech-lead", "release-manager", "support-csm")
+                  "reviewer", "reviewer_strong", "fullstack-dev-sensitive", "fullstack-dev-strong", "support-csm")
+    HELIUM_ROLES = ("fullstack-dev", "fullstack-dev-small", "tech-lead", "release-manager")
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -4245,7 +4249,7 @@ class AntigravityHelium2727(unittest.TestCase):
                 ("fullstack-dev-small", {}, "gemini-helium-high"),
                 ("tech-lead", {}, "gemini-helium-high"),
                 ("release-manager", {}, "gemini-helium-high"),
-                ("support-csm", {}, "gemini-helium-high"),
+                ("support-csm", {}, "gemini-4-neon-high"),
             ):
                 with self.subTest(role=role, kwargs=kwargs):
                     sel = ug.pick(role, None, None, None, None, **kwargs)["selected"]
@@ -5310,3 +5314,67 @@ class DemoteFableRouting3216(unittest.TestCase):
                 self.assertEqual((rc, res["queue"], res["selected"]), (3, True, None))
                 self.assertNotIn("fable", [c["model"] for c in res["candidates"]])
                 self.assertNotIn("grok", [c["provider"] for c in res["candidates"]])
+
+
+class SupportCsmNeon3240(unittest.TestCase):
+    """#3240 (owner 2026-12-29): support-csm walks Antigravity gemini-4-neon-high, then Claude sonnet
+    medium, then queue (exit 3), never Grok. Other helium roles stay on gemini-helium-high."""
+
+    PRESETS = BuilderCursorRoute.PRESETS
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _run_pick(self, argv, blocked=(), presets=None):
+        def fake_run(provider, *_args, **_kwargs):
+            is_blocked = provider in blocked
+            return {"provider": provider, "verdict": "blocked" if is_blocked else "allowed",
+                    "ceiling": 95, "weekly_used": 96 if is_blocked else 10, "reserve": 0,
+                    "blocked_until": FUT if is_blocked else None}
+
+        env = {"USAGE_GATE_PRESETS": presets or self.PRESETS, "USAGE_GATE_PROJECT_PRESETS": ""}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(ug, "run", side_effect=fake_run), \
+                mock.patch.object(ug, "antigravity_models", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc = ug.main(["pick", *argv, "--json"])
+        return rc, json.loads(out.getvalue())
+
+    def test_support_csm_picks_neon_then_sonnet_then_exits_3_never_grok(self):
+        rc, res = self._run_pick(["--role", "support-csm"])
+        self.assertEqual(rc, 0)
+        self.assertEqual((res["selected"]["provider"], res["selected"]["model"]),
+                         ("antigravity", "gemini-4-neon-high"))
+        self.assertNotIn("grok", [c["provider"] for c in res["candidates"]])
+
+        rc_fb, res_fb = self._run_pick(["--role", "support-csm"], blocked=("antigravity",))
+        self.assertEqual(rc_fb, 0)
+        self.assertEqual((res_fb["selected"]["provider"], res_fb["selected"]["model"], res_fb["selected"].get("effort")),
+                         ("claude", "sonnet", "medium"))
+        self.assertNotIn("grok", [c["provider"] for c in res_fb["candidates"]])
+
+        rc_q, res_q = self._run_pick(["--role", "support-csm"], blocked=("antigravity", "claude"))
+        self.assertEqual((rc_q, res_q["queue"], res_q["selected"]), (3, True, None))
+        self.assertNotIn("grok", [c["provider"] for c in res_q["candidates"]])
+
+    def test_support_csm_promotes_stale_helium_project_preset_to_neon(self):
+        stale = os.path.join(self.tmp, "stale-presets.json")
+        with open(stale, "w") as handle:
+            json.dump({"roles": {"support-csm": {"tier": "workhorse", "chain": [
+                {"provider": "antigravity", "model": "gemini-helium-high"},
+                {"provider": "claude", "model": "sonnet", "effort": "medium"},
+            ]}}}, handle)
+        rc, res = self._run_pick(["--role", "support-csm"], presets=stale)
+        self.assertEqual(rc, 0)
+        self.assertEqual((res["selected"]["provider"], res["selected"]["model"]),
+                         ("antigravity", "gemini-4-neon-high"))
+
+    def test_helium_workhorse_and_light_roles_stay_on_helium(self):
+        for role in ("release-manager", "fullstack-dev", "fullstack-dev-small"):
+            with self.subTest(role=role):
+                rc, res = self._run_pick(["--role", role])
+                self.assertEqual(rc, 0)
+                self.assertEqual((res["selected"]["provider"], res["selected"]["model"]),
+                                 ("antigravity", "gemini-helium-high"))

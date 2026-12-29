@@ -152,6 +152,26 @@ Check the sender first, then the noise headers.
 
 Each adapter passes its own registrar and payment gateway as `official_domains`.
 
+## Model, Receipt vs Approval, and Home chat size
+
+The owner approved these rules on 2026-12-29 (issue #3240) after a long lived bot chat on `gemini-helium-high` misread a payment provider's receipt email as an approval.
+
+### Model
+
+* Every Orca support bot (such as `support-agent` and any `<project-a>` or `<project-b>` support bot) runs on Antigravity `gemini-4-neon-high`, and never on `gemini-helium` or a Flash model for reading email.
+* The `support-csm` worker role walks Antigravity `gemini-4-neon-high`, then Claude `sonnet` medium, then queues (never Grok).
+
+### Receipt vs Approval
+
+* A reply that only says a message was received or passed on, such as 「已收到並轉呈單位，懇請耐心等候」, is never an approval, an activation or a completion.
+* Keep the Orca Item in `waiting` with a note that only a receipt came.
+* Only a clear statement that the request is approved, active or done changes that status.
+
+### Home chat size
+
+* Reset the Home chat when it nears 100k tokens, and at least once a week.
+* Keep repeated work such as deleting test mail out of the long lived chat.
+
 ## Using the script
 
 Each command reads a JSON object on stdin and prints a JSON object. It opens no network connection and no file.

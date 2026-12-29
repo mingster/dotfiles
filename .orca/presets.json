@@ -193,11 +193,11 @@
     },
     "support-csm": {
       "tier": "workhorse",
-      "description": "Customer support triage and telemetry diagnosis. Antigravity Helium high, then Claude Sonnet medium (owner 2026-12-27 #3106)",
+      "description": "Customer support triage and telemetry diagnosis. Antigravity Neon high, then Claude Sonnet medium, never Grok (owner 2026-12-29 #3240)",
       "chain": [
         {
           "provider": "antigravity",
-          "model": "gemini-helium-high"
+          "model": "gemini-4-neon-high"
         },
         {
           "provider": "claude",

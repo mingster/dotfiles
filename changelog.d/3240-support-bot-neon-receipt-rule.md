@@ -1,0 +1,1 @@
+Move `support-csm` from Antigravity `gemini-helium-high` to `gemini-4-neon-high` (falling back to Claude `sonnet` medium, never Grok, keeping tier `workhorse`) in `.orca/presets.json`, `script/usage-gate.py`, and the routing docs, and add the support bot model, Receipt vs Approval, and Home chat size rules to `docs/agents/support-bot-core.md` (#3240).
