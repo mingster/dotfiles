@@ -49,10 +49,12 @@ assert_wired "templates/agent-team/.claude/agents/secops-finops.md" skill blast-
 assert_wired "templates/agent-team/.claude/agents/release-manager.md" skill principle-make-operations-idempotent
 assert_wired "templates/agent-team/.claude/agents/release-manager.md" skill principle-prove-it-works
 assert_wired "templates/agent-team/.claude/agents/release-manager.md" playbook trace-forensics
+assert_wired "templates/agent-team/.claude/agents/release-manager.md" skill unslop
 
 assert_wired "templates/agent-team/.claude/agents/ux-uat.md" skill principle-exhaust-the-design-space
 assert_wired "templates/agent-team/.claude/agents/ux-uat.md" skill principle-experience-first
 assert_wired "templates/agent-team/.claude/agents/ux-uat.md" playbook visual-parity
+assert_wired "templates/agent-team/.claude/agents/ux-uat.md" skill unslop
 
 assert_wired "templates/agent-team/docs/agents/coordinator-operations.md" skill principle-guard-the-context-window
 assert_wired "templates/agent-team/docs/agents/coordinator-operations.md" skill figure-it-out
