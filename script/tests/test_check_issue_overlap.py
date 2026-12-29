@@ -181,5 +181,61 @@ class ChangelogDirOverlapTests(unittest.TestCase):
         self.assertIn('overlap: my-changelog.d/998-b.md', r.stderr)
 
 
+class RouteGroupParenOverlapTests(unittest.TestCase):
+    def test_different_route_group_files_under_same_prefix_pass(self):
+        r = run_overlap(
+            allowed_body('web/src/app/storeAdmin/(dashboard)/[storeId]/(routes)/rsvp/x.ts'),
+            inflight=[
+                {
+                    'number': 101,
+                    'body': allowed_body(
+                        'web/src/app/storeAdmin/(dashboard)/[storeId]/(routes)/front-desk/y.ts'
+                    ),
+                }
+            ],
+        )
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertNotIn('overlap:', r.stderr)
+
+    def test_different_top_level_route_groups_pass(self):
+        r = run_overlap(
+            allowed_body('web/src/app/(root)/a.tsx'),
+            inflight=[{'number': 101, 'body': allowed_body('web/src/app/storeAdmin/(dashboard)/b.tsx')}],
+        )
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertNotIn('overlap:', r.stderr)
+
+    def test_same_route_group_file_collides(self):
+        path = 'web/src/app/storeAdmin/(dashboard)/[storeId]/(routes)/rsvp/x.ts'
+        r = run_overlap(
+            allowed_body(path),
+            inflight=[{'number': 101, 'body': allowed_body(path)}],
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f'overlap: {path}', r.stderr)
+
+    def test_route_group_folder_above_file_collides(self):
+        r = run_overlap(
+            allowed_body('web/src/app/(root)/checkout/a.tsx'),
+            inflight=[{'number': 101, 'body': allowed_body('web/src/app/(root)/')}],
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('overlap: web/src/app/(root)/checkout/a.tsx', r.stderr)
+
+    def test_route_group_folder_above_open_pr_file_collides(self):
+        r = run_overlap(
+            allowed_body('web/src/app/(root)/'),
+            prs=[
+                {
+                    'number': 201,
+                    'body': 'Closes #101',
+                    'files': [{'path': 'web/src/app/(root)/checkout/a.tsx'}],
+                }
+            ],
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('overlap: web/src/app/(root)/checkout/a.tsx', r.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

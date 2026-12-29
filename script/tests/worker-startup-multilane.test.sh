@@ -454,6 +454,66 @@ ML_WORKERS="$live_3181_workers" ML_TASKS="$live_other_repo_tasks" DOTFILES_REPO=
   ml_run "#3185|release-manager" "$overlap_spec"
 [ "$ml_ec" = 0 ] && ok || bad "4e: same Allowed file in another repo must not collide (ec=$ml_ec) $(cat "$tmp/ml.err")"
 
+# 4f. Next.js route-group parens (#3237): sibling route-group files under storeAdmin/(dashboard)/[storeId]/(routes)/ do NOT collide.
+ui_extra=$'\nUX reviewed: exempt (overlap test fixture)\nMobile parity: web-only (overlap test fixture)\nCheck at 390x844 phone viewport.'
+rg_rsvp_spec="$tmp/rg-rsvp-spec.md"
+make_brief "$rg_rsvp_spec" "acme/app#3237" "web/src/app/storeAdmin/(dashboard)/[storeId]/(routes)/rsvp/x.ts" "$ui_extra"
+live_rg_fd_tasks='{"ok":true,"result":{"tasks":[{"id":"task_3181","title":"#3181|fullstack-dev","spec":"Refs acme/app#3181\n## Allowed files\n- web/src/app/storeAdmin/(dashboard)/[storeId]/(routes)/front-desk/y.ts\n"}]}}'
+ML_WORKERS="$live_3181_workers" ML_TASKS="$live_rg_fd_tasks" DOTFILES_REPO=off \
+  ml_run "#3237|fullstack-dev" "$rg_rsvp_spec"
+[ "$ml_ec" = 0 ] && ok || bad "4f: sibling Next.js route-group files must not collide (ec=$ml_ec) $(cat "$tmp/ml.err")"
+
+# 4g. Next.js route-group parens (#3237): web/src/app/(root)/a.tsx goes ahead beside web/src/app/storeAdmin/(dashboard)/b.tsx.
+rg_root_a_spec="$tmp/rg-root-a-spec.md"
+make_brief "$rg_root_a_spec" "acme/app#3238" "web/src/app/(root)/a.tsx" "$ui_extra"
+live_rg_admin_b_tasks='{"ok":true,"result":{"tasks":[{"id":"task_3181","title":"#3181|fullstack-dev","spec":"Refs acme/app#3181\n## Allowed files\n- web/src/app/storeAdmin/(dashboard)/b.tsx\n"}]}}'
+ML_WORKERS="$live_3181_workers" ML_TASKS="$live_rg_admin_b_tasks" DOTFILES_REPO=off \
+  ml_run "#3238|fullstack-dev" "$rg_root_a_spec"
+[ "$ml_ec" = 0 ] && ok || bad "4g: (root)/a.tsx must not collide with storeAdmin/(dashboard)/b.tsx (ec=$ml_ec) $(cat "$tmp/ml.err")"
+
+# 4h. Negative path (#3237): exact same route-group file in both briefs is still refused with exit 2 naming the file.
+live_rg_same_tasks='{"ok":true,"result":{"tasks":[{"id":"task_3181","title":"#3181|fullstack-dev","spec":"Refs acme/app#3181\n## Allowed files\n- web/src/app/storeAdmin/(dashboard)/[storeId]/(routes)/rsvp/x.ts\n"}]}}'
+ML_WORKERS="$live_3181_workers" ML_TASKS="$live_rg_same_tasks" DOTFILES_REPO=off \
+  ml_run "#3237|fullstack-dev" "$rg_rsvp_spec"
+[ "$ml_ec" = 2 ] && ok || bad "4h: identical route-group file must exit 2 (ec=$ml_ec) $(cat "$tmp/ml.err")"
+grep -Fq 'web/src/app/storeAdmin/(dashboard)/[storeId]/(routes)/rsvp/x.ts' "$tmp/ml.err" \
+  && ok || bad "4h: refusal names the colliding route-group file ($(cat "$tmp/ml.err"))"
+
+# 4i. Negative path (#3237): folder entry web/src/app/(root)/ still refuses a start for a file below it.
+rg_root_child_spec="$tmp/rg-root-child-spec.md"
+make_brief "$rg_root_child_spec" "acme/app#3239" "web/src/app/(root)/checkout/a.tsx" "$ui_extra"
+live_rg_folder_tasks='{"ok":true,"result":{"tasks":[{"id":"task_3181","title":"#3181|fullstack-dev","spec":"Refs acme/app#3181\n## Allowed files\n- web/src/app/(root)/\n"}]}}'
+ML_WORKERS="$live_3181_workers" ML_TASKS="$live_rg_folder_tasks" DOTFILES_REPO=off \
+  ml_run "#3239|fullstack-dev" "$rg_root_child_spec"
+[ "$ml_ec" = 2 ] && ok || bad "4i: folder web/src/app/(root)/ must refuse file below it with exit 2 (ec=$ml_ec) $(cat "$tmp/ml.err")"
+grep -Fq 'web/src/app/(root)/checkout/a.tsx' "$tmp/ml.err" \
+  && ok || bad "4i: folder overlap refusal names child file ($(cat "$tmp/ml.err"))"
+
+# 4j. Negative path (#3237): whole entry wrapped in parens (web/src/lib/a.ts) still collides with web/src/lib/a.ts.
+lib_a_spec="$tmp/lib-a-spec.md"
+make_brief "$lib_a_spec" "acme/app#3240" "web/src/lib/a.ts"
+live_wrapped_tasks='{"ok":true,"result":{"tasks":[{"id":"task_3181","title":"#3181|fullstack-dev","spec":"Refs acme/app#3181\n## Allowed files\n- (web/src/lib/a.ts)\n"}]}}'
+ML_WORKERS="$live_3181_workers" ML_TASKS="$live_wrapped_tasks" DOTFILES_REPO=off \
+  ml_run "#3240|fullstack-dev" "$lib_a_spec"
+[ "$ml_ec" = 2 ] && ok || bad "4j: wrapped (web/src/lib/a.ts) must collide with web/src/lib/a.ts (ec=$ml_ec) $(cat "$tmp/ml.err")"
+grep -Fq 'web/src/lib/a.ts' "$tmp/ml.err" \
+  && ok || bad "4j: wrapped entry refusal names web/src/lib/a.ts ($(cat "$tmp/ml.err"))"
+
+# 4k. Trailing closing paren (#3237): stripped when unmatched (prose) and preserved when partnered (route-group folder name).
+live_unmatched_close_tasks='{"ok":true,"result":{"tasks":[{"id":"task_3181","title":"#3181|fullstack-dev","spec":"Refs acme/app#3181\n## Allowed files\n- (see web/src/app/(root)/a.tsx)\n"}]}}'
+ML_WORKERS="$live_3181_workers" ML_TASKS="$live_unmatched_close_tasks" DOTFILES_REPO=off \
+  ml_run "#3238|fullstack-dev" "$rg_root_a_spec"
+[ "$ml_ec" = 2 ] && grep -Fq 'web/src/app/(root)/a.tsx' "$tmp/ml.err" \
+  && ok || bad "4k-unmatched: unmatched trailing ) in prose must strip and collide (ec=$ml_ec) $(cat "$tmp/ml.err")"
+
+rg_dir_no_slash_spec="$tmp/rg-dir-no-slash-spec.md"
+make_brief "$rg_dir_no_slash_spec" "acme/app#3241" "web/src/app/(root)" "$ui_extra"
+live_rg_dir_no_slash_tasks='{"ok":true,"result":{"tasks":[{"id":"task_3181","title":"#3181|fullstack-dev","spec":"Refs acme/app#3181\n## Allowed files\n- web/src/app/(root)\n"}]}}'
+ML_WORKERS="$live_3181_workers" ML_TASKS="$live_rg_dir_no_slash_tasks" DOTFILES_REPO=off \
+  ml_run "#3241|fullstack-dev" "$rg_dir_no_slash_spec"
+[ "$ml_ec" = 2 ] && grep -Fq 'overlap: web/src/app/(root) ' "$tmp/ml.err" \
+  && ok || bad "4k-matched: partnered trailing ) in web/src/app/(root) must be preserved (ec=$ml_ec) $(cat "$tmp/ml.err")"
+
 # ============================================================================
 # 5. worker-preamble.py fail-closed, --repo resolution, and line-1 worker.md
 # ============================================================================
