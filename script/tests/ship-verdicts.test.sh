@@ -587,6 +587,58 @@ run_ship --repo example/repo --pr "$so_pr"; so_expect "docs only with Review PAS
 gh pr comment "$so_pr" --repo example/repo --body "verified safe: backoff capped at 30s in test" >/dev/null
 run_ship --repo example/repo --pr "$so_pr"; so_expect "docs only with Review PASS and addressed PASS+NOTES merges" merged
 
+# #3236: PASS+NOTES counts only notes under Notes headers, including Notes, none blocking: and Notes, not blocking:.
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Verified all checks locally.
+- Summary 1
+- Summary 2
+- Summary 3
+- Summary 4
+
+Notes, none blocking:
+1. Note one
+2. Note two
+3. Note three
+4. Note four" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES with summary + Notes, none blocking: + 4 notes refuses with 4" refused 'PASS+NOTES has 4 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: one
+verified safe: two
+tracked in #3240" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES with 3 of 4 answers still refuses" refused 'PASS+NOTES has 4 note(s), only 3 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: four" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES with 4 of 4 answers merges" merged
+
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Summary sentence.
+- Summary bullet
+
+Notes, not blocking:
+1. First note
+2. Second note" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES with Notes, not blocking: counts 2" refused 'PASS+NOTES has 2 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: first
+verified safe: second" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES with Notes, not blocking: merges after 2 answers" merged
+
+so_case "Closes #900"
+post_verdict "$so_pr" PASS "$so_head"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_secops author=ctx_author agent=claude model=opus role=secops-finops
+
+Checked billing path.
+- Summary bullet
+
+Notes, none blocking:
+1. Confirm webhook replay window
+2. Confirm currency rounding" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "secops PASS+NOTES with Notes, none blocking: counts 2" refused 'PASS+NOTES has 2 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: replay window is 5m
+verified safe: rounding uses integer minor units" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "secops PASS+NOTES with Notes header merges after 2 answers" merged
+
 rm -rf "$so_dir"
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

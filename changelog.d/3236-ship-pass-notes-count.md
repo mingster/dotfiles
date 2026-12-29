@@ -1,0 +1,1 @@
+ship.sh: PASS+NOTES gate now counts only actual note items under a Notes header (Notes:, Notes, none blocking:, Notes, not blocking:, Non-blocking notes:, bold, or heading), falling back to line count when absent or empty (#3236).
