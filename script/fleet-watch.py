@@ -3995,7 +3995,8 @@ def _record_stall_restart(state, old_dispatch, result, now, log_bits, pending):
         kind = (row or {}).get('kind') or 'restart'
         record_own_dispatch(state, new_id, kind, retry_of=old_dispatch, restart_at=now)
         _own_row(state, new_id).update(
-            {name: row[name] for name in ('repo', 'pr', 'head') if row and name in row})
+            {name: row[name] for name in ('repo', 'pr', 'head', 'avoid_family', 'builder_agent', 'builder_model')
+             if row and name in row})
     _drop_pending_dispatch(pending, old_dispatch)
     log_bits.append('stall_restart=%s' % old_dispatch)
 
@@ -14273,6 +14274,9 @@ def babysit_pass(
         own = _own_row(state, dispatch_id_from_start(result))
         if own is not None:
             own.update(repo=repo, pr=number, head=head, agent=agent, model=model)
+            if builder and len(builder) == 2 and builder[0] and builder[1]:
+                own['builder_agent'] = builder[0]
+                own['builder_model'] = builder[1]
             avoid_fam = _avoid_family(builder)
             if avoid_fam:
                 own['avoid_family'] = avoid_fam
@@ -14668,6 +14672,9 @@ def babysit_pass(
             own = _own_row(state, dispatch_id_from_start(started_worker))
             if own is not None:
                 own.update(repo=repo, pr=number, head=head, agent=agent, model=model)
+                if builder and len(builder) == 2 and builder[0] and builder[1]:
+                    own['builder_agent'] = builder[0]
+                    own['builder_model'] = builder[1]
                 avoid_fam = _avoid_family(builder)
                 if avoid_fam:
                     own['avoid_family'] = avoid_fam
@@ -18583,11 +18590,57 @@ def _worker_pick_role(w, own_row=None):
     return 'fullstack-dev'
 
 
-def _pick_backup_for_claude_limit(paused_model, role, pick_fn, avoid_family=None, host=None):
+def _claude_limit_candidate_allowed(cand, norm_paused, gate, avoid_family=None, other_family_only=False):
+    if not isinstance(cand, dict):
+        return False
+    agent = cand.get('provider') or cand.get('agent')
+    model = cand.get('model')
+    if not isinstance(agent, str) or not agent or not isinstance(model, str) or not model:
+        return False
+    if agent.lower() == 'claude' and norm_paused and gate.claude_model(model) == norm_paused:
+        return False
+    verdict = cand.get('verdict')
+    if verdict == 'blocked':
+        return False
+    if other_family_only:
+        fam = gate.model_family(agent, model)
+        if not avoid_family or not fam or fam == avoid_family:
+            return False
+        if cand.get('same_family_fallback') or cand.get('eligible') is False:
+            return False
+        return verdict is None or verdict == 'allowed'
+    if cand.get('same_family_fallback'):
+        return (verdict == 'allowed') if 'verdict' in cand else (cand.get('eligible') is not False)
+    return cand.get('eligible') is not False
+
+
+def _claude_limit_filter_pick_data(data, norm_paused, gate, avoid_family=None, other_family_only=False):
+    selected = data.get('selected')
+    filtered_selected = (
+        selected
+        if _claude_limit_candidate_allowed(selected, norm_paused, gate, avoid_family, other_family_only)
+        else None
+    )
+    filtered_candidates = [
+        c for c in (data.get('candidates') or [])
+        if _claude_limit_candidate_allowed(c, norm_paused, gate, avoid_family, other_family_only)
+    ]
+    return dict(data, selected=filtered_selected, candidates=filtered_candidates)
+
+
+def _pick_backup_for_claude_limit(
+    paused_model, role, pick_fn, avoid_family=None, host=None, builder=None, require_builder_check=False,
+):
     """Pick a backup (agent, model) via usage-gate.py pick, never reusing claude/<paused_model>.
 
+    When require_builder_check is True (kind: verifier rows), uses choose_pick(data, avoid=builder)
+    so the backup never runs on the builder's model (short name or full id). A verifier row with no
+    saved builder may start a backup only when avoid_family is known and the backup is from another
+    family; otherwise returns ('unknown_builder', None).
+
     Returns ('ok', (agent, model)), ('blocked', None) when all backups are genuinely blocked/paused
-    (usage-gate.py pick exit 3), or ('transient', reason) on timeout/unreadable output/exit 4/exception.
+    (usage-gate.py pick exit 3), ('unknown_builder', None), or ('transient', reason) on timeout/
+    unreadable output/exit 4/exception.
     """
     gate = _sibling('usage_gate_family', 'usage-gate.py')
     norm_paused = gate.claude_model(paused_model)
@@ -18611,9 +18664,33 @@ def _pick_backup_for_claude_limit(paused_model, role, pick_fn, avoid_family=None
     rc = data.get('_returncode', 0)
     if isinstance(rc, int) and rc not in (0, 3):
         return 'transient', 'pick_rc_%d' % rc
+    if rc == 3:
+        return 'blocked', None
     selected = data.get('selected')
     if not isinstance(selected, dict):
         return 'blocked', None
+    if require_builder_check:
+        if builder:
+            filtered = _claude_limit_filter_pick_data(data, norm_paused, gate)
+            chosen = choose_pick(filtered, avoid=builder)
+            if not chosen:
+                return 'blocked', None
+            return 'ok', (chosen[0], chosen[1])
+        if not avoid_family:
+            return 'unknown_builder', None
+        filtered = _claude_limit_filter_pick_data(
+            data, norm_paused, gate, avoid_family=avoid_family, other_family_only=True,
+        )
+        ordered = []
+        if isinstance(filtered.get('selected'), dict):
+            ordered.append(filtered['selected'])
+        ordered.extend(filtered.get('candidates') or [])
+        for cand in ordered:
+            agent = cand.get('provider') or cand.get('agent')
+            model = cand.get('model')
+            if isinstance(agent, str) and agent and isinstance(model, str) and model:
+                return 'ok', (agent, model)
+        return 'unknown_builder', None
     if selected.get('eligible') is False or selected.get('verdict') == 'blocked':
         return 'blocked', None
     agent = selected.get('provider') or selected.get('agent')
@@ -18681,6 +18758,44 @@ def _claude_limit_is_verifier_or_secops(entry, own):
         return True
     role = ((entry or {}).get('role') or '').strip().lower()
     return role in ('qa-sdet', 'secops-finops')
+
+
+def _claude_limit_is_verifier(entry, own):
+    kind = ((own or {}).get('kind') or (entry or {}).get('kind') or '').strip().lower()
+    if kind:
+        return kind == 'verifier'
+    role = ((entry or {}).get('role') or '').strip().lower()
+    return role == 'qa-sdet'
+
+
+def _claude_limit_is_verifier_row(own):
+    return isinstance(own, dict) and str(own.get('kind') or '').strip().lower() == 'verifier'
+
+
+def _claude_limit_mark_give_up(entry, own):
+    if own is None:
+        return
+    if _claude_limit_is_verifier(entry, own):
+        own.pop('startup_handled', None)
+    else:
+        own['startup_handled'] = True
+
+
+def _claude_limit_notice_context(entry, own):
+    target_part = ''
+    if _claude_limit_is_verifier_or_secops(entry, own):
+        repo = str((own or {}).get('repo') or (entry or {}).get('repo') or '').strip()
+        pr = (own or {}).get('pr') if (own or {}).get('pr') is not None else (entry or {}).get('pr')
+        if repo and pr not in (None, ''):
+            target_part = ' for %s#%s' % (repo, pr)
+    verifier_suffix = '; normal verifier replacement takes over' if _claude_limit_is_verifier(entry, own) else ''
+    return target_part, verifier_suffix
+
+
+def _claude_limit_saved_builder(entry, own):
+    agent = str((own or {}).get('builder_agent') or (entry or {}).get('builder_agent') or '').strip()
+    model = str((own or {}).get('builder_model') or (entry or {}).get('builder_model') or '').strip()
+    return (agent, model) if (agent and model) else None
 
 
 def _claude_limit_restart_args(w, old_dispatch_id, run_id, config, agent, model, record=None, env_names=None):
@@ -18809,14 +18924,15 @@ def claude_model_limit_detect(
         pause_res = write_claude_model_runtime_pause(model, until_iso, pause_reason, now=now, path=pauses_path)
         if not pause_res['ok']:
             err = pause_res.get('error') or 'unknown'
-            if own is not None:
-                own['startup_handled'] = True
+            role_hint = {'role': _worker_pick_role(w, own)}
+            _claude_limit_mark_give_up(role_hint, own)
+            target_part, verifier_suffix = _claude_limit_notice_context(role_hint, own)
             handled[did] = {'model': model, 'until': until_iso, 'restarted': False, 'reason': err, 'at': now}
             log_fleet_watch('claude_model_limit_pause_failed dispatch=%s provider=%s err=%s' % (did, provider, err))
             summary['blocked'].append({'dispatchId': did, 'provider': provider, 'model': model, 'reason': err})
             summary['notices'].append(Urgent(
-                'claude model limit on %s (%s): could not write runtime pause (%s); failover restart skipped'
-                % (did, provider, err)
+                'claude model limit on %s%s (%s): could not write runtime pause (%s); failover restart skipped%s'
+                % (did, target_part, provider, err, verifier_suffix)
             ))
             continue
 
@@ -18865,6 +18981,11 @@ def claude_model_limit_detect(
             'env': raw_env,
             'role': role,
             'avoid_family': (own or {}).get('avoid_family') or '',
+            'builder_agent': (own or {}).get('builder_agent') or '',
+            'builder_model': (own or {}).get('builder_model') or '',
+            'repo': (own or {}).get('repo') or '',
+            'pr': (own or {}).get('pr'),
+            'head': (own or {}).get('head') or '',
             'kind': kind,
             'passes': 0,
             'last_reason': '',
@@ -18927,12 +19048,13 @@ def claude_model_limit_restart(
                 'model': model, 'until': effective_until,
                 'restarted': False, 'reason': reason, 'passes': passes, 'at': now,
             }
+            target_part, verifier_suffix = _claude_limit_notice_context(entry, own)
             log_fleet_watch('claude_model_limit_defer_exhausted=%s provider=%s role=%s passes=%d reason=%s' % (
                 did, provider, role, passes, reason))
             summary['blocked'].append({'dispatchId': did, 'provider': provider, 'model': model, 'reason': reason})
             summary['notices'].append(Urgent(
-                'claude model limit on %s (%s paused until %s): backup restart for %s gave up after %d passes (%s)'
-                % (did, provider, effective_until, role, passes, reason)
+                'claude model limit on %s%s (%s paused until %s): backup restart for %s gave up after %d passes (%s)%s'
+                % (did, target_part, provider, effective_until, role, passes, reason, verifier_suffix)
             ))
             return
         deferred[did] = entry
@@ -18981,27 +19103,49 @@ def claude_model_limit_restart(
 
         role = (_worker_pick_role(w, own) if w is not None else '') or str(entry.get('role') or '').strip() or 'fullstack-dev'
         entry['role'] = role
-        avoid_family = (own or {}).get('avoid_family') or entry.get('avoid_family') or None
+        builder = _claude_limit_saved_builder(entry, own)
+        avoid_family = (
+            (own or {}).get('avoid_family')
+            or entry.get('avoid_family')
+            or (_avoid_family(builder) if builder else None)
+            or None
+        )
+        is_verifier_row = _claude_limit_is_verifier_row(own)
         host = (_claude_limit_worker_host(w, config, env_names) if w is not None else '') or str(entry.get('host') or '').strip()
         if host and not entry.get('host'):
             entry['host'] = host
-        pick_status, backup = _pick_backup_for_claude_limit(model, role, pick_fn, avoid_family=avoid_family, host=host or None)
+        pick_status, backup = _pick_backup_for_claude_limit(
+            model, role, pick_fn, avoid_family=avoid_family, host=host or None,
+            builder=builder, require_builder_check=is_verifier_row,
+        )
         if pick_status == 'transient':
             reason = str(backup or 'pick_transient')
             log_fleet_watch('claude_model_limit_pick_deferred=%s provider=%s role=%s reason=%s' % (
                 did, provider, role, reason))
             _defer_or_escalate(did, entry, own, reason, tid)
             continue
+        if pick_status == 'unknown_builder':
+            deferred.pop(did, None)
+            _claude_limit_mark_give_up(entry, own)
+            target_part, verifier_suffix = _claude_limit_notice_context(entry, own)
+            handled[did] = {'model': model, 'until': effective_until, 'restarted': False, 'reason': 'unknown_builder', 'at': now}
+            log_fleet_watch('claude_model_limit_unknown_builder=%s provider=%s role=%s' % (did, provider, role))
+            summary['blocked'].append({'dispatchId': did, 'provider': provider, 'model': model, 'reason': 'unknown_builder'})
+            summary['notices'].append(Urgent(
+                'claude model limit on %s%s (%s paused until %s): builder is unknown for %s; failover restart skipped%s'
+                % (did, target_part, provider, effective_until, role, verifier_suffix)
+            ))
+            continue
         if pick_status != 'ok' or backup is None:
             deferred.pop(did, None)
-            if own is not None:
-                own['startup_handled'] = True
+            _claude_limit_mark_give_up(entry, own)
+            target_part, verifier_suffix = _claude_limit_notice_context(entry, own)
             handled[did] = {'model': model, 'until': effective_until, 'restarted': False, 'reason': 'no_backup', 'at': now}
             log_fleet_watch('claude_model_limit_no_backup=%s provider=%s role=%s' % (did, provider, role))
             summary['blocked'].append({'dispatchId': did, 'provider': provider, 'model': model, 'reason': 'no_backup'})
             summary['notices'].append(Urgent(
-                'claude model limit on %s (%s paused until %s): no backup model available for %s; failover restart skipped'
-                % (did, provider, effective_until, role)
+                'claude model limit on %s%s (%s paused until %s): no backup model available for %s; failover restart skipped%s'
+                % (did, target_part, provider, effective_until, role, verifier_suffix)
             ))
             continue
 
@@ -19013,14 +19157,14 @@ def claude_model_limit_restart(
                 _defer_or_escalate(did, entry, own, 'worker_gone', tid)
                 continue
             deferred.pop(did, None)
-            if own is not None:
-                own['startup_handled'] = True
+            _claude_limit_mark_give_up(entry, own)
+            target_part, verifier_suffix = _claude_limit_notice_context(entry, own)
             handled[did] = {'model': model, 'until': effective_until, 'restarted': False, 'reason': 'no_start_args', 'at': now}
             log_fleet_watch('claude_model_limit_no_start_args=%s provider=%s' % (did, provider))
             summary['blocked'].append({'dispatchId': did, 'provider': provider, 'model': model, 'reason': 'no_start_args'})
             summary['notices'].append(Urgent(
-                'claude model limit on %s (%s paused until %s): missing restart metadata; failover restart skipped'
-                % (did, provider, effective_until)
+                'claude model limit on %s%s (%s paused until %s): missing restart metadata; failover restart skipped%s'
+                % (did, target_part, provider, effective_until, verifier_suffix)
             ))
             continue
 
@@ -19041,15 +19185,15 @@ def claude_model_limit_restart(
                 continue
             code = orchestration_failure_log_code(exc)
             deferred.pop(did, None)
-            if own is not None:
-                own['startup_handled'] = True
+            _claude_limit_mark_give_up(entry, own)
+            target_part, verifier_suffix = _claude_limit_notice_context(entry, own)
             handled[did] = {'model': model, 'until': effective_until, 'restarted': False, 'reason': 'start_failed', 'at': now}
             log_fleet_watch('claude_model_limit_restart_failed=%s backup=%s/%s err=%s' % (
                 did, backup_agent, backup_model, code))
             summary['blocked'].append({'dispatchId': did, 'provider': provider, 'model': model, 'reason': 'start_failed'})
             summary['notices'].append(Urgent(
-                'claude model limit on %s (%s paused until %s): backup restart on %s/%s failed (%s)'
-                % (did, provider, effective_until, backup_agent, backup_model, reason or code)
+                'claude model limit on %s%s (%s paused until %s): backup restart on %s/%s failed (%s)%s'
+                % (did, target_part, provider, effective_until, backup_agent, backup_model, reason or code, verifier_suffix)
             ))
             continue
 
@@ -19060,15 +19204,15 @@ def claude_model_limit_restart(
                 _defer_or_escalate(did, entry, own, 'start_rc_%d' % result, tid)
                 continue
             deferred.pop(did, None)
-            if own is not None:
-                own['startup_handled'] = True
+            _claude_limit_mark_give_up(entry, own)
+            target_part, verifier_suffix = _claude_limit_notice_context(entry, own)
             handled[did] = {'model': model, 'until': effective_until, 'restarted': False, 'reason': 'start_rc_%d' % result, 'at': now}
             log_fleet_watch('claude_model_limit_restart_failed=%s backup=%s/%s rc=%d' % (
                 did, backup_agent, backup_model, result))
             summary['blocked'].append({'dispatchId': did, 'provider': provider, 'model': model, 'reason': 'start_rc_%d' % result})
             summary['notices'].append(Urgent(
-                'claude model limit on %s (%s paused until %s): backup restart on %s/%s failed (exit %d)'
-                % (did, provider, effective_until, backup_agent, backup_model, result)
+                'claude model limit on %s%s (%s paused until %s): backup restart on %s/%s failed (exit %d)%s'
+                % (did, target_part, provider, effective_until, backup_agent, backup_model, result, verifier_suffix)
             ))
             continue
 
@@ -19101,10 +19245,15 @@ def claude_model_limit_restart(
                 new_row['agent'] = backup_agent
                 new_row['model'] = backup_model
                 if old_row:
-                    new_row.update({k: old_row[k] for k in ('repo', 'pr', 'head', 'avoid_family') if k in old_row})
+                    new_row.update({
+                        k: old_row[k]
+                        for k in ('repo', 'pr', 'head', 'avoid_family', 'builder_agent', 'builder_model')
+                        if k in old_row
+                    })
             if _PASS is not None:
                 _PASS.restarted_dispatches.add(new_id)
         count_worker_started()
+        count_host_started(host, config)
         handled[did] = {
             'model': model, 'until': effective_until, 'restarted': True,
             'backup': '%s/%s' % (backup_agent, backup_model), 'new_dispatch': new_id, 'at': now,
