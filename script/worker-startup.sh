@@ -2890,11 +2890,12 @@ refuse_live_duplicate() { # <spec_file> <title> <run> <allow_reason> [<repo_sel>
   # Omit --terminal-state active so completed cross-run workers still expose their terminal handles for dead-pane filtering (#3185).
   if ! fleet_workers=$(fleet_worker_pages); then
     if [ -n "$allow" ] && [ "${FLEET_WATCH:-}" != 1 ]; then
-      echo "worker-startup: --allow-overlap: cannot read the fleet worker list, starting anyway ($allow)" >&2
-      return 0
+      echo "worker-startup: --allow-overlap: cannot read the fleet worker list, checking active run and terminals only ($allow)" >&2
+      fleet_workers='{"ok":true,"result":{"workers":[]}}'
+    else
+      echo "worker-startup: refused: cannot read the live task list or fleet worker list of $run; pass --allow-overlap REASON on a hand start" >&2
+      exit 2
     fi
-    echo "worker-startup: refused: cannot read the fleet worker list; pass --allow-overlap REASON on a hand start" >&2
-    exit 2
   fi
   terminals=$("$orca" terminal list --json 2>/dev/null) || terminals='{"ok":true,"result":{"terminals":[]}}'
   if [ -n "$env_name" ] && is_other_host "$env_name"; then

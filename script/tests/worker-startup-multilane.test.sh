@@ -730,6 +730,25 @@ FLEET_WATCH=1 ML_FLEET_WORKERS="$p1_next" ML_FLEET_PAGE2_CURSOR=c2 ML_FLEET_PAGE
   ml_run "#3180|release-manager" "$ops_spec" --allow-overlap "auto should fail"
 [ "$ml_ec" = 2 ] && ok || bad "7c-fw: FLEET_WATCH=1 must still refuse failed page 2 even with --allow-overlap (ec=$ml_ec) $(cat "$tmp/ml.err")"
 grep -q 'orchestration worker-start' "$tmp/orca-ml.log" && bad "7c-fw: FLEET_WATCH=1 failed page 2 must not reach worker-start" || ok
+"$PYTHON" - "$root/script/fleet-watch.py" "$tmp/ml.err" <<'PY' \
+  && ok || bad "7c-fw: fleet-watch start_gate_refusal must treat failed fleet read as transient ($(cat "$tmp/ml.err"))"
+import ast, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+err = open(sys.argv[2], encoding="utf-8").read()
+ns = {}
+for node in ast.parse(src).body:
+    if isinstance(node, ast.FunctionDef) and node.name in {"transient_overlap_refusal", "start_gate_refusal"}:
+        exec(compile(ast.Module(body=[node], type_ignores=[]), sys.argv[1], "exec"), ns)
+sys.exit(0 if ns["start_gate_refusal"](err) else 1)
+PY
+
+# 7c-allow-run: on a hand start with --allow-overlap and a failed fleet page 2, same-run duplicate check still runs and refuses.
+ML_WORKERS="$fs_live_workers" ML_TASKS="$fs_live_tasks" ML_FLEET_WORKERS="$p1_next" ML_FLEET_PAGE2_CURSOR=c2 ML_FLEET_PAGE2_FAIL=1 DOTFILES_REPO=off \
+  ml_run "#3180|release-manager" "$ops_spec" --allow-overlap "manual recovery"
+# --allow-overlap also allows the duplicate, so assert the warning says active run is still checked (not skipped) and task-list ran.
+[ "$ml_ec" = 0 ] && grep -Fq 'checking active run and terminals only' "$tmp/ml.err" \
+  && grep -q 'orchestration task-list' "$tmp/orca-ml.log" \
+  && ok || bad "7c-allow-run: hand start with --allow-overlap still checks active run (ec=$ml_ec) $(cat "$tmp/ml.err")"
 
 # 7d. Failure path: infinite cursor -> exit 2, and the read stops within 50 pages.
 rm -f "$tmp/ml-cursor-count"
