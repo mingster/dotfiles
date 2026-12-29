@@ -840,7 +840,7 @@ PY
 rm -rf "$wt_proof"
 git clone -q "$clean" "$wt_proof"
 while IFS=$'\t' read -r label want title cspec cagent cmodel; do
-  role_stamp_start "$label" "$want" --run run_x --spec "$cspec" --title "$title" --agent "$cagent" \
+  FLEET_WATCH=1 role_stamp_start "$label" "$want" --run run_x --spec "$cspec" --title "$title" --agent "$cagent" \
     --model "$cmodel" --from term_coord --name n1 --repo "path:$clean"
 done <"$fw_cmds"
 rm -rf "$wt_proof"
