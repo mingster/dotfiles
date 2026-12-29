@@ -180,6 +180,13 @@ map_file() {
   case "$path" in
     script/script-test-skip.list)
       ;;
+    script/.pstack-template-upstream)
+      add_if_exists "script/tests/sync-pstack-template-skills.test.sh"
+      add_if_exists "script/tests/skill-name-clash.test.sh"
+      add_if_exists "script/tests/check-skill-collisions.test.sh"
+      add_if_exists "script/tests/check-skill-refs.test.sh"
+      add_if_exists "script/tests/weekly-skill-impact.test.sh"
+      ;;
     script/review-prompt.txt)
       add_glob_under_root "script/tests/pr-review*.test.sh"
       ;;

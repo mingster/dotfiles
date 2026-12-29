@@ -63,5 +63,15 @@ project two same
 out=$(run "$tmp/one" "$tmp/two"); code=$?
 t "same name in two projects: warns, exit 0" '[ "$code" = 0 ] && echo "$out" | grep -q "same also exists at"'
 
+# Failure path: a Tier-1 skill colliding with a vendored template skill name fails closed (#3177).
+mkdir -p "$D/.agents/skills/tdd" "$D/templates/agent-team/.agents/skills/tdd"
+printf 'tier1 tdd\n' >"$D/.agents/skills/tdd/SKILL.md"
+printf 'template tdd\n' >"$D/templates/agent-team/.agents/skills/tdd/SKILL.md"
+out=$(run "$D/templates/agent-team"); code=$?
+t "Tier-1 colliding with vendored template skill: exit 1" '[ "$code" = 1 ] && echo "$out" | grep -q "tdd shadows"'
+rm -rf "$D/.agents/skills/tdd"
+out=$(run "$D/templates/agent-team"); code=$?
+t "vendored template skill without Tier-1 copy: exit 0" '[ "$code" = 0 ] && echo "$out" | grep -q "^0 problem(s)"'
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

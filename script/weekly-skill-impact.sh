@@ -81,7 +81,6 @@ write_mattpocock() {
       done
     fi
     printf '\n### Gaps and conflicts\n\n'
-    printf '  - `resolving-merge-conflicts` is vendored locally but is not in `.mattpocock-upstream` skills=; upstream sync never touches it.\n'
     printf '  - Upstream skills not vendored include `implement-spec` and `pr` (see skills-inventory.md).\n'
     printf '\n### Recommended owner actions\n\n'
     printf '  - Re-run team-audit on affected projects if behavior skills changed.\n'
@@ -103,6 +102,7 @@ pstack_section() {
   printf '### Citation map\n\n'
   cite_skill poteto-mode
   cite_skill benchmark-checklist
+  cite_skill tdd
   [ -f "$DOTFILES/templates/agent-team/.agents/skills/orca-adapter/ORCA-ADAPTER.md" ] \
     && printf '  - `templates/agent-team/.agents/skills/orca-adapter/ORCA-ADAPTER.md` (local Orca adapter)\n'
   printf '\n### Gaps and conflicts\n\n'
