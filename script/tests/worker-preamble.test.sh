@@ -157,6 +157,35 @@ except mod.MissingKickoffFileError as exc:
     assert 'poteto-mode/worker.md' in str(exc), str(exc)
 else:
     raise AssertionError('expected MissingKickoffFileError')
+
+# Regression (#3176): prose mentioning all three filenames still gets worker.md on line 1
+prose = (
+    'Fix the helper behavior.\n\n'
+    'Context mentions poteto-mode/SKILL.md, ORCA-ADAPTER.md, and poteto-mode/worker.md in prose.\n'
+)
+prose_out = mod.prepend(prose, 'fullstack-dev', home=h1, dotfiles=d1, repo=r2)
+assert prose_out.splitlines()[0] == 'Read .agents/skills/poteto-mode/worker.md before anything else.', prose_out
+
+# Regression (#3176): same prose brief fails closed when worker.md is absent
+try:
+    mod.prepend(prose, 'fullstack-dev', home=h4, dotfiles=d4)
+except mod.MissingKickoffFileError as exc:
+    assert 'poteto-mode/worker.md' in str(exc), str(exc)
+else:
+    raise AssertionError('expected MissingKickoffFileError for prose brief missing worker.md')
+
+# Guard (#3176): a brief that already has the kickoff line on line 1 is not duplicated
+already = (
+    'Read .agents/skills/poteto-mode/worker.md before anything else.\n\n'
+    'Body mentions poteto-mode/SKILL.md, ORCA-ADAPTER.md, and poteto-mode/worker.md.\n'
+)
+already_out = mod.prepend(already, 'fullstack-dev', home=h1, dotfiles=d1, repo=r2)
+kickoff_lines = [
+    ln for ln in already_out.splitlines()
+    if ln.startswith('Read ') and 'poteto-mode/worker.md before anything else.' in ln
+]
+assert len(kickoff_lines) == 1, already_out
+assert already_out.splitlines()[0] == 'Read .agents/skills/poteto-mode/worker.md before anything else.', already_out
 PY
 then
   ok "Python API prepend/paths works and raises MissingKickoffFileError on missing worker.md"

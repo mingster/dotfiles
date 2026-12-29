@@ -136,6 +136,73 @@ for sec in added_sections:
 sys.exit(0)
 PY
 }
+
+# Allow build_agents_md's blank-line normalization outside managed sections of AGENTS.md,
+# while still failing closed on any edit inside managed sections or any non-blank-line change.
+agents_md_change_is_blank_line_normalization() { # <pin_wt> <pin_df>
+  python3 - "$1" "$2" <<'PY'
+import ast, re, subprocess, sys
+from pathlib import Path
+
+wt, pin_df = Path(sys.argv[1]), Path(sys.argv[2])
+agent_team_sh = pin_df / 'script' / 'agent-team.sh'
+if not agent_team_sh.is_file():
+    sys.exit(1)
+match = re.search(r'(?m)^MANAGED_AGENTS_SECTIONS\s*=\s*(\([^)]*\))', agent_team_sh.read_text(encoding='utf-8'))
+if not match:
+    sys.exit(1)
+try:
+    managed_titles = ast.literal_eval(match.group(1))
+except (SyntaxError, ValueError):
+    sys.exit(1)
+if not isinstance(managed_titles, tuple) or not managed_titles or not all(isinstance(t, str) for t in managed_titles):
+    sys.exit(1)
+
+rel = 'AGENTS.md'
+try:
+    before = subprocess.check_output(['git', '-C', str(wt), 'show', f'HEAD:{rel}']).decode('utf-8')
+except (subprocess.CalledProcessError, UnicodeDecodeError):
+    sys.exit(1)
+after_path = wt / rel
+if not after_path.is_file():
+    sys.exit(1)
+try:
+    after = after_path.read_bytes().decode('utf-8')
+except UnicodeDecodeError:
+    sys.exit(1)
+
+def section_map(md):
+    sections = {}
+    duplicates = set()
+    cur_title = None
+    cur_lines = []
+    def flush():
+        if cur_title is not None:
+            if cur_title in sections:
+                duplicates.add(cur_title)
+            sections[cur_title] = '\n'.join(cur_lines).strip()
+    for line in md.splitlines():
+        if line.startswith('## '):
+            flush()
+            cur_title = line[3:].strip()
+            cur_lines = [line]
+        elif cur_title is not None:
+            cur_lines.append(line)
+    flush()
+    return sections, duplicates
+
+before_secs, before_dups = section_map(before)
+after_secs, after_dups = section_map(after)
+for title in managed_titles:
+    if title in before_dups or title in after_dups:
+        sys.exit(1)
+    if before_secs.get(title) != after_secs.get(title):
+        sys.exit(1)
+
+normalized_before = re.sub(r'\n{3,}', '\n\n', before).rstrip('\n') + '\n'
+sys.exit(0 if normalized_before == after else 1)
+PY
+}
 trap cleanup EXIT
 git -C "$dotfiles" worktree add -q --detach "$dot_wt" "$dot_sha" || { echo "template-sync: cannot check out dotfiles $dot_sha" >&2; exit 1; }
 
@@ -222,6 +289,9 @@ for proj in "${projects[@]}"; do
       [ -n "$rel" ] || continue
       [ "$rel" = ".claude/agent-team-pin" ] && continue
       is_project_owned_path "$rel" && continue
+      if [ "$rel" = "AGENTS.md" ] && agents_md_change_is_blank_line_normalization "$pin_wt" "$pin_df"; then
+        continue
+      fi
       conflicts+=("$rel")
     done < <({ git -C "$pin_wt" diff --name-only; git -C "$pin_wt" ls-files --others --exclude-standard; } | sort -u)
     git -C "$proj" worktree remove --force "$pin_wt" >/dev/null 2>&1 || true

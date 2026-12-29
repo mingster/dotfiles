@@ -225,6 +225,46 @@ else
 fi
 git -C "$PROJ" reset --hard HEAD~1 >/dev/null && git -C "$PROJ" push -q --force origin main
 
+# Regression (#3176): blank-line normalization in AGENTS.md project notes is not a pack-file conflict.
+rm -f "$TMP/open-pr"
+: >"$GH_LOG"
+printf '\n## Project notes\n\nFirst note.\n\n\nSecond note.\n\n' >>"$PROJ/AGENTS.md"
+git -C "$PROJ" commit -qam "project notes blank lines" && git -C "$PROJ" push -q origin main
+printf '\nThird template change.\n' >>"$DF/templates/agent-team/docs/agents/team.md"
+git -C "$DF" commit -qam Y4 && git -C "$DF" push -q origin main
+run --no-ship
+if [ "$RC" -eq 0 ] \
+  && grep -qx 'example-org/proj open 42' <<<"$OUT" \
+  && ! grep -qx 'example-org/proj failed -' <<<"$OUT" \
+  && ! grep -q 'conflict in' <<<"$OUT" \
+  && ! grep -q 'pack-managed file(s) have local edits' <<<"$OUT"; then
+  ok "blank-line normalization in AGENTS.md project notes is not flagged as a conflict"
+else
+  bad "AGENTS.md blank-line normalization was flagged as a conflict" "rc=$RC out=$OUT"
+fi
+git -C "$PROJ" reset --hard HEAD~1 >/dev/null && git -C "$PROJ" push -q --force origin main
+
+# Guard (#3176): a real text edit inside a managed section of AGENTS.md still fails closed.
+rm -f "$TMP/open-pr"
+: >"$GH_LOG"
+python3 - "$PROJ/AGENTS.md" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text(encoding='utf-8')
+assert '## Token budget' in text, text
+p.write_text(text.replace('## Token budget\n', '## Token budget\nLocal hand edit inside managed section.\n', 1), encoding='utf-8')
+PY
+git -C "$PROJ" commit -qam "edit managed AGENTS section" && git -C "$PROJ" push -q origin main
+run --no-ship
+if [ "$RC" -ne 0 ] && grep -q 'conflict in example-org/proj' <<<"$OUT" \
+  && grep -q 'AGENTS.md' <<<"$OUT" \
+  && ! grep -q 'pr create' "$GH_LOG"; then
+  ok "fails closed when a managed section of AGENTS.md has a local text edit"
+else
+  bad "managed AGENTS.md local edit did not fail closed" "rc=$RC out=$OUT gh=$(cat "$GH_LOG")"
+fi
+git -C "$PROJ" reset --hard HEAD~1 >/dev/null && git -C "$PROJ" push -q --force origin main
+
 # Failure path: if a template sync attempts to clobber a project-owned file, template-sync-pr.sh refuses before committing.
 rm -f "$TMP/open-pr"
 : >"$GH_LOG"

@@ -2,6 +2,7 @@
 """Resolved poteto-mode worker.md, SKILL.md, ORCA-ADAPTER, and role-file paths for a worker brief, plus the PR body rule."""
 import argparse
 import os
+import re
 import sys
 
 # Claude's rule-checks.py hook runs both checks on `gh pr create`; other agents have no such hook (#3016).
@@ -11,6 +12,9 @@ PR_BODY_RULE = """Before `gh pr create`, or `gh pr edit` with a new body, run bo
 """
 
 MUGGLE_ROLES = frozenset({'muggle'})
+WORKER_LINE_RE = re.compile(r'^Read (?:.+/)?poteto-mode/worker\.md before anything else\.$')
+SKILL_BULLET_RE = re.compile(r'^-\s+.*poteto-mode/SKILL\.md\s*$')
+ADAPTER_BULLET_RE = re.compile(r'^-\s+.*ORCA-ADAPTER\.md\s*$')
 
 
 class MissingKickoffFileError(FileNotFoundError):
@@ -113,6 +117,19 @@ def _worker_line(worker_path):
     return 'Read %s before anything else.' % worker_path
 
 
+def _has_worker_kickoff_line(text):
+    first_line = text.splitlines()[0] if text else ''
+    return bool(WORKER_LINE_RE.match(first_line))
+
+
+def _has_skill_header(text):
+    head = text.split('\n\n', 1)[0].splitlines()
+    return (
+        any(SKILL_BULLET_RE.match(ln) for ln in head)
+        and any(ADAPTER_BULLET_RE.match(ln) for ln in head)
+    )
+
+
 def block(role, home=None, dotfiles=None, repo=None):
     resolved_home = os.path.expanduser(home) if home else os.path.expanduser('~')
     resolved_dotfiles = _resolve_dotfiles(resolved_home, dotfiles)
@@ -140,14 +157,14 @@ def prepend(text, role, home=None, dotfiles=None, repo=None):
         return text
     resolved_home = os.path.expanduser(home) if home else os.path.expanduser('~')
     resolved_dotfiles = _resolve_dotfiles(resolved_home, dotfiles)
-    if 'poteto-mode/SKILL.md' in text and 'ORCA-ADAPTER.md' in text:
-        result = text
-        if 'poteto-mode/worker.md' not in result:
-            worker, poteto, adapter, _role_file = kickoff_paths(
-                role, home=resolved_home, dotfiles=resolved_dotfiles, repo=repo
-            )
-            _require_kickoff_files(worker, poteto, adapter, resolved_home, resolved_dotfiles, repo)
-            result = _worker_line(worker) + '\n\n' + result
+    worker, poteto, adapter, _role_file = kickoff_paths(
+        role, home=resolved_home, dotfiles=resolved_dotfiles, repo=repo
+    )
+    _require_kickoff_files(worker, poteto, adapter, resolved_home, resolved_dotfiles, repo)
+    if _has_worker_kickoff_line(text):
+        return text if PR_BODY_RULE in text else text.rstrip('\n') + '\n\n' + PR_BODY_RULE
+    if _has_skill_header(text):
+        result = _worker_line(worker) + '\n\n' + text
         return result if PR_BODY_RULE in result else result.rstrip('\n') + '\n\n' + PR_BODY_RULE
     return block(role, home=home, dotfiles=dotfiles, repo=repo) + '\n' + text
 
