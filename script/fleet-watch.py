@@ -17503,7 +17503,7 @@ def send_done_hold_notices(state, workers, config, now, rpc_call):
     return lines
 
 
-def reconcile_remote_completions(config, state, workers, messages, rpc_call):
+def reconcile_remote_completions(config, state, workers, messages, rpc_call, now=None, pauses_path=None):
     """Turn a settled remote worker into the worker_done the coordinator server rejected (#1220, #1228).
 
     The remote host accepts worker_done, but the coordinator reconciles the relayed mail against local
@@ -17527,13 +17527,21 @@ def reconcile_remote_completions(config, state, workers, messages, rpc_call):
     notices = []
     candidates = list(workers or [])
     listed = {w.get('dispatchId') for w in candidates if isinstance(w, dict)}
+    newly_shown = []
     for dispatch in sorted(rejected - listed - seen):
         shown = _shown_remote_worker(dispatch, rpc_call)
         if shown is not None:
             _set_row_host(shown, config, state)
             candidates.append(shown)
+            newly_shown.append(shown)
             if isinstance(workers, list) and worker_is_remote(shown, config):
                 workers.append(shown)
+    if newly_shown:
+        limit_res = claude_model_limit_detect(
+            config, newly_shown, state=state, now=now, rpc_call=rpc_call, pauses_path=pauses_path,
+        )
+        if isinstance(limit_res, dict):
+            notices += limit_res.get('notices') or []
     auto_released = set(state.get('auto_released') or ())
     present = {m.get('id') for m in messages or [] if isinstance(m, dict)}
     for worker in candidates:
@@ -18617,19 +18625,79 @@ def _pick_backup_for_claude_limit(paused_model, role, pick_fn, avoid_family=None
     return 'ok', (agent, model)
 
 
-def _claude_limit_restart_args(w, old_dispatch_id, run_id, config, agent, model):
-    """worker-startup.sh --retry-of argv for a Claude model quota failover, or None when required fields are missing."""
-    tid = worker_task_id(w)
-    if not tid:
-        return None
-    wt = worker_worktree_selector(w)
-    if not wt:
+def _claude_limit_worker_host(w, config, env_names=None):
+    """Resolved remote host name for --on / pick --host, or '' for a local worker."""
+    if not isinstance(w, dict):
+        return ''
+    raw = (w.get('_host') or '').strip()
+    if not raw and worker_is_remote(w, config):
+        raw = (remote_environment(w) or '').strip()
+    if not raw or raw == 'local':
+        return ''
+    local_host = (config or {}).get('local_host')
+    if isinstance(local_host, str) and local_host.strip() and raw == local_host.strip():
+        return ''
+    mapped = host_cap_name(raw, config, env_names)
+    if mapped == 'local' or (isinstance(local_host, str) and local_host.strip() and mapped == local_host.strip()):
+        return ''
+    return mapped
+
+
+def _claude_limit_env_names(workers, config, rpc_call):
+    """Map Orca environment ids to host names only when a remote row uses an unmapped id."""
+    caps = (config or {}).get('host_caps') or {}
+    local_host = (config or {}).get('local_host')
+    for w in workers or []:
+        if not isinstance(w, dict):
+            continue
+        raw = (w.get('_host') or '').strip()
+        if not raw and worker_is_remote(w, config):
+            raw = (remote_environment(w) or '').strip()
+        if raw and raw != 'local' and raw != local_host and raw not in caps:
+            return environment_name_by_id(rpc_call)
+    return {}
+
+
+def _claude_limit_worktree(w, old_dispatch_id=''):
+    """Worktree selector for a Claude model failover restart, preferring _host_workspace on remote rows."""
+    if isinstance(w, dict):
+        host_ws = w.get('_host_workspace')
+        if isinstance(host_ws, str) and host_ws.strip():
+            ws = host_ws.strip()
+            return ('path:' + ws) if ws.startswith('/') else ws
+        wt = worker_worktree_selector(w)
+        if wt:
+            return ('path:' + wt) if wt.startswith('/') else wt
+    if old_dispatch_id:
         rec_wt = _launch_record_worktree(old_dispatch_id)
         if rec_wt:
-            wt = 'path:' + rec_wt
+            return ('path:' + rec_wt) if rec_wt.startswith('/') else rec_wt
+    return ''
+
+
+def _claude_limit_is_verifier_or_secops(entry, own):
+    kind = ((own or {}).get('kind') or (entry or {}).get('kind') or '').strip().lower()
+    if kind in ('verifier', 'secops'):
+        return True
+    role = ((entry or {}).get('role') or '').strip().lower()
+    return role in ('qa-sdet', 'secops-finops')
+
+
+def _claude_limit_restart_args(w, old_dispatch_id, run_id, config, agent, model, record=None, env_names=None):
+    """Restart argv for a Claude model quota failover (start-remote-worker.sh --on <host> for remote,
+    worker-startup.sh for local), or None when required fields are missing."""
+    rec = record if isinstance(record, dict) else {}
+    tid = (worker_task_id(w) if isinstance(w, dict) else '') or str(rec.get('task') or '').strip()
+    if not tid:
+        return None
+    wt = _claude_limit_worktree(w, old_dispatch_id) or str(rec.get('worktree') or '').strip()
     if not wt:
         return None
-    rid = run_id_for_stall_restart(w, run_id) or default_list_run_id(config or {})
+    rid = (
+        (run_id_for_stall_restart(w, run_id) if isinstance(w, dict) else (run_id or ''))
+        or str(rec.get('run') or '').strip()
+        or default_list_run_id(config or {})
+    )
     if not rid:
         return None
     term_from = terminal_handle_for_configured_run(config or {}, rid)
@@ -18638,14 +18706,26 @@ def _claude_limit_restart_args(w, old_dispatch_id, run_id, config, agent, model)
         term_from = raw_from.strip() if isinstance(raw_from, str) and raw_from.strip() else None
     if not term_from:
         return None
-    args = [
-        'bash', _issue_scan_startup_script(config or {}),
-        '--run', rid, '--task', tid,
-        '--retry-of', old_dispatch_id,
-        '--worktree', wt,
-        '--agent', agent,
-        '--from', term_from,
-    ]
+    host = (_claude_limit_worker_host(w, config, env_names) if isinstance(w, dict) else '') or str(rec.get('host') or '').strip()
+    if host:
+        args = [
+            'bash', str(Path(__file__).with_name('start-remote-worker.sh')),
+            '--on', host,
+            '--run', rid, '--task', tid,
+            '--retry-of', old_dispatch_id,
+            '--worktree', wt,
+            '--agent', agent,
+            '--from', term_from,
+        ]
+    else:
+        args = [
+            'bash', _issue_scan_startup_script(config or {}),
+            '--run', rid, '--task', tid,
+            '--retry-of', old_dispatch_id,
+            '--worktree', wt,
+            '--agent', agent,
+            '--from', term_from,
+        ]
     if model:
         args.extend(['--model', model])
     return args
@@ -18677,16 +18757,135 @@ def _read_claude_worker_output(w, config, read, rpc_call):
     return ''
 
 
-def claude_model_limit_watch(
+def claude_model_limit_detect(
     config, workers, state=None, now=None,
-    read=None, rpc_call=None, pick=None, run_restart=None, pauses_path=None,
+    read=None, rpc_call=None, pauses_path=None,
 ):
     """Detect Claude per-model runtime quota limits on failed/stopped workers, write fleet-scoped
-    `claude/<model>` runtime pauses, and trigger at most one backup-model restart via usage-gate.py pick (#3219).
+    `claude/<model>` runtime pauses, and save restart metadata in `state['claude_model_limit_deferred']` (#3219).
 
-    Non-quota failures (test failures, syntax errors, auth errors) write no pause and trigger no restart.
-    When all backup models are blocked/paused (usage-gate.py pick exit 3), fails closed without restarting or crashing.
-    Deferred restarts reuse the first pass's recorded pause without re-reading the screen or extending the expiry.
+    Runs before remote terminals are closed so screens are always read first. Never re-reads or extends
+    an already-deferred dispatch's pause.
+    """
+    now = time.time() if now is None else float(now)
+    state = state if isinstance(state, dict) else {}
+    rpc_call = rpc_call or rpc
+    handled = state.setdefault('claude_model_limit_handled', {})
+    if not isinstance(handled, dict):
+        handled = {}
+        state['claude_model_limit_handled'] = handled
+    deferred = state.setdefault('claude_model_limit_deferred', {})
+    if not isinstance(deferred, dict):
+        deferred = {}
+        state['claude_model_limit_deferred'] = deferred
+    summary = {'paused': [], 'blocked': [], 'notices': []}
+    env_names = None
+    deferred_tasks = {
+        str(rec.get('task') or '').strip()
+        for rec in deferred.values()
+        if isinstance(rec, dict) and str(rec.get('task') or '').strip()
+    }
+    for w in workers or []:
+        if not _worker_failed_or_stopped(w):
+            continue
+        did = w.get('dispatchId')
+        if not isinstance(did, str) or not did or did in handled or did in deferred:
+            continue
+        is_claude, worker_model = _worker_claude_identity(w, state=state)
+        if not is_claude:
+            continue
+        raw_output = _read_claude_worker_output(w, config, read, rpc_call)
+        if not raw_output:
+            continue
+        hit = detect_claude_model_quota_limit(raw_output, worker_model=worker_model, now=now)
+        if hit is None:
+            continue
+
+        own = _own_row(state, did)
+        model = hit['model']
+        provider = hit['provider']
+        until_iso = hit['until']
+        pause_reason = 'runtime Claude %s quota limit (%s)' % (model, hit['marker'])
+        pause_res = write_claude_model_runtime_pause(model, until_iso, pause_reason, now=now, path=pauses_path)
+        if not pause_res['ok']:
+            err = pause_res.get('error') or 'unknown'
+            if own is not None:
+                own['startup_handled'] = True
+            handled[did] = {'model': model, 'until': until_iso, 'restarted': False, 'reason': err, 'at': now}
+            log_fleet_watch('claude_model_limit_pause_failed dispatch=%s provider=%s err=%s' % (did, provider, err))
+            summary['blocked'].append({'dispatchId': did, 'provider': provider, 'model': model, 'reason': err})
+            summary['notices'].append(Urgent(
+                'claude model limit on %s (%s): could not write runtime pause (%s); failover restart skipped'
+                % (did, provider, err)
+            ))
+            continue
+
+        effective_until = (pause_res.get('entry') or {}).get('until') or until_iso
+        log_fleet_watch('claude_model_limit_pause=%s until=%s dispatch=%s written=%s' % (
+            provider, effective_until, did, '1' if pause_res['written'] else '0'))
+        summary['paused'].append({
+            'dispatchId': did, 'provider': provider, 'model': model,
+            'until': effective_until, 'written': pause_res['written'],
+        })
+
+        tid = worker_task_id(w)
+        other_active = bool(tid) and any(
+            isinstance(other, dict) and other.get('dispatchId') != did
+            and worker_task_id(other) == tid and not _worker_failed_or_stopped(other)
+            for other in (workers or [])
+        )
+        already_retried = (
+            (bool(tid) and tid in deferred_tasks)
+            or _retry_recorded(state, did)
+            or (own is not None and (own.get('restarted') or own.get('retry_of') or own.get('quota_retry_of')))
+            or other_active
+        )
+        if already_retried:
+            handled[did] = {'model': model, 'until': effective_until, 'restarted': False, 'reason': 'already_retried', 'at': now}
+            continue
+
+        if env_names is None:
+            env_names = _claude_limit_env_names(workers, config, rpc_call)
+        role = _worker_pick_role(w, own)
+        host = _claude_limit_worker_host(w, config, env_names)
+        raw_env = (w.get('_host') or (remote_environment(w) if worker_is_remote(w, config) else '')).strip()
+        rid = run_id_for_stall_restart(w) or default_list_run_id(config or {})
+        wt = _claude_limit_worktree(w, did)
+        kind = (own or {}).get('kind') or ('verifier' if role == 'qa-sdet' else ('secops' if role == 'secops-finops' else 'restart'))
+        deferred[did] = {
+            'provider': provider,
+            'model': model,
+            'until': effective_until,
+            'marker': hit['marker'],
+            'at': now,
+            'task': tid,
+            'run': rid,
+            'worktree': wt,
+            'host': host,
+            'env': raw_env,
+            'role': role,
+            'avoid_family': (own or {}).get('avoid_family') or '',
+            'kind': kind,
+            'passes': 0,
+            'last_reason': '',
+        }
+        if tid:
+            deferred_tasks.add(tid)
+        if own is not None:
+            own['startup_handled'] = True
+    return summary
+
+
+def claude_model_limit_restart(
+    config, workers, state=None, now=None,
+    rpc_call=None, pick=None, run_restart=None,
+):
+    """Run pending Claude model limit failover restarts from `state['claude_model_limit_deferred']` (#3219).
+
+    Runs after agy_probe and claude_health_probe so signed-out hosts are marked before any start (#1968).
+    Loops over saved records so a worker that leaves the worker list is still started or escalated.
+    After ISSUE_DEFER_ESCALATE_PASSES (3) deferrals of any kind, drops the record, clears startup_handled
+    for verifier/secops rows so normal replacement takes over, and sends one Urgent naming the real reason.
     """
     now = time.time() if now is None else float(now)
     state = state if isinstance(state, dict) else {}
@@ -18700,63 +18899,70 @@ def claude_model_limit_watch(
     if not isinstance(deferred, dict):
         deferred = {}
         state['claude_model_limit_deferred'] = deferred
-    summary = {'paused': [], 'restarted': [], 'blocked': [], 'deferred': [], 'notices': []}
+    summary = {'restarted': [], 'blocked': [], 'deferred': [], 'notices': []}
+    if not deferred:
+        return summary
+
+    by_id = {
+        w.get('dispatchId'): w
+        for w in (workers or [])
+        if isinstance(w, dict) and isinstance(w.get('dispatchId'), str) and w.get('dispatchId')
+    }
+    env_names = _claude_limit_env_names(workers, config, rpc_call) if by_id else {}
     restarted_tasks = set()
-    for w in workers or []:
-        if not _worker_failed_or_stopped(w):
-            continue
-        did = w.get('dispatchId')
-        if not isinstance(did, str) or not did or did in handled:
-            continue
-        own = _own_row(state, did)
-        prior_deferred = deferred.get(did) if isinstance(deferred.get(did), dict) else None
-        if prior_deferred is not None and prior_deferred.get('model') and prior_deferred.get('provider'):
-            model = prior_deferred['model']
-            provider = prior_deferred['provider']
-            effective_until = prior_deferred.get('until') or ''
-            deferred_entry = prior_deferred
-        else:
-            is_claude, worker_model = _worker_claude_identity(w, state=state)
-            if not is_claude:
-                continue
-            raw_output = _read_claude_worker_output(w, config, read, rpc_call)
-            if not raw_output:
-                continue
-            hit = detect_claude_model_quota_limit(raw_output, worker_model=worker_model, now=now)
-            if hit is None:
-                continue
 
-            model = hit['model']
-            provider = hit['provider']
-            until_iso = hit['until']
-            pause_reason = 'runtime Claude %s quota limit (%s)' % (model, hit['marker'])
-            pause_res = write_claude_model_runtime_pause(model, until_iso, pause_reason, now=now, path=pauses_path)
-            if not pause_res['ok']:
-                err = pause_res.get('error') or 'unknown'
-                if own is not None:
-                    own['startup_handled'] = True
-                handled[did] = {'model': model, 'until': until_iso, 'restarted': False, 'reason': err, 'at': now}
-                log_fleet_watch('claude_model_limit_pause_failed dispatch=%s provider=%s err=%s' % (did, provider, err))
-                summary['blocked'].append({'dispatchId': did, 'provider': provider, 'model': model, 'reason': err})
-                summary['notices'].append(Urgent(
-                    'claude model limit on %s (%s): could not write runtime pause (%s); failover restart skipped'
-                    % (did, provider, err)
-                ))
-                continue
-
-            effective_until = (pause_res.get('entry') or {}).get('until') or until_iso
-            log_fleet_watch('claude_model_limit_pause=%s until=%s dispatch=%s written=%s' % (
-                provider, effective_until, did, '1' if pause_res['written'] else '0'))
-            summary['paused'].append({
-                'dispatchId': did, 'provider': provider, 'model': model,
-                'until': effective_until, 'written': pause_res['written'],
-            })
-            deferred_entry = {
-                'provider': provider, 'model': model, 'until': effective_until,
-                'marker': hit['marker'], 'at': now,
+    def _defer_or_escalate(did, entry, own, reason, tid):
+        passes = int(entry.get('passes') or 0) + 1
+        entry['passes'] = passes
+        entry['last_reason'] = reason
+        provider = entry['provider']
+        model = entry['model']
+        effective_until = entry.get('until') or ''
+        role = entry.get('role') or 'fullstack-dev'
+        if passes >= ISSUE_DEFER_ESCALATE_PASSES:
+            deferred.pop(did, None)
+            if own is not None and _claude_limit_is_verifier_or_secops(entry, own):
+                own.pop('startup_handled', None)
+            handled[did] = {
+                'model': model, 'until': effective_until,
+                'restarted': False, 'reason': reason, 'passes': passes, 'at': now,
             }
+            log_fleet_watch('claude_model_limit_defer_exhausted=%s provider=%s role=%s passes=%d reason=%s' % (
+                did, provider, role, passes, reason))
+            summary['blocked'].append({'dispatchId': did, 'provider': provider, 'model': model, 'reason': reason})
+            summary['notices'].append(Urgent(
+                'claude model limit on %s (%s paused until %s): backup restart for %s gave up after %d passes (%s)'
+                % (did, provider, effective_until, role, passes, reason)
+            ))
+            return
+        deferred[did] = entry
+        if own is not None:
+            own['startup_handled'] = True
+        if tid:
+            restarted_tasks.add(tid)
+        summary['deferred'].append({
+            'dispatchId': did, 'provider': provider, 'model': model, 'reason': reason, 'passes': passes,
+        })
 
-        tid = worker_task_id(w)
+    for did, raw_entry in list(deferred.items()):
+        if not isinstance(did, str) or not did or not isinstance(raw_entry, dict):
+            deferred.pop(did, None)
+            continue
+        if did in handled:
+            deferred.pop(did, None)
+            continue
+        entry = raw_entry
+        model = entry.get('model')
+        provider = entry.get('provider')
+        if not model or not provider:
+            deferred.pop(did, None)
+            continue
+        effective_until = entry.get('until') or ''
+        w = by_id.get(did)
+        own = _own_row(state, did)
+        tid = (worker_task_id(w) if w is not None else '') or str(entry.get('task') or '').strip()
+        if tid and not entry.get('task'):
+            entry['task'] = tid
         other_active = bool(tid) and any(
             isinstance(other, dict) and other.get('dispatchId') != did
             and worker_task_id(other) == tid and not _worker_failed_or_stopped(other)
@@ -18773,21 +18979,18 @@ def claude_model_limit_watch(
             handled[did] = {'model': model, 'until': effective_until, 'restarted': False, 'reason': 'already_retried', 'at': now}
             continue
 
-        role = _worker_pick_role(w, own)
-        avoid_family = (own or {}).get('avoid_family')
-        host = host_cap_name(w.get('_host') or remote_environment(w), config, None) if (worker_is_remote(w, config) or w.get('_host')) else None
-        pick_status, backup = _pick_backup_for_claude_limit(model, role, pick_fn, avoid_family=avoid_family, host=host)
+        role = (_worker_pick_role(w, own) if w is not None else '') or str(entry.get('role') or '').strip() or 'fullstack-dev'
+        entry['role'] = role
+        avoid_family = (own or {}).get('avoid_family') or entry.get('avoid_family') or None
+        host = (_claude_limit_worker_host(w, config, env_names) if w is not None else '') or str(entry.get('host') or '').strip()
+        if host and not entry.get('host'):
+            entry['host'] = host
+        pick_status, backup = _pick_backup_for_claude_limit(model, role, pick_fn, avoid_family=avoid_family, host=host or None)
         if pick_status == 'transient':
-            deferred[did] = deferred_entry
-            if own is not None:
-                own['startup_handled'] = True
-            if tid:
-                restarted_tasks.add(tid)
+            reason = str(backup or 'pick_transient')
             log_fleet_watch('claude_model_limit_pick_deferred=%s provider=%s role=%s reason=%s' % (
-                did, provider, role, backup))
-            summary['deferred'].append({
-                'dispatchId': did, 'provider': provider, 'model': model, 'reason': str(backup or 'pick_transient'),
-            })
+                did, provider, role, reason))
+            _defer_or_escalate(did, entry, own, reason, tid)
             continue
         if pick_status != 'ok' or backup is None:
             deferred.pop(did, None)
@@ -18803,8 +19006,12 @@ def claude_model_limit_watch(
             continue
 
         backup_agent, backup_model = backup
-        start_args = _claude_limit_restart_args(w, did, '', config, backup_agent, backup_model)
+        start_args = _claude_limit_restart_args(w, did, '', config, backup_agent, backup_model, record=entry, env_names=env_names)
         if not start_args:
+            if w is None:
+                log_fleet_watch('claude_model_limit_worker_gone=%s provider=%s' % (did, provider))
+                _defer_or_escalate(did, entry, own, 'worker_gone', tid)
+                continue
             deferred.pop(did, None)
             if own is not None:
                 own['startup_handled'] = True
@@ -18818,13 +19025,8 @@ def claude_model_limit_watch(
             continue
 
         if not start_fits_pass(agent_start_cost(backup_agent)):
-            deferred[did] = deferred_entry
-            if own is not None:
-                own['startup_handled'] = True
-            if tid:
-                restarted_tasks.add(tid)
             log_fleet_watch('claude_model_limit_deadline=%s backup=%s/%s' % (did, backup_agent, backup_model))
-            summary['deferred'].append({'dispatchId': did, 'provider': provider, 'model': model, 'reason': 'deadline'})
+            _defer_or_escalate(did, entry, own, 'deadline', tid)
             continue
 
         try:
@@ -18832,17 +19034,10 @@ def claude_model_limit_watch(
         except SEND_ERRORS as exc:
             reason, exit_code = exception_start_failure(exc)
             if exit_code in BABYSIT_DEFERRED_EXITS:
-                deferred[did] = deferred_entry
-                if own is not None:
-                    own['startup_handled'] = True
-                if tid:
-                    restarted_tasks.add(tid)
+                def_reason = reason or ('exit_%d' % exit_code)
                 log_fleet_watch('claude_model_limit_restart_deferred=%s backup=%s/%s rc=%s' % (
-                    did, backup_agent, backup_model, reason or exit_code))
-                summary['deferred'].append({
-                    'dispatchId': did, 'provider': provider, 'model': model,
-                    'reason': reason or ('exit_%d' % exit_code),
-                })
+                    did, backup_agent, backup_model, def_reason))
+                _defer_or_escalate(did, entry, own, def_reason, tid)
                 continue
             code = orchestration_failure_log_code(exc)
             deferred.pop(did, None)
@@ -18860,17 +19055,9 @@ def claude_model_limit_watch(
 
         if isinstance(result, int) and result != 0:
             if result in BABYSIT_DEFERRED_EXITS:
-                deferred[did] = deferred_entry
-                if own is not None:
-                    own['startup_handled'] = True
-                if tid:
-                    restarted_tasks.add(tid)
                 log_fleet_watch('claude_model_limit_restart_deferred=%s backup=%s/%s rc=%d' % (
                     did, backup_agent, backup_model, result))
-                summary['deferred'].append({
-                    'dispatchId': did, 'provider': provider, 'model': model,
-                    'reason': 'start_rc_%d' % result,
-                })
+                _defer_or_escalate(did, entry, own, 'start_rc_%d' % result, tid)
                 continue
             deferred.pop(did, None)
             if own is not None:
@@ -18888,14 +19075,17 @@ def claude_model_limit_watch(
         deferred.pop(did, None)
         if tid:
             restarted_tasks.add(tid)
-        if not worker_terminal_released(w):
+        if w is None or not worker_terminal_released(w):
             try:
-                rel_env = w.get('_host') or (remote_environment(w) if worker_is_remote(w, config) else '')
+                rel_env = (
+                    (w.get('_host') or (remote_environment(w) if worker_is_remote(w, config) else ''))
+                    if w is not None else (entry.get('env') or entry.get('host') or '')
+                )
                 rpc_call('orchestration', 'worker-release', '--dispatch', did, *_env_args(rel_env))
             except SEND_ERRORS:
                 pass
 
-        kind = (own or {}).get('kind') or ('verifier' if role == 'qa-sdet' else ('secops' if role == 'secops-finops' else 'restart'))
+        kind = (own or {}).get('kind') or entry.get('kind') or ('verifier' if role == 'qa-sdet' else ('secops' if role == 'secops-finops' else 'restart'))
         record_own_dispatch(state, did, kind, restarted=True, restart_at=now)
         old_row = _own_row(state, did)
         if old_row is not None:
@@ -18926,6 +19116,34 @@ def claude_model_limit_watch(
             'model': backup_model, 'role': role, 'command': start_args,
         })
     return summary
+
+
+def claude_model_limit_watch(
+    config, workers, state=None, now=None,
+    read=None, rpc_call=None, pick=None, run_restart=None, pauses_path=None,
+):
+    """Detect Claude per-model runtime quota limits and run pending backup restarts (#3219).
+
+    Convenience wrapper running claude_model_limit_detect followed by claude_model_limit_restart.
+    _main() calls the two steps separately so screen reads happen before remote release and
+    backup restarts happen after agy_probe and claude_health_probe (#1968).
+    """
+    state = state if isinstance(state, dict) else {}
+    det = claude_model_limit_detect(
+        config, workers, state=state, now=now,
+        read=read, rpc_call=rpc_call, pauses_path=pauses_path,
+    )
+    res = claude_model_limit_restart(
+        config, workers, state=state, now=now,
+        rpc_call=rpc_call, pick=pick, run_restart=run_restart,
+    )
+    return {
+        'paused': det['paused'],
+        'restarted': res['restarted'],
+        'blocked': det['blocked'] + res['blocked'],
+        'deferred': res['deferred'],
+        'notices': det['notices'] + res['notices'],
+    }
 
 
 def persisted_released_ids(state_path):
@@ -19226,12 +19444,12 @@ def _main():
             holds_ok = False
             print('fleet-watch: done hold check skipped: %s' % (repr(error),), file=sys.stderr)
         try:
-            # Inspect failed/stopped Claude workers before reconcile_remote_completions closes remote terminals (#3219).
-            limit_res = claude_model_limit_watch(config, workers, state=state, now=now)
+            # Inspect failed/stopped Claude workers and write pauses before reconcile_remote_completions closes remote terminals (#3219).
+            limit_res = claude_model_limit_detect(config, workers, state=state, now=now)
             if isinstance(limit_res, dict):
                 notices += limit_res.get('notices') or []
         except Exception as error:
-            print('fleet-watch: claude model limit check skipped: %s' % (repr(error),), file=sys.stderr)
+            print('fleet-watch: claude model limit detect skipped: %s' % (repr(error),), file=sys.stderr)
         try:
             if holds_ok:
                 notices += reconcile_remote_completions(config, state, workers, inv['messages'], rpc)
@@ -19425,6 +19643,17 @@ def _main():
     notices += run_phase('agy_probe', agy_probe_phase, [])
     notices += run_phase('claude_health_probe', claude_health_probe_phase, [])
     notices += run_phase('local_network', local_network_phase, [])
+
+    def claude_limit_restart_phase():
+        try:
+            res = claude_model_limit_restart(config, workers, state=state, now=now)
+            return (res.get('notices') or []) if isinstance(res, dict) else []
+        except Exception as error:
+            print('fleet-watch: claude model limit restart skipped: %s' % (repr(error),), file=sys.stderr)
+            return []
+
+    if inventory_ok:
+        notices += run_phase('claude_limit_restart', claude_limit_restart_phase, [])
     idle_extra, idle_log = run_phase('idle_seat', idle_seat, ([], []))
     notices += idle_extra
     open_prs_cache = {}
