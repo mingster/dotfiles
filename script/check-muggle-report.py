@@ -59,26 +59,45 @@ VERDICT_PHRASES = frozenset({
     ("needs", "fix"),
 })
 
-# Finding block start: singular "Finding" or "F1."/"F2." heading or inline header, never plural "## Findings".
-FINDING_HEADING_RE = re.compile(
+# Finding headings: singular "Finding" or "F1."/"F2." anywhere, never plural "## Findings".
+FINDING_NAMED_RE = re.compile(
     r"^(#{1,6})\s+(?:Finding(?:\b|[\s:#0-9])|F-?\d+(?:[\s:.\-\u2014]|$))",
     re.I,
 )
-FINDING_INLINE_RE = re.compile(
-    r"^(?:[-*+]\s+)?(?:\*\*|__)?(?:Finding(?:\s+#?\d+)?|F-?\d+)(?:\s*[:.\-\u2014]|\s*\*\*|\s*__)",
-    re.I,
+FINDING_NUMBERED_RE = re.compile(
+    r"^(#{1,6})\s+\d+(?:[.):\-\u2014]|\s|$)",
 )
+FINDINGS_SECTION_RE = re.compile(r"\b(?:Findings|Defects|Issues)\b", re.I)
+NO_FINDINGS_RE = re.compile(r"\b(?:no|zero|0)\s+(?:findings|defects|issues)\b", re.I)
 ANY_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 HR_RE = re.compile(r"^[-*_]{3,}\s*$")
 
+FIELD_SPECS: list[tuple[str, str]] = [
+    ("Screen", r"Screen"),
+    ("Exact taps", r"Exact\s+taps"),
+    ("Before/after PNG", r"Before\s*(?:/|and)\s*after\s+PNGs?"),
+    ("Exact words", r"Exact\s+words(?:\s+on\s+screen)?"),
+    ("sha", r"sha"),
+    ("Device", r"Device(?:\s*(?:/|and)\s*Viewport)?"),
+    ("Persona", r"Persona"),
+]
+ANCHOR_FIELDS = frozenset({"Screen", "Exact taps", "Before/after PNG", "Exact words"})
+_LABEL_ALT = "|".join(f"(?:{pat})" for _, pat in FIELD_SPECS)
+
+PIPE_SPLIT_RE = re.compile(
+    r" \| (?=(?:\*\*|__)?\s*(?:" + _LABEL_ALT + r")\s*(?:\*\*|__)?\s*:)",
+    re.I,
+)
+
 REQUIRED_FIELDS: list[tuple[str, re.Pattern[str]]] = [
-    ("Screen", re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*Screen\s*(?:\*\*|__)?\s*:(.*)$", re.I)),
-    ("Exact taps", re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*Exact\s+taps\s*(?:\*\*|__)?\s*:(.*)$", re.I)),
-    ("Before/after PNG", re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*Before\s*(?:/|and)\s*after\s+PNGs?\s*(?:\*\*|__)?\s*:(.*)$", re.I)),
-    ("Exact words", re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*Exact\s+words\s*(?:\*\*|__)?\s*:(.*)$", re.I)),
-    ("sha", re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*sha\s*(?:\*\*|__)?\s*:(.*)$", re.I)),
-    ("Device", re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*Device(?:\s*(?:/|and)\s*Viewport)?\s*(?:\*\*|__)?\s*:(.*)$", re.I)),
-    ("Persona", re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*Persona\s*(?:\*\*|__)?\s*:(.*)$", re.I)),
+    (
+        name,
+        re.compile(
+            r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*" + pat + r"\s*(?:\*\*|__)?\s*:(.*)$",
+            re.I,
+        ),
+    )
+    for name, pat in FIELD_SPECS
 ]
 
 
@@ -129,50 +148,34 @@ def strip_md_inline(value: str) -> str:
     return s.strip()
 
 
-def extract_finding_blocks(text: str) -> list[tuple[str, list[str]]]:
-    blocks: list[tuple[str, list[str]]] = []
-    current_title: str | None = None
-    current_level: int | None = None
-    current_lines: list[str] = []
-
-    def flush() -> None:
-        nonlocal current_title, current_level, current_lines
-        if current_title is not None:
-            blocks.append((current_title, current_lines))
-        current_title = None
-        current_level = None
-        current_lines = []
-
-    for raw in text.replace("\r", "").splitlines():
-        stripped = raw.strip()
-        hm = ANY_HEADING_RE.match(stripped)
-        if hm:
-            level = len(hm.group(1))
-            if FINDING_HEADING_RE.match(stripped):
-                flush()
-                current_title = stripped
-                current_level = level
-                continue
-            if current_title is not None and (current_level is None or level <= current_level):
-                flush()
-            continue
-        if FINDING_INLINE_RE.match(stripped):
-            flush()
-            current_title = stripped
-            current_level = None
-            continue
-        if HR_RE.match(stripped) and current_title is not None:
-            flush()
-            continue
-        if current_title is not None:
-            current_lines.append(raw)
-
-    flush()
-    return blocks
+class _Section:
+    def __init__(self, title: str, level: int) -> None:
+        self.title = title
+        self.level = level
+        self.has_finding = False
+        self.lines: list[str] = []
 
 
-def match_field_line(line: str) -> tuple[str, str] | None:
-    stripped = line.strip()
+class _Block:
+    def __init__(
+        self,
+        label: str | None,
+        start_line: int,
+        heading_level: int | None,
+        named: bool,
+        in_section: bool,
+    ) -> None:
+        self.label = label
+        self.start_line = start_line
+        self.heading_level = heading_level
+        self.named = named
+        self.in_section = in_section
+        self.present: dict[str, bool] = {}
+        self.active_field: str | None = None
+
+
+def match_field_segment(segment: str) -> tuple[str, str] | None:
+    stripped = segment.strip()
     for field_name, pat in REQUIRED_FIELDS:
         m = pat.match(stripped)
         if m:
@@ -180,37 +183,140 @@ def match_field_line(line: str) -> tuple[str, str] | None:
     return None
 
 
-def validate_report(report_path: str) -> list[str]:
+def parse_field_entries(line: str) -> list[tuple[str, str]]:
+    stripped = line.strip()
+    if not stripped:
+        return []
+    parts = PIPE_SPLIT_RE.split(stripped)
+    first = match_field_segment(parts[0])
+    if first is None:
+        return []
+    entries = [first]
+    for part in parts[1:]:
+        matched = match_field_segment(part)
+        if matched is not None:
+            entries.append(matched)
+        else:
+            prev_name, prev_val = entries[-1]
+            joined = f"{prev_val} | {part}" if prev_val else part
+            entries[-1] = (prev_name, strip_md_inline(joined))
+    return entries
+
+
+def is_finding(block: _Block) -> bool:
+    if block.named:
+        return True
+    if not (ANCHOR_FIELDS & block.present.keys()):
+        return False
+    if block.in_section:
+        return True
+    return len(block.present) >= 2
+
+
+def validate_report(report_path: str) -> tuple[list[str], int]:
     errors: list[str] = []
     try:
         with open(report_path, encoding="utf-8", errors="replace") as fh:
             text = fh.read()
     except OSError as exc:
-        return [f"cannot read report {report_path}: {exc}"]
+        return [f"cannot read report {report_path}: {exc}"], 0
 
-    blocks = extract_finding_blocks(text)
-    for title, lines in blocks:
-        present: dict[str, bool] = {}
-        active_field: str | None = None
-        for line in lines:
-            matched = match_field_line(line)
-            if matched is not None:
-                fname, val = matched
-                active_field = fname
-                if val:
-                    present[fname] = True
-                else:
-                    present.setdefault(fname, False)
-                continue
-            if active_field is not None and not present.get(active_field, False):
-                if strip_md_inline(line):
-                    present[active_field] = True
-        missing = [name for name, _ in REQUIRED_FIELDS if not present.get(name, False)]
-        if missing:
+    sections: list[_Section] = []
+    block: _Block | None = None
+    pending_heading: tuple[str, int] | None = None
+    checked = 0
+
+    def flush_block() -> None:
+        nonlocal block, checked
+        if block is None:
+            return
+        if is_finding(block):
+            checked += 1
+            for sec in sections:
+                sec.has_finding = True
+            missing = [name for name, _ in REQUIRED_FIELDS if not block.present.get(name, False)]
+            if missing:
+                where = f"'{block.label}'" if block.label is not None else f"at line {block.start_line}"
+                errors.append(
+                    f"Finding {where} is missing required field(s): {', '.join(missing)}"
+                )
+        block = None
+
+    def close_section(sec: _Section) -> None:
+        if not sec.has_finding and not NO_FINDINGS_RE.search("\n".join(sec.lines)):
             errors.append(
-                f"Finding '{title}' is missing required field(s): {', '.join(missing)}"
+                f"Findings section '{sec.title}' has no findings and does not state no findings/defects/issues"
             )
-    return errors
+
+    for line_no, raw in enumerate(text.replace("\r", "").splitlines(), start=1):
+        stripped = raw.strip()
+        hm = ANY_HEADING_RE.match(stripped)
+        if hm:
+            level = len(hm.group(1))
+            heading_text = hm.group(2)
+            is_named = bool(FINDING_NAMED_RE.match(stripped))
+            is_numbered = bool(FINDING_NUMBERED_RE.match(stripped))
+            is_section_head = bool(FINDINGS_SECTION_RE.search(heading_text))
+
+            if (
+                block is not None
+                and block.heading_level is not None
+                and level > block.heading_level
+                and not is_named
+            ):
+                block.active_field = None
+                for sec in sections:
+                    sec.lines.append(raw)
+                continue
+
+            flush_block()
+            pending_heading = None
+            while sections and level <= sections[-1].level:
+                close_section(sections.pop())
+            if is_section_head:
+                sections.append(_Section(stripped, level))
+                continue
+
+            in_sec = bool(sections)
+            if is_named or (in_sec and is_numbered):
+                block = _Block(stripped, line_no, level, named=True, in_section=in_sec)
+            else:
+                pending_heading = (stripped, level)
+            continue
+
+        if HR_RE.match(stripped):
+            flush_block()
+            pending_heading = None
+            continue
+
+        for sec in sections:
+            sec.lines.append(raw)
+
+        entries = parse_field_entries(raw)
+        if entries:
+            for fname, val in entries:
+                if block is not None and fname in block.present:
+                    flush_block()
+                    pending_heading = None
+                if block is None:
+                    if pending_heading is not None:
+                        label, hlevel = pending_heading
+                        pending_heading = None
+                    else:
+                        label, hlevel = None, None
+                    block = _Block(label, line_no, hlevel, named=False, in_section=bool(sections))
+                block.active_field = fname
+                block.present[fname] = bool(val)
+            continue
+
+        if block is not None and block.active_field is not None and not block.present.get(block.active_field, False):
+            if strip_md_inline(raw):
+                block.present[block.active_field] = True
+
+    flush_block()
+    while sections:
+        close_section(sections.pop())
+    return errors, checked
 
 
 def main(argv: list[str]) -> int:
@@ -227,6 +333,7 @@ def main(argv: list[str]) -> int:
         parser.error("provide <walk-dir>, --screenshots-dir, or --report")
 
     errors: list[str] = []
+    checked = 0
     shots_dir = args.screenshots_dir
     report_path = args.report
 
@@ -251,14 +358,15 @@ def main(argv: list[str]) -> int:
         if not os.path.isfile(report_path):
             errors.append(f"report file does not exist: {report_path}")
         else:
-            errors.extend(validate_report(report_path))
+            rep_errors, checked = validate_report(report_path)
+            errors.extend(rep_errors)
 
     if errors:
         for err in errors:
             print(f"check-muggle-report: FAIL: {err}", file=sys.stderr)
         return 1
 
-    print("check-muggle-report: ok")
+    print(f"check-muggle-report: ok ({checked} findings checked)")
     return 0
 
 

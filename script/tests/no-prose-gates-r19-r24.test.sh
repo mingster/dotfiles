@@ -573,6 +573,88 @@ printf '%s\n' \
 out=$(python3 "$here/check-muggle-report.py" "$f2_missing" 2>&1); rc=$?
 expect_fail "R23: check-muggle-report rejects ### F2. with label variants when Exact taps is missing" "Exact taps" "$rc" "$out"
 
+# R23 redesign contract: field-label detection, findings sections, summary bullets, piped lines.
+r23_run() {
+  local name=$1 body=$2
+  local d="$work/walk-r23-$name"
+  mkdir -p "$d/screenshots"
+  : > "$d/screenshots/01-u1-shop.png"
+  : > "$d/screenshots/02-u1-line.png"
+  printf '%s\n' "$body" > "$d/report.md"
+  python3 "$here/check-muggle-report.py" "$d" 2>&1
+}
+
+# Red-first row 1: ## Findings, ### 1. Login wall, no Persona -> exit 1
+out=$(r23_run num-no-persona $'## Findings\n\n### 1. Login wall\n- Screen: LINE\n- Exact taps: 1\n- Before/after PNG: 01-u1-shop.png\n- Exact words: Log in\n- sha: 0123456\n- Device: Chrome 390x844'); rc=$?
+expect_fail "R23: ## Findings ### 1. Login wall missing Persona fails" "Persona" "$rc" "$out"
+
+# Red-first row 2: ## Findings, ### Login wall, no Persona -> exit 1
+out=$(r23_run plain-no-persona $'## Findings\n\n### Login wall\n- Screen: LINE\n- Exact taps: 1\n- Before/after PNG: 01-u1-shop.png\n- Exact words: Log in\n- sha: 0123456\n- Device: Chrome 390x844'); rc=$?
+expect_fail "R23: ## Findings ### Login wall missing Persona fails" "Persona" "$rc" "$out"
+
+# Red-first row 3: ## Defects, ### 1. heading, no Persona -> exit 1
+out=$(r23_run defects-num-no-persona $'## Defects\n\n### 1. Login wall\n- Screen: LINE\n- Exact taps: 1\n- Before/after PNG: 01-u1-shop.png\n- Exact words: Log in\n- sha: 0123456\n- Device: Chrome 390x844'); rc=$?
+expect_fail "R23: ## Defects ### 1. heading missing Persona fails" "Persona" "$rc" "$out"
+
+# Red-first row 4: ### 1. heading in a findings section, no fields -> exit 1
+out=$(r23_run num-no-fields $'## Findings\n\n### 1. Stuck\n\n#### F1. Login wall\n- Screen: LINE\n- Exact taps: 1\n- Before/after PNG: 01-u1-shop.png\n- Exact words: Log in\n- sha: 0123456\n- Device: Chrome 390x844\n- Persona: Owner'); rc=$?
+expect_fail "R23: ### 1. heading in findings section with no fields fails" "### 1. Stuck" "$rc" "$out"
+
+# Red-first row 5: Fields under ## Friction, plain title, no Persona -> exit 1
+out=$(r23_run friction-plain-no-persona $'## Friction\n\n### Confusing CTA\n- Screen: LINE\n- Exact taps: 1\n- Before/after PNG: 01-u1-shop.png\n- Exact words: Go\n- sha: 0123456\n- Device: Chrome 390x844'); rc=$?
+expect_fail "R23: fields under ## Friction plain title missing Persona fails" "### Confusing CTA" "$rc" "$out"
+
+# Red-first row 6: Two bullet findings, no findings section, first lacks Persona -> exit 1
+out=$(r23_run two-bullets-first-no-persona $'- **Screen**: LINE\n- **Exact taps**: 1\n- **Before/after PNG**: 01-u1-shop.png\n- **Exact words**: Log in\n- **sha**: 0123456\n- **Device**: Chrome 390x844\n\n- **Screen**: Settings\n- **Exact taps**: 2\n- **Before/after PNG**: 02-u1-line.png\n- **Exact words**: Save\n- **sha**: 0123456\n- **Device**: Chrome 390x844\n- **Persona**: Owner'); rc=$?
+expect_fail "R23: two bullet findings with no findings section, first lacks Persona fails" "Persona" "$rc" "$out"
+
+# Red-first row 7: Findings section with prose only, no issues said elsewhere -> exit 1
+out=$(r23_run empty-findings-prose $'## Summary\nOverall there are no issues in checkout.\n\n## Findings\nWe walked five screens and took notes.'); rc=$?
+expect_fail "R23: findings section with prose only fails even if no issues is elsewhere" "Findings" "$rc" "$out"
+
+# Red-first row 8: Summary bullet - F1: Login wall (stuck), then a full ### F1. -> exit 0
+out=$(r23_run summary-bullet-then-f1 $'- F1: Login wall (stuck)\n\n### F1. Login wall\n- Screen: LINE\n- Exact taps: 1\n- Before/after PNG: 01-u1-shop.png\n- Exact words: Log in\n- sha: 0123456\n- Device: Chrome 390x844\n- Persona: Owner'); rc=$?
+expect_pass "R23: summary bullet - F1 followed by full ### F1. passes" "ok (1 findings checked)" "$rc" "$out"
+
+# Red-first row 9: Full finding using Exact words on screen -> exit 0
+out=$(r23_run exact-words-on-screen $'## Findings\n\n### F1. Login wall\n- Screen: LINE\n- Exact taps: 1\n- Before/after PNG: 01-u1-shop.png\n- Exact words on screen: Log in\n- sha: 0123456\n- Device: Chrome 390x844\n- Persona: Owner'); rc=$?
+expect_pass "R23: full finding using Exact words on screen passes" "ok (1 findings checked)" "$rc" "$out"
+
+# Guard row 10: ### 1. and plain title findings, all seven fields -> exit 0
+out=$(r23_run num-and-plain-full $'## Findings\n\n### 1. First\n- Screen: A\n- Exact taps: 1\n- Before/after PNG: 01-u1-shop.png\n- Exact words: x\n- sha: 0123456\n- Device: Chrome\n- Persona: Owner\n\n### Plain title\n- Screen: B\n- Exact taps: 2\n- Before/after PNG: 02-u1-line.png\n- Exact words: y\n- sha: 0123456\n- Device: Chrome\n- Persona: Owner'); rc=$?
+expect_pass "R23: ### 1. and plain title findings with all seven fields pass" "ok (2 findings checked)" "$rc" "$out"
+
+# Guard row 11: Two full bullet findings with the piped sha line -> exit 0
+out=$(r23_run two-bullets-piped $'- **Screen**: A\n- **Exact taps**: 1\n- **Before/after PNG**: 01-u1-shop.png\n- **Exact words**: x\n- **sha**: 0123456 | **Device**: Chrome 390x844 | **Persona**: Owner\n\n- **Screen**: B\n- **Exact taps**: 2\n- **Before/after PNG**: 02-u1-line.png\n- **Exact words**: y\n- **sha**: 0123456 | **Device / Viewport**: Chrome 390x844 | **Persona**: Owner'); rc=$?
+expect_pass "R23: two full bullet findings with piped sha line pass" "ok (2 findings checked)" "$rc" "$out"
+
+# Guard row 12: Screen value that contains " | " -> exit 0
+out=$(r23_run screen-with-pipe $'### F1. Sign in\n- Screen: Sign in | example.com\n- Exact taps: 1\n- Before / After PNG: 01-u1-shop.png\n- Exact words: Sign in\n- sha: 0123456 | Device: Chrome | Persona: Owner'); rc=$?
+expect_pass "R23: Screen value containing ' | ' stays whole and passes" "ok (1 findings checked)" "$rc" "$out"
+
+# Guard row 13: ### 1. heading outside a findings section, then No findings. -> exit 0
+out=$(r23_run num-outside-section $'## Walkthrough\n\n### 1. First step\nOpened home screen.\n\n## Findings\nNo findings.'); rc=$?
+expect_pass "R23: ### 1. heading outside findings section then No findings passes" "ok (0 findings checked)" "$rc" "$out"
+
+# Guard row 14: sha, Device and Persona header, then No findings. -> exit 0
+out=$(r23_run header-then-none $'# Walk Report\nsha: 0123456 | Device: Chrome 390x844 | Persona: Owner\n\n## Findings\nNo findings.'); rc=$?
+expect_pass "R23: sha Device Persona header then No findings passes" "ok (0 findings checked)" "$rc" "$out"
+
+# Guard row 15: Full finding, then ### What worked well -> exit 0
+out=$(r23_run finding-then-worked $'## Findings\n\n### F1. Login wall\n- Screen: LINE\n- Exact taps: 1\n- Before/after PNG: 01-u1-shop.png\n- Exact words: Log in\n- sha: 0123456\n- Device: Chrome\n- Persona: Owner\n\n### What worked well\nNavigation was fast.'); rc=$?
+expect_pass "R23: full finding followed by ### What worked well passes" "ok (1 findings checked)" "$rc" "$out"
+
+# Guard row 16: ### A. Stuck above a full #### F1. -> exit 0
+out=$(r23_run letter-group-then-f1 $'## Findings\n\n### A. Stuck\n\n#### F1. Login wall\n- Screen: LINE\n- Exact taps: 1\n- Before/after PNG: 01-u1-shop.png\n- Exact words: Log in\n- sha: 0123456\n- Device: Chrome\n- Persona: Owner'); rc=$?
+expect_pass "R23: ### A. Stuck group heading above full #### F1. passes" "ok (1 findings checked)" "$rc" "$out"
+
+# Extra boundary: stray Screen: outside findings section passes; non-contract labels fail.
+out=$(r23_run stray-screen $'# Notes\nScreen: Home\nChecked layout.'); rc=$?
+expect_pass "R23: stray Screen line outside findings section is not a finding" "ok (0 findings checked)" "$rc" "$out"
+
+out=$(r23_run non-contract-labels $'## Findings\n\n### F1. Bad labels\n- Screen: Home\n- Taps: 1\n- Before / after: 01-u1-shop.png\n- Words: Hi\n- sha: 0123456\n- Device: Chrome\n- Persona: Owner'); rc=$?
+expect_fail "R23: non-contract labels Taps, Words, Before / after are refused" "Exact taps" "$rc" "$out"
+
 # muggle-walk-close.sh refuses to archive/delete when check-muggle-report.py fails
 bad_close="$muggle_walks/slot-1/2026-12-29-bad"
 mkdir -p "$bad_close/screenshots" "$bad_close/shared-screenshots"
