@@ -777,7 +777,7 @@ function harvest_searches(line,    rest, chunk, bare) {
           $0 !~ /^Leave alone:/ &&
           $0 ~ /(^|[^A-Za-z0-9_.-])agent-browser([[:space:]`]|$)/ &&
           low !~ /(never|do not|don\047t|no)[[:space:]]+(use[[:space:]]+)?agent-browser/ &&
-          $0 !~ /--session([[:space:]=]|$)/) {
+          $0 !~ /--session([[:space:]=`]|$)/) {
         missing_ab_session = 1
       }
     }
@@ -984,16 +984,18 @@ END {
       print "brief-lint: Fix round brief requires explicit Allowed files"; rc = 1
     }
   }
-  # R16(3): briefs invoking agent-browser require --session.
-  if (missing_ab_session) {
+  # R16(3): briefs invoking agent-browser require --session (canned fleet briefs paste raw failure receipts).
+  if (missing_ab_session && !canned_brief) {
     print "brief-lint: brief invoking agent-browser requires --session <name>"; rc = 1
   }
   # R16(4): unresolved template placeholders (<issue>, <pr>, <sha>) and /tmp/ scratch directives.
-  for (i = 1; i <= n_unresolved_ph; i++) {
-    print "brief-lint: unresolved template placeholder (" unresolved_ph_order[i] ") in brief"; rc = 1
-  }
-  for (i = 1; i <= n_tmp_scratch; i++) {
-    print "brief-lint: /tmp/ scratch directive (" tmp_scratch_order[i] ") outside Context/Out of scope (use ~/.cache/agent-team/tmp/ or <worktree>/.scratch/)"; rc = 1
+  if (!canned_brief) {
+    for (i = 1; i <= n_unresolved_ph; i++) {
+      print "brief-lint: unresolved template placeholder (" unresolved_ph_order[i] ") in brief"; rc = 1
+    }
+    for (i = 1; i <= n_tmp_scratch; i++) {
+      print "brief-lint: /tmp/ scratch directive (" tmp_scratch_order[i] ") outside Context/Out of scope (use ~/.cache/agent-team/tmp/ or <worktree>/.scratch/)"; rc = 1
+    }
   }
   # R17: new Store Admin route requires all 5 Store Admin route registry files in Allowed files.
   if (n_sa_route_pages > 0 && !sa_route_new_hint && repo_root != "") {

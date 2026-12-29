@@ -519,6 +519,38 @@ else
   bad "R16(3): agent-browser with --session (ec=$ec, out=$out, err=$err)"
 fi
 
+sed 's|agent-browser open|agent-browser --session-foo open|' "$tmp/r16-ab-nosession.md" >"$tmp/r16-ab-badflag.md"
+run_lint "$tmp/r16-ab-badflag.md"
+if [ "$ec" -eq 1 ] && [[ "$out" == *"agent-browser"* ]] && [[ "$out" == *"--session"* ]]; then
+  ok "R16(3): brief invoking agent-browser with --session-foo fails"
+else
+  bad "R16(3): agent-browser with --session-foo (ec=$ec, out=$out)"
+fi
+
+cat >"$tmp/r16-ab-codespan.md" <<'EOF'
+Refs #112
+
+## Acceptance
+- [ ] (3) briefs invoking `agent-browser` require `--session`.
+
+## Out of scope
+Other pages.
+
+## Allowed files
+- docs/a.md
+
+Grill approved: owner 2026-12-29
+
+## Verify
+bash script/checks-local.sh
+EOF
+run_lint "$tmp/r16-ab-codespan.md"
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then
+  ok "R16(3): issue #3182 Acceptance line with \`--session\` code span passes"
+else
+  bad "R16(3): --session code span (ec=$ec, out=$out, err=$err)"
+fi
+
 # R16(4): refuse unresolved template placeholders (<issue>, <pr>, <sha>) and /tmp/ scratch directives outside Context/Out of scope
 for ph in 'See #<issue> for details.' 'Check PR #<pr> before push.' 'Verify commit <sha>.' 'Write logs to /tmp/qa-out.log.'; do
   cat >"$tmp/r16-bad-ph.md" <<EOF
@@ -638,10 +670,50 @@ Grill approved: owner approved 2026-12-29
 - `bash script/checks-local.sh`
 EOF
 run_lint "$tmp/r16-issue-3182.md" --issue-body
-if [[ "$out" != *"unresolved template placeholder"* ]]; then
-  ok "R16(4): issue #3182 style body with backticked placeholders emits no unresolved placeholder error"
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then
+  ok "R16(4): issue #3182 style body with backticked placeholders and \`--session\` passes"
 else
   bad "R16(4): issue #3182 style body (ec=$ec, out=$out)"
+fi
+
+# R16(3)&(4) rework: fleet-built canned rework briefs paste FAIL receipts verbatim and skip R16(3) and R16(4);
+# the exact same text inside a normal build brief still fails closed.
+cat >"$tmp/r16-canned-rework.md" <<'EOF'
+Refs o/r#1
+Rework o/r PR #1 head abc
+
+## Acceptance
+- [ ] the failing check passes
+
+Review: FAIL said <issue> is refused; log /tmp/fgh; ran agent-browser open https://example.com
+
+## Out of scope
+files outside this PR
+
+## Allowed files
+- script/a.sh
+
+Grill approved: fleet-watch rework of PR #1, issue Grill carries over
+
+## Verify
+bash script/checks-local.sh
+EOF
+run_lint "$tmp/r16-canned-rework.md"
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then
+  ok "R16(3)&(4): canned rework brief with pasted FAIL receipt (<issue>, /tmp/, agent-browser) passes"
+else
+  bad "R16(3)&(4): canned rework brief (ec=$ec, out=$out, err=$err)"
+fi
+
+sed 's/^Grill approved:.*$/Grill approved: owner 2026-12-29/' "$tmp/r16-canned-rework.md" >"$tmp/r16-noncanned-rework.md"
+run_lint "$tmp/r16-noncanned-rework.md"
+if [ "$ec" -eq 1 ] \
+  && [[ "$out" == *"agent-browser requires --session"* ]] \
+  && [[ "$out" == *"unresolved template placeholder (<issue>)"* ]] \
+  && [[ "$out" == *"/tmp/ scratch directive (/tmp/fgh)"* ]]; then
+  ok "R16(3)&(4): non-canned build brief with same pasted receipt text still fails closed"
+else
+  bad "R16(3)&(4): non-canned build brief (ec=$ec, out=$out)"
 fi
 
 cat >"$tmp/r16-fenced-ph.md" <<'EOF'
