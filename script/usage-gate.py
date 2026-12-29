@@ -139,6 +139,26 @@ GROK_EXHAUSTED_COOLDOWN = 3600  # owner 2026-12-01 (#2224): a Grok 402 blocks Gr
 GROK_WEEKLY_RE = re.compile(r"^[^\w]{0,6}you(?:'ve| have)? hit your weekly limit\b", re.I)
 GROK_WEEKLY_MAX_LINE = 100
 GROK_WEEKLY_COOLDOWN = 7 * 86400  # the screen names no reset time, so the block covers a full week
+CLAUDE_POOL_COOLDOWN_DEFAULT_SEC = 3600  # bounded 1h cooldown when a limit error omits resetsAt
+CLAUDE_POOL_LIMIT_PATTERNS = (
+    (re.compile(r"\bmonthly\s+spend\s+limit\b", re.I), "monthly spend limit"),
+    (re.compile(r"\busageLimitReached\b|\busage\s+limit\s+reached\b", re.I), "usageLimitReached"),
+    (re.compile(r"\brate[_\s-]+limit(?:ed|_error)?\b|\bhit\s+your\s+limit\b", re.I), "rate limit"),
+)
+CLAUDE_RESETS_KEY_RE = re.compile(r'"?resets_?[Aa]t"?\s*[:=]\s*(?:"([^"]+)"|(\d+(?:\.\d+)?))')
+CLAUDE_RESETS_AT_RE = re.compile(
+    r"\bresets?\s+(?:at\s+)?(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?)",
+    re.I,
+)
+CLAUDE_RESETS_IN_RE = re.compile(r"\bresets?\s+in\s+(?:(\d+)d\s*)?(?:(\d+)h\s*)?(?:(\d+)m)?", re.I)
+_SECRET_REASON_RE = re.compile(
+    r"\bsk-[A-Za-z0-9_-]{8,}|\bBearer\s+\S+|(?:access_?|refresh_?)?token\s*[:=]|"
+    r"\bapi[_-]?key\s*[:=]|\bsecret\s*[:=]|\bpassword\s*[:=]|\bauthorization\s*:|\bcookie\s*:|"
+    r"\boauth\s*[:=]|[A-Za-z0-9+/=_-]{40,}",
+    re.I,
+)
+_ORG_UUID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+MAX_POOL_RESET_GAP = 3600  # seconds two readings of one org_uuid pool may differ on resets_at
 # Verifier table (#1305, ADR 0003; owner 2026-12-26, #3055: Grok demoted from automatic routing):
 # builder family -> verifier families, first allowed one wins.
 # A family not listed is never a verifier for that builder.
@@ -367,10 +387,443 @@ def claude_reading(path=None):
     try:
         d = json.load(open(path or STATE + "/claude-rate-limits.json"))
         w = d["seven_day"]
-        return {"pct": float(w["used_percentage"]), "resets_at": w.get("resets_at"),
-                "observed_at": d.get("_written_at")}
+        reading = {"pct": float(w["used_percentage"]), "resets_at": w.get("resets_at"),
+                   "observed_at": d.get("_written_at")}
+        org = d.get("org_uuid")
+        if isinstance(org, str) and org.strip():
+            reading["org_uuid"] = org.strip()
+        if d.get("account_mismatch"):
+            reading["account_mismatch"] = True
+        return reading
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def _safe_cooldown_reason(reason, fallback="pool cooldown"):
+    """Sanitize a cooldown reason so tokens, secrets, or long raw outputs are never stored."""
+    if not isinstance(reason, str):
+        return fallback
+    cleaned = " ".join(reason.split()).strip()
+    if not cleaned or _SECRET_REASON_RE.search(cleaned):
+        return fallback
+    return cleaned[:120]
+
+
+def _validate_org_uuid(org_uuid):
+    if not isinstance(org_uuid, str):
+        return None
+    val = org_uuid.strip()
+    if not val or not _ORG_UUID_RE.fullmatch(val):
+        return None
+    return val
+
+
+def claude_pool_cooldowns_path():
+    """Path to the org_uuid-keyed Claude subscription pool cooldown state JSON."""
+    env = os.environ.get("USAGE_GATE_CLAUDE_POOLS")
+    if env:
+        return env
+    return os.path.join(STATE, "claude-pool-cooldowns.json")
+
+
+def parse_claude_pool_limit(text, now=None):
+    """Parse a Claude spend/rate limit error into (until_epoch, canonical_reason), or None.
+
+    Accepts explicit resetsAt / resets_at (ISO or epoch/ms), 'resets at <ISO>', or 'resets in Nd Nh Nm'.
+    Falls back to a bounded CLAUDE_POOL_COOLDOWN_DEFAULT_SEC when no future reset time is present.
+    Never returns raw error text (only canonical labels).
+    """
+    now = time.time() if now is None else now
+    if not isinstance(text, str) or not text.strip():
+        return None
+    matched_reason = None
+    for pattern, label in CLAUDE_POOL_LIMIT_PATTERNS:
+        if pattern.search(text):
+            matched_reason = label
+            break
+    if matched_reason is None:
+        return None
+    until = None
+    key_match = CLAUDE_RESETS_KEY_RE.search(text)
+    if key_match:
+        raw_val = key_match.group(1) or key_match.group(2)
+        parsed = _usage_epoch(raw_val)
+        if parsed is not None and math.isfinite(parsed) and parsed > now:
+            until = parsed
+    if until is None:
+        at_match = CLAUDE_RESETS_AT_RE.search(text)
+        if at_match:
+            parsed = epoch(at_match.group(1))
+            if parsed is not None and math.isfinite(parsed) and parsed > now:
+                until = parsed
+    if until is None:
+        in_match = CLAUDE_RESETS_IN_RE.search(text)
+        if in_match and any(in_match.groups()):
+            days, hours, minutes = (int(g or 0) for g in in_match.groups())
+            until = now + days * 86400 + hours * 3600 + minutes * 60
+    if until is None or not math.isfinite(until) or until <= now:
+        until = now + CLAUDE_POOL_COOLDOWN_DEFAULT_SEC
+    return until, matched_reason
+
+
+def load_claude_pool_cooldowns(now=None, path=None):
+    """Return (active_pools_dict, error_str) keyed by org_uuid.
+
+    Missing file -> ({}, None). Unreadable, malformed JSON, or invalid cooldown entries return
+    an error string so callers fail closed for Claude.
+    """
+    now = time.time() if now is None else now
+    target = path or claude_pool_cooldowns_path()
+    try:
+        with open(target, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError) as exc:
+        return {}, f"claude pool cooldown file unreadable or invalid JSON ({type(exc).__name__})"
+    if not isinstance(data, dict):
+        return {}, "claude pool cooldown file must be a JSON object"
+    raw_pools = data.get("pools")
+    if raw_pools is None:
+        raw_pools = {}
+    if not isinstance(raw_pools, dict):
+        return {}, "claude pool cooldown pools field must be a JSON object"
+    active = {}
+    for raw_org, entry in raw_pools.items():
+        org = _validate_org_uuid(raw_org)
+        if not org or not isinstance(entry, dict):
+            return {}, f"invalid cooldown entry for pool {str(raw_org)[:32]}"
+        raw_until = entry.get("until")
+        if raw_until is None or isinstance(raw_until, bool):
+            return {}, f"invalid cooldown until value for pool {org}"
+        until = _usage_epoch(raw_until)
+        if until is None or not math.isfinite(until) or until <= 0:
+            return {}, f"invalid cooldown until timestamp for pool {org}"
+        if until > now:
+            item = {
+                "until": until,
+                "reason": _safe_cooldown_reason(entry.get("reason")),
+            }
+            rec = _usage_epoch(entry.get("recorded_at"))
+            if rec is not None and math.isfinite(rec):
+                item["recorded_at"] = rec
+            src = entry.get("source")
+            if isinstance(src, str) and src.strip() and not _SECRET_REASON_RE.search(src):
+                item["source"] = src.strip()[:64]
+            active[org] = item
+    return active, None
+
+
+def record_claude_pool_cooldown(org_uuid, until=None, reason=None, text=None, now=None, path=None, source="cli"):
+    """Record a pool-level cooldown keyed by org_uuid without storing secrets or raw text.
+
+    Never shortens an existing later cooldown for the same org_uuid. Refuses to overwrite a
+    corrupt existing cooldown file. Returns the recorded cooldown dict, or None when `text`
+    is supplied without `until` and contains no recognized limit error.
+    """
+    now = time.time() if now is None else now
+    org = _validate_org_uuid(org_uuid)
+    if not org:
+        raise ValueError("invalid org_uuid")
+    parsed_reason = None
+    if text is not None:
+        parsed = parse_claude_pool_limit(text, now=now)
+        if parsed is None and until is None:
+            return None
+        if parsed is not None:
+            parsed_until, parsed_reason = parsed
+            if until is None:
+                until = parsed_until
+    if until is None:
+        resolved_until = now + CLAUDE_POOL_COOLDOWN_DEFAULT_SEC
+    else:
+        resolved_until = _usage_epoch(until)
+        if resolved_until is None or not math.isfinite(resolved_until) or resolved_until <= now:
+            raise ValueError("cooldown until must be a future timestamp")
+    safe_reason = _safe_cooldown_reason(reason if reason is not None else parsed_reason)
+    safe_source = _safe_cooldown_reason(source, fallback="cli")[:64]
+    target = path or claude_pool_cooldowns_path()
+    existing, err = load_claude_pool_cooldowns(now=now, path=target)
+    if err:
+        raise ValueError(err)
+    kept = existing.get(org)
+    if kept and kept["until"] > resolved_until:
+        entry = dict(kept)
+    else:
+        entry = {
+            "until": resolved_until,
+            "reason": safe_reason,
+            "recorded_at": now,
+            "source": safe_source,
+        }
+    existing[org] = entry
+    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".claude-pools-", suffix=".tmp", dir=os.path.dirname(target) or ".")
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"schema": 1, "pools": existing}, f, indent=2, sort_keys=True)
+            f.flush()
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return {"org_uuid": org, **entry, "until_local": local(entry["until"])}
+
+
+def _read_claude_cache_file(path):
+    """Read a claude-rate-limits.json file returning (dict_or_None, corrupt_error_or_None).
+
+    Missing file -> (None, None). Non-object valid JSON is treated as unusable without corrupt error
+    so existing malformed-cache peer tests continue to skip it. Syntax errors / OSError report error.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return None, None
+    except (OSError, ValueError) as exc:
+        return None, f"unreadable or invalid JSON ({type(exc).__name__})"
+    return (data, None) if isinstance(data, dict) else (None, None)
+
+
+def _host_org_uuid(host=None, state=None):
+    """Best-effort org_uuid for local (host=None) or remote host from cached rate-limit files."""
+    base = state or STATE
+    if host:
+        path = os.path.join(base, "hosts", host.lower(), "claude-rate-limits.json")
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", host) or host in (".", ".."):
+            return None
+        data, _ = _read_claude_cache_file(path)
+        org = (data or {}).get("org_uuid")
+        return org.strip() if isinstance(org, str) and org.strip() else None
+    data, _ = _read_claude_cache_file(os.path.join(base, "claude-rate-limits.json"))
+    org = (data or {}).get("org_uuid")
+    if isinstance(org, str) and org.strip():
+        return org.strip()
+    return read_claude_json().get("org_uuid")
+
+
+def claude_subscription_pools(now=None, ceiling=None, reserve=0.0, state=None, cooldowns_path=None):
+    """Group local and per-host Claude rate-limit readings by org_uuid subscription pool.
+
+    Returns {"pools": {org_uuid: pool_dict}, "host_pools": {host_lower: org_uuid},
+             "errors": [{"path", "error"}], "cooldown_error": str_or_None}.
+    """
+    now = time.time() if now is None else now
+    if ceiling is None:
+        ceiling = ceiling_for("claude")
+    base = state or STATE
+    cooldowns, cooldown_err = load_claude_pool_cooldowns(now=now, path=cooldowns_path)
+    errors = []
+    host_pools = {}
+    grouped = {}  # org_uuid -> {"hosts": set(), "readings": [], "mismatched_hosts": set()}
+    local_org = read_claude_json().get("org_uuid") if base == STATE else None
+
+    def ingest(host_name, path, fallback_org=None):
+        data, err = _read_claude_cache_file(path)
+        if err:
+            errors.append({"path": path, "host": host_name, "error": err})
+            return
+        if not data:
+            return
+        org = data.get("org_uuid")
+        if not (isinstance(org, str) and org.strip()):
+            org = fallback_org
+        org = _validate_org_uuid(org)
+        if not org:
+            return
+        bucket = grouped.setdefault(org, {"hosts": set(), "readings": [], "mismatched_hosts": set()})
+        bucket["hosts"].add(host_name)
+        host_pools[host_name.lower()] = org
+        if data.get("account_mismatch"):
+            bucket["mismatched_hosts"].add(host_name)
+            return
+        week = data.get("seven_day")
+        if not isinstance(week, dict):
+            return
+        pct = _percent_used(week.get("used_percentage"))
+        resets_at = epoch(week.get("resets_at"))
+        observed_at = epoch(data.get("_written_at"))
+        if pct is None or observed_at is None:
+            return
+        reading = fresh({"pct": pct, "resets_at": resets_at, "observed_at": observed_at}, now)
+        if reading:
+            reading["host"] = host_name
+            bucket["readings"].append(reading)
+
+    hosts_dir = os.path.join(base, "hosts")
+    try:
+        host_names = sorted(os.listdir(hosts_dir))
+    except OSError:
+        host_names = []
+    for name in host_names:
+        host_file = os.path.join(hosts_dir, name, "claude-rate-limits.json")
+        if os.path.isfile(host_file):
+            ingest(name, host_file)
+    local_file = os.path.join(base, "claude-rate-limits.json")
+    if os.path.isfile(local_file):
+        ingest(this_host(), local_file, fallback_org=local_org)
+
+    pools = {}
+    for org in sorted(set(grouped) | set(cooldowns)):
+        info = grouped.get(org, {"hosts": set(), "readings": [], "mismatched_hosts": set()})
+        readings = info["readings"]
+        cooldown = cooldowns.get(org)
+        pct = headroom_val = pace_val = resets_at = observed_at = None
+        mismatch = False
+        if readings:
+            future_resets = [r["resets_at"] for r in readings if r.get("resets_at") is not None and r["resets_at"] > now]
+            if len(future_resets) > 1 and max(future_resets) - min(future_resets) > MAX_POOL_RESET_GAP:
+                mismatch = True
+            # Freshest reading wins; tie-break conservatively by highest used percent.
+            best = max(readings, key=lambda r: (r["observed_at"], r["pct"]))
+            pct = best["pct"]
+            resets_at = best.get("resets_at")
+            observed_at = best["observed_at"]
+            headroom_val = round(max(ceiling - pct - reserve, 0.0), 1)
+            days = max((float(resets_at) - now) / 86400, MIN_DAYS) if resets_at else 7.0
+            pace_val = round(headroom_val / days, 1)
+        blocked_until = None
+        if cooldown:
+            verdict = "blocked"
+            blocked_until = cooldown["until"]
+            reason = (f"subscription pool {org} cooled down until {local(cooldown['until'])}: "
+                      f"{cooldown.get('reason') or 'pool cooldown'}")
+        elif mismatch:
+            verdict = "unknown"
+            reason = f"subscription pool {org} has disagreeing resets_at across hosts"
+        elif readings and pct + reserve >= ceiling:
+            verdict = "blocked"
+            blocked_until = resets_at
+            reason = (f"subscription pool {org} above ceiling ({pct:g}% + {reserve:g}% >= {ceiling:g}%)"
+                      + (f" until {local(resets_at)}" if resets_at else ""))
+        elif readings:
+            verdict = "allowed"
+            reason = None
+        else:
+            verdict = "unknown"
+            reason = f"no fresh reading for subscription pool {org}"
+        pools[org] = {
+            "org_uuid": org,
+            "hosts": sorted(info["hosts"]),
+            "verdict": verdict,
+            "weekly_used": pct,
+            "headroom": headroom_val,
+            "ceiling": ceiling,
+            "reserve": reserve,
+            "pace": pace_val,
+            "resets_at": resets_at,
+            "resets_local": local(resets_at) if resets_at else None,
+            "observed_at": observed_at,
+            "reading_age_min": round((now - observed_at) / 60, 1) if observed_at is not None else None,
+            "cooldown": ({**cooldown, "until_local": local(cooldown["until"])} if cooldown else None),
+            "blocked_until": blocked_until,
+            "blocked_until_local": local(blocked_until) if blocked_until else None,
+            "account_mismatch": mismatch,
+            "reason": reason,
+        }
+    return {
+        "pools": pools,
+        "host_pools": host_pools,
+        "errors": errors,
+        "cooldown_error": cooldown_err,
+    }
+
+
+def _claude_pool_block_result(org_uuid, cooldown, cooldown_err=None, host=None, reason=None,
+                              blocked_until=None, source=None):
+    """Structured pool-blocked verdict naming the org_uuid and reset time."""
+    if cooldown_err:
+        res = {
+            "provider": "claude",
+            "verdict": "blocked",
+            "reason": f"claude pool cooldown state error: {cooldown_err}",
+            "source": source or claude_pool_cooldowns_path(),
+            "reading_age_min": None,
+            "pool_blocked": True,
+            "pool_cooldown_error": True,
+        }
+    elif cooldown:
+        until = cooldown["until"]
+        res = {
+            "provider": "claude",
+            "verdict": "blocked",
+            "org_uuid": org_uuid,
+            "pool_blocked": True,
+            "pool_cooldown": True,
+            "blocked_until": until,
+            "blocked_until_local": local(until),
+            "resets_at": until,
+            "resets_local": local(until),
+            "reason": (f"subscription pool {org_uuid} cooled down until {local(until)}: "
+                       f"{cooldown.get('reason') or 'pool cooldown'}"),
+            "source": source or claude_pool_cooldowns_path(),
+            "reading_age_min": None,
+        }
+    else:
+        res = {
+            "provider": "claude",
+            "verdict": "blocked",
+            "org_uuid": org_uuid,
+            "pool_blocked": True,
+            "reason": reason or f"subscription pool {org_uuid} blocked",
+            "source": source or STATE,
+            "reading_age_min": None,
+        }
+        if blocked_until is not None:
+            res["blocked_until"] = blocked_until
+            res["blocked_until_local"] = local(blocked_until)
+            res["resets_at"] = blocked_until
+            res["resets_local"] = local(blocked_until)
+    if host:
+        res["host"] = host
+    return res
+
+
+def _fresher_peer_pool_block(org_uuid, reading_observed_at, ceiling, reserve, now, exclude_host=None,
+                             exclude_local=False):
+    """Return a pool-blocked dict when a fresher unflagged same-org peer reading is at/above ceiling."""
+    if not org_uuid:
+        return None
+    peers = _peers()
+    if not peers:
+        return None
+    caches = peers.same_org_caches(
+        STATE, org_uuid, read_claude_json().get("org_uuid"),
+        None if exclude_local else this_host(), exclude_host,
+    )
+    best = None
+    for peer_name, raw in caches:
+        week = raw.get("seven_day") if isinstance(raw.get("seven_day"), dict) else {}
+        pct = _percent_used(week.get("used_percentage"))
+        observed = epoch(raw.get("_written_at"))
+        resets_at = epoch(week.get("resets_at"))
+        if pct is None or observed is None:
+            continue
+        r = fresh({"pct": pct, "resets_at": resets_at, "observed_at": observed}, now)
+        if not r:
+            continue
+        if reading_observed_at is not None and r["observed_at"] <= reading_observed_at:
+            continue
+        if best is None or (r["observed_at"], r["pct"]) > (best[0]["observed_at"], best[0]["pct"]):
+            best = (r, peer_name)
+    if not best:
+        return None
+    peer_r, peer_name = best
+    if peer_r["pct"] + reserve >= ceiling:
+        until = peer_r.get("resets_at")
+        reason = (f"subscription pool {org_uuid} above ceiling ({peer_r['pct']:g}% + {reserve:g}% >= {ceiling:g}%)"
+                  + (f" until {local(until)}" if until else "")
+                  + f" (peer {peer_name})")
+        return _claude_pool_block_result(
+            org_uuid, None, reason=reason, blocked_until=until,
+            source=f"same-org-pool:{peer_name}",
+        )
+    return None
 
 
 def claude_day_start(midnight, path=None):
@@ -1798,18 +2251,32 @@ def fetch_remote_claude(host, cap=None, ceiling=None, per_worker=None, auto=Fals
 def remote_claude_result(remote, cap, ceiling, now, per_worker=None, auto=False, role=None):
     """Evaluate Claude on a remote host. Falls back to a same-org peer when SSH fails or returns
     unknown/carried; a carried reading stands when no peer is fresh. Sets account_mismatch when
-    resets_at disagrees with peers by >3600s (#2843)."""
+    resets_at disagrees with peers by >3600s (#2843). Checks org_uuid pool cooldowns and pool
+    ceilings before allowing Claude (#3197)."""
     host_dir = _host_state_dir(remote)
     if host_dir is None:
         return {"provider": "claude", "host": remote, "verdict": "unknown",
                 "reason": f"invalid host name: {remote}", "source": STATE, "reading_age_min": None}
+    cooldowns, cooldown_err = load_claude_pool_cooldowns(now)
+    if cooldown_err:
+        return _claude_pool_block_result(None, None, cooldown_err=cooldown_err, host=remote)
     host_path = os.path.join(host_dir, "claude-rate-limits.json")
+    cached_data, cache_err = _read_claude_cache_file(host_path)
+    cached_org = (cached_data or {}).get("org_uuid")
+    if isinstance(cached_org, str) and cached_org.strip():
+        cached_org = cached_org.strip()
+        if cached_org in cooldowns:
+            return _claude_pool_block_result(cached_org, cooldowns[cached_org], host=remote)
+    else:
+        cached_org = None
     raw = claude_reading(path=host_path)
     reading = fresh(raw, now)
     if not reading:
         payload, failure = fetch_remote_claude(remote, cap=cap, ceiling=ceiling, per_worker=per_worker,
                                                auto=auto, role=role)
-        org_uuid = (payload or {}).get("org_uuid")
+        org_uuid = (payload or {}).get("org_uuid") or cached_org
+        if isinstance(org_uuid, str) and org_uuid.strip() in cooldowns:
+            return _claude_pool_block_result(org_uuid.strip(), cooldowns[org_uuid.strip()], host=remote)
         known = payload is not None and payload["verdict"] != "unknown"
         carried = known and bool(payload.get("carried"))
         peer_reading = peer_host = None
@@ -1827,6 +2294,10 @@ def remote_claude_result(remote, cap, ceiling, now, per_worker=None, auto=False,
                 save_remote_claude_reading(remote, pct, payload.get("resets_at"), observed, org_uuid=org_uuid)
             result = {**payload, "provider": "claude", "host": remote,
                       "source": f"ssh:{remote} ({payload.get('source') or 'usage-gate'})"}
+            if org_uuid and not result.get("org_uuid"):
+                result["org_uuid"] = org_uuid
+            if result.get("verdict") == "blocked" and org_uuid:
+                result["pool_blocked"] = True
             if mismatch_hint:
                 result["account_mismatch"] = True
                 result["account_mismatch_hint"] = mismatch_hint
@@ -1844,16 +2315,33 @@ def remote_claude_result(remote, cap, ceiling, now, per_worker=None, auto=False,
             detail["running"] = running
             detail["headroom"] = round(max(ceiling - peer_reading["pct"] - reserve, 0.0), 1)
             detail["resets_local"] = local(detail.get("resets_at"))
+            if org_uuid:
+                detail["org_uuid"] = org_uuid
             if verdict == "blocked":
                 until = blocked_until(detail, now)
                 detail["blocked_until"], detail["blocked_until_local"] = until, local(until)
+                if org_uuid:
+                    detail["pool_blocked"] = True
+                    detail["reason"] = (
+                        f"subscription pool {org_uuid} above ceiling "
+                        f"({peer_reading['pct']:g}% + {reserve:g}% >= {ceiling:g}%)"
+                        + (f" until {detail['blocked_until_local']}" if until else "")
+                    )
             return {"provider": "claude", "verdict": verdict, **detail}
         prev_t = epoch((raw or {}).get("observed_at"))
         reason = failure if payload is None else (
             f"non-authoritative: {payload.get('reason') or 'remote returned non-authoritative reading'}")
-        return {"provider": "claude", "host": remote, "verdict": "unknown", "reason": reason,
-                "source": host_path,
-                "reading_age_min": round((now - prev_t) / 60, 1) if prev_t is not None else None}
+        if cache_err:
+            reason = f"{reason}; {host_path}: {cache_err}"
+        res = {"provider": "claude", "host": remote, "verdict": "unknown", "reason": reason,
+               "source": host_path,
+               "reading_age_min": round((now - prev_t) / 60, 1) if prev_t is not None else None}
+        if org_uuid:
+            res["org_uuid"] = org_uuid
+        return res
+    reading_org = reading.get("org_uuid") or cached_org
+    if reading_org and reading_org in cooldowns:
+        return _claude_pool_block_result(reading_org, cooldowns[reading_org], host=remote)
     today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
     state_path = os.path.join(host_dir, "claude.json")
     try:
@@ -1863,6 +2351,13 @@ def remote_claude_result(remote, cap, ceiling, now, per_worker=None, auto=False,
         state = None
     running, points = running_reserve("claude", per_worker, host=remote)
     reserve = round(points, 1)
+    if reading_org:
+        peer_block = _fresher_peer_pool_block(
+            reading_org, epoch(reading.get("observed_at")), ceiling, reserve, now, exclude_host=remote,
+        )
+        if peer_block:
+            peer_block["host"] = remote
+            return peer_block
     verdict, detail, new = decide(reading, state, today, now, cap, ceiling, reserve, None, auto, daily_cap=False)
     if new is not state and new:
         try:
@@ -1878,9 +2373,18 @@ def remote_claude_result(remote, cap, ceiling, now, per_worker=None, auto=False,
     detail["running"] = running
     detail["headroom"] = round(max(ceiling - reading["pct"] - reserve, 0.0), 1)
     detail["resets_local"] = local(detail.get("resets_at"))
+    if reading_org:
+        detail["org_uuid"] = reading_org
     if verdict == "blocked":
         until = blocked_until(detail, now)
         detail["blocked_until"], detail["blocked_until_local"] = until, local(until)
+        if reading_org:
+            detail["pool_blocked"] = True
+            detail["reason"] = (
+                f"subscription pool {reading_org} above ceiling "
+                f"({reading['pct']:g}% + {reserve:g}% >= {ceiling:g}%)"
+                + (f" until {detail['blocked_until_local']}" if until else "")
+            )
     return {"provider": "claude", "verdict": verdict, **detail}
 
 
@@ -1916,8 +2420,20 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
             return paused_result(provider, pause)
     if provider == "grok":
         return grok_result(host, max_live)
+    claude_cooldowns = {}
+    if provider == "claude":
+        claude_cooldowns, cooldown_err = load_claude_pool_cooldowns(now)
+        if cooldown_err:
+            return _claude_pool_block_result(
+                None, None, cooldown_err=cooldown_err,
+                host=remote_host(host) if host else None,
+            )
     if provider == "claude" and (remote := remote_host(host)):
         return remote_claude_result(remote, cap, ceiling, now, per_worker=per_worker, auto=auto, role=role)
+    if provider == "claude":
+        local_org = _host_org_uuid(host=None)
+        if local_org and local_org in claude_cooldowns:
+            return _claude_pool_block_result(local_org, claude_cooldowns[local_org])
     if provider == "antigravity":
         remote = remote_agy_host
         if READERS[provider] is antigravity_reading:
@@ -2029,6 +2545,27 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
         org_uuid = (reading or {}).get("org_uuid") or read_claude_json().get("org_uuid")
         if org_uuid:  # also without a reading: the coordinator needs it to find a same-org peer
             result["org_uuid"] = org_uuid
+        if org_uuid and org_uuid in claude_cooldowns:
+            return _claude_pool_block_result(org_uuid, claude_cooldowns[org_uuid])
+        if org_uuid and reading and result["verdict"] == "allowed":
+            peer_block = _fresher_peer_pool_block(
+                org_uuid, epoch(reading.get("observed_at")), ceiling, reserve, now, exclude_local=True,
+            )
+            if peer_block:
+                return peer_block
+        if org_uuid and result["verdict"] == "blocked":
+            result["pool_blocked"] = True
+            if result.get("reason") == "weekly ceiling":
+                until_lbl = result.get("blocked_until_local")
+                result["reason"] = (
+                    f"subscription pool {org_uuid} above ceiling "
+                    f"({basis['pct']:g}% + {reserve:g}% >= {ceiling:g}%)"
+                    + (f" until {until_lbl}" if until_lbl else "")
+                )
+        if not basis and READERS.get("claude") is claude_reading:
+            _, local_cache_err = _read_claude_cache_file(os.path.join(STATE, "claude-rate-limits.json"))
+            if local_cache_err:
+                result["reason"] = f"{result.get('reason') or 'no reading'}; claude-rate-limits.json: {local_cache_err}"
         mismatch_hint = reading and _check_org_mismatch(result.get("resets_at"), org_uuid, now, exclude_local=True)
         if mismatch_hint:
             result["account_mismatch"] = True
@@ -2655,8 +3192,14 @@ def candidate_reason(candidate):
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["check", "show", "pick", "banner", "exhausted", "publish", "link", "family"])
+    ap.add_argument("cmd", choices=["check", "show", "pick", "banner", "exhausted", "publish", "link", "family",
+                                    "pools", "pool-cooldown"])
     ap.add_argument("--agent")
+    ap.add_argument("--org-uuid", help="Claude subscription org_uuid for pool-cooldown")
+    ap.add_argument("--until", help="Cooldown reset time (ISO-8601 or epoch seconds) for pool-cooldown")
+    ap.add_argument("--reason", help="Short non-secret reason label for pool-cooldown")
+    ap.add_argument("--from-stdin", action="store_true",
+                    help="pool-cooldown: parse stdin for monthly spend limit / usageLimitReached / rate limit and resetsAt")
     ap.add_argument("--host", action="append", default=[])
     ap.add_argument("--provider", choices=["claude", "cursor", "antigravity", "grok"])
     ap.add_argument("--model", help="Antigravity model id (pool), or Cursor model checked against included usage")
@@ -2696,6 +3239,47 @@ def main(argv=None):
         return 0
     if a.cmd == "publish":
         return publish(a.host)
+    if a.cmd == "pool-cooldown":
+        if not a.org_uuid:
+            ap.error("pool-cooldown requires --org-uuid")
+        text = sys.stdin.read() if a.from_stdin else None
+        try:
+            recorded = record_claude_pool_cooldown(
+                a.org_uuid, until=a.until, reason=a.reason, text=text, source="cli",
+            )
+        except (OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if recorded is None:
+            print("no claude limit error found")
+            return 1
+        print(json.dumps(recorded))
+        return 0
+    if a.cmd == "pools":
+        ceiling = a.ceiling if a.ceiling is not None else ceiling_for("claude", a.role)
+        reserve = a.reserve if a.reserve is not None else 0.0
+        report = claude_subscription_pools(ceiling=ceiling, reserve=reserve)
+        if a.json:
+            print(json.dumps(report))
+        else:
+            if report["cooldown_error"]:
+                print(f"ERROR: {report['cooldown_error']}")
+            for org, p in report["pools"].items():
+                hr = "-" if p["headroom"] is None else f"{p['headroom']:g}%"
+                used = "-" if p["weekly_used"] is None else f"{p['weekly_used']:g}%"
+                hosts = ",".join(p["hosts"]) or "-"
+                extra = f" ({p['reason']})" if p["reason"] else ""
+                print(f"{org}  {p['verdict']}  used={used}  headroom={hr}  hosts={hosts}{extra}")
+            if not report["pools"] and not report["cooldown_error"]:
+                print("no claude subscription pools found")
+        if report["cooldown_error"]:
+            return 3
+        pools = list(report["pools"].values())
+        if any(p["verdict"] == "allowed" for p in pools):
+            return 0
+        if pools and all(p["verdict"] == "blocked" for p in pools):
+            return 3
+        return 4
     if a.cmd == "banner":
         pool = record_quota_banner(sys.stdin.read())
         print(pool or "no quota banner found")

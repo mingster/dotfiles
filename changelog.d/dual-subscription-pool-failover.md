@@ -1,0 +1,2 @@
+- Group Claude rate-limit readings by `org_uuid` subscription pool in `script/usage-gate.py`, add `pools` and `pool-cooldown` commands with bounded default cooldowns and secret-safe reason storage, and block Claude across all hosts in a cooled-down or above-ceiling pool while keeping non-Claude providers allowed (#3197).
+- Update `script/worker-placement.py` to rank healthy Claude `org_uuid` pools by headroom, fail over automatically from cooled-down pools, and fail closed for Claude when all pools are cooled down, exhausted, or unreadable (#3197).

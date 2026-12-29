@@ -15,6 +15,7 @@ with open(_CONFIG_DIR + "/usage-gate.config.json", "w") as _f:
 os.environ["USAGE_GATE_CONFIG"] = _CONFIG_DIR + "/usage-gate.config.json"
 os.environ["USAGE_GATE_FLEET_PAUSES"] = _CONFIG_DIR + "/no-fleet-pauses.json"
 os.environ["USAGE_GATE_RUNTIME_PAUSES"] = _CONFIG_DIR + "/no-runtime-pauses.json"
+os.environ["USAGE_GATE_CLAUDE_POOLS"] = _CONFIG_DIR + "/no-claude-pools.json"
 
 spec = importlib.util.spec_from_file_location("ug", os.path.join(os.path.dirname(__file__), "..", "usage-gate.py"))
 ug = importlib.util.module_from_spec(spec); spec.loader.exec_module(ug)
@@ -1742,6 +1743,7 @@ class RealReadingPolicy(unittest.TestCase):
         gate = self.gate
         with mock.patch.dict(gate.READERS, {"claude": lambda: None}), \
                 mock.patch.object(gate, "refresh_reading", return_value={"pct": 93, "resets_at": FUT, "observed_at": NOW}), \
+                mock.patch.object(gate, "read_claude_json", return_value={}), \
                 mock.patch.object(gate, "live_workers", return_value=rows(2)):
             result = gate.run("claude", .1, 95, now=NOW)
         self.assertEqual((result["verdict"], result["reserve"], result["reason"]), ("blocked", 2, "weekly ceiling"))
@@ -4926,3 +4928,216 @@ class PublishMismatchGuard(unittest.TestCase):
                 mock.patch.object(ug.subprocess, "run", return_value=mock.Mock(returncode=0)):
             rc = ug.publish(["somehost"])
         self.assertNotEqual(rc, 4)
+
+
+class ClaudeSubscriptionPools3197(unittest.TestCase):
+    """#3197: dual-subscription org_uuid pool grouping, cooldowns, and fail-closed verdicts."""
+
+    POOL_1 = "11111111-1111-1111-1111-111111111111"
+    POOL_2 = "22222222-2222-2222-2222-222222222222"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.old_state = ug.STATE
+        ug.STATE = self.tmp
+        self.addCleanup(setattr, ug, "STATE", self.old_state)
+        self.pools_path = os.path.join(self.tmp, "claude-pool-cooldowns.json")
+        self.env_patch = mock.patch.dict(os.environ, {"USAGE_GATE_CLAUDE_POOLS": self.pools_path})
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+
+    def _write_host(self, host, pct, org_uuid, resets_at=FUT, observed_at=None):
+        host_dir = os.path.join(self.tmp, "hosts", host)
+        os.makedirs(host_dir, exist_ok=True)
+        with open(os.path.join(host_dir, "claude-rate-limits.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "_written_at": int(NOW if observed_at is None else observed_at),
+                "org_uuid": org_uuid,
+                "seven_day": {"used_percentage": pct, "resets_at": resets_at},
+            }, f)
+
+    def test_groups_hosts_by_org_uuid_and_aggregates_freshest_headroom(self):
+        # Pool 1: pool1-a (fresher 89% used -> 10% headroom), pool1-b (older 70%), pool1-c (stale 20%)
+        self._write_host("pool1-a", 89.0, self.POOL_1, observed_at=NOW - 30)
+        self._write_host("pool1-b", 70.0, self.POOL_1, observed_at=NOW - 300)
+        self._write_host("pool1-c", 20.0, self.POOL_1, observed_at=NOW - 3000)
+        # Pool 2: pool2-a (55% used -> 44% headroom), pool2-b (older 50%)
+        self._write_host("pool2-a", 55.0, self.POOL_2, observed_at=NOW - 60)
+        self._write_host("pool2-b", 50.0, self.POOL_2, observed_at=NOW - 180)
+        with mock.patch.object(ug, "read_claude_json", return_value={}):
+            report = ug.claude_subscription_pools(now=NOW, ceiling=99.0)
+        self.assertIsNone(report["cooldown_error"])
+        self.assertEqual(report["errors"], [])
+        p1 = report["pools"][self.POOL_1]
+        p2 = report["pools"][self.POOL_2]
+        self.assertEqual(p1["hosts"], ["pool1-a", "pool1-b", "pool1-c"])
+        self.assertEqual((p1["verdict"], p1["weekly_used"], p1["headroom"]), ("allowed", 89.0, 10.0))
+        self.assertEqual(p2["hosts"], ["pool2-a", "pool2-b"])
+        self.assertEqual((p2["verdict"], p2["weekly_used"], p2["headroom"]), ("allowed", 55.0, 44.0))
+        self.assertEqual(report["host_pools"]["pool1-a"], self.POOL_1)
+        self.assertEqual(report["host_pools"]["pool2-a"], self.POOL_2)
+
+    def test_record_cooldown_parses_spend_and_usage_limits_without_storing_secrets(self):
+        reset_iso = "2001-09-10T01:46:40Z"
+        secret_text = (
+            'Error: You reached your monthly spend limit. "resetsAt": "' + reset_iso + '" '
+            'Authorization: Bearer sk-secret-token-1234567890abcdef'
+        )
+        rec = ug.record_claude_pool_cooldown(self.POOL_1, text=secret_text, now=NOW, source="probe")
+        self.assertEqual(rec["reason"], "monthly spend limit")
+        self.assertAlmostEqual(rec["until"], ug.epoch(reset_iso), delta=1)
+        raw_file = open(self.pools_path, encoding="utf-8").read()
+        self.assertNotIn("sk-secret-token", raw_file)
+        self.assertNotIn("Bearer", raw_file)
+        self.assertNotIn("Authorization", raw_file)
+        self.assertEqual(os.stat(self.pools_path).st_mode & 0o777, 0o600)
+
+        # Shorter cooldown never overrides an existing later one.
+        kept = ug.record_claude_pool_cooldown(
+            self.POOL_1, until=NOW + 60, reason="rate limit", now=NOW,
+        )
+        self.assertAlmostEqual(kept["until"], ug.epoch(reset_iso), delta=1)
+
+        # usageLimitReached without resetsAt gets bounded default cooldown (3600s).
+        rec2 = ug.record_claude_pool_cooldown(
+            self.POOL_2, text="usageLimitReached token=supersecret123", now=NOW,
+        )
+        self.assertEqual(rec2["reason"], "usageLimitReached")
+        self.assertAlmostEqual(rec2["until"], NOW + ug.CLAUDE_POOL_COOLDOWN_DEFAULT_SEC, delta=1)
+        raw_file2 = open(self.pools_path, encoding="utf-8").read()
+        self.assertNotIn("supersecret123", raw_file2)
+
+        # Non-limit text without --until returns None and does not modify the file.
+        self.assertIsNone(ug.record_claude_pool_cooldown(self.POOL_2, text="network reset by peer", now=NOW))
+
+        # Secret-bearing explicit reason is sanitized to fallback label.
+        rec3 = ug.record_claude_pool_cooldown(
+            "org-sanitize-test", until=NOW + 7200, reason="Bearer sk-ant-api03-abcdef123456", now=NOW,
+        )
+        self.assertEqual(rec3["reason"], "pool cooldown")
+
+    def test_pool_cooldown_blocks_only_that_pool_and_keeps_antigravity_allowed(self):
+        self._write_host("pool1-a", 20.0, self.POOL_1, observed_at=NOW - 30)
+        self._write_host("pool1-b", 20.0, self.POOL_1, observed_at=NOW - 30)
+        self._write_host("pool2-a", 55.0, self.POOL_2, observed_at=NOW - 30)
+        ug.record_claude_pool_cooldown(self.POOL_1, until=FUT, reason="monthly spend limit", now=NOW)
+        agy_pools = {"gemini-pro": {"pct": 10.0, "resets_at": FUT, "observed_at": NOW}}
+        with mock.patch.object(ug, "this_host", return_value="coord"), \
+                mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)), \
+                mock.patch.object(ug, "read_claude_json", return_value={}), \
+                mock.patch.dict(ug.READERS, {"antigravity": lambda: agy_pools}):
+            for h in ("pool1-a", "pool1-b"):
+                res = ug.run("claude", None, 99.0, now=NOW, host=h)
+                self.assertEqual(res["verdict"], "blocked")
+                self.assertTrue(res["pool_blocked"])
+                self.assertTrue(res["pool_cooldown"])
+                self.assertEqual(res["org_uuid"], self.POOL_1)
+                self.assertIn(self.POOL_1, res["reason"])
+                self.assertIn("monthly spend limit", res["reason"])
+                self.assertEqual(res["blocked_until"], FUT)
+
+                # Non-Claude provider remains allowed on pool #1 hardware.
+                agy_res = ug.run("antigravity", None, 90.0, now=NOW, model="gemini-4-neon-high", host=h)
+                self.assertEqual(agy_res["verdict"], "allowed")
+
+            # Pool #2 remains allowed for Claude.
+            res2 = ug.run("claude", None, 99.0, now=NOW, host="pool2-a")
+            self.assertEqual(res2["verdict"], "allowed")
+            self.assertEqual(res2["org_uuid"], self.POOL_2)
+            self.assertEqual(res2["headroom"], 44.0)
+
+    def test_fresher_peer_above_ceiling_blocks_other_host_in_same_pool(self):
+        self._write_host("pool1-a", 99.0, self.POOL_1, observed_at=NOW - 10)
+        self._write_host("pool1-b", 40.0, self.POOL_1, observed_at=NOW - 120)
+        self._write_host("pool2-a", 55.0, self.POOL_2, observed_at=NOW - 10)
+        with mock.patch.object(ug, "this_host", return_value="coord"), \
+                mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)), \
+                mock.patch.object(ug, "read_claude_json", return_value={}):
+            res_p1b = ug.run("claude", None, 99.0, now=NOW, host="pool1-b")
+            self.assertEqual(res_p1b["verdict"], "blocked")
+            self.assertTrue(res_p1b["pool_blocked"])
+            self.assertEqual(res_p1b["org_uuid"], self.POOL_1)
+            self.assertIn(self.POOL_1, res_p1b["reason"])
+            self.assertEqual(res_p1b["blocked_until"], FUT)
+            res_p2a = ug.run("claude", None, 99.0, now=NOW, host="pool2-a")
+            self.assertEqual(res_p2a["verdict"], "allowed")
+
+    def test_ssh_allowed_payload_still_blocked_when_org_pool_cooled_down(self):
+        ug.record_claude_pool_cooldown(self.POOL_1, until=FUT, reason="monthly spend limit", now=NOW)
+        payload = {"verdict": "allowed", "weekly_used": 10.0, "resets_at": FUT,
+                   "org_uuid": self.POOL_1, "reading_age_min": 0.5}
+        with mock.patch.object(ug, "fetch_remote_claude", return_value=(payload, None)):
+            res = ug.remote_claude_result("pool1-b", None, 99.0, NOW)
+        self.assertEqual(res["verdict"], "blocked")
+        self.assertTrue(res["pool_cooldown"])
+        self.assertEqual(res["org_uuid"], self.POOL_1)
+        self.assertFalse(os.path.exists(ug.remote_claude_path("pool1-b")))
+
+    def test_corrupt_pool_cooldown_file_fails_closed_for_claude_only(self):
+        agy_pools = {"gemini-pro": {"pct": 10.0, "resets_at": FUT, "observed_at": NOW}}
+        for body in (
+            "{not valid json",
+            "[]",
+            json.dumps({"schema": 1, "pools": "bad"}),
+            json.dumps({"schema": 1, "pools": {self.POOL_1: {"until": "not-a-date"}}}),
+            json.dumps({"schema": 1, "pools": {self.POOL_1: {"until": True}}}),
+        ):
+            with self.subTest(body=body):
+                with open(self.pools_path, "w", encoding="utf-8") as f:
+                    f.write(body)
+                with mock.patch.object(ug, "this_host", return_value="coord"), \
+                        mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)), \
+                        mock.patch.dict(ug.READERS, {"antigravity": lambda: agy_pools}):
+                    local_res = ug.run("claude", None, 99.0, now=NOW)
+                    remote_res = ug.run("claude", None, 99.0, now=NOW, host="pool1-a")
+                    agy_res = ug.run("antigravity", None, 90.0, now=NOW, model="gemini-4-neon-high", host="pool1-a")
+                self.assertEqual(local_res["verdict"], "blocked")
+                self.assertTrue(local_res["pool_cooldown_error"])
+                self.assertEqual(remote_res["verdict"], "blocked")
+                self.assertTrue(remote_res["pool_cooldown_error"])
+                self.assertEqual(agy_res["verdict"], "allowed")
+                with self.assertRaises(ValueError):
+                    ug.record_claude_pool_cooldown(self.POOL_2, until=FUT, now=NOW)
+
+    def test_corrupt_rate_limit_cache_reported_and_fails_closed(self):
+        host_dir = os.path.join(self.tmp, "hosts", "pool1-a")
+        os.makedirs(host_dir, exist_ok=True)
+        with open(os.path.join(host_dir, "claude-rate-limits.json"), "w", encoding="utf-8") as f:
+            f.write("{corrupt json")
+        report = ug.claude_subscription_pools(now=NOW, ceiling=99.0)
+        self.assertEqual(len(report["errors"]), 1)
+        self.assertEqual(report["errors"][0]["host"], "pool1-a")
+        with mock.patch.object(ug, "this_host", return_value="coord"), \
+                mock.patch.object(ug, "fetch_remote_claude", return_value=(None, "ssh failed")):
+            res = ug.run("claude", None, 99.0, now=NOW, host="pool1-a")
+        self.assertEqual(res["verdict"], "unknown")
+        self.assertIn("unreadable or invalid JSON", res["reason"])
+
+    def test_cli_pools_and_pool_cooldown_exit_codes(self):
+        real_now = time.time()
+        self._write_host("pool1-a", 80.0, self.POOL_1, resets_at=real_now + 86400, observed_at=real_now)
+        self._write_host("pool2-a", 55.0, self.POOL_2, resets_at=real_now + 86400, observed_at=real_now)
+        buf = io.StringIO()
+        with mock.patch.object(ug, "read_claude_json", return_value={}), contextlib.redirect_stdout(buf):
+            rc = ug.main(["pools", "--json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["pools"][self.POOL_2]["headroom"], 44.0)
+
+        # Record cooldown for both pools via CLI and verify exit 3.
+        with mock.patch.object(sys, "stdin", io.StringIO("monthly spend limit")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ug.main(["pool-cooldown", "--org-uuid", self.POOL_1, "--from-stdin"]), 0)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ug.main([
+                "pool-cooldown", "--org-uuid", self.POOL_2, "--until", str(int(time.time() + 3600)),
+                "--reason", "usageLimitReached",
+            ]), 0)
+        buf2 = io.StringIO()
+        with mock.patch.object(ug, "read_claude_json", return_value={}), contextlib.redirect_stdout(buf2):
+            rc2 = ug.main(["pools", "--json"])
+        self.assertEqual(rc2, 3)
+        p_after = json.loads(buf2.getvalue())["pools"]
+        self.assertEqual(p_after[self.POOL_1]["verdict"], "blocked")
+        self.assertEqual(p_after[self.POOL_2]["verdict"], "blocked")

@@ -1332,15 +1332,15 @@ class UsageGateHeadroomFiltering(unittest.TestCase):
             ['check', '--provider', 'claude', '--host', 'host-remote'],
         ])
 
-    def test_all_blocked_and_all_unknown_keep_load_order(self):
+    def test_all_blocked_and_all_unknown_fail_closed(self):
         for code, label in ((3, 'blocked'), (4, 'unknown')):
             with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
                 stub = self._make_gate_stub(Path(tmp), {'*': code})
                 res, err = self._run_pick({'host-a': 0.5, 'host-b': 3.0}, agent='claude', gate_stub=stub)
-                self.assertTrue(res.get('ok'), res)
-                self.assertEqual(res.get('host'), 'host-a')
+                self.assertFalse(res.get('ok'), res)
+                self.assertTrue(res.get('claude_blocked'), res)
                 self.assertIn(f'skip host-a (claude usage gate: {label})', err)
-                self.assertIn('no eligible host passes the claude usage gate; placing by load', err)
+                self.assertIn('all pools cooled down, exhausted, or unreadable', res.get('reason', ''))
 
     def test_timeout_skips_first_host_and_moves_to_next(self):
         import subprocess
@@ -1431,6 +1431,183 @@ class UsageGateHeadroomFiltering(unittest.TestCase):
             res, _ = self._run_pick({'host-a': 0.5, 'host-b': 3.0}, agent='claude/opus', gate_stub=stub)
         self.assertTrue(res.get('ok'), res)
         self.assertEqual(res.get('host'), 'host-b')
+
+
+class DualSubscriptionPoolPlacement3197(unittest.TestCase):
+    """#3197: dual org_uuid pool headroom preference, spend-limit failover, and fail-closed Claude placement."""
+
+    POOL_1 = '11111111-1111-1111-1111-111111111111'
+    POOL_2 = '22222222-2222-2222-2222-222222222222'
+
+    def _write_host_cache(self, state_dir, host, pct, org_uuid, resets_at=None, observed_at=None):
+        import json
+        import time
+
+        now = time.time()
+        path = Path(state_dir) / 'hosts' / host.lower() / 'claude-rate-limits.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            '_written_at': int(now if observed_at is None else observed_at),
+            'org_uuid': org_uuid,
+            'seven_day': {
+                'used_percentage': pct,
+                'resets_at': now + 86400 if resets_at is None else resets_at,
+            },
+        }), encoding='utf-8')
+        return path
+
+    def _run_pick_cli(self, tmp_path, loads, agent, state_dir, pools_path):
+        import json
+        import os
+        import subprocess
+        import sys
+
+        helper = UsageGateHeadroomFiltering()
+        script_dir = Path(wp.__file__).resolve().parent
+        wp_py = script_dir / 'worker-placement.py'
+        ug_cfg = script_dir / 'usage-gate.config.json'
+        orca_stub = helper._make_orca_stub(tmp_path)
+        _, cfg_path = helper._make_fleet_config(tmp_path, loads)
+        home = tmp_path / 'home'
+        home.mkdir(exist_ok=True)
+        env = {
+            **os.environ,
+            'HOME': str(home),
+            'USAGE_GATE_STATE': str(state_dir),
+            'USAGE_GATE_CONFIG': str(ug_cfg),
+            'USAGE_GATE_CLAUDE_POOLS': str(pools_path),
+            'USAGE_GATE_FLEET_PAUSES': str(tmp_path / 'no-fleet.json'),
+            'USAGE_GATE_RUNTIME_PAUSES': str(tmp_path / 'no-runtime.json'),
+            'USAGE_GATE_SSH': '',
+            'USAGE_GATE_ORCA': str(orca_stub),
+            'WORKER_PLACEMENT_COUNT_WORKERS': '0',
+            'WORKER_PLACEMENT_SHIP_LOCAL': str(tmp_path / 'none.json'),
+            'AGY_UNAVAILABLE_STATE': str(tmp_path / 'agy-unavailable.json'),
+        }
+        proc = subprocess.run(
+            [sys.executable, str(wp_py), 'pick', '--json', '--agent', agent, '--config', str(cfg_path)],
+            capture_output=True, text=True, env=env, timeout=30, check=False,
+        )
+        return proc.returncode, json.loads(proc.stdout), proc.stderr
+
+    def test_prefers_healthier_org_uuid_pool_over_lower_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state = tmp_path / 'ug-state'
+            pools_path = tmp_path / 'claude-pool-cooldowns.json'
+            # Pool 1 has lower CPU load (0.2) but less headroom (10% left).
+            # Pool 2 has higher CPU load (2.5) but more headroom (44% left).
+            self._write_host_cache(state, 'pool1-a', 89.0, self.POOL_1)
+            self._write_host_cache(state, 'pool1-b', 89.0, self.POOL_1)
+            self._write_host_cache(state, 'pool2-a', 55.0, self.POOL_2)
+            rc, payload, _err = self._run_pick_cli(
+                tmp_path,
+                {'pool1-a': 0.2, 'pool1-b': 0.4, 'pool2-a': 2.5},
+                'claude',
+                state,
+                pools_path,
+            )
+        self.assertEqual(rc, 0, payload)
+        self.assertEqual(payload.get('host'), 'pool2-a')
+        self.assertEqual(payload.get('org_uuid'), self.POOL_2)
+        self.assertEqual(payload.get('headroom'), 44.0)
+
+    def test_pool1_spend_limit_cooldown_routes_claude_to_pool2_and_keeps_agy_on_pool1(self):
+        import json
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state = tmp_path / 'ug-state'
+            pools_path = tmp_path / 'claude-pool-cooldowns.json'
+            self._write_host_cache(state, 'pool1-a', 20.0, self.POOL_1)
+            self._write_host_cache(state, 'pool1-b', 20.0, self.POOL_1)
+            self._write_host_cache(state, 'pool2-a', 55.0, self.POOL_2)
+            pools_path.write_text(json.dumps({
+                'schema': 1,
+                'pools': {
+                    self.POOL_1: {
+                        'until': time.time() + 3600,
+                        'reason': 'monthly spend limit',
+                    },
+                },
+            }), encoding='utf-8')
+            rc_c, payload_c, err_c = self._run_pick_cli(
+                tmp_path,
+                {'pool1-a': 0.2, 'pool1-b': 0.4, 'pool2-a': 2.5},
+                'claude',
+                state,
+                pools_path,
+            )
+            # Antigravity is unaffected by pool #1 Claude cooldown and still picks lowest-load pool #1 host.
+            rc_a, payload_a, _err_a = self._run_pick_cli(
+                tmp_path,
+                {'pool1-a': 0.2, 'pool1-b': 0.4, 'pool2-a': 2.5},
+                'antigravity',
+                state,
+                pools_path,
+            )
+        self.assertEqual(rc_c, 0, payload_c)
+        self.assertEqual(payload_c.get('host'), 'pool2-a')
+        self.assertEqual(payload_c.get('org_uuid'), self.POOL_2)
+        self.assertIn('skip pool1-a (claude usage gate: blocked)', err_c)
+        self.assertIn('skip pool1-b (claude usage gate: blocked)', err_c)
+        self.assertEqual(rc_a, 0, payload_a)
+        self.assertEqual(payload_a.get('host'), 'pool1-a')
+
+    def test_both_pools_cooled_down_or_corrupt_state_fails_closed_for_claude(self):
+        import json
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state = tmp_path / 'ug-state'
+            pools_path = tmp_path / 'claude-pool-cooldowns.json'
+            self._write_host_cache(state, 'pool1-a', 20.0, self.POOL_1)
+            self._write_host_cache(state, 'pool2-a', 20.0, self.POOL_2)
+
+            # Case 1: Both pools cooled down -> Claude fails closed, Antigravity still allowed.
+            pools_path.write_text(json.dumps({
+                'schema': 1,
+                'pools': {
+                    self.POOL_1: {'until': time.time() + 3600, 'reason': 'monthly spend limit'},
+                    self.POOL_2: {'until': time.time() + 3600, 'reason': 'usageLimitReached'},
+                },
+            }), encoding='utf-8')
+            rc_c, payload_c, _ = self._run_pick_cli(
+                tmp_path, {'pool1-a': 0.2, 'pool2-a': 0.5}, 'claude', state, pools_path,
+            )
+            rc_a, payload_a, _ = self._run_pick_cli(
+                tmp_path, {'pool1-a': 0.2, 'pool2-a': 0.5}, 'antigravity', state, pools_path,
+            )
+            self.assertEqual(rc_c, 1)
+            self.assertFalse(payload_c.get('ok'))
+            self.assertTrue(payload_c.get('claude_blocked'))
+            self.assertIn(self.POOL_1, payload_c.get('reason', ''))
+            self.assertIn(self.POOL_2, payload_c.get('reason', ''))
+            self.assertEqual(rc_a, 0)
+            self.assertEqual(payload_a.get('host'), 'pool1-a')
+
+            # Case 2: Malformed pool cooldown JSON -> Claude fails closed.
+            pools_path.write_text('{broken json', encoding='utf-8')
+            rc_bad, payload_bad, _ = self._run_pick_cli(
+                tmp_path, {'pool1-a': 0.2, 'pool2-a': 0.5}, 'claude', state, pools_path,
+            )
+            self.assertEqual(rc_bad, 1)
+            self.assertFalse(payload_bad.get('ok'))
+            self.assertTrue(payload_bad.get('claude_blocked'))
+
+            # Case 3: Malformed claude-rate-limits.json on all hosts -> Claude fails closed.
+            pools_path.unlink()
+            for host in ('pool1-a', 'pool2-a'):
+                p = state / 'hosts' / host.lower() / 'claude-rate-limits.json'
+                p.write_text('{corrupt', encoding='utf-8')
+            rc_rl, payload_rl, _ = self._run_pick_cli(
+                tmp_path, {'pool1-a': 0.2, 'pool2-a': 0.5}, 'claude', state, pools_path,
+            )
+            self.assertEqual(rc_rl, 1)
+            self.assertFalse(payload_rl.get('ok'))
+            self.assertTrue(payload_rl.get('claude_blocked'))
 
 
 if __name__ == '__main__':

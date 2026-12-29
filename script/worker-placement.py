@@ -714,18 +714,48 @@ def load_usage_gate():
 GATE_CHECK_TIMEOUT = 30
 
 
-def claude_gate_verdict(environment: str | None) -> str | None:
-    """allowed, blocked or unknown from the same usage gate check the start runs; None, with a warning, when it broke."""
+def claude_gate_status(environment: str | None) -> tuple[str | None, float | None, str | None, str | None]:
+    """(verdict, headroom, org_uuid, reason) from usage-gate check for a Claude host.
+
+    Returns (None, None, None, None) with a warning when the gate binary fails unexpectedly.
+    """
     cli = os.environ.get('USAGE_GATE_CLI') or str(Path(__file__).resolve().parent / 'usage-gate.py')
     cmd = [sys.executable, cli, 'check', '--provider', 'claude'] + (['--host', environment] if environment else [])
     try:
-        code = subprocess.run(cmd, stdout=subprocess.DEVNULL, timeout=GATE_CHECK_TIMEOUT).returncode
-    except subprocess.TimeoutExpired:
-        return 'unknown'
-    verdict = {0: 'allowed', 3: 'blocked', 4: 'unknown'}.get(code)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=GATE_CHECK_TIMEOUT, check=False)
+    except (subprocess.TimeoutExpired, OSError):
+        return 'unknown', None, None, 'usage gate timeout or error'
+    verdict = {0: 'allowed', 3: 'blocked', 4: 'unknown'}.get(proc.returncode)
     if verdict is None:
-        print('worker-placement: warning: usage gate check failed (exit %s); placing by load only' % code, file=sys.stderr)
-    return verdict
+        print('worker-placement: warning: usage gate check failed (exit %s); placing by load only' % proc.returncode, file=sys.stderr)
+        return None, None, None, None
+    headroom: float | None = None
+    org_uuid: str | None = None
+    reason: str | None = None
+    raw = proc.stdout.strip() if isinstance(getattr(proc, 'stdout', None), str) else ''
+    if raw:
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict):
+            if payload.get('verdict') in ('allowed', 'blocked', 'unknown'):
+                verdict = payload['verdict']
+            hr = payload.get('headroom')
+            if not isinstance(hr, bool) and isinstance(hr, (int, float)) and math.isfinite(float(hr)):
+                headroom = float(hr)
+            raw_org = payload.get('org_uuid')
+            if isinstance(raw_org, str) and raw_org.strip():
+                org_uuid = raw_org.strip()
+            raw_reason = payload.get('reason')
+            if isinstance(raw_reason, str) and raw_reason.strip():
+                reason = raw_reason.strip()
+    return verdict, headroom, org_uuid, reason
+
+
+def claude_gate_verdict(environment: str | None) -> str | None:
+    """allowed, blocked or unknown from the same usage gate check the start runs; None, with a warning, when it broke."""
+    return claude_gate_status(environment)[0]
 
 
 def antigravity_gate_status(environment: str | None, model: str | None = None) -> tuple[str | None, float | None, bool]:
@@ -749,7 +779,7 @@ def antigravity_gate_status(environment: str | None, model: str | None = None) -
         return None, None, False
     headroom: float | None = None
     blind = False
-    raw = (proc.stdout or '').strip()
+    raw = proc.stdout.strip() if isinstance(getattr(proc, 'stdout', None), str) else ''
     if raw:
         try:
             payload = json.loads(raw)
@@ -1280,18 +1310,51 @@ def _pick_host(
         reason = 'heavy start held (light-only hosts: %s)' % ', '.join(held_light)
         print('worker-placement: ' + reason, file=sys.stderr)
         return {'ok': False, 'reason': reason, 'refusals': refusals}
+    claude_choice_meta: dict[str, object] = {}
     if (agent or '').lower().split('/', 1)[0] == 'claude' and len(candidates) > 1:
+        allowed_claude: list[tuple[tuple, float | None, str | None]] = []
+        blocked_reasons: dict[str, str] = {}
+        gate_broken = False
         for candidate in sorted(candidates):
             name = candidate[4]
-            verdict = claude_gate_verdict(None if name == local_host else name)
+            verdict, headroom_val, org_uuid, gate_reason = claude_gate_status(None if name == local_host else name)
             if verdict is None:
+                gate_broken = True
                 break
             if verdict == 'allowed':
-                candidates = [candidate]
-                break
-            print('worker-placement: skip %s (claude usage gate: %s)' % (name, verdict), file=sys.stderr)
-        else:
-            print('worker-placement: no eligible host passes the claude usage gate; placing by load', file=sys.stderr)
+                allowed_claude.append((candidate, headroom_val, org_uuid))
+            else:
+                refusals[name] = 'claude_%s' % verdict
+                blocked_reasons[name] = gate_reason or verdict
+                print('worker-placement: skip %s (claude usage gate: %s)' % (name, verdict), file=sys.stderr)
+        if not gate_broken:
+            if allowed_claude:
+                if weight_heavy and any(item[0][9] >= BIG_HOST_CORES for item in allowed_claude):
+                    allowed_claude = [item for item in allowed_claude if not item[0][0]]
+                pool_headroom: dict[str, float] = {}
+                for _cand, hr, org in allowed_claude:
+                    if org and hr is not None:
+                        pool_headroom[org] = max(pool_headroom[org], hr) if org in pool_headroom else hr
+                best_cand, best_hr, best_org = min(
+                    allowed_claude,
+                    key=lambda item: (
+                        0 if (item[1] is not None or (item[2] and item[2] in pool_headroom)) else 1,
+                        -(item[1] if item[1] is not None else pool_headroom.get(item[2] or '', 0.0)),
+                        item[0],
+                    ),
+                )
+                candidates = [best_cand]
+                if best_org:
+                    claude_choice_meta['org_uuid'] = best_org
+                if best_hr is not None:
+                    claude_choice_meta['headroom'] = best_hr
+            else:
+                detail = '; '.join('%s: %s' % (h, r) for h, r in sorted(blocked_reasons.items()))
+                reason = 'no eligible host passes the claude usage gate (all pools cooled down, exhausted, or unreadable)'
+                if detail:
+                    reason = '%s [%s]' % (reason, detail)
+                print('worker-placement: ' + reason, file=sys.stderr)
+                return {'ok': False, 'reason': reason, 'refusals': refusals, 'claude_blocked': True}
     agent_family, _, agent_model_part = (agent or '').strip().partition('/')
     effective_model = model or (agent_model_part.strip() or None)
     if agent_family.lower() in ('antigravity', 'agy') and effective_model and len(candidates) > 1:
@@ -1342,6 +1405,8 @@ def _pick_host(
             'task_kind': kind,
             'weight': 'heavy' if weight_heavy else 'light',
         }
+        if claude_choice_meta:
+            result.update(claude_choice_meta)
         if repo_selector and not is_local:
             mapped = translate_repo(config, host, repo_selector, repo_path=repo_path)
             if mapped:
