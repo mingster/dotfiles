@@ -1,0 +1,1 @@
+- feat(fleet-watch): batch open `needs-triage` issues per repo into one active `architect-pm` triage worker pass and enforce a 30-minute per-issue cooldown (bypassed when `updatedAt` advances) with fail-safe handling for missing or corrupt cooldown state (#3217)

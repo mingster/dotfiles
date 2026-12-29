@@ -8735,8 +8735,220 @@ def issue_scan_try_backlog_sweep(
 
 
 _TRIAGE_INTERVAL_HOURS = 2
+_TRIAGE_COOLDOWN_SECONDS = 30 * 60  # default 30-minute per-issue cooldown (#3217)
 _TRIAGE_LABELS = ('needs-triage', 'ready-for-human')
 _TRIAGE_BRIEF = Path(__file__).resolve().parent.parent / 'templates/agent-team/docs/agents/triage-worker-brief.md'
+
+
+def _state_dict(state, key):
+    """Return a dict at state[key], replacing missing or corrupt non-dict values safely."""
+    value = state.get(key)
+    if not isinstance(value, dict):
+        value = {}
+        state[key] = value
+    return value
+
+
+def _normalize_cooldown(raw):
+    """Return a finite non-negative cooldown in seconds, or default _TRIAGE_COOLDOWN_SECONDS."""
+    if isinstance(raw, bool):
+        return _TRIAGE_COOLDOWN_SECONDS
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _TRIAGE_COOLDOWN_SECONDS
+    if not math.isfinite(value) or value < 0:
+        return _TRIAGE_COOLDOWN_SECONDS
+    return value
+
+
+def triage_cooldown_seconds(config):
+    """Per-issue triage cooldown in seconds (default 30 min); invalid config falls back to default."""
+    raw = ((config or {}).get('issue_scan') or {}).get('triage_cooldown_seconds', _TRIAGE_COOLDOWN_SECONDS)
+    return _normalize_cooldown(raw)
+
+
+def _triage_stamp_epoch(stamp):
+    """Parse an ISO-8601 updatedAt string to epoch seconds, or None when missing or corrupt."""
+    if not isinstance(stamp, str) or not stamp.strip():
+        return None
+    try:
+        return datetime.datetime.fromisoformat(stamp.strip().replace('Z', '+00:00')).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _triage_attempt_entry(attempts_for_repo, number):
+    """Return the stored attempt dict for issue number, or None when missing or corrupt."""
+    if not isinstance(attempts_for_repo, dict):
+        return None
+    entry = attempts_for_repo.get(str(number))
+    if entry is None:
+        entry = attempts_for_repo.get(number)
+    return entry if isinstance(entry, dict) else None
+
+
+def _triage_issue_updated_after(updated_at, entry):
+    """True when issue updatedAt advanced past the stored attempt updated_at (or attempt time when absent)."""
+    if not isinstance(entry, dict):
+        return False
+    cur_ts = _triage_stamp_epoch(updated_at)
+    if cur_ts is None:
+        return False
+    prev_raw = entry.get('updated_at')
+    if prev_raw is not None and prev_raw != '':
+        prev_ts = _triage_stamp_epoch(prev_raw)
+        if prev_ts is None:
+            return False
+        return cur_ts > prev_ts
+    raw_at = entry.get('at')
+    if isinstance(raw_at, bool):
+        return False
+    try:
+        attempt_ts = float(raw_at)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(attempt_ts) and cur_ts > attempt_ts
+
+
+def _parse_issue_number(raw):
+    """Parse an issue number to int, rejecting bools and corrupt values."""
+    if isinstance(raw, bool):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def triage_eligible_issues(backlog, attempts_for_repo, now, cooldown_seconds=_TRIAGE_COOLDOWN_SECONDS):
+    """Filter a repo's {number: updatedAt} triage backlog to issues eligible for triage right now (#3217).
+
+    Issues attempted within cooldown_seconds whose updatedAt has not advanced are suppressed.
+    Missing or corrupt cooldown entries fail safe without raising so the pass continues.
+    """
+    if not isinstance(backlog, dict) or not backlog:
+        return {}
+    cooldown = _normalize_cooldown(cooldown_seconds)
+    try:
+        now_ts = float(now)
+        if not math.isfinite(now_ts):
+            now_ts = time.time()
+    except (TypeError, ValueError):
+        now_ts = time.time()
+
+    parsed = []
+    for raw_num, updated_at in backlog.items():
+        num = _parse_issue_number(raw_num)
+        if num is not None:
+            parsed.append((num, updated_at))
+
+    eligible = {}
+    for num, updated_at in sorted(parsed, key=lambda pair: pair[0]):
+        entry = _triage_attempt_entry(attempts_for_repo, num)
+        if entry is None:
+            eligible[num] = updated_at
+            continue
+        raw_at = entry.get('at')
+        if isinstance(raw_at, bool):
+            eligible[num] = updated_at
+            continue
+        try:
+            attempt_at = float(raw_at)
+        except (TypeError, ValueError):
+            eligible[num] = updated_at
+            continue
+        if not math.isfinite(attempt_at):
+            eligible[num] = updated_at
+            continue
+        prev_raw = entry.get('updated_at')
+        if prev_raw is not None and prev_raw != '' and _triage_stamp_epoch(prev_raw) is None:
+            eligible[num] = updated_at
+            continue
+        if _triage_issue_updated_after(updated_at, entry):
+            eligible[num] = updated_at
+            continue
+        if now_ts - attempt_at >= cooldown:
+            eligible[num] = updated_at
+    return eligible
+
+
+def triage_backlog_has_updated(backlog, attempts_for_repo):
+    """True when any issue in backlog has an updatedAt newer than its recorded triage attempt (#3217)."""
+    if not isinstance(backlog, dict) or not backlog or not isinstance(attempts_for_repo, dict):
+        return False
+    for raw_num, updated_at in backlog.items():
+        num = _parse_issue_number(raw_num)
+        if num is None:
+            continue
+        entry = _triage_attempt_entry(attempts_for_repo, num)
+        if entry is None:
+            continue
+        prev_raw = entry.get('updated_at')
+        if prev_raw is None or prev_raw == '':
+            continue
+        if _triage_issue_updated_after(updated_at, entry):
+            return True
+    return False
+
+
+def triage_record_attempts(state, repo, backlog, attempted, now):
+    """Record per-issue triage attempts for attempted issues and prune issues no longer in backlog (#3217)."""
+    if not isinstance(backlog, dict) or not isinstance(attempted, dict):
+        return
+    attempts = _state_dict(state, 'issue_scan_triage_attempts')
+    existing = attempts.get(repo)
+    existing = existing if isinstance(existing, dict) else {}
+    open_keys = {str(num) for num in (_parse_issue_number(k) for k in backlog) if num is not None}
+    updated = {}
+    for key, val in existing.items():
+        num = _parse_issue_number(key)
+        if num is not None and str(num) in open_keys and isinstance(val, dict):
+            updated[str(num)] = val
+    for raw_num, updated_at in attempted.items():
+        num = _parse_issue_number(raw_num)
+        if num is not None:
+            updated[str(num)] = {'at': float(now), 'updated_at': str(updated_at or '')}
+    attempts[repo] = updated
+
+
+def _worker_is_triage(worker):
+    """True when a worker row is a repo-level architect-pm triage or #0 sweep worker."""
+    title = str(worker.get('_task_title') or worker.get('title') or '').strip()
+    name = str(worker.get('name') or worker.get('workerName') or '').strip()
+    title_low = title.lower()
+    name_low = name.lower()
+    if title.startswith('#0|architect-pm'):
+        return True
+    if 'triage-architect-pm' in name_low or 'triage-architect-pm' in title_low:
+        return True
+    if 'triage' in title_low and ('architect-pm' in title_low or title.startswith('#0|')):
+        return True
+    return False
+
+
+def _worker_explicit_repo(worker):
+    """Explicit repo string on a worker row, if present."""
+    for candidate in (worker.get('repo'), (worker.get('projection') or {}).get('repo')):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
+
+
+def live_triage_worker_for_repo(repo, workers, config=None, origin_of=None):
+    """True when a live triage worker is already active for `repo` (#3217).
+
+    A live triage worker whose repo cannot be determined fails safe and refuses duplicate spawns.
+    """
+    for worker in workers or []:
+        if not isinstance(worker, dict) or not worker_row_is_live(worker):
+            continue
+        if not _worker_is_triage(worker):
+            continue
+        worker_repo = _worker_explicit_repo(worker) or repo_for_worker(worker, config, origin_of=origin_of)
+        if worker_repo is None or worker_repo == repo:
+            return True
+    return False
 
 
 def fetch_triage_backlog(repo, run=subprocess.run):
@@ -8787,13 +8999,24 @@ def triage_backlog_has_new(backlog, last):
         return True
 
 
+def _format_triage_brief(repo, issues=None):
+    """Triage worker brief, optionally listing the batched eligible issues for this repo (#3217)."""
+    text = _TRIAGE_BRIEF.read_text(encoding='utf-8').rstrip()
+    if issues:
+        nums = sorted({n for n in (_parse_issue_number(raw) for raw in issues) if n is not None})
+        if nums:
+            batch = ', '.join('#%d' % n for n in nums)
+            text = '%s\n\n## Triage batch\nRepository: %s\nBatched issues: %s' % (text, repo, batch)
+    return text + '\n'
+
+
 @_guard_missing_kickoff(lambda *_a, **_kw: '#0|architect-pm')
-def build_triage_command(config, repo, agent, model):
+def build_triage_command(config, repo, agent, model, issues=None):
     scan = config['issue_scan']
     root = _issue_scan_repo_root(config, repo)
     if not root:
         return None
-    spec_path = _write_issue_scan_spec(_with_preamble(_TRIAGE_BRIEF.read_text(encoding='utf-8'), 'architect-pm', repo=root))
+    spec_path = _write_issue_scan_spec(_with_preamble(_format_triage_brief(repo, issues=issues), 'architect-pm', repo=root))
     command = [
         'bash', _issue_scan_startup_script(config),
         '--run', scan['run'],
@@ -9372,10 +9595,11 @@ def issue_scan_try_triage(
     start_worker, list_backlog=None, pick_fn=None, persist_state=None, notices=None,
     host_loads=None,
 ):
-    """Idle seats and no ready issue: start one architect-pm triage worker per repo. It starts when unseen needs-triage issues appear, else once per interval.
+    """Idle seats and no ready issue: batch open needs-triage issues into one architect-pm triage worker per repo.
 
+    Starts when unseen or updated issues appear outside per-issue cooldown, else once per interval.
     With work_order.min_active set and fewer workers active than that, the interval is skipped and the
-    coordinator gets one status line (#1281)."""
+    coordinator gets one status line (#1281, #3217)."""
     log_bits = []
     scan = config.get('issue_scan') or {}
     order = work_order_settings(config, now, host_loads=host_loads, workers=workers)
@@ -9383,8 +9607,11 @@ def issue_scan_try_triage(
     urgent = order is not None and active < order[0]
     keeping = work_order_keeps_target(config, now)
     interval = float(scan.get('triage_interval_hours', _TRIAGE_INTERVAL_HOURS)) * 3600
-    last_starts = state.setdefault('issue_scan_triage_at', {})
-    last_seen = state.setdefault('issue_scan_triage_seen', {})
+    cooldown = triage_cooldown_seconds(config)
+    last_starts = _state_dict(state, 'issue_scan_triage_at')
+    last_seen = _state_dict(state, 'issue_scan_triage_seen')
+    attempts = _state_dict(state, 'issue_scan_triage_attempts')
+    started_repos = set()
     used = 0
     for repo in repos:
         if not _issue_scan_has_slot(host, config, admission, extra_starts + used):
@@ -9393,19 +9620,27 @@ def issue_scan_try_triage(
         if at_max_workers(config, workers, host_loads=host_loads):
             log_bits.append('triage_max_workers')
             break
-        try:
-            recent = now - float(last_starts.get(repo)) < interval
-        except (TypeError, ValueError):
+        if repo in started_repos or live_triage_worker_for_repo(repo, workers, config):
+            log_bits.append('triage_skip_live')
+            continue
+        repo_attempts = attempts.get(repo) if isinstance(attempts.get(repo), dict) else None
+        last_at = last_starts.get(repo)
+        if isinstance(last_at, bool):
             recent = False
+        else:
+            try:
+                recent = now - float(last_at) < interval
+            except (TypeError, ValueError):
+                recent = False
         backlog = None
         if recent and not urgent:
-            # The interval holds for a backlog the last start already saw; an issue it never saw is new work for
-            # the free seat, so it does not wait out the interval (#2321).
+            # The interval holds for a backlog the last start already saw; an unseen or updated issue is new work
+            # for the free seat, so it does not wait out the interval (#2321, #3217).
             backlog = (list_backlog or fetch_triage_backlog)(repo)
             if backlog is None:
                 log_bits.append('triage_list_failed')
                 continue
-            if not triage_backlog_has_new(backlog, last_seen.get(repo)):
+            if not triage_backlog_has_new(backlog, last_seen.get(repo)) and not triage_backlog_has_updated(backlog, repo_attempts):
                 log_bits.append('triage_skip_recent')
                 continue
         if backlog is None:
@@ -9416,7 +9651,18 @@ def issue_scan_try_triage(
         if not backlog:
             log_bits.append('triage_skip_no_backlog')
             continue
-        if triage_backlog_unchanged(backlog, last_seen.get(repo)):
+        has_updated = triage_backlog_has_updated(backlog, repo_attempts)
+        if isinstance(backlog, dict):
+            eligible = triage_eligible_issues(backlog, repo_attempts, now, cooldown)
+            if not eligible:
+                if triage_backlog_unchanged(backlog, last_seen.get(repo)):
+                    log_bits.append('triage_skip_unchanged')
+                else:
+                    log_bits.append('triage_skip_cooldown')
+                continue
+        else:
+            eligible = backlog
+        if not has_updated and triage_backlog_unchanged(backlog, last_seen.get(repo)):
             log_bits.append('triage_skip_unchanged')
             continue
         builder = (scan.get('agent') or 'claude', scan.get('model') or '')
@@ -9424,22 +9670,23 @@ def issue_scan_try_triage(
         if not chosen:
             log_bits.append('triage_pick_blocked')
             continue
-        command = build_triage_command(config, repo, chosen[0], chosen[1])
+        batch_issues = list(eligible) if isinstance(eligible, dict) else None
+        command = build_triage_command(config, repo, chosen[0], chosen[1], issues=batch_issues)
         if command is None:
             log_bits.append('triage_skip_root')
-            continue
-        if live_start_title(command, workers):
-            log_bits.append('triage_skip_live')
             continue
         if not start_allowed(start_cost(command)):
             log_bits.append('triage_budget=%s' % repo)
             continue
         if start_worker(command) == 0:
+            started_repos.add(repo)
             last_starts[repo] = now
             if isinstance(backlog, dict):
-                last_seen[repo] = {'at': now, 'issues': sorted(backlog)}
+                seen_nums = sorted({n for n in (_parse_issue_number(k) for k in backlog) if n is not None})
+                last_seen[repo] = {'at': now, 'issues': seen_nums}
+                triage_record_attempts(state, repo, backlog, eligible, now)
             used += 1
-            log_bits.append('triage_start=%d' % (len(backlog) if isinstance(backlog, dict) else backlog))
+            log_bits.append('triage_start=%d' % (len(eligible) if isinstance(eligible, dict) else eligible))
             if urgent and not keeping and notices is not None:
                 notices.append('work order: %d active, grill backlog' % active)
             count_worker_started()

@@ -15,6 +15,7 @@ set -e
 
 run_path="$ghbin:$run_path_saved"
 export WORKER_STARTUP_LOCK_DIR="$tmp/multilane-locks"
+export FLEET_WATCH_LOG_PATH="$tmp/fleet-watch.log"
 mkdir -p "$WORKER_STARTUP_LOCK_DIR"
 
 # Multi-lane test orca stub controlled via env vars:
