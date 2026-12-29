@@ -147,6 +147,172 @@ gh pr comment 9105 --repo example/repo --body "verified safe: idempotency key is
 run_ship --repo example/repo --pr 9105
 expect_pass "R19b: ship merges secops PASS+NOTES once addressed" "shipped PR 9105" "$SHIP_RC" "$SHIP_OUT"
 
+# #3236: PASS+NOTES counts only actual items under a Notes header, falling back when absent or empty.
+h6=$(r19_pr 9106 feat-r19-notes-section-4)
+gh pr comment 9106 --repo example/repo --body "Verdict: PASS+NOTES head=$h6 verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Verified all unit tests and fixtures locally.
+- Checked parser boundary cases
+- Checked retry backoff limits
+- Checked error messages
+- Checked clean exit paths
+
+Notes, none blocking:
+1. First follow-up note
+2. Second follow-up note
+3. Third follow-up note
+4. Fourth follow-up note" >/dev/null
+run_ship --repo example/repo --pr 9106
+expect_fail "R19b: summary + Notes, none blocking: + 4 numbered notes counts 4" "has 4 note(s), only 0 addressed" "$SHIP_RC" "$SHIP_OUT"
+
+gh pr comment 9106 --repo example/repo --body "- verified safe: note 1 checked in unit test
+- verified safe: note 2 covered by fixture
+- tracked in #3237" >/dev/null
+run_ship --repo example/repo --pr 9106
+expect_fail "R19b: 3 answers for 4 notes is still refused" "has 4 note(s), only 3 addressed" "$SHIP_RC" "$SHIP_OUT"
+
+gh pr comment 9106 --repo example/repo --body "- verified safe: note 4 confirmed safe" >/dev/null
+run_ship --repo example/repo --pr 9106
+expect_pass "R19b: 4 answers for 4 notes under Notes, none blocking: merges" "shipped PR 9106" "$SHIP_RC" "$SHIP_OUT"
+
+h7=$(r19_pr 9107 feat-r19-notes-not-blocking)
+gh pr comment 9107 --repo example/repo --body "Verdict: PASS+NOTES head=$h7 verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Verified end to end.
+- Summary bullet 1
+- Summary bullet 2
+
+Notes, not blocking:
+1. First non-blocking item
+2. Second non-blocking item" >/dev/null
+run_ship --repo example/repo --pr 9107
+expect_fail "R19b: Notes, not blocking: with summary above counts 2" "has 2 note(s), only 0 addressed" "$SHIP_RC" "$SHIP_OUT"
+gh pr comment 9107 --repo example/repo --body "verified safe: item 1 checked
+tracked in #3238" >/dev/null
+run_ship --repo example/repo --pr 9107
+expect_pass "R19b: Notes, not blocking: merges after 2 answers" "shipped PR 9107" "$SHIP_RC" "$SHIP_OUT"
+
+h8=$(r19_pr 9108 feat-r19-notes-colon-and-wrap)
+gh pr comment 9108 --repo example/repo --body "Verdict: PASS+NOTES head=$h8 verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Summary line above header.
+- Summary bullet
+
+Notes:
+- First bullet note
+- Second bullet note" >/dev/null
+run_ship --repo example/repo --pr 9108
+expect_fail "R19b: Notes: with 2 bullets counts 2" "has 2 note(s), only 0 addressed" "$SHIP_RC" "$SHIP_OUT"
+
+h9=$(r19_pr 9109 feat-r19-heading-wrap-nested)
+gh pr comment 9109 --repo example/repo --body "Verdict: PASS+NOTES head=$h9 verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Summary line above heading.
+
+## Notes
+- First note wrapped across
+  a second line
+  and a third line
+  - nested sub-bullet belongs to item 1
+- Second note with code fence:
+  \`\`\`bash
+  # bash comment is not a markdown heading
+  echo ok
+  \`\`\`
+
+## Evidence
+- Command output bullet not in notes" >/dev/null
+run_ship --repo example/repo --pr 9109
+expect_fail "R19b: ## Notes with 3-line wrap, nested bullet, code fence, and next heading counts 2" "has 2 note(s), only 0 addressed" "$SHIP_RC" "$SHIP_OUT"
+gh pr comment 9109 --repo example/repo --body "verified safe: wrapped note checked
+verified safe: code fence note checked" >/dev/null
+run_ship --repo example/repo --pr 9109
+expect_pass "R19b: ## Notes with 2 items merges after 2 answers" "shipped PR 9109" "$SHIP_RC" "$SHIP_OUT"
+
+h10=$(r19_pr 9110 feat-r19-bold-and-nonblocking-heading)
+gh pr comment 9110 --repo example/repo --body "Verdict: PASS+NOTES head=$h10 verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Summary line.
+
+**Non-blocking notes:**
+1. First item
+2. Second item
+
+Tag: same-family-different-model" >/dev/null
+run_ship --repo example/repo --pr 9110
+expect_fail "R19b: bold **Non-blocking notes:** counts 2 and ignores Tag metadata" "has 2 note(s), only 0 addressed" "$SHIP_RC" "$SHIP_OUT"
+
+h11=$(r19_pr 9111 feat-r19-paragraph-and-bulletless)
+gh pr comment 9111 --repo example/repo --body "Verdict: PASS+NOTES head=$h11 verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Summary line.
+
+### Non-blocking notes
+- First bullet
+- Second bullet
+
+Unbulleted paragraph after a blank line
+still counts as one more note." >/dev/null
+run_ship --repo example/repo --pr 9111
+expect_fail "R19b: unbulleted paragraph after blank line inside notes section adds 1" "has 3 note(s), only 0 addressed" "$SHIP_RC" "$SHIP_OUT"
+
+h12=$(r19_pr 9112 feat-r19-bulletless-section)
+gh pr comment 9112 --repo example/repo --body "Verdict: PASS+NOTES head=$h12 verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Summary line.
+
+Notes:
+First plain note line
+Second plain note line" >/dev/null
+run_ship --repo example/repo --pr 9112
+expect_fail "R19b: bulletless Notes section counts each non-empty line" "has 2 note(s), only 0 addressed" "$SHIP_RC" "$SHIP_OUT"
+
+h13=$(r19_pr 9113 feat-r19-empty-header-fallback)
+gh pr comment 9113 --repo example/repo --body "Verdict: PASS+NOTES head=$h13 verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+- Bullet above empty header 1
+- Bullet above empty header 2
+
+Notes:" >/dev/null
+run_ship --repo example/repo --pr 9113
+expect_fail "R19b: empty Notes header with bullets above falls back and refuses" "has 2 note(s), only 0 addressed" "$SHIP_RC" "$SHIP_OUT"
+
+h14=$(r19_pr 9114 feat-r19-no-header-fallback)
+gh pr comment 9114 --repo example/repo --body "Verdict: PASS+NOTES head=$h14 verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+- First note without header
+  continuation line counted by fallback" >/dev/null
+run_ship --repo example/repo --pr 9114
+expect_fail "R19b: no-header Verdict keeps fallback line count" "has 2 note(s), only 0 addressed" "$SHIP_RC" "$SHIP_OUT"
+gh pr comment 9114 --repo example/repo --body "verified safe: first line answered" >/dev/null
+run_ship --repo example/repo --pr 9114
+expect_fail "R19b: no-header Verdict still refuses when only 1 of 2 lines is answered" "has 2 note(s), only 1 addressed" "$SHIP_RC" "$SHIP_OUT"
+gh pr comment 9114 --repo example/repo --body "verified safe: second line answered" >/dev/null
+run_ship --repo example/repo --pr 9114
+expect_pass "R19b: no-header Verdict merges once every line is answered" "shipped PR 9114" "$SHIP_RC" "$SHIP_OUT"
+
+# secops-finops PASS+NOTES follows the same Notes-header counting rules.
+printf 'Secops: required\n' > "$so_dir/issue-9115.txt"
+mf_pr_add 9115 feat-r19-secops-notes-header "Closes #9115" "script/r19-9115.sh"
+h15=$(jq -r .headRefOid "$MF_GH_DIR/pr-9115.json")
+mf_self_review 9115 "$h15"; set_checks 9115 "$green_checks"
+post_verdict 9115 PASS "$h15"
+gh pr comment 9115 --repo example/repo --body "Verdict: PASS+NOTES head=$h15 verifier=ctx_secops author=ctx_author agent=claude model=opus role=secops-finops
+
+Reviewed auth and ledger invariants.
+- Checked tenancy filter
+- Checked idempotency key
+
+Notes, none blocking:
+1. Confirm key length limit
+2. Confirm audit log retention" >/dev/null
+run_ship --repo example/repo --pr 9115
+expect_fail "R19b: secops PASS+NOTES with summary + Notes, none blocking: counts 2" "has 2 note(s), only 0 addressed" "$SHIP_RC" "$SHIP_OUT"
+gh pr comment 9115 --repo example/repo --body "verified safe: key capped at 64 chars
+tracked in #3239" >/dev/null
+run_ship --repo example/repo --pr 9115
+expect_pass "R19b: secops PASS+NOTES with Notes header merges after 2 answers" "shipped PR 9115" "$SHIP_RC" "$SHIP_OUT"
+
 # ==============================================================================
 # R22a: script/check-intent-roots.sh
 # ==============================================================================
