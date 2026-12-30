@@ -46,8 +46,8 @@
 # A start whose dispatch exists although a later step failed prints the dispatch id and exits 0.
 # At work_order.max_workers live workers a hand start (not FLEET_WATCH=1) exits 2 unless --force-over-cap REASON is given (#1957).
 # --route-override REASON logs the reason and allows that start. --agent grok --on ENV needs ENV under grok_hosts in the fleet config.
-# WORKER_STARTUP_AGY_SIGNIN=exit (fleet watch issue starts only, #1832): an antigravity start that lands on the sign-in screen after
-# the 60 s wait is undone and exits 10, last stderr line "agy-signin: host=<h> notify" or "... known". Without the variable, or
+# WORKER_STARTUP_AGY_SIGNIN=exit (fleet watch issue starts only, #1832): an antigravity start that lands on the sign-in screen during
+# the readiness poll is undone and exits 10, last stderr line "agy-signin: host=<h> notify" or "... known". Without the variable, or
 # when marking the host fails, it falls back to claude in process. A verifier never swaps: it exits 4 (#1966, agy_host_rule).
 # Every claude start first pins its permission settings on the worker's host; an unreadable or malformed settings.json exits 2
 # (claude_settings_pin, #2818). An interactive Claude prompt after the start stops the dispatch and exits 11, last stderr line "claude-prompt: ...".
@@ -56,7 +56,7 @@
 # if any stray file remains outside .claude/ and <walk-id>/ (#2953, #3154). With --on ENV (also its ssh name) it runs on ENV.
 set -euo pipefail
 
-here=$(cd "$(dirname "$0")" && pwd)
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib/dotfiles-fresh.sh
 . "$here/lib/dotfiles-fresh.sh"
 # shellcheck disable=SC1091
@@ -1802,13 +1802,38 @@ start_with_startup_retry() { # worker-start wrapper args...; sets start_out like
   return "$ec"
 }
 
+# Extract terminal screen text from `orca terminal read --screen --json`, stripping ANSI escape sequences.
+agy_screen_text() { # <orca terminal read json>
+  jq -r '
+    (.result.terminal |
+      if type == "object" then
+        if (.tail | type) == "array" then (.tail | map(tostring) | join("\n"))
+        elif (.screen | type) == "string" then .screen
+        else empty
+        end
+      elif type == "string" then .
+      else empty
+      end)
+    | gsub("\u001b\\[[0-9;]*[A-Za-z]"; "")
+  ' <<<"${1:-}" 2>/dev/null || true
+}
+
 # True when the agy screen shows an empty ">" prompt at ctx 0% and no sign of work: the brief never reached it (#2359).
 agy_prompt_unsent() { # <orca terminal read json>
   local text
-  text=$(jq -r '(.result.terminal.tail // []) | if type == "array" then join("\n") else empty end' <<<"${1:-}" 2>/dev/null || true)
+  text=$(agy_screen_text "${1:-}")
   grep -qE '^[[:space:]]*>[[:space:]]*$' <<<"$text" || return 1
   grep -qE 'ctx:[[:space:]]*0%' <<<"$text" || return 1
   ! grep -qiE 'esc to (interrupt|cancel)|thinking|working|generating|running|⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|⣾|⣽|⣻|⢿|⡿|⣟|⣯|⣷' <<<"$text"
+}
+
+# True when the agy screen shows active agent progress (not an unsent prompt, and active markers or non-zero ctx; #3305).
+agy_screen_active() { # <orca terminal read json>
+  local text
+  ! agy_prompt_unsent "${1:-}" || return 1
+  text=$(agy_screen_text "${1:-}")
+  [ -n "$text" ] || return 1
+  grep -qiE 'esc to (interrupt|cancel)|(^|[^[:alnum:]_])(thinking|working|generating|running)([^[:alnum:]_]|$)|ctx:[[:space:]]*[1-9]' <<<"$text"
 }
 
 # agy can take its brief at 0.0s, before its prompt renders, and drop it (#2359). When the screen still shows an unsent
@@ -1830,27 +1855,50 @@ resend_agy_brief() { # <worker-start json> <terminal handle> <first screen json>
   fi
 }
 
-# About a minute after an antigravity start, read the worker screen. The sign-in screen stops the dispatch and
-# returns 10 so the caller restarts the same brief on claude (#1240). Fleet watch marks the host and tells the owner.
-# Any other screen that still shows an unsent prompt gets the brief once more (resend_agy_brief, #2359).
+# Poll the worker screen after an antigravity start (every WORKER_STARTUP_AGY_POLL s, default 2, up to
+# WORKER_STARTUP_AGY_WAIT s, default 30). A sign-in screen stops the dispatch and returns 10 so the caller
+# restarts the same brief on claude (#1240). Active agent progress returns 0 immediately (#3305).
+# If the wait expires without active progress, an unsent prompt gets the brief once more (resend_agy_brief, #2359).
 # A 4th argument `nostop` leaves the dispatch running: the caller undoes the start itself (agy_signin_hold).
 AGY_SIGNIN_EXIT=10
 surface_antigravity_screen() { # <agent> <worker-start json> [environment] [nostop]
-  local agent=$1 start_json=$2 env=${3:-} nostop=${4:-} dispatch handle shown screen
+  local agent=$1 start_json=$2 env=${3:-} nostop=${4:-} dispatch handle shown screen='' max_wait poll end rem step
   [ "$agent" = antigravity ] || return 0
   dispatch=$(jq -r '.result.dispatchId // empty' <<<"$start_json" 2>/dev/null || true)
   [ -n "$dispatch" ] || die "antigravity start returned no dispatch"
-  sleep "${WORKER_STARTUP_AGY_WAIT:-60}"
+  max_wait=${WORKER_STARTUP_AGY_WAIT:-30}
+  case "$max_wait" in ''|*[!0-9]*) max_wait=30 ;; esac
+  max_wait=$((10#$max_wait))
+  poll=${WORKER_STARTUP_AGY_POLL:-2}
+  case "$poll" in ''|*[!0-9]*) poll=2 ;; esac
+  poll=$((10#$poll))
+  [ "$poll" -gt 0 ] || poll=1
   handle=$(jq -r '.result.terminal | if type == "object" then (.handle // .id // empty) else (. // empty) end' <<<"$start_json" 2>/dev/null || true)
-  if [ -z "$handle" ]; then
-    shown=$("$orca" orchestration worker-show --dispatch "$dispatch" --json ${env:+--environment "$env"} 2>/dev/null) || shown=
-    handle=$(jq -r '.result.terminal | if type == "object" then (.handle // .id // empty) else (. // empty) end' <<<"$shown" 2>/dev/null || true)
-  fi
-  [ -n "$handle" ] || return 0
-  screen=$("$orca" terminal read --terminal "$handle" --screen --json ${env:+--environment "$env"} 2>/dev/null) || return 0
-  "$python3" "$here/agy-signin.py" match <<<"$screen" || { resend_agy_brief "$start_json" "$handle" "$screen" "$env"; return 0; }
-  [ "$nostop" = nostop ] || agy_stop_dispatch "$dispatch" "$env"
-  return "$AGY_SIGNIN_EXIT"
+  end=$((SECONDS + max_wait))
+  while :; do
+    if [ -z "$handle" ]; then
+      shown=$("$orca" orchestration worker-show --dispatch "$dispatch" --json ${env:+--environment "$env"} 2>/dev/null) || shown=
+      handle=$(jq -r '.result.terminal | if type == "object" then (.handle // .id // empty) else (. // empty) end' <<<"$shown" 2>/dev/null || true)
+    fi
+    if [ -n "$handle" ]; then
+      screen=$("$orca" terminal read --terminal "$handle" --screen --json ${env:+--environment "$env"} 2>/dev/null) || return 0
+      if "$python3" "$here/agy-signin.py" match <<<"$screen"; then
+        [ "$nostop" = nostop ] || agy_stop_dispatch "$dispatch" "$env"
+        return "$AGY_SIGNIN_EXIT"
+      fi
+      if agy_screen_active "$screen"; then
+        return 0
+      fi
+    fi
+    rem=$((end - SECONDS))
+    [ "$rem" -gt 0 ] || break
+    step=$poll
+    [ "$step" -le "$rem" ] || step=$rem
+    sleep "$step"
+  done
+  [ -n "$handle" ] && [ -n "$screen" ] || return 0
+  resend_agy_brief "$start_json" "$handle" "$screen" "$env"
+  return 0
 }
 
 agy_stop_dispatch() { # <dispatch> [environment]
@@ -5267,34 +5315,36 @@ log_startup_duration() { # <run id> <seconds>
   printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$line" >>"$state_dir/durations.log" 2>/dev/null || true
 }
 
-case "${1:-}" in
-  --host-check)
-    host_check
-    ;;
-  --pick-host-only)
-    shift
-    pick_host_only "$@"
-    ;;
-  --run)
-    startup_began=$SECONDS
-    startup_rc=0
-    run_mode "$@" || startup_rc=$?
-    [ "$startup_rc" -ne 0 ] || log_startup_duration "${2:-}" "$((SECONDS - startup_began))"
-    exit "$startup_rc"
-    ;;
-  --close-after-fails)
-    shift
-    close_after_fails "$@"
-    ;;
-  --install-agent-hooks)
-    install_agent_hooks "${2:-}"
-    ;;
-  -h|--help)
-    echo "Usage: worker-startup.sh --host-check | --run ..." >&2
-    exit 0
-    ;;
-  *)
-    echo "usage: worker-startup.sh --host-check | --run ..." >&2
-    exit 2
-    ;;
-esac
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  case "${1:-}" in
+    --host-check)
+      host_check
+      ;;
+    --pick-host-only)
+      shift
+      pick_host_only "$@"
+      ;;
+    --run)
+      startup_began=$SECONDS
+      startup_rc=0
+      run_mode "$@" || startup_rc=$?
+      [ "$startup_rc" -ne 0 ] || log_startup_duration "${2:-}" "$((SECONDS - startup_began))"
+      exit "$startup_rc"
+      ;;
+    --close-after-fails)
+      shift
+      close_after_fails "$@"
+      ;;
+    --install-agent-hooks)
+      install_agent_hooks "${2:-}"
+      ;;
+    -h|--help)
+      echo "Usage: worker-startup.sh --host-check | --run ..." >&2
+      exit 0
+      ;;
+    *)
+      echo "usage: worker-startup.sh --host-check | --run ..." >&2
+      exit 2
+      ;;
+  esac
+fi
