@@ -4446,6 +4446,8 @@ def _record_stall_restart(state, old_dispatch, result, now, log_bits, pending):
         _own_row(state, new_id).update(
             {name: row[name] for name in ('repo', 'pr', 'head', 'avoid_family', 'builder_agent', 'builder_model')
              if row and name in row})
+        if _PASS is not None:
+            _PASS.restarted_dispatches.add(new_id)
     _drop_pending_dispatch(pending, old_dispatch)
     log_bits.append('stall_restart=%s' % old_dispatch)
 

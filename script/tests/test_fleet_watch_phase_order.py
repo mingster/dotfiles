@@ -509,6 +509,94 @@ class EarlyRecoveryBudget(unittest.TestCase):
             self.assertEqual(saved['early_recovery_cursor']['open_handoffs']['next'], 'verifier|o/r#2')
             self.assertEqual(saved['early_recovery_cursor']['stall']['next'], 'd1')
 
+    def test_stall_restart_before_babysit_is_not_treated_as_dead_verifier_in_same_pass(self):
+        """A verifier restarted in early stall recovery is missing from the pass's cached worker list;
+        babysit in the same pass must see it as active and never park the PR (#3332)."""
+        head = 'a' * 40
+        pr_row = {
+            'number': 99,
+            'state': 'OPEN',
+            'isDraft': False,
+            'headRefName': 'feat/x',
+            'headRefOid': head,
+            'body': 'Closes #10\nBuilder: agent=claude model=opus\n',
+            'labels': [],
+            'files': [{'path': 'script/app.py', 'additions': 100, 'deletions': 0}],
+            'statusCheckRollup': [{'name': 'Checks', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}],
+            'comments': [{'body': f'Review: PASS head={head} agent=antigravity model=gemini-4-neon-high',
+                          'createdAt': '2026-12-30T00:00:00Z'}],
+        }
+
+        for case, setup in (
+            ('startup_failed', lambda: (
+                [stalled_worker('d1', 't1', pr=99) | {
+                    'dispatchStatus': 'failed',
+                    'terminalState': 'exited',
+                    'stage': 'agent_readiness',
+                    'lastError': 'agent_not_in_foreground',
+                    'projection': {'host': {'id': 'local'}, 'provider': {'id': 'claude', 'model': None},
+                                   'outcome': 'failed', 'liveness': {'verdict': 'exited'}},
+                }],
+                {'own_dispatches': {'d1': {'kind': 'verifier', 'repo': REPO, 'pr': 99, 'head': head}},
+                 'babysit': {REPO: {'99': {'head': head, 'action': 'verifier'}}}},
+            )),
+            ('delayed_pending_restart', lambda: (
+                [stalled_worker('d_other', 't_other', pr=50)],
+                {'own_dispatches': {'d1': {'kind': 'verifier', 'repo': REPO, 'pr': 99, 'head': head}},
+                 'stall_pending_start': {'task_d1': {
+                     'old_dispatch': 'd1', 'stall_restart_run_id': 'run_fixture',
+                     'repo': REPO, 'pr': 99, 'started': False, 'failures': 0,
+                     'row_snapshot': stalled_worker('d1', 't1', pr=99),
+                 }},
+                 'babysit': {REPO: {'99': {'head': head, 'action': 'verifier'}}}},
+            )),
+            ('silent_stalled_own', lambda: (
+                [stalled_worker('d1', 't1', pr=99)],
+                {'own_dispatches': {'d1': {'kind': 'verifier', 'repo': REPO, 'pr': 99, 'head': head}},
+                 'babysit': {REPO: {'99': {'head': head, 'action': 'verifier'}}}},
+            )),
+        ):
+            with self.subTest(case=case), patch.object(fw.time, 'time', Clock(T0)):
+                fw.begin_pass_counts()
+                workers, state = setup()
+                cfg = {
+                    'runs': list(STALL_RUNS),
+                    'worker_stall': {'label_repo': REPO},
+                    'babysit': {'repos': [REPO], 'from_terminal': 'term_stall_sender'},
+                }
+
+                def rpc(*args):
+                    if '--retry-of' in args:
+                        return {'dispatchId': 'd2'}
+                    return {}
+
+                _sn, stall_bits = fw.worker_stall_pass(
+                    cfg, state, T0, workers, {'t1': OLD_MS, 't_other': int(T0 * 1000)}, rpc,
+                    deadline=T0 + fw.EARLY_RECOVERY_SECONDS,
+                )
+                self.assertIn('stall_restart=d1', stall_bits)
+                self.assertIn('d2', fw._PASS.restarted_dispatches)
+                self.assertEqual(fw.dead_verifier(state, workers, REPO, 99, head), ('', None))
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    cfg['repo_roots'] = {REPO: tmp}
+                    babysit_notices, babysit_lines, _babysit_bits = fw.babysit_pass(
+                        cfg, state, workers,
+                        pr_fetch=lambda _r: [pr_row],
+                        closed_fetch=lambda _r: [],
+                        pr_state_fetch=lambda _r: [pr_row],
+                        start_worker=lambda _c: (_ for _ in ()).throw(AssertionError('must not start duplicate verifier')),
+                        pick=lambda *_a, **_k: {'selected': {'provider': 'antigravity', 'model': 'm'}},
+                        owner_check=lambda _pr, **_kw: None,
+                        release_worker=lambda *_a, **_k: None,
+                        notify_worker=lambda *_a: None,
+                        now=T0, term_times={},
+                    )
+                self.assertFalse(any('verifier ended twice' in str(n) for n in babysit_notices), babysit_notices)
+                self.assertFalse(state['own_dispatches']['d2'].get('startup_handled'))
+                self.assertFalse(fw.park_is_active(state, fw.park_id('verifier', REPO, 99, head), cfg))
+                self.assertFalse(any('start-failed' in line for line in babysit_lines), babysit_lines)
+
 
 if __name__ == '__main__':
     unittest.main()
