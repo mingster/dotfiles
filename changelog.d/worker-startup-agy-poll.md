@@ -1,0 +1,1 @@
+- worker-startup: replace the blind 60s sleep in `surface_antigravity_screen()` with a bounded readiness poll (`WORKER_STARTUP_AGY_POLL`, default 2s, up to `WORKER_STARTUP_AGY_WAIT`, default 30s) that returns immediately on active agent progress or sign-in screen match while preserving the `resend_agy_brief` timeout fallback (#3305).
