@@ -341,6 +341,11 @@ routes = {
         "etag": '"pr-883"',
         "body": {"number": 883, "body": "Closes #107\nRefs #108\n"},
     },
+    "/repos/acme/app/issues/107": {
+        "status": 200,
+        "etag": '"iss-107"',
+        "body": {"number": 107, "state": "open", "title": "feat: fail close target", "labels": [{"name": "status:進行中"}, {"name": "P2"}]},
+    },
     "/repos/acme/app/issues/501/comments?per_page=100": {
         "status": 200,
         "etag": '"c-501-none"',
@@ -552,7 +557,7 @@ close_ec=$?
 set -e
 [ "$close_ec" = 0 ] \
   && grep -Fxq 'pr close 883 -R acme/app --comment Two failed Reviews.' "$GH_LOG" \
-  && grep -Fxq 'issue edit 107 -R acme/app --remove-label ready-for-agent --add-label needs-triage' "$GH_LOG" \
+  && grep -Fxq 'issue edit 107 --repo acme/app --add-label needs-triage --remove-label status:進行中' "$GH_LOG" \
   && ! grep -q '^issue edit 108 ' "$GH_LOG" \
   && ok || bad "10a: --close-after-fails reads PR body over REST and runs writes (ec=$close_ec out=$close_out log=$(cat "$GH_LOG"))"
 

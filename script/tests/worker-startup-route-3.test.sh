@@ -15,71 +15,159 @@ run_path="$ghbin:$run_path"
 export GH_REST_CLI="$ghbin/gh-rest"
 export GH_STUB_LOG="$tmp/gh-stub.log"
 
-# A builder start claims its issue before the worker starts (#1192, #1216, #1692). A verify or rework start leaves it.
+# Every role (including qa-sdet) claims a ready-for-agent or needs-triage issue through issue_state.py (#1192, #1216, #1692, #3334).
+# A verifier start on an issue already in progress (or Type: verify) makes no label call.
+export GH_LABELS_FILE="$tmp/gh-labels.txt"
 cat >"$ghbin/gh" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
+if [ "${1:-} ${2:-}" = "issue edit" ] && [ -n "${GH_LABELS_FILE:-}" ] && [ -f "$GH_LABELS_FILE" ]; then
+  shift 2
+  add_csv='' rm_csv=''
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --add-label) add_csv=$2; shift 2 ;;
+      --remove-label) rm_csv=$2; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  "$PYTHON" - "$GH_LABELS_FILE" "$add_csv" "$rm_csv" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+cur = [l for l in p.read_text(encoding='utf-8').splitlines() if l]
+for lbl in [x for x in sys.argv[3].split(',') if x]:
+    if lbl in cur:
+        cur.remove(lbl)
+for lbl in [x for x in sys.argv[2].split(',') if x]:
+    if lbl not in cur:
+        cur.append(lbl)
+p.write_text('\n'.join(cur) + ('\n' if cur else ''), encoding='utf-8')
+PY
+fi
 EOS
-cat >"$ghbin/gh-rest" <<'EOS'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >>"$GH_STUB_LOG"
-case "$1" in
-  get-issue) printf '{"labels":[],"title":""}\n' ;;
-  *) printf '[]\n' ;;
-esac
-EOS
-printf 'Refs acme/app#7900\n\n# fullstack-dev - issue 7900\n\n%s\n' "$spec_saved" >"$spec_file"
-: >"$GH_STUB_LOG"
-PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-sonnet-5-5-medium
-[ "$route_ec" = 0 ] && ok || bad "builder start for a ready issue should succeed (ec=$route_ec) $(cat "$tmp/route.err")"
-grep -Fxq -- 'issue edit 7900 -R acme/app --remove-label ready-for-agent --add-label status:進行中 --remove-label needs-triage' "$GH_STUB_LOG" && ok || bad "started builder should drop ready-for-agent and set status:進行中 ($(cat "$GH_STUB_LOG"))"
-: >"$GH_STUB_LOG"
-PICK_STUB_MODE=sonnet route_run "#7900|qa-sdet" claude claude-sonnet-5-5-medium
-grep -q '^issue edit' "$GH_STUB_LOG" && bad "a qa-sdet start must not edit issue labels (#1271)" || ok
-
-# #1692: the claim lands before worker-start; a failed start puts back the labels it changed; an unreadable label set is not claimed.
-prior_spec=$(cat "$spec_file")
+chmod +x "$ghbin/gh"
 cat >"$ghbin/gh-rest" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
 case "$1" in
   get-issue)
     [ -z "${GH_VIEW_FAIL:-}" ] || exit 1
-    printf '%s\n' "${GH_LABELS:-}" | jq -Rsc 'split("\n") | map(select(length > 0) | {name: .}) | {labels: ., title: ""}' ;;
+    if [ -n "${GH_LABELS_FILE:-}" ] && [ -f "$GH_LABELS_FILE" ]; then
+      jq -Rsc 'split("\n") | map(select(length > 0) | {name: .}) | {number: 7900, state: "OPEN", labels: ., title: ""}' "$GH_LABELS_FILE"
+    else
+      printf '%s\n' "${GH_LABELS:-}" | jq -Rsc 'split("\n") | map(select(length > 0) | {name: .}) | {number: 7900, state: "OPEN", labels: ., title: ""}'
+    fi ;;
+  get-pull)
+    printf '%s\n' '{"number":7902,"state":"open","merged":false,"merged_at":null,"head":{"ref":"feat/fix-round-7902","sha":"aaaa1111","repo":{"full_name":"acme/app"}},"base":{"ref":"main","repo":{"full_name":"acme/app"}}}' ;;
   *) printf '[]\n' ;;
 esac
 exit 0
 EOS
 chmod +x "$ghbin/gh-rest"
+printf 'Refs acme/app#7900\n\n# fullstack-dev - issue 7900\n\n%s\n' "$spec_saved" >"$spec_file"
+printf 'ready-for-agent\nP2\n' >"$GH_LABELS_FILE"
+: >"$GH_STUB_LOG"
+PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 0 ] && ok || bad "builder start for a ready issue should succeed (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -Fxq -- 'issue edit 7900 --repo acme/app --add-label status:進行中 --remove-label ready-for-agent' "$GH_STUB_LOG" && ok || bad "started builder should drop ready-for-agent and set status:進行中 ($(cat "$GH_STUB_LOG"))"
+[ "$(sort "$GH_LABELS_FILE" | tr '\n' ',')" = "P2,status:進行中," ] && ok || bad "builder start leaves only status:進行中 ($(cat "$GH_LABELS_FILE"))"
+
+# #3334: a role:qa issue start on ready-for-agent ends with only status:進行中.
+printf 'ready-for-agent\nrole:qa\nP2\n' >"$GH_LABELS_FILE"
+: >"$GH_STUB_LOG"
+PICK_STUB_MODE=sonnet route_run "#7900|qa-sdet" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 0 ] && ok || bad "3334: role:qa issue start should succeed (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -Fxq -- 'issue edit 7900 --repo acme/app --add-label status:進行中 --remove-label ready-for-agent' "$GH_STUB_LOG" && ok || bad "3334: role:qa issue start should claim status:進行中 ($(cat "$GH_STUB_LOG"))"
+[ "$(sort "$GH_LABELS_FILE" | tr '\n' ',')" = "P2,role:qa,status:進行中," ] && ok || bad "3334: role:qa issue start leaves only status:進行中 ($(cat "$GH_LABELS_FILE"))"
+
+# #3334: a verifier start on an issue already in progress makes no label call.
+printf 'status:進行中\nP2\n' >"$GH_LABELS_FILE"
+: >"$GH_STUB_LOG"
+PICK_STUB_MODE=sonnet route_run "#7900|qa-sdet" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 0 ] && ok || bad "3334: verifier start on in-progress issue should succeed (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -q '^issue edit' "$GH_STUB_LOG" && bad "3334: verifier start on in-progress issue must make no label call ($(cat "$GH_STUB_LOG"))" || ok
+
+# #3334: a planned fix round (--pr N on a ready-for-agent issue) still claims status:進行中.
+pr_fix_bare="$tmp/pr-fix.git"
+pr_fix_co="$tmp/pr-fix-co"
+make_repo "$pr_fix_co" "$pr_fix_bare"
+git -C "$pr_fix_co" checkout -q -b feat/fix-round-7902
+echo fix >"$pr_fix_co/fix.txt"
+git -C "$pr_fix_co" add fix.txt
+git -C "$pr_fix_co" commit -qm fix-7902
+git -C "$pr_fix_co" push -q origin feat/fix-round-7902
+git -C "$pr_fix_co" checkout -q main
+git -C "$pr_fix_co" remote set-url origin git@github.com:acme/app.git
+git -C "$pr_fix_co" config url."$pr_fix_bare".insteadOf git@github.com:acme/app.git
+cat >"$tmp/orca-pr-fix" <<EOS
+#!/usr/bin/env bash
+case " \$* " in
+  *" worktree list "*) printf '%s\n' '{"ok":true,"result":{"worktrees":[]}}'; exit 0 ;;
+esac
+exec "$orca_stub" "\$@"
+EOS
+chmod +x "$tmp/orca-pr-fix"
+printf 'ready-for-agent\nP2\n' >"$GH_LABELS_FILE"
+: >"$GH_STUB_LOG"
+set +e
+env -u BASH_ENV \
+  PATH="$run_path" ORCA_CLI_COMMAND="$tmp/orca-pr-fix" ORCA_STUB_LOG="$tmp/orca-route.log" \
+  FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+  USAGE_GATE_PICK="$tmp/pick-stub.py" USAGE_GATE_PRESETS="$root/.orca/presets.json" \
+  PICK_STUB_MODE=sonnet PICK_STUB_LOG="$tmp/pick-stub.log" \
+  WORKER_STARTUP_STATE="$route_state" WORKER_STARTUP_AGY_WAIT=0 \
+  bash --noprofile --norc "$script" --run run_route --spec "$spec_file" --title "#7900|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \
+  --from term_coord --name nprfix --repo "path:$pr_fix_co" --pr 7902 \
+  >"$tmp/route.out" 2>"$tmp/route.err"
+pr_fix_ec=$?
+set -e
+[ "$pr_fix_ec" = 0 ] && ok || bad "3334: --pr fix round on ready-for-agent issue should succeed (ec=$pr_fix_ec) $(cat "$tmp/route.err")"
+grep -Fxq -- 'issue edit 7900 --repo acme/app --add-label status:進行中 --remove-label ready-for-agent' "$GH_STUB_LOG" \
+  && ok || bad "3334: --pr fix round on ready-for-agent issue must claim status:進行中 ($(cat "$GH_STUB_LOG"))"
+[ "$(sort "$GH_LABELS_FILE" | tr '\n' ',')" = "P2,status:進行中," ] \
+  && ok || bad "3334: --pr fix round leaves only status:進行中 ($(cat "$GH_LABELS_FILE"))"
+
+# #1692 / #3334: the claim lands before worker-start; a failed start puts back ready-for-agent for both builder and qa-sdet.
+prior_spec=$(cat "$spec_file")
 printf 'Refs acme/app#7901\n\n# fullstack-dev - issue 7901\n\n%s\n' "$spec_saved" >"$spec_file"
-export GH_LABELS=$'ready-for-agent\nP2'
+printf 'ready-for-agent\nP2\n' >"$GH_LABELS_FILE"
 : >"$tmp/orca-route.log"
 saved_gh_log=$GH_STUB_LOG
 export GH_STUB_LOG="$tmp/orca-route.log"
 PICK_STUB_MODE=sonnet route_run "#7901|fullstack-dev" claude claude-sonnet-5-5-medium
 export GH_STUB_LOG=$saved_gh_log
 [ "$route_ec" = 0 ] && ok || bad "claim order: a builder start should succeed (ec=$route_ec) $(cat "$tmp/route.err")"
-claim_line=$(grep -n '^issue edit 7901 -R acme/app --remove-label ready-for-agent --add-label status:進行中' "$tmp/orca-route.log" | head -1 | cut -d: -f1)
+claim_line=$(grep -n '^issue edit 7901 --repo acme/app --add-label status:進行中 --remove-label ready-for-agent' "$tmp/orca-route.log" | head -1 | cut -d: -f1)
 start_line=$(grep -n 'orchestration worker-start' "$tmp/orca-route.log" | head -1 | cut -d: -f1)
 [ -n "$claim_line" ] && [ -n "$start_line" ] && [ "$claim_line" -lt "$start_line" ] && ok || bad "the claim must land before worker-start (claim=$claim_line start=$start_line)"
 
-# A failed worker-start restores ready-for-agent and takes status:進行中 back off.
+# A failed worker-start restores ready-for-agent and takes status:進行中 back off (builder and qa-sdet).
 cat >"$tmp/orca-fail" <<EOS
 #!/usr/bin/env bash
 case " \$* " in *" orchestration worker-start "*) echo "worker-start refused" >&2; exit 1 ;; esac
 exec "$tmp/orca" "\$@"
 EOS
 chmod +x "$tmp/orca-fail"
+printf 'ready-for-agent\nP2\n' >"$GH_LABELS_FILE"
 : >"$GH_STUB_LOG"
 orca_stub="$tmp/orca-fail" PICK_STUB_MODE=sonnet route_run "#7901|fullstack-dev" claude claude-sonnet-5-5-medium
 [ "$route_ec" -ne 0 ] && ok || bad "a refused worker-start must fail the start"
-grep -Fxq -- 'issue edit 7901 -R acme/app --add-label ready-for-agent --remove-label status:進行中' "$GH_STUB_LOG" && ok || bad "a failed start must restore ready-for-agent and drop status:進行中 ($(cat "$GH_STUB_LOG"))"
+grep -Fxq -- 'issue edit 7901 --repo acme/app --add-label ready-for-agent --remove-label status:進行中' "$GH_STUB_LOG" && ok || bad "a failed start must restore ready-for-agent and drop status:進行中 ($(cat "$GH_STUB_LOG"))"
+[ "$(sort "$GH_LABELS_FILE" | tr '\n' ',')" = "P2,ready-for-agent," ] && ok || bad "failed builder start restores only ready-for-agent ($(cat "$GH_LABELS_FILE"))"
+
+printf 'ready-for-agent\nrole:qa\nP2\n' >"$GH_LABELS_FILE"
+: >"$GH_STUB_LOG"
+orca_stub="$tmp/orca-fail" PICK_STUB_MODE=sonnet route_run "#7901|qa-sdet" claude claude-sonnet-5-5-medium
+[ "$route_ec" -ne 0 ] && ok || bad "3334: refused qa-sdet worker-start must fail"
+grep -Fxq -- 'issue edit 7901 --repo acme/app --add-label ready-for-agent --remove-label status:進行中' "$GH_STUB_LOG" && ok || bad "3334: failed role:qa start must put back ready-for-agent ($(cat "$GH_STUB_LOG"))"
+[ "$(sort "$GH_LABELS_FILE" | tr '\n' ',')" = "P2,ready-for-agent,role:qa," ] && ok || bad "3334: failed role:qa start leaves only ready-for-agent ($(cat "$GH_LABELS_FILE"))"
 
 # A label set that cannot be read is not claimed: no edit, and --allow-large lets the start go on.
 export GH_VIEW_FAIL=1
 : >"$GH_STUB_LOG"
 PICK_STUB_MODE=sonnet route_run "#7901|fullstack-dev" claude claude-sonnet-5-5-medium --allow-large "gh is down"
-unset GH_VIEW_FAIL GH_LABELS
+unset GH_VIEW_FAIL GH_LABELS GH_LABELS_FILE
 grep -q '^issue edit' "$GH_STUB_LOG" && bad "an unreadable label set must not be claimed ($(cat "$GH_STUB_LOG"))" || ok
 [ "$route_ec" = 0 ] && ok || bad "an unreadable label set must not block the start (ec=$route_ec)"
 printf '%s\n' "$prior_spec" >"$spec_file"

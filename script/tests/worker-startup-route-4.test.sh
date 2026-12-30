@@ -121,7 +121,8 @@ for btype in rework verify; do
 done
 printf 'Refs acme/app#7960\n\n# qa-sdet - verify 7960\n\n%s\n' "$spec_saved" >"$spec_file"
 GH_VIEW_FAIL=1 large_run "#7960|qa-sdet" $sonnet
-[ "$route_ec" = 0 ] && [ "$(views)" = 0 ] && ok || bad "a non-builder is not size checked (ec=$route_ec views=$(views)) $(cat "$tmp/route.err")"
+[ "$route_ec" = 0 ] && [ "$(views)" = 1 ] && grep -q 'labels of acme/app#7960, not claimed' "$tmp/route.err" && ok \
+  || bad "a non-builder is not size checked (ec=$route_ec views=$(views)) $(cat "$tmp/route.err")"
 # A slice and a fleet-watch fix brief still claim the issue. With the labels unreadable they start, and the one read is the
 # claim's: it says "not claimed", and the size check would have refused.
 claim_only() { # <what> <title>

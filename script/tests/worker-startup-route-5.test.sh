@@ -163,9 +163,34 @@ grep -q -- '--agent claude --model sonnet' "$tmp/orca-agy.log" && ! grep -q -- '
 # puts the labels back, removes the worktree it made and exits 10; its last stderr line names the host and notify|known.
 agyx_gh="$tmp/agyx-gh"
 mkdir -p "$agyx_gh"
+export AGYX_LABELS_FILE="$tmp/agyx-labels.txt"
 cat >"$agyx_gh/gh" <<'EOS'
 #!/usr/bin/env bash
 printf 'gh %s\n' "$*" >>"$ORCA_STUB_LOG"
+if [ "${1:-} ${2:-}" = "issue edit" ] && [ -n "${AGYX_LABELS_FILE:-}" ] && [ -f "$AGYX_LABELS_FILE" ]; then
+  shift 2
+  add_csv='' rm_csv=''
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --add-label) add_csv=$2; shift 2 ;;
+      --remove-label) rm_csv=$2; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  "$PYTHON" - "$AGYX_LABELS_FILE" "$add_csv" "$rm_csv" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+cur = [l for l in p.read_text(encoding='utf-8').splitlines() if l]
+for lbl in [x for x in sys.argv[3].split(',') if x]:
+    if lbl in cur:
+        cur.remove(lbl)
+for lbl in [x for x in sys.argv[2].split(',') if x]:
+    if lbl not in cur:
+        cur.append(lbl)
+p.write_text('\n'.join(cur) + ('\n' if cur else ''), encoding='utf-8')
+PY
+fi
 exit 0
 EOS
 chmod +x "$agyx_gh/gh"
@@ -173,7 +198,12 @@ cat >"$agyx_gh/gh-rest" <<'EOS'
 #!/usr/bin/env bash
 printf 'gh-rest %s\n' "$*" >>"$ORCA_STUB_LOG"
 case "$1" in
-  get-issue) printf '%s\n' "${GH_LABELS:-}" | jq -Rsc 'split("\n") | map(select(length > 0) | {name: .}) | {labels: ., title: ""}' ;;
+  get-issue)
+    if [ -n "${AGYX_LABELS_FILE:-}" ] && [ -f "$AGYX_LABELS_FILE" ]; then
+      jq -Rsc 'split("\n") | map(select(length > 0) | {name: .}) | {number: 7950, state: "OPEN", labels: ., title: ""}' "$AGYX_LABELS_FILE"
+    else
+      printf '%s\n' "${GH_LABELS:-}" | jq -Rsc 'split("\n") | map(select(length > 0) | {name: .}) | {number: 7950, state: "OPEN", labels: ., title: ""}'
+    fi ;;
   *) printf '[]\n' ;;
 esac
 exit 0
@@ -205,6 +235,7 @@ esac
 EOS
 chmod +x "$tmp/orca-agyx"
 cp "$here/../agy-signin.py" "$helper_dir/agy-signin.py"
+cp "$here/../issue_state.py" "$helper_dir/issue_state.py"
 cp "$here/../check-issue-overlap.sh" "$helper_dir/check-issue-overlap.sh"
 agyx_spec="$tmp/agyx-spec.txt"
 printf 'Refs acme/app#7950\n\n# fullstack-dev - issue 7950\n\n%s\n' "$(cat "$spec_file")" >"$agyx_spec"
@@ -215,7 +246,8 @@ agyx_local() { # <title> [state file] (env WORKER_STARTUP_AGY_SIGNIN=exit unless
   env -u BASH_ENV ${AGY_X_NOENV:-WORKER_STARTUP_AGY_SIGNIN=exit} \
     PATH="$agyx_gh:$run_path" GH_REST_CLI="$agyx_gh/gh-rest" ORCA_CLI_COMMAND="$tmp/orca-agyx" ORCA_STUB_LOG="$tmp/orca-agyx.log" \
     FLEET_PULL_CONFIG="$tmp/fleet.json" FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" \
-    PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" USAGE_GATE_PICK="$tmp/agy-pick-stub.py" GH_LABELS="${GH_LABELS:-}" \
+    PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" USAGE_GATE_PICK="$tmp/agy-pick-stub.py" \
+    GH_LABELS="${GH_LABELS:-}" AGYX_LABELS_FILE="$AGYX_LABELS_FILE" \
     AGY_WT="$wt_proof" AGY_SCREEN="$tmp/agy-login.txt" WORKER_STARTUP_AGY_WAIT=0 \
     AGY_UNAVAILABLE_STATE="${2:-$tmp/agyx-state.json}" \
     bash --noprofile --norc "$script" --run run_agy --spec "$agyx_spec" --title "$1" \
@@ -227,6 +259,7 @@ agyx_local() { # <title> [state file] (env WORKER_STARTUP_AGY_SIGNIN=exit unless
 host_label=$(hostname -s | tr '[:upper:]' '[:lower:]')
 rm -f "$tmp/agyx-state.json"
 export GH_LABELS=$'ready-for-agent\nP2'
+printf '%s\n' "$GH_LABELS" >"$AGYX_LABELS_FILE"
 agyx_local "#7950|fullstack-dev"
 [ "$agyx_ec" = 10 ] && ok || bad "1832: a signed out issue start exits 10 ($agyx_ec) $(cat "$tmp/agyx.err")"
 [ "$(tail -n 1 "$tmp/agyx.err")" = "agy-signin: host=$host_label notify" ] && ok || bad "1832: last stderr line is the notify line ($(tail -n 2 "$tmp/agyx.err"))"
@@ -235,9 +268,10 @@ grep -q 'orchestration worker-stop --dispatch ctx_agy' "$tmp/orca-agyx.log" && o
 grep -q 'orchestration worker-release --dispatch ctx_agy' "$tmp/orca-agyx.log" && ok || bad "1832: the dispatch is released"
 grep 'worker-stop\|worker-release' "$tmp/orca-agyx.log" | grep -q -- '--environment' && bad "1832: a local start passes no --environment" || ok
 grep -q 'worktree rm' "$tmp/orca-agyx.log" && ok || bad "1832: the worktree this start created is removed ($(cat "$tmp/orca-agyx.log"))"
-grep -Fq 'issue edit 7950 -R acme/app --add-label ready-for-agent --remove-label status:進行中' "$tmp/orca-agyx.log" && ok || bad "1832: the labels are put back ($(grep 'gh ' "$tmp/orca-agyx.log"))"
+grep -Fq 'issue edit 7950 --repo acme/app --add-label ready-for-agent --remove-label status:進行中' "$tmp/orca-agyx.log" && ok || bad "1832: the labels are put back ($(grep 'gh ' "$tmp/orca-agyx.log"))"
 [ "$(grep -c 'orchestration worker-start' "$tmp/orca-agyx.log")" = 1 ] && ok || bad "1832: no second start in process"
 # The next start sees the mark and starts on claude; the pre-marked host does not print notify.
+printf '%s\n' "$GH_LABELS" >"$AGYX_LABELS_FILE"
 agyx_local "#7950|fullstack-dev"
 [ "$agyx_ec" = 0 ] && ok || bad "1832: the next start on a marked host exits 0 ($agyx_ec) $(cat "$tmp/agyx.err")"
 grep -q -- '--agent claude --model sonnet' "$tmp/orca-agyx.log" && ! grep -q -- '--agent antigravity' "$tmp/orca-agyx.log" && ok || bad "1832: the next start is claude only"
@@ -249,15 +283,22 @@ import json,sys
 p=sys.argv[1]; d=json.load(open(p));
 for r in d.values(): r['until']=0
 json.dump(d,open(p,'w'))" "$tmp/agyx-state2.json"
+printf '%s\n' "$GH_LABELS" >"$AGYX_LABELS_FILE"
 agyx_local "#7950|fullstack-dev" "$tmp/agyx-state2.json"
 [ "$agyx_ec" = 10 ] && ok || bad "1832: a host whose mark ran out exits 10 again ($agyx_ec)"
 [ "$(tail -n 1 "$tmp/agyx.err")" = "agy-signin: host=$host_label known" ] && ok || bad "1832: a recently notified host prints known ($(tail -n 2 "$tmp/agyx.err"))"
-# qa-sdet and a start whose claim failed: exit 10, no label edited.
+# #3334: a role:qa issue start claims and restores ready-for-agent on exit 10; a verifier on an in-progress issue edits no label.
 rm -f "$tmp/agyx-state.json"
-printf 'Refs acme/app#7951\n\n# qa-sdet - verify\n\n%s\n' "$(cat "$spec_file")" >"$agyx_spec"
+printf 'Refs acme/app#7951\n\n# qa-sdet - issue 7951\n\n%s\n' "$(cat "$spec_file")" >"$agyx_spec"
+printf 'ready-for-agent\nrole:qa\nP2\n' >"$AGYX_LABELS_FILE"
 agyx_local "#7951|qa-sdet"
 [ "$agyx_ec" = 10 ] && ok || bad "1832: a qa-sdet issue start exits 10 too ($agyx_ec)"
-grep -q 'issue edit' "$tmp/orca-agyx.log" && bad "1832: a qa-sdet start edits no label" || ok
+grep -Fq 'issue edit 7951 --repo acme/app --add-label ready-for-agent --remove-label status:進行中' "$tmp/orca-agyx.log" && ok || bad "3334: failed qa-sdet issue start restores ready-for-agent ($(grep 'gh ' "$tmp/orca-agyx.log"))"
+rm -f "$tmp/agyx-state.json"
+printf 'status:進行中\nP2\n' >"$AGYX_LABELS_FILE"
+agyx_local "#7951|qa-sdet"
+[ "$agyx_ec" = 10 ] && ok || bad "3334: a qa-sdet verifier start on in-progress issue exits 10 ($agyx_ec)"
+grep -q 'issue edit' "$tmp/orca-agyx.log" && bad "3334: verifier on in-progress issue edits no label ($(grep 'gh ' "$tmp/orca-agyx.log"))" || ok
 rm -f "$tmp/agyx-state.json"
 printf 'Refs acme/app#7952\n\n# fullstack-dev - issue 7952\n\n%s\n' "$(cat "$spec_file")" >"$agyx_spec"
 cp "$agyx_gh/gh-rest" "$agyx_gh/gh-rest.real"
@@ -321,7 +362,7 @@ grep -q 'could not mark' "$tmp/agyx.err" && ok || bad "1832: a failed mark is lo
 grep -q 'worker-stop --dispatch ctx_agy' "$tmp/orca-agyx.log" && ok || bad "1832: a failed mark still stops the antigravity dispatch"
 grep -q -- '--agent claude' "$tmp/agyx-remote.args" && ok || bad "1832: a failed mark falls back to claude ($(cat "$tmp/agyx-remote.args"))"
 cp "$tmp/agy-signin.real.py" "$helper_dir/agy-signin.py"
-unset GH_LABELS
+unset GH_LABELS AGYX_LABELS_FILE
 
 # 1966: one swap rule. A verifier on antigravity never swaps to claude; a builder does.
 agyv_spec="$tmp/agyv-spec.txt"
