@@ -1,0 +1,1 @@
+- feat(gh-rest): add shared GitHub REST + ETag conditional-GET cache helper (`script/lib/gh_rest.py`, `script/lib/gh-rest.sh`) so fleet read paths can migrate off GraphQL onto HTTP 304 zero-quota caching (#3294).
