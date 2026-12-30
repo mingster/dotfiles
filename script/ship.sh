@@ -886,7 +886,8 @@ def extract_single_note_items(seq):
             continue
         s = raw.strip()
         if not s:
-            flush()
+            if cur_has_body:
+                flush()
             continue
         mn = single_note_re.match(raw)
         if mn:
@@ -954,7 +955,7 @@ for raw, kind in iter_with_fences(lines):
         if cur is not None:
             sections.append(cur)
         else:
-            outside_lines.append("")
+            outside_lines.append(raw)
         cur = []
     elif heading_re.match(s):
         if cur is not None:
