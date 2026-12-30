@@ -6,7 +6,7 @@ Status: Proposed (2026-12-30). Issue: #3329. Awaiting owner review. No script ch
 
 **The change in one paragraph.** An open issue carries exactly one of six state labels. One script writes those labels, from one transition table. A short `reconcile` phase runs near the start of every `fleet-watch` pass and does all mechanical moves. `architect-pm` owns everything that needs reading but not an owner decision, and may now change hold labels. Elon gets a closed list of five cases.
 
-**How to read the evidence.** Line numbers are at commit `71e17df3`. Bare file names are under `script/`. "Log" is the coordinator's `fleet-watch.log` for 2026-12-30, local time, read at about 23:30. Issue and PR numbers above 10000 are in the project repo. Expected gains are inferred, not measured.
+**How to read the evidence.** Line numbers are at commit `71e17df3`. Bare `.py` and `.sh` names are under `script/`. `labels.md` is in `docs/agents/`, and the other bare `.md` names are in `templates/agent-team/docs/agents/`. "Log" is the coordinator's `fleet-watch.log` for 2026-12-30, local time, read at about 23:30. Issue and PR numbers above 10000 are in the project repo. Expected gains are inferred, not measured.
 
 ## 1. Current failure audit
 
@@ -51,11 +51,11 @@ Four of the eight have a different cause from the one the issue gives.
 | D | **A `qa-sdet` start leaves no state label.** `claim_issue` returns early for that role (`worker-startup.sh:3823`), then fleet-watch removes `ready-for-agent` (`fleet-watch.py:19596`). | #16034 carries only `status:接下來`. | The issue is invisible to every queue. |
 | E | **One refill timer for the whole fleet.** At most one refill per 1800 s (`:10777`), across all repos, and only when no start is pending (`:11334`). | 14 starts and 14 budget refusals in the log. | Refill is slower than the builders. |
 | F | **"Nothing left" ignores unsliced parents.** After `Refill: nothing left` a repo waits for an issue or spec to change (`:11088`, `:11351`). | 30 open `tracking` issues in the project repo. | Refill sleeps while work sits in parents. |
-| G | **`tracking` is used for real work.** #18566 is one copy task for one role, but is labeled `tracking`, so it is never dispatched. | Six issues say `Blocked by: #18566`. | Six product issues wait on something no worker will start. |
+| G | **`tracking` is used for real work.** #18566 is one copy task for one role, but is labeled `tracking`. That is a hold, so it gets neither a worker nor the sales bot handoff (`:8175`). | Six issues say `Blocked by: #18566`. | Six product issues wait on something no worker will start. |
 | H | **Stale claims lock files.** `cross_pass_overlap_blocker` (`:10480`) treats each `status:進行中` issue as live. The shell check already has `--live-issues` for this (`check-issue-overlap.sh:107`). | 1805 `overlap_held` deferrals in the log. How many came from stale claims was not measured. | False overlap holds. |
 | I | **Three overlap rules.** Python understands globs and braces (`:10424`). Both shell copies compare literal paths and folders (`check-issue-overlap.sh:66`, `issue-label-gate.sh:154`). | #3327 fixed only the Python copy. | The label gate and the scan can disagree. |
 | J | **Normal waiting is escalated.** `defer_issue` (`:17428`) tells Elon after 3 passes, for `overlap_held` too. | That notice appears 93 times in the log. | Noise hides real faults. |
-| K | **Orphan claims are reported, not fixed.** `stale_in_progress_notices` (`:17503`) only prints. Only issues that fleet-watch itself started are requeued (`:19252`). | 34 notices. One issue had been idle for 906 minutes. | `status:進行中` drift. |
+| K | **Orphan claims are reported, not fixed.** `stale_in_progress_notices` (`:17503`) only prints. Only issues that fleet-watch itself started are requeued (`:19252`). | 34 notices. The worst, #13908, had no live worker and no open PR for 5431 minutes (almost 4 days). | `status:進行中` drift. |
 | L | **`size:L` has two meanings.** `labels.md` calls it a Strong tier start and the queue sorts it (`:8432`), but `brief-lint.sh:1071` refuses it with `ready-for-agent`. | Read from code. | Dead routing code and bounced briefs. |
 | M | **Placement takes the first host with room, not the freest** (`:18372`). | Log shows the first host refused on `load_ceiling`, then the next taken, within one pass. | Load swings between hosts. |
 | N | **Finished work is filed again.** The refill brief asks for a check of main in Job 1a, but not when splitting a parent. | #18748 was filed, started, then closed as already fixed by #18476. | A wasted worker seat. |
@@ -139,7 +139,9 @@ Labels outside dispatch (`author-family-*`, `source:external`, `area:*`, `mrr:*`
 | `status:進行中` | closed | PR merged | Ship | PR closes the issue |
 | `status:進行中` | closed | Work with no PR is done | PM | Acceptance evidence is on the issue |
 | `blocked` | `ready-for-agent` | Every typed line is satisfied | Cron | Lint passes, no line asks for a person (`_HUMAN_GATE_RE`, `fleet-watch.py:8079`) |
-| `blocked` | `needs-triage` | Lines satisfied but lint fails, or no typed line exists | Cron | Reason in a comment |
+| `blocked` | `needs-triage` | Lines satisfied but lint fails or the body asks for a person, or no typed line exists | Cron | Reason in a comment |
+| `blocked` | `ready-for-agent`, `needs-triage` or `owner` | A person was asked for in the body, or the block is wrong or outdated | PM | PM checked each reason and wrote it on the issue. A missing owner answer goes to `owner`, never to ready |
+| `owner` | `needs-triage` | The answer is recorded elsewhere, or no owner decision is really needed | PM | Link to the answer, or to the accepted document that settles it |
 | `owner` | `needs-triage` | The answer is recorded | Cron | An owner decision **on this issue**, dated after the `owner` label. `owner-decisions.sh` needs a `--since` option for this, because today it also accepts old answers and answers on linked issues |
 | `tracking` | closed | All children closed | PM | The parent's own Acceptance is met |
 | `tracking` | `needs-triage` | It is really one unit of work | PM | No open child |
@@ -270,7 +272,7 @@ This list is complete. A new escalation needs a change here.
 2. **Irreversible or safety gate.** Live production deploy, data deletion, force push, outside message, loosening a safety limit, or a Countersign.
 3. **Three strikes.** The same issue has had two PRs closed as redesigns and fails again.
 4. **Real conflict.** Two accepted decisions contradict each other, or supply is exhausted with every reason recorded. Sent once, then only when the inputs change.
-5. **A fault only a person can clear.** Provider sign in, a host that stays offline, a spent quota, or Orca refusing starts for 15 minutes.
+5. **A fault only a person can clear.** Provider sign in, a host that stays offline, a spent quota, Orca refusing starts for 15 minutes, or a coordinator terminal that is gone.
 
 What happens to today's requests to Elon:
 
@@ -284,7 +286,11 @@ What happens to today's requests to Elon:
 | Fill gap, "elon tops up by hand" (`:17923`, `:13503`) | Log metric only. |
 | Fleet starved (`:18089`) | PM refill. Elon only under case 4 or 5. |
 | Hold looks finished (`:10775`) | PM moves it. |
-| `role:muggle` hand start (`:19046`) | **Still Elon.** The one leftover, because the walker must start in a clean folder. Moving it to `qa-sdet` is a later change. |
+| Failed label write (`:5090`), dead dispatch (`:3544`), stalled worker of another run (`:4296`) | Cron retries or releases it. |
+| Checks cancelled twice (`:20108`) | Cron starts a rework worker. |
+| Sync PR refused (`:18757`) | PM reads the refusal and files the fix. |
+| Coordinator terminal gone (`:13111`), Orca refuses starts (`:15267`) | **Still Elon**, case 5. |
+| `role:muggle` hand start (`:19046`) | **Still Elon.** The one leftover outside the five cases, because the walker must start in a clean folder. Moving it to `qa-sdet` is a later change. |
 
 ## 4. P0 implementation plan
 
@@ -296,7 +302,7 @@ Seven of the ten slices edit `fleet-watch.py`, so by our own overlap rule they r
 | **B1** | Notes parser, and `post-verdict.sh` format check | `ship.sh`, `post-verdict.sh` | `ship-verdicts.test.sh`, with the #18719 and #18723 Verdicts as fixtures, expecting 3 and 1 | Removes false refusals between Verdict and merge |
 | **C1** | `issue_state.py` with the table as data. The gate, `claim_issue` (every role), `release_claim` and `close_after_fails` call it | New `issue_state.py`, `issue-label-gate.sh`, `worker-startup.sh` | New table test covering each allowed move and each refused pair; `issue-label-gate.test.sh` | Ends rows B, C and D of 1.3 |
 | **D1** | Move the refill brief out of Python, then add Job 1c, the new authority, folding and the main check | New `backlog-refill-brief.md` in the template docs, `triage-worker-brief.md`, `architect-pm-work.md`, and the loader in `fleet-watch.py` | Brief lint, and a test that no "only reports" ban remains | Main source of new supply |
-| **A2** | Label writes go through `issue_state.py`. Add `reconcile`: heal, requeue orphans, typed blockers | `fleet-watch.py` | New reconcile test: each healing pair, date, deploy, unreadable list | Orphans clear in minutes. The worst seen was 906 |
+| **A2** | Label writes go through `issue_state.py`. Add `reconcile`: heal, requeue orphans, typed blockers | `fleet-watch.py` | New reconcile test: each healing pair, date, deploy, unreadable list | Orphans clear in minutes. The worst seen was 5431 |
 | **A3** | Close redesigns automatically | `fleet-watch.py`, wording in `pr-review.sh` | Each guard blocks a close; the issue ends with only `needs-triage` | Label to close about 10 to 15 minutes at most. The worst seen was 130 |
 | **A4** | `ready_floor`, live claims only, one overlap function, timer per repo | `fleet-watch.py`, `check-issue-overlap.sh`, `check-backlog-floor.*`, example config | `test_check_issue_overlap.py`, `test_check_backlog_floor.py`: the same glob case through all callers | One goal, and refills overlap across repos |
 | **A5** | Detached starts and freest host placement | `fleet-watch.py` | Slow start stub: the pass ends under 120 s, with no double start after a killed pass | Largest cut in `issue_start_budget` holds, since the pass stops waiting 43 to 136 s per start |
@@ -314,7 +320,7 @@ Seven of the ten slices edit `fleet-watch.py`, so by our own overlap rule they r
 | Measure | 2026-12-30 | Target |
 | --- | --- | --- |
 | Passes that reach `stall` | 102 finished passes skipped it, plus the killed ones | At least 99% |
-| Passes with runnable supply of 12 or more, or an exhausted notice | 189 of 289 passes were logged under the floor (12, later 15) | At least 90% |
+| Passes with runnable supply of 12 or more, or an exhausted notice | 192 of 289 passes were logged under the floor (12, later 15) | At least 90% |
 | `issue_start_budget` holds per day | 992 | Under 100 |
 | Open issues with no state label or a conflicting pair | 30 (section 2.4) | 0 |
 | Notices to Elon outside section 3.4 | Not counted today | 0 |
