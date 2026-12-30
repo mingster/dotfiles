@@ -797,6 +797,8 @@ setup3288() {
 
   echo old > "$h3288/.gemini/antigravity-cli/conversations/old-conv.db"
   echo open > "$h3288/.gemini/antigravity-cli/conversations/open-conv.db"
+  echo wal > "$h3288/.gemini/antigravity-cli/conversations/wal-conv.db"
+  echo wal > "$h3288/.gemini/antigravity-cli/conversations/wal-conv.db-wal"
   echo new > "$h3288/.gemini/antigravity-cli/conversations/new-conv.db"
   echo old > "$h3288/.gemini/antigravity-cli/brain/old-brain/notes.md"
   echo old > "$h3288/.gemini/antigravity-cli/brain/mixed-brain/old.md"
@@ -824,6 +826,7 @@ setup3288() {
   for f in \
     "$h3288/.gemini/antigravity-cli/conversations/old-conv.db" \
     "$h3288/.gemini/antigravity-cli/conversations/open-conv.db" \
+    "$h3288/.gemini/antigravity-cli/conversations/wal-conv.db" \
     "$h3288/.gemini/antigravity-cli/brain/old-brain/notes.md" \
     "$h3288/.gemini/antigravity-cli/brain/old-brain" \
     "$h3288/.gemini/antigravity-cli/brain/mixed-brain/old.md" \
@@ -839,6 +842,7 @@ setup3288() {
     ago3288 10 "$f"
   done
   ago3288 2 "$h3288/.gemini/antigravity-cli/conversations/new-conv.db"
+  ago3288 2 "$h3288/.gemini/antigravity-cli/conversations/wal-conv.db-wal"
   ago3288 2 "$h3288/.gemini/antigravity-cli/brain/mixed-brain/sub/recent.md"
   ago3288 2 "$h3288/.gemini/antigravity-cli/brain/new-brain/notes.md"
   ago3288 2 "$h3288/.gemini/antigravity-cli/brain/new-brain"
@@ -895,23 +899,28 @@ setup3288() {
 
   # 3. ~/.grok/
   mkdir -p \
+    "$h3288/.grok/bin" \
     "$h3288/.grok/sessions/old-workspace/s1" \
     "$h3288/.grok/sessions/mixed-workspace/old-s" \
     "$h3288/.grok/sessions/mixed-workspace/new-s" \
     "$h3288/.grok/downloads" \
     "$h3288/.grok/agent-host-daemon/logs" \
-    "$h3288/.grok/agent-host-daemon/tmp/old-tmp"
+    "$h3288/.grok/agent-host-daemon/tmp/old-tmp" \
+    "$h3288/.grok/agent-host-daemon/sessions/old-sess"
 
   echo s > "$h3288/.grok/sessions/old-workspace/s1/data"
   echo s > "$h3288/.grok/sessions/mixed-workspace/old-s/data"
   echo s > "$h3288/.grok/sessions/mixed-workspace/new-s/data"
   echo dl > "$h3288/.grok/downloads/grok-old.bin"
+  echo dl > "$h3288/.grok/downloads/grok-live.bin"
   echo dl > "$h3288/.grok/downloads/grok-new.bin"
+  ln -s "../downloads/grok-live.bin" "$h3288/.grok/bin/grok"
   echo log > "$h3288/.grok/agent-host-daemon/old-daemon.log"
   echo log > "$h3288/.grok/agent-host-daemon/open-daemon.log"
   echo log > "$h3288/.grok/agent-host-daemon/new-daemon.log"
   echo log > "$h3288/.grok/agent-host-daemon/logs/old-sub.log"
   echo tmp > "$h3288/.grok/agent-host-daemon/tmp/old-tmp/a"
+  echo db > "$h3288/.grok/agent-host-daemon/sessions/old-sess/state.db"
   echo au > "$h3288/.grok/agent-host-daemon/auth.json"
   echo cf > "$h3288/.grok/agent-host-daemon/config.toml"
   echo au > "$h3288/.grok/auth.json"
@@ -924,11 +933,14 @@ setup3288() {
     "$h3288/.grok/sessions/mixed-workspace/old-s/data" \
     "$h3288/.grok/sessions/mixed-workspace/old-s" \
     "$h3288/.grok/downloads/grok-old.bin" \
+    "$h3288/.grok/downloads/grok-live.bin" \
     "$h3288/.grok/agent-host-daemon/old-daemon.log" \
     "$h3288/.grok/agent-host-daemon/open-daemon.log" \
     "$h3288/.grok/agent-host-daemon/logs/old-sub.log" \
     "$h3288/.grok/agent-host-daemon/tmp/old-tmp/a" \
     "$h3288/.grok/agent-host-daemon/tmp/old-tmp" \
+    "$h3288/.grok/agent-host-daemon/sessions/old-sess/state.db" \
+    "$h3288/.grok/agent-host-daemon/sessions/old-sess" \
     "$h3288/.grok/agent-host-daemon/auth.json" \
     "$h3288/.grok/agent-host-daemon/config.toml" \
     "$h3288/.grok/auth.json" \
@@ -1140,6 +1152,8 @@ done
 # Verify recent, in-use, symlinked, and protected files all survived.
 for kept_p in \
   "$h3288/.gemini/antigravity-cli/conversations/open-conv.db" \
+  "$h3288/.gemini/antigravity-cli/conversations/wal-conv.db" \
+  "$h3288/.gemini/antigravity-cli/conversations/wal-conv.db-wal" \
   "$h3288/.gemini/antigravity-cli/conversations/new-conv.db" \
   "$h3288/.gemini/antigravity-cli/brain/mixed-brain/sub/recent.md" \
   "$h3288/.gemini/antigravity-cli/brain/new-brain/notes.md" \
@@ -1164,9 +1178,11 @@ for kept_p in \
   "$h3288/.claude/agents/keep.md" \
   "$h3288/.claude/settings.json" \
   "$h3288/.grok/sessions/mixed-workspace/new-s/data" \
+  "$h3288/.grok/downloads/grok-live.bin" \
   "$h3288/.grok/downloads/grok-new.bin" \
   "$h3288/.grok/agent-host-daemon/open-daemon.log" \
   "$h3288/.grok/agent-host-daemon/new-daemon.log" \
+  "$h3288/.grok/agent-host-daemon/sessions/old-sess/state.db" \
   "$h3288/.grok/agent-host-daemon/auth.json" \
   "$h3288/.grok/agent-host-daemon/config.toml" \
   "$h3288/.grok/auth.json" \
@@ -1209,3 +1225,12 @@ test -f "$h3288/.gradle/daemon/9.9.2/daemon-1.out.log" || { echo 'FAIL in-use gr
 test -f "$h3288/.gradle/caches/build-cache-1/old-entry" || { echo 'FAIL in-use gradle build-cache pruned'; exit 1; }
 test -f "$h3288/.cache/agent-team/tmp/eight-days.txt" || { echo 'FAIL WRAP_UP_DAILY_SCRATCH_DAYS=14 override did not keep 8-day file'; exit 1; }
 echo 'ok #3288 active browser profiles, busy gradle, and custom scratch TTL override all protect caches'
+
+# 3288-e: unreadable ~/.grok/bin fails closed and preserves all ~/.grok/downloads entries.
+setup3288
+chmod 000 "$h3288/.grok/bin"
+run3288 --apply
+chmod 755 "$h3288/.grok/bin"
+test -f "$h3288/.grok/downloads/grok-old.bin" && test -f "$h3288/.grok/downloads/grok-live.bin" \
+  || { echo 'FAIL unreadable ~/.grok/bin did not fail closed for downloads'; cat "$d3288/round-detail.log"; exit 1; }
+echo 'ok #3288 unreadable ~/.grok/bin fails closed and skips pruning ~/.grok/downloads'

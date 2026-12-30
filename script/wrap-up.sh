@@ -596,6 +596,23 @@ scratch_in_open_arr() { # <real_path> (reads caller's dir_open_arr): 0 when in u
   done
   return 1
 }
+scratch_db_companion_active() { # <item> <real_dir> <days> (reads caller's dir_open_arr): 0 when a SQLite .db/-wal/-shm companion is recent or open
+  local item=$1 rdir=$2 days=$3 wal main_db
+  case "$item" in
+    *.db)
+      for wal in "${item}-wal" "${item}-shm"; do
+        if [ -e "$wal" ] && { ! scratch_entry_older "$wal" "$days" || scratch_in_open_arr "$rdir/${wal##*/}"; }; then
+          return 0
+        fi
+      done ;;
+    *.db-wal|*.db-shm)
+      main_db=${item%-wal}; main_db=${main_db%-shm}
+      if [ -e "$main_db" ] && { ! scratch_entry_older "$main_db" "$days" || scratch_in_open_arr "$rdir/${main_db##*/}"; }; then
+        return 0
+      fi ;;
+  esac
+  return 1
+}
 scratch_scan_aged_dirs() { # <root> <mins> <check_locks:0|1> <dir...>: sets skip_dirs_set and skip_dirs_ok (0|1)
   local root=${1%/} mins=$2 check_locks=$3
   shift 3
@@ -826,6 +843,10 @@ scratch_require_lsof() { # (uses caller's lsof_bin, open, listed): 0 when open l
     fi
   fi
   [ "$listed" = 1 ]
+}
+scratch_refresh_lsof() { # refresh lsof snapshot for steps sensitive to mid-run launches (browser profiles, Gradle)
+  listed=''
+  scratch_require_lsof
 }
 scratch_dir_has_direct_lock() { # <dir>: 0 when <dir> directly holds an active runtime lock
   local dir=$1 f base
@@ -1094,6 +1115,7 @@ daily_aged_entries_prune_dir() { # <dry:0|1> <root> <days> [check_locks:0|1] [de
       if [ "$dir_open_loaded" = 0 ]; then scratch_load_open_arr "$real_root" "$open"; dir_open_loaded=1; fi
       item_real="$real_root/$base"
       if scratch_in_open_arr "$item_real"; then echo "skip $item (in use)"; continue; fi
+      if scratch_db_companion_active "$item" "$real_root" "$days"; then echo "skip $item (companion recent or in use)"; continue; fi
       if [ "$dry" = 1 ]; then echo "would remove $item"; continue; fi
       rc=0; guarded_scratch_entry_rm "$item" "$root" || rc=$?
       if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; fi
@@ -1124,6 +1146,7 @@ daily_aged_entries_prune_dir() { # <dry:0|1> <root> <days> [check_locks:0|1] [de
       if [ "$dir_open_loaded" = 0 ]; then scratch_load_open_arr "$real_root" "$open"; dir_open_loaded=1; fi
       item_real="$real_root/$base"
       if scratch_in_open_arr "$item_real"; then echo "skip $item (in use)"; continue; fi
+      if scratch_db_companion_active "$item" "$real_root" "$days"; then echo "skip $item (companion recent or in use)"; continue; fi
       if [ "$dry" = 1 ]; then echo "would remove $item"; continue; fi
       rc=0; guarded_scratch_entry_rm "$item" "$root" || rc=$?
       if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; fi
@@ -1167,7 +1190,7 @@ daily_browser_profile_cache_prune_dir() { # <dry:0|1> <profile_root>
     [ "$refused" = 0 ] || return 2
     return 0
   fi
-  if ! scratch_require_lsof; then echo "skip $root (cannot list open files)"; return 2; fi
+  if ! scratch_refresh_lsof; then echo "skip $root (cannot list open files)"; return 2; fi
   real_root=$(real "$root")
   prof_open=$(scratch_open_under "$real_root" "$open")
   if [ -n "$prof_open" ]; then
@@ -1235,7 +1258,7 @@ daily_grok_daemon_prune_dir() { # <dry:0|1> <daemon_dir> <days>
     rc=0; guarded_scratch_entry_rm "$item" "$root" || rc=$?
     if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; fi
   done < <(find "$root" -mindepth 1 -maxdepth 1 -mmin "+$mins" -print0 2>/dev/null)
-  for sub in logs log tmp temp cache crashes sessions; do
+  for sub in logs log tmp temp crashes; do
     sub_dir="$root/$sub"
     [ -e "$sub_dir" ] || [ -L "$sub_dir" ] || continue
     if [ -L "$sub_dir" ]; then echo "skip $sub_dir (symlink)"; refused=1; continue; fi
@@ -1268,10 +1291,80 @@ daily_grok_daemon_prune_dir() { # <dry:0|1> <daemon_dir> <days>
       if [ "$dir_open_loaded" = 0 ]; then scratch_load_open_arr "$real_root" "$open"; dir_open_loaded=1; fi
       item_real="$sub_real/$base"
       if scratch_in_open_arr "$item_real"; then echo "skip $item (in use)"; continue; fi
+      if scratch_db_companion_active "$item" "$real_root" "$days"; then echo "skip $item (companion recent or in use)"; continue; fi
       if [ "$dry" = 1 ]; then echo "would remove $item"; continue; fi
       rc=0; guarded_scratch_entry_rm "$item" "$sub_dir" || rc=$?
       if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; fi
     done
+  done
+  [ "$failed" = 0 ] || return 1
+  [ "$refused" = 0 ] || return 2
+}
+# #3288: prune aged unlinked entries in ~/.grok/downloads/, never removing any binary targeted by ~/.grok/bin/* links.
+# Fails closed if ~/.grok/bin is unreadable or any symlink target cannot be read or resolved.
+daily_grok_downloads_prune_dir() { # <dry:0|1> <grok_dir> <days>
+  local dry=$1 grok_dir=${2%/} days=$3 dl_dir bin_dir vrc=0 rc=0 failed=0 refused=0 mins real_dl dir_open_loaded=0
+  local dir_open_arr=() aged_items=() aged_dirs=() skip_dirs_set=$'\n' skip_dirs_ok=1
+  local protected_targets=$'\n' b link_target full tdir resolved item base item_real
+  scratch_lsof_init
+  dl_dir="$grok_dir/downloads"
+  bin_dir="$grok_dir/bin"
+  scratch_validate_root "$dl_dir" || vrc=$?
+  if [ "$vrc" -eq 3 ]; then return 0; elif [ "$vrc" -ne 0 ]; then return "$vrc"; fi
+  if [ ! -r "$dl_dir" ] || [ ! -x "$dl_dir" ]; then echo "skip $dl_dir (unreadable)"; return 2; fi
+  if [ -e "$bin_dir" ] || [ -L "$bin_dir" ]; then
+    if [ -L "$bin_dir" ] || [ ! -d "$bin_dir" ] || [ ! -r "$bin_dir" ] || [ ! -x "$bin_dir" ]; then
+      echo "skip $dl_dir (cannot read $bin_dir)"
+      return 2
+    fi
+    for b in "$bin_dir"/* "$bin_dir"/.[!.]*; do
+      [ -e "$b" ] || [ -L "$b" ] || continue
+      [ -L "$b" ] || continue
+      link_target=$(readlink "$b" 2>/dev/null) || { echo "skip $dl_dir (cannot read link $b)"; return 2; }
+      case "$link_target" in /*) full=$link_target ;; *) full="$bin_dir/$link_target" ;; esac
+      if [ -e "$b" ]; then
+        resolved=$(perl -MCwd=abs_path -e 'my $r = abs_path($ARGV[0]); exit 1 unless defined $r; print "$r\n"' "$b" 2>/dev/null) \
+          || { echo "skip $dl_dir (cannot resolve link $b)"; return 2; }
+        protected_targets+="$resolved"$'\n'
+      fi
+      if tdir=$(cd -P "$(dirname "$full")" 2>/dev/null && pwd -P); then
+        protected_targets+="$tdir/${full##*/}"$'\n'
+      fi
+    done
+  fi
+  mins=$((days * 1440))
+  real_dl=$(real "$dl_dir")
+  while IFS= read -r -d '' item; do
+    [ -e "$item" ] || [ -L "$item" ] || continue
+    aged_items+=("$item")
+    if [ ! -L "$item" ] && [ -d "$item" ]; then aged_dirs+=("$item"); fi
+  done < <(find "$dl_dir" -mindepth 1 -maxdepth 1 -mmin "+$mins" -print0 2>/dev/null)
+  if [ "${#aged_dirs[@]}" -gt 0 ]; then
+    scratch_scan_aged_dirs "$dl_dir" "$mins" 1 "${aged_dirs[@]}"
+  fi
+  for item in ${aged_items[@]+"${aged_items[@]}"}; do
+    if [ -L "$item" ]; then echo "skip $item (symlink)"; refused=1; continue; fi
+    base=${item##*/}
+    item_real="$real_dl/$base"
+    case "$protected_targets" in
+      *$'\n'"$item_real"$'\n'*) echo "skip $item (linked from $bin_dir)"; continue ;;
+    esac
+    if [ -d "$item" ]; then
+      if [ "$skip_dirs_ok" = 1 ]; then
+        case "$skip_dirs_set" in *$'\n'"$base"$'\n'*) continue ;; esac
+      else
+        scratch_entry_older "$item" "$days" || continue
+        if scratch_lock_active "$item"; then echo "skip $item (active lock)"; continue; fi
+      fi
+    elif scratch_lock_active "$item"; then
+      echo "skip $item (active lock)"; continue
+    fi
+    if ! scratch_require_lsof; then echo "skip $item (cannot list open files)"; refused=1; continue; fi
+    if [ "$dir_open_loaded" = 0 ]; then scratch_load_open_arr "$real_dl" "$open"; dir_open_loaded=1; fi
+    if scratch_in_open_arr "$item_real"; then echo "skip $item (in use)"; continue; fi
+    if [ "$dry" = 1 ]; then echo "would remove $item"; continue; fi
+    rc=0; guarded_scratch_entry_rm "$item" "$dl_dir" || rc=$?
+    if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; fi
   done
   [ "$failed" = 0 ] || return 1
   [ "$refused" = 0 ] || return 2
@@ -1287,7 +1380,7 @@ daily_grok_prune_dir() { # <dry:0|1> <grok_dir> <days>
     if [ "$rc" = 1 ]; then failed=1; elif [ "$rc" = 2 ]; then refused=1; fi
   fi
   if [ -e "$root/downloads" ] || [ -L "$root/downloads" ]; then
-    rc=0; daily_aged_entries_prune_dir "$dry" "$root/downloads" "$days" 1 0 || rc=$?
+    rc=0; daily_grok_downloads_prune_dir "$dry" "$root" "$days" || rc=$?
     if [ "$rc" = 1 ]; then failed=1; elif [ "$rc" = 2 ]; then refused=1; fi
   fi
   if [ -e "$root/agent-host-daemon" ] || [ -L "$root/agent-host-daemon" ]; then
@@ -1358,7 +1451,7 @@ daily_gradle_prune_dir() { # <dry:0|1> <gradle_dir> <daemon_days> <cache_days>
   if [ ! -e "$root/daemon" ] && [ ! -L "$root/daemon" ] && [ ! -e "$root/caches" ] && [ ! -L "$root/caches" ]; then
     return 0
   fi
-  if ! scratch_require_lsof; then echo "skip $root (cannot list open files)"; return 2; fi
+  if ! scratch_refresh_lsof; then echo "skip $root (cannot list open files)"; return 2; fi
   real_root=$(real "$root")
   gradle_open=$(scratch_open_under "$real_root" "$open")
   if [ -n "$gradle_open" ]; then
@@ -1447,16 +1540,16 @@ daily_scratch_prune() {
   # shellcheck disable=SC2016 # env vars and merge_rc belong to the child
   out=$(
     export -f real scratch_ttl_days scratch_lsof_init scratch_validate_root scratch_open_under \
-      scratch_load_open_arr scratch_in_open_arr scratch_scan_aged_dirs \
+      scratch_load_open_arr scratch_in_open_arr scratch_db_companion_active scratch_scan_aged_dirs \
       scratch_path_link scratch_pid_live scratch_is_pkg_lockfile scratch_lock_file_active scratch_lock_active \
-      scratch_dir_has_direct_lock scratch_entry_older scratch_in_use scratch_require_lsof \
+      scratch_dir_has_direct_lock scratch_entry_older scratch_in_use scratch_require_lsof scratch_refresh_lsof \
       guarded_scratch_entry_rm guarded_scratch_rmdir \
       daily_scratch_prune_item daily_scratch_prune_walks daily_scratch_prune_dir \
       daily_scratch_prune_legacy_node daily_scratch_prune_legacy_dir \
       claude_project_slug is_muggle_project_slug daily_claude_transcript_prune_dir \
       daily_aged_entries_prune_dir daily_browser_profile_cache_prune_dir \
       daily_gemini_prune_dir is_grok_daemon_protected_name is_grok_daemon_log_or_temp \
-      daily_grok_daemon_prune_dir daily_grok_prune_dir daily_regression_prune_dir \
+      daily_grok_daemon_prune_dir daily_grok_downloads_prune_dir daily_grok_prune_dir daily_regression_prune_dir \
       daily_gradle_prune_cache_children daily_gradle_prune_dir
     run_limited "${WRAP_UP_SCRATCH_PRUNE_LIMIT:-120}" env \
       SP_DRY="$dry" \
