@@ -8,6 +8,7 @@ import datetime as dt
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -33,14 +34,14 @@ if args and args[0] == "api":
     if sleep_s > 0:
         time.sleep(sleep_s)
     endpoint = args[1] if len(args) > 1 else ""
-    m = re.match(r"^repos/([^/]+/[^/]+)/issues/(\\d+)/comments", endpoint)
+    m = re.match(r"^repos/([^/]+/[^/]+)/issues/(\\d+)/(comments|events)", endpoint)
     if not m:
         sys.exit(f"unexpected api endpoint: {{endpoint}}")
-    repo, num = m.group(1), m.group(2)
+    repo, num, kind = m.group(1), m.group(2), m.group(3)
     fail_api = set(data.get("fail_api", []))
-    if "*" in fail_api or repo in fail_api or f"{{repo}}#{{num}}" in fail_api:
+    if "*" in fail_api or repo in fail_api or f"{{repo}}#{{num}}" in fail_api or f"{{kind}}:{{repo}}#{{num}}" in fail_api:
         sys.exit("HTTP 502: Bad Gateway")
-    print(json.dumps(data.get("comments", {{}}).get(f"{{repo}}#{{num}}", [])))
+    print(json.dumps(data.get(kind, {{}}).get(f"{{repo}}#{{num}}", [])))
     sys.exit(0)
 repo = args[args.index("--repo") + 1]
 state = args[args.index("--state") + 1]
@@ -936,19 +937,23 @@ class DailyBriefTest(unittest.TestCase):
         self.assertTrue(opts["--subject"].startswith("[URGENT self-regression]"), opts["--subject"])
         body_lines = opts["--body"].splitlines()
         self.assertLessEqual(len(body_lines), 15, opts["--body"])
+        # Top 3 sends open P0 #301, active starvation #100, and mechanical kill #401 ahead of merged historical P0 #201.
         self.assertIn("p0_cycle_time", opts["--body"])
-        self.assertIn("#201", opts["--body"])
         self.assertIn("#301", opts["--body"])
+        self.assertIn("p0_overlap_downstream_starvation", opts["--body"])
+        self.assertIn("#100", opts["--body"])
+        self.assertIn("mechanical_redesign_kills", opts["--body"])
 
-        # Second run within cooldown: the 3 already-alerted items are deduped; remaining 3 fresh items send.
+        # Second run within cooldown: the 3 already-alerted items are deduped; remaining 3 fresh items send (including merged #201).
         self.call.unlink()
         out2, _ = self.bottleneck_check(("--state-file", str(state_file)))
         self.assertTrue(out2.startswith("breaches=6 fresh=3 notice=sent"), out2)
         call2 = json.loads(self.call.read_text())
         opts2 = dict(zip(call2[2::2], call2[3::2]))
-        self.assertIn("mechanical_redesign_kills", opts2["--body"])
         self.assertIn("allowed_files_test_bounces", opts2["--body"])
         self.assertIn("duplicate_head_checks_per_sha", opts2["--body"])
+        self.assertIn("#201", opts2["--body"])
+        self.assertIn("audit why this merged P0", opts2["--body"])
 
         # Third run within cooldown: all 6 are deduped -> zero alerts sent!
         self.call.unlink()
@@ -1080,6 +1085,170 @@ class DailyBriefTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(summary.read_text().strip(), "bottleneck-check: breaches=0 fresh=0 notice=clean")
         self.assertNotIn("SHOULD_NOT_RUN", log.read_text())
+
+    def test_receipt_waiver_inspects_real_git_commits_for_mixed_owner_only_paths(self):
+        repo = self.home / "real-repo"
+        (repo / "templates/agent-team/.claude/agents").mkdir(parents=True)
+        (repo / ".claude/hooks").mkdir(parents=True)
+        (repo / "script/lib").mkdir(parents=True)
+        git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        def git(*args):
+            p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=git_env, check=True)
+            return p.stdout.strip()
+        git("init", "-q")
+        (repo / "README.md").write_text("init\n")
+        git("add", "-A"); git("commit", "-qm", "base")
+
+        # Commit A: role-only edit -> MUST be waived.
+        (repo / "templates/agent-team/.claude/agents/dev.md").write_text("role v1\n")
+        git("add", "-A"); git("commit", "-qm", "update dev role")
+        sha_role = git("rev-parse", "--short", "HEAD")
+
+        # Commit B: touches BOTH role file AND .claude/hooks/guard-bash.py, with innocent subject (no mention of hooks).
+        (repo / "templates/agent-team/.claude/agents/dev.md").write_text("role v2\n")
+        (repo / ".claude/hooks/guard-bash.py").write_text("print('hook')\n")
+        git("add", "-A"); git("commit", "-qm", "update dev prompt")
+        sha_mixed_hook = git("rev-parse", "--short", "HEAD")
+
+        # Commit C: touches BOTH role file AND script/lib/protected-paths.sh, with innocent subject.
+        (repo / "templates/agent-team/.claude/agents/dev.md").write_text("role v3\n")
+        (repo / "script/lib/protected-paths.sh").write_text("# guard\n")
+        git("add", "-A"); git("commit", "-qm", "minor tweak")
+        sha_mixed_guard = git("rev-parse", "--short", "HEAD")
+
+        audit = "\n".join([
+            f"FINDING receipt: {repo}: {sha_role} touches templates/agent-team/.claude/agents without an Owner-approved: trailer (update dev role)",
+            f"FINDING receipt: {repo}: {sha_mixed_hook} touches templates/agent-team/.claude/agents without an Owner-approved: trailer (update dev prompt)",
+            f"FINDING receipt: {repo}: {sha_mixed_guard} touches templates/agent-team/.claude/agents without an Owner-approved: trailer (minor tweak)",
+            "## Auto-file summary (x, repo=o/r, dry_run=no)",
+            f"AUTO-FILE DIGEST-ONLY receipt (receipt:r1): {repo}: {sha_role} touches templates/agent-team/.claude/agents without an Owner-approved: trailer (needs-elon)",
+            f"AUTO-FILE DIGEST-ONLY receipt (receipt:r2): {repo}: {sha_mixed_hook} touches templates/agent-team/.claude/agents without an Owner-approved: trailer (needs-elon)",
+        ]) + "\n"
+        text = self.brief(audit)
+        found = self.section(text, "Findings today")
+        self.assertTrue(found.startswith("Findings today: 2 findings\n"), found)
+        self.assertNotIn(sha_role, found)
+        self.assertIn(sha_mixed_hook, found)
+        self.assertIn(".claude/hooks/guard-bash.py", found)
+        self.assertIn(sha_mixed_guard, found)
+        self.assertIn("script/lib/protected-paths.sh", found)
+        self.assertIn("Waived role/agent-guide receipts (2026-11-28 owner waiver): 1.", found)
+        suppressed = self.section(text, "Suppressed")
+        self.assertNotIn(sha_role, suppressed)
+        self.assertIn(sha_mixed_hook, suppressed)
+
+    def test_third_patch_allowed_and_review_pass_prose_do_not_false_fire(self):
+        mins_ago = lambda m: (NOW - dt.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        sha = "d" * 40
+        self.github({
+            "mingster/dotfiles": {
+                "pr open": [
+                    {"number": 510, "title": "fix: active rework", "url": "https://example.test/pull/510",
+                     "headRefName": "dev/510", "headRefOid": sha, "mergeable": "MERGEABLE",
+                     "createdAt": mins_ago(20), "isDraft": False, "labels": [{"name": "P2"}], "body": ""},
+                ],
+            },
+            "comments": {
+                "mingster/dotfiles#510": [
+                    {"created_at": mins_ago(15), "body": (
+                        f"Review: FAIL head={sha}\nClass: mechanical\n"
+                        "Third patch allowed: one more fix on this PR. The next FAIL is Redesign due."
+                    )},
+                    {"created_at": mins_ago(10), "body": (
+                        f"Review: PASS head={sha}\n"
+                        "Stays in Allowed files, tests fine, nothing out of scope."
+                    )},
+                ],
+            },
+        })
+        out, _ = self.bottleneck_check()
+        self.assertEqual(out, "breaches=0 fresh=0 notice=clean")
+        self.assertFalse(self.call.exists())
+
+    def test_top3_ranks_worst_open_p0_ahead_of_merged_and_name_order(self):
+        mins_ago = lambda m: (NOW - dt.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        merged_p0s = [
+            {"number": 100 + i, "title": f"merged p0 {i}", "url": f"https://example.test/pull/{100 + i}",
+             "createdAt": mins_ago(200 + i * 10), "mergedAt": mins_ago(60), "labels": [{"name": "P0"}], "body": ""}
+            for i in range(6)
+        ]
+        open_p0s = [
+            {"number": 200, "title": "open p0 40m", "url": "https://example.test/pull/200",
+             "headRefName": "dev/200", "headRefOid": "1" * 40, "mergeable": "MERGEABLE",
+             "createdAt": mins_ago(40), "isDraft": False, "labels": [{"name": "P0"}], "body": ""},
+            # Sorts LAST by PR number (#999), but stuck for 600m (10h) -> MUST be #1 in Top 3!
+            {"number": 999, "title": "open p0 stuck 10h", "url": "https://example.test/pull/999",
+             "headRefName": "dev/999", "headRefOid": "2" * 40, "mergeable": "MERGEABLE",
+             "createdAt": mins_ago(600), "isDraft": False, "labels": [{"name": "P0"}], "body": ""},
+        ]
+        self.github({
+            "mingster/dotfiles": {
+                "pr open": open_p0s,
+                "pr merged": merged_p0s,
+                "issue open": [
+                    {**issue(800, "P0 unblocker", label="P0"), "createdAt": mins_ago(50),
+                     "labels": [{"name": "P0"}, {"name": "ready-for-agent"}], "body": "## Allowed files\n- src/x.py\n"},
+                    {**issue(801, "blocked child", label="P1"), "createdAt": mins_ago(45),
+                     "labels": [{"name": "P1"}, {"name": "blocked"}], "body": "Blocked by: #800"},
+                    {**issue(802, "claimed leaf", label="P2"), "createdAt": mins_ago(55),
+                     "labels": [{"name": "P2"}, {"name": "status:\u9032\u884c\u4e2d"}], "body": "## Allowed files\n- src/x.py\n"},
+                ],
+            },
+        })
+        out, _ = self.bottleneck_check()
+        self.assertTrue(out.startswith("breaches=9 fresh=9 notice=sent"), out)
+        opts = dict(zip(*[iter(json.loads(self.call.read_text())[2:])] * 2))
+        lines = [ln for ln in opts["--body"].splitlines() if re.match(r"^[1-3]\. ", ln)]
+        self.assertEqual(len(lines), 3, opts["--body"])
+        self.assertIn("#999", lines[0])
+        self.assertIn("#200", lines[1])
+        self.assertIn("#800", lines[2])
+
+    def test_starvation_uses_ready_at_from_events_and_ignores_red_gate_and_cross_repo(self):
+        mins_ago = lambda m: (NOW - dt.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.github({
+            "mingster/dotfiles": {
+                "issue open": [
+                    # #10: created 3 days ago, labeled ready-for-agent 1m ago -> NOT starved!
+                    {**issue(10, "old issue just made ready", label="P0"), "createdAt": mins_ago(4320),
+                     "labels": [{"name": "P0"}, {"name": "ready-for-agent"}], "body": "## Allowed files\n- src/s.py\n"},
+                    {**issue(11, "dep of 10", label="P1"), "createdAt": mins_ago(100),
+                     "labels": [{"name": "P1"}, {"name": "blocked"}], "body": "Blocked by: #10"},
+                    # #20: created 3 days ago, labeled ready-for-agent 25m ago -> STARVED (waiting 25m, NOT 4320m!)
+                    {**issue(20, "ready 25m ago", label="P0"), "createdAt": mins_ago(4320),
+                     "labels": [{"name": "P0"}, {"name": "ready-for-agent"}], "body": "## Allowed files\n- src/s.py\n"},
+                    {**issue(21, "dep of 20", label="P1"), "createdAt": mins_ago(100),
+                     "labels": [{"name": "P1"}, {"name": "blocked"}], "body": "Blocked by: #20"},
+                    # #30: only referenced by "Blocked by: red gate #30" and "Blocked by: other/repo#30" -> NOT starved!
+                    {**issue(30, "not really blocking", label="P0"), "createdAt": mins_ago(100),
+                     "labels": [{"name": "P0"}, {"name": "ready-for-agent"}], "body": "## Allowed files\n- src/s.py\n"},
+                    {**issue(31, "red gate and cross-repo", label="P1"), "createdAt": mins_ago(90),
+                     "labels": [{"name": "P1"}, {"name": "blocked"}],
+                     "body": "Blocked by: red gate #30\nBlocked by: other/repo#30"},
+                    # Claimed leaf overlapping src/s.py
+                    {**issue(99, "claimed leaf", label="P2"), "createdAt": mins_ago(200),
+                     "labels": [{"name": "P2"}, {"name": "status:\u9032\u884c\u4e2d"}], "body": "## Allowed files\n- src/s.py\n"},
+                ],
+            },
+            "events": {
+                "mingster/dotfiles#10": [{"event": "labeled", "label": {"name": "ready-for-agent"}, "created_at": mins_ago(1)}],
+                "mingster/dotfiles#20": [{"event": "labeled", "label": {"name": "ready-for-agent"}, "created_at": mins_ago(25)}],
+            },
+        })
+        out, _ = self.bottleneck_check()
+        self.assertEqual(out, "breaches=1 fresh=1 notice=sent")
+        body = dict(zip(*[iter(json.loads(self.call.read_text())[2:])] * 2))["--body"]
+        self.assertIn("#20", body)
+        self.assertIn("waiting 25m", body)
+        self.assertNotIn("4320m", body)
+        self.assertNotIn("#10", body)
+        self.assertNotIn("#30", body)
+
+    def test_daily_mode_notes_closed_pr_read_failure(self):
+        self.github({"fail pr closed": ["mingster/dotfiles"]})
+        text = self.brief(CLEAN)
+        self.assertIn("closed PRs in mingster/dotfiles were not read", self.section(text, "Degraded mode"))
 
 
 if __name__ == "__main__":

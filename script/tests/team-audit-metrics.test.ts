@@ -365,11 +365,13 @@ test("allowed_files_test_bounces, mechanical_redesign_kills, and duplicate_head_
   expect(a1.duplicateChecksPassCount).toBe(1);
   expect(a1.duplicateChecksPassMax).toBe(3);
 
-  // Different SHAs and design-only redesign must not trigger duplicate checks or mechanical kills.
+  // Different SHAs, design-only redesign, "Third patch allowed" prose, and Review: PASS prose must not fire.
   const a2 = analyzePrComments([
     { body: `Checks: PASS head=${shaA}` },
     { body: `Checks: PASS head=${shaB}` },
     { body: `Review: FAIL head=${shaB}\nClass: design\nRedesign due: architectural mismatch.` },
+    { body: `Review: FAIL head=${shaB}\nClass: mechanical\nThird patch allowed: one more fix on this PR. The next FAIL is Redesign due.` },
+    { body: `Review: PASS head=${shaB}\nStays in Allowed files, tests fine, nothing out of scope.` },
   ]);
   expect(a2.allowedFilesTestBounce).toBeUndefined();
   expect(a2.mechanicalRedesignKill).toBeUndefined();
@@ -464,6 +466,25 @@ test("p0_overlap_downstream_starvation flags waiting P0 unblockers and ignores n
       body: "## Allowed files\n- src/auth.ts\n",
     },
     { number: 61, createdAt: minsAgo(45), labels: ["P1", "blocked"], state: "OPEN" as const, body: "Blocked by #60" },
+    // #70: created 3 days ago, marked ready-for-agent 1m ago -> NOT starved (readyAt wins over createdAt)
+    {
+      number: 70,
+      createdAt: minsAgo(4320),
+      readyAt: minsAgo(1),
+      labels: ["P0", "ready-for-agent"],
+      state: "OPEN" as const,
+      body: "## Allowed files\n- src/auth.ts\n",
+    },
+    { number: 71, createdAt: minsAgo(40), labels: ["P1", "blocked"], state: "OPEN" as const, body: "Blocked by #70" },
+    // #80: only referenced by "Blocked by: red gate #80" and cross-repo "Blocked by: other/repo#80" -> 0 local deps -> NOT starved
+    {
+      number: 80,
+      createdAt: minsAgo(60),
+      labels: ["P0", "ready-for-agent"],
+      state: "OPEN" as const,
+      body: "## Allowed files\n- src/auth.ts\n",
+    },
+    { number: 81, createdAt: minsAgo(40), labels: ["P1", "blocked"], state: "OPEN" as const, body: "Blocked by: red gate #80\nBlocked by: other/repo#80" },
   ];
 
   const openPrs = [
@@ -477,7 +498,7 @@ test("p0_overlap_downstream_starvation flags waiting P0 unblockers and ignores n
     },
   ];
 
-  expect(countP0OverlapStarvation(openIssues, openPrs, nowMs)).toBe(1);
-  const m = computeMetrics({ now: new Date(nowMs).toISOString(), prs: [], issues: [], openIssues, openPrs }, 7);
+  expect(countP0OverlapStarvation(openIssues, openPrs, nowMs, "mingster/dotfiles")).toBe(1);
+  const m = computeMetrics({ now: new Date(nowMs).toISOString(), prs: [], issues: [], openIssues, openPrs }, 7, new Map(), new Map(), "mingster/dotfiles");
   expect(m.p0_overlap_downstream_starvation).toBe("1");
 });

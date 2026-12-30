@@ -109,22 +109,24 @@ const HOLD_LABELS = new Set([
 ]);
 const ALLOWED_FILES_RE = /\ballowed[\s_-]+files\b|\boutside\s+allowed\b|\bnot\s+in\s+allowed\b/i;
 const TEST_SEED_FILE_RE = /\b(?:tests?|specs?|seeds?|seeders?|fixtures?)\b|\.test\.|\btest_[a-z0-9_]+|\b__tests__\b/i;
-const FAILURE_BOUNCE_RE = /^(?:Review|Verdict|Checks|PR body gate):\s*FAIL\b|\b(?:bounced?|refused|blocked|out\s+of\s+scope|outside\s+allowed)\b/i;
-const REDESIGN_DUE_RE = /\bredesign\s+due\b/i;
+const PASS_HEADER_RE = /^(?:Review|Verdict|Checks|PR body gate):\s*PASS(?:\+NOTES)?\b/i;
+const FAILURE_BOUNCE_RE = /^(?:Review|Verdict|Checks|PR body gate):\s*FAIL\b|\b(?:SHIP REFUSED|outside\s+allowed\s+files|not\s+in\s+allowed\s+files|bounced?)\b/i;
+const REDESIGN_DUE_RE = /^Redesign due:/m;
 const MECHANICAL_RE = /\bclass:\s*mechanical\b|\bmechanical\b/i;
+const NON_MECHANICAL_CLASS_RE = /\bclass:\s*(?:design|lazy-test|repeat)\b/i;
 const CHECKS_PASS_HEAD_RE = /^Checks:\s*PASS\b.*\bhead=([0-9a-f]{7,40})\b/i;
 const REVIEW_FAIL_RE = /^Review:\s*FAIL\b/;
-const BLOCKED_BY_LINE_RE = /^\s*(?:[-*]\s+)?blocked by\b:?(?!\s+red gate\b)(.*)$/i;
+const BLOCKED_BY_LINE_RE = /^\s*(?:[-*]\s+)?blocked by\b(?![:\s]+red gate\b):?(.*)$/i;
 const BLOCKED_BY_HEADING_RE = /^#{1,6}\s*blocked by\b:?(.*)$/i;
 const ALLOWED_FILES_HEADING_RE = /^#{1,6}\s*allowed\s+files\b/i;
 const ANY_HEADING_RE = /^#{1,6}\s/;
-const ISSUE_REF_RE = /(?:[\w.-]+\/[\w.-]+)?#(\d+)\b/g;
+const ISSUE_REF_RE = /(?:([\w.-]+\/[\w.-]+))?#(\d+)\b/g;
 
 export function hasP0Label(labels: string[] | undefined): boolean {
   return (labels ?? []).some((l) => l.toLowerCase() === "p0");
 }
 
-export function extractBlockedByNumbers(body: string | undefined, selfNumber?: number): number[] {
+export function extractBlockedByNumbers(body: string | undefined, selfNumber?: number, repo?: string): number[] {
   if (!body) return [];
   const found = new Set<number>();
   let inSection = false;
@@ -142,7 +144,9 @@ export function extractBlockedByNumbers(body: string | undefined, selfNumber?: n
     }
     if (!text.trim()) continue;
     for (const m of text.matchAll(ISSUE_REF_RE)) {
-      const n = Number(m[1]);
+      const refRepo = m[1];
+      if (refRepo && (!repo || refRepo.toLowerCase() !== repo.toLowerCase())) continue;
+      const n = Number(m[2]);
       if (Number.isInteger(n) && n > 0 && n !== selfNumber) found.add(n);
     }
   }
@@ -200,12 +204,14 @@ export function analyzePrComments(
       const sha = checksMatch[1].toLowerCase();
       checksBySha.set(sha, (checksBySha.get(sha) ?? 0) + 1);
     }
-    if (FAILURE_BOUNCE_RE.test(body) && ALLOWED_FILES_RE.test(body) && TEST_SEED_FILE_RE.test(body)) {
+    if (!PASS_HEADER_RE.test(first) && FAILURE_BOUNCE_RE.test(body) && ALLOWED_FILES_RE.test(body) && TEST_SEED_FILE_RE.test(body)) {
       allowedFilesTestBounce = true;
       sawMechanicalOrTestBounce = true;
     }
     if (MECHANICAL_RE.test(body)) sawMechanicalOrTestBounce = true;
-    if (REDESIGN_DUE_RE.test(body)) sawRedesignDue = true;
+    if (REDESIGN_DUE_RE.test(body) && (MECHANICAL_RE.test(body) || (!NON_MECHANICAL_CLASS_RE.test(body) && sawMechanicalOrTestBounce))) {
+      sawRedesignDue = true;
+    }
   }
 
   let duplicateChecksPassCount = 0;
@@ -223,7 +229,7 @@ export function analyzePrComments(
   > = {};
   if (reviewFailRounds > 0) out.reviewFailRounds = reviewFailRounds;
   if (allowedFilesTestBounce) out.allowedFilesTestBounce = true;
-  if (sawRedesignDue && sawMechanicalOrTestBounce) out.mechanicalRedesignKill = true;
+  if (sawRedesignDue) out.mechanicalRedesignKill = true;
   if (duplicateChecksPassCount > 0) {
     out.duplicateChecksPassCount = duplicateChecksPassCount;
     out.duplicateChecksPassMax = duplicateChecksPassMax;
@@ -231,22 +237,24 @@ export function analyzePrComments(
   return out;
 }
 
-const CLOSING_REF_RE = /\b(?:closes?|fix(?:es|ed)?|resolves?)\s+(?:[\w.-]+\/[\w.-]+)?#(\d+)\b/gi;
+const CLOSING_REF_RE = /\b(?:closes?|fix(?:es|ed)?|resolves?)\s+(?:([\w.-]+\/[\w.-]+))?#(\d+)\b/gi;
 
-export function extractClosingIssueNumbers(body: string | undefined): number[] {
+export function extractClosingIssueNumbers(body: string | undefined, repo?: string): number[] {
   if (!body) return [];
   const found = new Set<number>();
   for (const m of body.matchAll(CLOSING_REF_RE)) {
-    const n = Number(m[1]);
+    const refRepo = m[1];
+    if (refRepo && (!repo || refRepo.toLowerCase() !== repo.toLowerCase())) continue;
+    const n = Number(m[2]);
     if (Number.isInteger(n) && n > 0) found.add(n);
   }
   return [...found];
 }
 
-export function countP0OverlapStarvation(openIssues: Issue[], openPrs: OpenPr[], nowMs: number): number {
+export function countP0OverlapStarvation(openIssues: Issue[], openPrs: OpenPr[], nowMs: number, repo?: string): number {
   const dependents = new Map<number, Set<number>>();
   for (const iss of openIssues) {
-    for (const blocker of extractBlockedByNumbers(iss.body, iss.number)) {
+    for (const blocker of extractBlockedByNumbers(iss.body, iss.number, repo)) {
       let set = dependents.get(blocker);
       if (!set) {
         set = new Set<number>();
@@ -262,7 +270,7 @@ export function countP0OverlapStarvation(openIssues: Issue[], openPrs: OpenPr[],
 
   for (const pr of openPrs) {
     if (pr.isDraft) continue;
-    const linked = [...new Set([...(pr.closingIssueNumbers ?? []), ...extractClosingIssueNumbers(pr.body)])];
+    const linked = [...new Set([...(pr.closingIssueNumbers ?? []), ...extractClosingIssueNumbers(pr.body, repo)])];
     for (const n of linked) openPrClosedIssues.add(n);
     const files = (pr.files ?? []).filter((f) => f && !f.startsWith("changelog.d/") && f !== "CHANGELOG.md");
     const prDeps = linked.length ? Math.max(...linked.map(depCount)) : 0;
@@ -323,6 +331,7 @@ export function computeMetrics(
   days = 7,
   dispatches: Map<number, string> = new Map(),
   starts: Map<number, number> = new Map(),
+  repo?: string,
 ): Record<string, string> {
   const now = Date.parse(data.now);
   const since = now - days * 86400000;
@@ -490,7 +499,7 @@ export function computeMetrics(
 
   const openIssues = data.openIssues ?? data.issues.filter((i) => i.state === "OPEN");
   const openPrs = data.openPrs ?? [];
-  out.p0_overlap_downstream_starvation = String(countP0OverlapStarvation(openIssues, openPrs, now));
+  out.p0_overlap_downstream_starvation = String(countP0OverlapStarvation(openIssues, openPrs, now, repo));
 
   return out;
 }
@@ -548,6 +557,9 @@ const PR_QUERY = `query($q: String!, $owner: String!, $name: String!) {
         number createdAt body
         labels(first: 20) { nodes { name } }
         assignees(first: 5) { nodes { login } }
+        timelineItems(itemTypes: [LABELED_EVENT], last: 20) {
+          nodes { ... on LabeledEvent { createdAt label { name } } }
+        }
       }
     }
     openPrs: pullRequests(states: OPEN, first: 50, orderBy: { field: UPDATED_AT, direction: DESC }) {
@@ -574,6 +586,7 @@ type RawOpenIssue = {
   body?: string | null;
   labels?: { nodes: { name: string }[] };
   assignees?: { nodes: { login: string }[] };
+  timelineItems?: { nodes: { createdAt?: string; label?: { name: string } }[] };
 };
 type RawOpenPr = {
   number: number;
@@ -692,14 +705,21 @@ export function fetchData(repo: string, days: number): Data {
   const prs = res.data.search.nodes.filter((p) => p && p.number).map(toPr);
   const openIssues: Issue[] = (res.data.repository?.openIssues?.nodes ?? [])
     .filter((i) => i && i.number)
-    .map((i) => ({
-      number: i.number,
-      createdAt: i.createdAt,
-      labels: (i.labels?.nodes ?? []).map((l) => l.name),
-      state: "OPEN",
-      body: i.body ?? "",
-      assignees: (i.assignees?.nodes ?? []).map((a) => a.login),
-    }));
+    .map((i) => {
+      const readyEvents = (i.timelineItems?.nodes ?? [])
+        .filter((e) => e?.label?.name === "ready-for-agent" && e.createdAt)
+        .map((e) => e.createdAt as string)
+        .sort();
+      return {
+        number: i.number,
+        createdAt: i.createdAt,
+        labels: (i.labels?.nodes ?? []).map((l) => l.name),
+        state: "OPEN",
+        body: i.body ?? "",
+        assignees: (i.assignees?.nodes ?? []).map((a) => a.login),
+        readyAt: readyEvents.at(-1) ?? null,
+      };
+    });
   const openPrs: OpenPr[] = (res.data.repository?.openPrs?.nodes ?? [])
     .filter((p) => p && p.number)
     .map((p) => ({
@@ -751,7 +771,7 @@ function main(argv: string[]): number {
     const data = fixture ? (JSON.parse(readFileSync(fixture, "utf8")) as Data) : fetchData(repo as string, days);
     const log = opt("--dispatches");
     const text = log ? readFileSync(log, "utf8") : "";
-    const metrics = computeMetrics(data, days, parseDispatches(text, repo), countDispatches(text, repo));
+    const metrics = computeMetrics(data, days, parseDispatches(text, repo), countDispatches(text, repo), repo);
     if (argv.includes("--json")) console.log(JSON.stringify(metrics, null, 2));
     else for (const [k, v] of Object.entries(metrics)) console.log(`${k}=${v}`);
     return 0;
