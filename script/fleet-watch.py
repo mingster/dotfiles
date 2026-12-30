@@ -9043,11 +9043,14 @@ def checks_fail_main_sha(pr):
 
 
 def repo_origin_main_sha(repo_root):
-    """40-char commit SHA of origin/main in repo_root, or None when unavailable (#3304)."""
+    """40-char commit SHA of origin's live main branch via ls-remote, or None on failure (#3304)."""
     if not repo_root or not os.path.isdir(repo_root):
         return None
-    sha = _git_out(repo_root, 'rev-parse', '--verify', '-q', 'refs/remotes/origin/main^{commit}')
-    return sha if sha and re.fullmatch(r'[0-9a-f]{40}', sha) else None
+    out = _git_out(repo_root, 'ls-remote', '--exit-code', 'origin', 'refs/heads/main')
+    if not out:
+        return None
+    sha = out.splitlines()[0].split()[0]
+    return sha if re.fullmatch(r'[0-9a-f]{40}', sha) else None
 
 
 def stale_main_rerun_key(head, current_main):
@@ -18421,6 +18424,7 @@ def _issue_scan_pass(
                 and not pr_checks_all_success(pr_row)
             )
             stale_main_key = None
+            stale_main_in_flight = False
             if (not needs_head_checks and bool(root)
                     and not checks_pass_at_head(pr_row)
                     and not checks_skipped_at_head(pr_row)
@@ -18436,6 +18440,11 @@ def _issue_scan_pass(
                         if not stale_main_reruns.get(candidate_key):
                             needs_head_checks = True
                             stale_main_key = candidate_key
+                        elif head_checks_lock_live(root, lock_live=checks_lock_live):
+                            stale_main_in_flight = True
+            if stale_main_in_flight:
+                log_bits.append('head_checks_stale_main_running=%s' % head[:8])
+                continue
             if needs_head_checks:
                 held = red_gate_hold(pr_row, lambda repo=repo: (red_gates or fetch_red_gate_numbers)(repo))
                 if held:

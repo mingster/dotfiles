@@ -82,21 +82,28 @@ def run_scan(pr_row, state, now, root='/tmp/app', start_rc=0, detached_rc=0, che
     return ship_starts, detached_starts, notices, bits
 
 
-def init_repo_with_origin_main(path):
-    subprocess.run(['git', 'init', '-q', path], check=True)
-    subprocess.run(['git', '-C', path, 'config', 'user.email', 'test@example.com'], check=True)
-    subprocess.run(['git', '-C', path, 'config', 'user.name', 'Test'], check=True)
-    subprocess.run(['git', '-C', path, 'commit', '--allow-empty', '-m', 'main-1', '-q'], check=True)
-    sha1 = subprocess.run(['git', '-C', path, 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
-    subprocess.run(['git', '-C', path, 'update-ref', 'refs/remotes/origin/main', sha1], check=True)
-    return sha1
+def init_remote_and_clones(base_dir):
+    """Create a bare origin remote, a local checkout (never fetched later), and a pusher clone."""
+    base = Path(base_dir)
+    remote = str(base / 'origin.git')
+    pusher = str(base / 'pusher')
+    local = str(base / 'local')
+    subprocess.run(['git', 'init', '--bare', '-q', '-b', 'main', remote], check=True)
+    subprocess.run(['git', 'clone', '-q', remote, pusher], check=True)
+    subprocess.run(['git', '-C', pusher, 'config', 'user.email', 'test@example.com'], check=True)
+    subprocess.run(['git', '-C', pusher, 'config', 'user.name', 'Test'], check=True)
+    subprocess.run(['git', '-C', pusher, 'commit', '--allow-empty', '-m', 'main-1', '-q'], check=True)
+    subprocess.run(['git', '-C', pusher, 'push', '-q', 'origin', 'main'], check=True)
+    sha1 = subprocess.run(['git', '-C', pusher, 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
+    subprocess.run(['git', 'clone', '-q', remote, local], check=True)
+    return remote, pusher, local, sha1
 
 
-def advance_origin_main(path, message):
-    subprocess.run(['git', '-C', path, 'commit', '--allow-empty', '-m', message, '-q'], check=True)
-    sha = subprocess.run(['git', '-C', path, 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
-    subprocess.run(['git', '-C', path, 'update-ref', 'refs/remotes/origin/main', sha], check=True)
-    return sha
+def push_remote_main(pusher, message):
+    """Advance main ONLY on the remote origin; the local checkout keeps its stale origin/main ref."""
+    subprocess.run(['git', '-C', pusher, 'commit', '--allow-empty', '-m', message, '-q'], check=True)
+    subprocess.run(['git', '-C', pusher, 'push', '-q', 'origin', 'main'], check=True)
+    return subprocess.run(['git', '-C', pusher, 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
 
 
 class FastShipFallbackAndRetry(unittest.TestCase):
@@ -229,15 +236,22 @@ class StaleMainChecksRerun(unittest.TestCase):
             'body': '## Verification\n$ pytest\nexit 0\nBuilder: agent=antigravity model=gemini-helium-high',
         }
 
-    def test_stale_main_triggers_once_per_head_and_main_pair(self):
+    def test_stale_main_moves_only_on_remote_triggers_once_per_head_and_main_pair(self):
         with tempfile.TemporaryDirectory() as td:
-            old_main = init_repo_with_origin_main(td)
-            new_main = advance_origin_main(td, 'fix main-red')
+            _remote, pusher, local, old_main = init_remote_and_clones(td)
+            new_main = push_remote_main(pusher, 'fix main-red')
+            # Local clone still has stale origin/main == old_main (never fetched).
+            local_ref = subprocess.run(
+                ['git', '-C', local, 'rev-parse', 'refs/remotes/origin/main'],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            self.assertEqual(local_ref, old_main)
+
             row = self._failing_pr(HEAD, old_main)
             state = {'issue_scan_backlog_sweep_at': NOW + 300}
 
-            # First pass after origin/main advances triggers 1 head-checks rerun and skips rework on that pass.
-            ship_1, hc_1, _, bits_1 = run_scan(row, state, NOW, root=td)
+            # First pass after remote main advances triggers 1 head-checks rerun and skips rework on that pass.
+            ship_1, hc_1, _, bits_1 = run_scan(row, state, NOW, root=local)
             self.assertEqual(ship_1, [], bits_1)
             self.assertEqual(len(hc_1), 1, bits_1)
             self.assertTrue(any('head-checks.sh' in p for p in hc_1[0]), hc_1[0])
@@ -245,41 +259,89 @@ class StaleMainChecksRerun(unittest.TestCase):
             self.assertIn('head_checks_start=' + HEAD[:8], bits_1)
             self.assertIn(fw.stale_main_rerun_key(HEAD, new_main), state['head_checks_stale_main_reruns'][REPO])
 
-            # Second pass for the same (head, current_main) does NOT rerun head-checks again.
-            _, hc_2, _, bits_2 = run_scan(row, state, NOW + 300, root=td)
+            # While that rerun is still running (lock live), next pass neither reruns again nor spawns rework.
+            worker_in_flight, hc_in_flight, _, bits_in_flight = run_scan(
+                row, state, NOW + 120, root=local, checks_lock_live=lambda _r: True,
+            )
+            self.assertEqual(worker_in_flight, [], bits_in_flight)
+            self.assertEqual(hc_in_flight, [], bits_in_flight)
+            self.assertIn('head_checks_stale_main_running=' + HEAD[:8], bits_in_flight)
+
+            # Once lock drops, same (head, current_main) does NOT rerun head-checks a second time.
+            _, hc_2, _, bits_2 = run_scan(row, state, NOW + 300, root=local)
             self.assertEqual(hc_2, [], bits_2)
             self.assertNotIn('head_checks_stale_main=' + HEAD[:8], bits_2)
 
-            # When origin/main advances again to a newer SHA, one more rerun is allowed for the new pair.
-            newer_main = advance_origin_main(td, 'second main fix')
-            _, hc_3, _, bits_3 = run_scan(row, state, NOW + 600, root=td)
+            # When remote main advances again to a newer SHA, one more rerun is allowed for the new pair.
+            newer_main = push_remote_main(pusher, 'second main fix')
+            _, hc_3, _, bits_3 = run_scan(row, state, NOW + 600, root=local)
             self.assertEqual(len(hc_3), 1, bits_3)
             self.assertIn(fw.stale_main_rerun_key(HEAD, newer_main), state['head_checks_stale_main_reruns'][REPO])
 
             # And not a second time for (head, newer_main).
-            _, hc_4, _, bits_4 = run_scan(row, state, NOW + 900, root=td)
+            _, hc_4, _, bits_4 = run_scan(row, state, NOW + 900, root=local)
             self.assertEqual(hc_4, [], bits_4)
+
+    def test_reverse_case_local_behind_remote_main_does_not_falsely_rerun(self):
+        with tempfile.TemporaryDirectory() as td:
+            _remote, pusher, local, _old_main = init_remote_and_clones(td)
+            remote_main = push_remote_main(pusher, 'newer commit tested on another host')
+            # Receipt already ran against remote_main, while local clone's origin/main is still behind.
+            row = self._failing_pr(HEAD, remote_main, pr_num=28)
+            state = {'issue_scan_backlog_sweep_at': NOW + 300}
+            _, hc, _, bits = run_scan(row, state, NOW, root=local)
+            self.assertEqual(hc, [], bits)
+            self.assertNotIn('head_checks_stale_main=' + HEAD[:8], bits)
+
+    def test_failed_remote_lookup_never_reruns(self):
+        with tempfile.TemporaryDirectory() as td:
+            _remote, _pusher, local, old_main = init_remote_and_clones(td)
+            subprocess.run(['git', '-C', local, 'remote', 'set-url', 'origin', '/nonexistent/origin.git'], check=True)
+            row = self._failing_pr(HEAD, old_main, pr_num=29)
+            state = {'issue_scan_backlog_sweep_at': NOW + 300}
+            self.assertIsNone(fw.repo_origin_main_sha(local))
+            _, hc, _, bits = run_scan(row, state, NOW, root=local)
+            self.assertEqual(hc, [], bits)
+
+    def test_lock_live_waits_and_failed_start_does_not_consume_stale_main_slot(self):
+        with tempfile.TemporaryDirectory() as td:
+            _remote, pusher, local, old_main = init_remote_and_clones(td)
+            new_main = push_remote_main(pusher, 'fix main-red')
+            row = self._failing_pr(HEAD, old_main, pr_num=30)
+            state = {'issue_scan_backlog_sweep_at': NOW + 300}
+
+            # Another head-checks is running: waits without recording the rerun key or spawning rework.
+            w_lock, hc_lock, _, bits_lock = run_scan(row, state, NOW, root=local, checks_lock_live=lambda _r: True)
+            self.assertEqual((w_lock, hc_lock), ([], []), bits_lock)
+            self.assertIn('head_checks_stale_main_lock=' + HEAD[:8], bits_lock)
+            self.assertNotIn(fw.stale_main_rerun_key(HEAD, new_main), state['head_checks_stale_main_reruns'][REPO])
+
+            # Start failure parks head-checks and does not mark stale_main_reruns succeeded.
+            _, hc_fail, _, bits_fail = run_scan(row, state, NOW + 60, root=local, detached_rc=1)
+            self.assertEqual(len(hc_fail), 1, bits_fail)
+            self.assertTrue(any(b.startswith('head_checks_fail=' + HEAD[:8]) for b in bits_fail), bits_fail)
+            self.assertNotIn(fw.stale_main_rerun_key(HEAD, new_main), state['head_checks_stale_main_reruns'][REPO])
 
     def test_current_main_or_missing_main_never_reruns(self):
         with tempfile.TemporaryDirectory() as td:
-            current_main = init_repo_with_origin_main(td)
+            _remote, _pusher, local, current_main = init_remote_and_clones(td)
             state = {'issue_scan_backlog_sweep_at': NOW + 300}
 
             # Checks: FAIL already ran against current origin/main -> no rerun.
             same_main_pr = self._failing_pr(HEAD, current_main, pr_num=23)
-            _, hc_same, _, bits_same = run_scan(same_main_pr, state, NOW, root=td)
+            _, hc_same, _, bits_same = run_scan(same_main_pr, state, NOW, root=local)
             self.assertEqual(hc_same, [], bits_same)
 
             # Checks: FAIL without main=<sha> -> no rerun.
             no_main_pr = self._failing_pr(HEAD, current_main, pr_num=24)
             no_main_pr['comments'][0]['body'] = 'Checks: FAIL head=%s\n\nResult: exit 1' % HEAD
-            _, hc_none, _, bits_none = run_scan(no_main_pr, state, NOW, root=td)
+            _, hc_none, _, bits_none = run_scan(no_main_pr, state, NOW, root=local)
             self.assertEqual(hc_none, [], bits_none)
 
     def test_stale_main_with_review_fail_or_newer_checks_pass_does_not_rerun(self):
         with tempfile.TemporaryDirectory() as td:
-            old_main = init_repo_with_origin_main(td)
-            advance_origin_main(td, 'fix main-red')
+            _remote, pusher, local, old_main = init_remote_and_clones(td)
+            push_remote_main(pusher, 'fix main-red')
             state = {'issue_scan_backlog_sweep_at': NOW + 300}
 
             # Newer Checks: PASS supersedes older Checks: FAIL -> no rerun.
@@ -288,7 +350,7 @@ class StaleMainChecksRerun(unittest.TestCase):
                 'body': 'Checks: PASS head=%s main=%s' % (HEAD, old_main),
                 'createdAt': iso_at(NOW - 100),
             })
-            _, hc_pass, _, bits_pass = run_scan(passed_pr, state, NOW, root=td)
+            _, hc_pass, _, bits_pass = run_scan(passed_pr, state, NOW, root=local)
             self.assertEqual(hc_pass, [], bits_pass)
 
             # Review: FAIL at head -> no stale-main head-checks rerun.
@@ -297,7 +359,7 @@ class StaleMainChecksRerun(unittest.TestCase):
                 'body': 'Review: FAIL head=%s model=opus' % HEAD,
                 'createdAt': iso_at(NOW - 100),
             })
-            _, hc_rev, _, bits_rev = run_scan(review_fail_pr, state, NOW, root=td)
+            _, hc_rev, _, bits_rev = run_scan(review_fail_pr, state, NOW, root=local)
             self.assertEqual(hc_rev, [], bits_rev)
 
 
