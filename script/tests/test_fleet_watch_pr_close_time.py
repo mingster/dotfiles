@@ -232,19 +232,13 @@ class ShipCapParallelWavesAndFloorTests(unittest.TestCase):
         self.assertEqual(len(started), 3, (lines, bits))
 
     def test_floor_wave_150_to_180s_window_is_never_tighter_than_above_min_active(self):
-        # P1 #1 audit fix: at 155s..175s, 0 live (under min_active) MUST start builders just as (or more
-        # leniently than) 12 live (above min_active), never inverting into started=0.
+        # Fix-round Fail-first test 3b: under min_active with no fixed agent (unknown provider could be Antigravity 105s),
+        # a builder starts at 145s (145+105+25=275<=280) and is held at 155s and 178s so it never risks a 280s kill.
         issues = [_ready_issue(n) for n in range(1, 10)]
-        twelve_live = [
-            {'dispatchId': 'd%d' % i, 'dispatchStatus': 'ready', 'terminalState': 'active',
-             '_task_title': '#%d|fullstack-dev' % (900 + i),
-             'projection': {'liveness': {'verdict': 'live'}, 'host': {'id': 'host-a'}}}
-            for i in range(12)
-        ]
-        for label, elapsed, live_workers in (
-            ('under_floor_155s', 155.0, []),
-            ('under_floor_175s', 175.0, []),
-            ('above_floor_155s', 155.0, twelve_live),
+        for label, elapsed, expect_start in (
+            ('under_floor_145s', 145.0, True),
+            ('under_floor_155s', 155.0, False),
+            ('under_floor_178s', 178.0, False),
         ):
             with self.subTest(case=label), tempfile.TemporaryDirectory() as root:
                 fw.begin_pass_counts()
@@ -267,28 +261,33 @@ class ShipCapParallelWavesAndFloorTests(unittest.TestCase):
                      patch.dict(os.environ, {'FLEET_WATCH_TEST_LOAD_PER_CORE': '0.1', 'FLEET_WATCH_TEST_FREE_GB': '64'}):
                     fw.begin_pass_clock(now=T0)
                     _n, bits = fw.issue_scan_pass(
-                        cfg, {'issue_scan_backlog_sweep_at': T0}, T0, live_workers,
+                        cfg, {'issue_scan_backlog_sweep_at': T0}, T0, [],
                         list_issues=lambda _r: list(issues), pr_fetch=lambda _r: [], list_claimed=lambda _r: [],
                         gate_check=lambda _c: True,
                         admit_fn=lambda h, _c, _w: (
                             {'admitted': False, 'occupied': 1, 'cap': 1, 'reason': 'host_cap'}
-                            if h == 'local' else {'admitted': True, 'occupied': len(live_workers), 'cap': 18}
+                            if h == 'local' else {'admitted': True, 'occupied': 0, 'cap': 18}
                         ),
                         repo_id_lookup=lambda _h, _r: 'rem-1',
                         start_worker=start, act=lambda _c: 0,
                     )
-                self.assertGreaterEqual(len(starts), 1, (label, bits))
+                if expect_start:
+                    self.assertGreaterEqual(len(starts), 1, (label, bits))
+                else:
+                    self.assertEqual(starts, [], (label, bits))
+                    self.assertTrue(any(b.startswith('issue_start_budget=') for b in bits), (label, bits))
 
     def test_pr_close_reserves_builder_wave_window_under_min_active(self):
-        # After 1st PR-close wave under min_active, a 2nd wave that would eat into the builder wave window is held.
+        # Fix-round Fail-first test 3c: after one PR-close wave under min_active, a second 45s wave reserves
+        # START_COST_AGY (105s) against PASS_KILL_LIMIT (280s): held at 110s (285>280), allowed at 100s (275<=280).
         cfg = {'work_order': {'min_active': 12, 'target_workers': 18, 'max_workers': 18}}
-        with patch.object(fw.time, 'time', Clock(150.0)):
+        with patch.object(fw.time, 'time', Clock(110.0)):
             fw.begin_pass_clock(now=T0)
-            # First wave (waves_done=0) of 45s fits: 150 + 45 + 25 = 220 <= 250.
             self.assertTrue(fw.pr_close_start_fits(45.0, cfg, [], waves_done=0))
-            # Second wave (waves_done=1) under min_active must leave 45s for a builder wave:
-            # 150 + 45 + 45 + 25 = 265 > 250 -> held!
             self.assertFalse(fw.pr_close_start_fits(45.0, cfg, [], waves_done=1))
+        with patch.object(fw.time, 'time', Clock(100.0)):
+            fw.begin_pass_clock(now=T0)
+            self.assertTrue(fw.pr_close_start_fits(45.0, cfg, [], waves_done=1))
 
     def test_conflict_skipping_wave_packing_fills_disjoint_issues_in_one_wave(self):
         # P1 #4 audit fix: issue #2 conflicts with #1 on src/a.py, while #3..#7 are disjoint.
@@ -657,8 +656,13 @@ class CleanupFollowupsTests(unittest.TestCase):
         self.assertIn('"max_workers": "auto"', text)
         self.assertNotIn('"target_workers": 18', text)
 
-    def test_pre_housekeeping_alerts_are_delivered_and_saved_before_slow_housekeeping(self):
-        # Cold-review Blocker 1: even if slow housekeeping hits SIGTERM (280s kill), alerts() notices must already be delivered and saved.
+    def test_1a_killed_housekeeping_loses_no_alert_across_two_passes(self):
+        # Fix-round Fail-first test 1a: one failed dispatch, issue_scan_pass persists state, pr_notices raises
+        # BaseException (standing in for 280s SIGTERM kill), then pass 2 runs. The failed-dispatch alert is sent
+        # exactly once across both passes (at 0c81a2a8 it was never sent).
+        class SimulatedKill(BaseException):
+            pass
+
         with tempfile.TemporaryDirectory() as directory:
             cfg_path = Path(directory) / 'config.json'
             state_path = Path(directory) / 'state.json'
@@ -677,26 +681,128 @@ class CleanupFollowupsTests(unittest.TestCase):
                 return {'workers': [], 'terminals': [], 'tasks': [], 'worktrees': []}
 
             def fake_alerts(config, state, now, messages, workers, alive, leads):
-                state['failed'] = ['disp_failed_1']
-                return [fw.Urgent('failed dispatch disp_failed_1')]
+                seen = state.setdefault('failed', [])
+                if 'disp_failed_1a' not in seen:
+                    seen.append('disp_failed_1a')
+                    return [fw.Urgent('failed dispatch disp_failed_1a')]
+                return []
+
+            def fake_issue_scan(*_a, **kwargs):
+                if kwargs.get('persist_state'):
+                    kwargs['persist_state']()
+                return [], []
 
             def fake_deliver(_cfg, _state, new_notices, *_a, **_k):
                 delivered.extend(str(n) for n in new_notices)
 
-            def kill_in_housekeeping(*_a, **_k):
-                raise RuntimeError('simulated 280s SIGTERM in housekeeping')
+            def run_one(kill_in_pr_notices):
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(patch('sys.argv', ['fleet-watch', '--config', str(cfg_path), '--state', str(state_path)]))
+                    stack.enter_context(patch.object(fw, 'rpc', side_effect=rpc))
+                    stack.enter_context(patch.object(fw.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)))
+                    stack.enter_context(patch.object(fw, 'alerts', side_effect=fake_alerts))
+                    stack.enter_context(patch.object(fw, 'fetch_prs', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'babysit_pass', return_value=([], [], [])))
+                    stack.enter_context(patch.object(fw, 'issue_scan_pass', side_effect=fake_issue_scan))
+                    stack.enter_context(patch.object(fw, 'tier0_audit_pass', return_value=([], [])))
+                    stack.enter_context(patch.object(fw, 'deliver_notices', side_effect=fake_deliver))
+                    stack.enter_context(patch.object(fw, 'pr_notices', side_effect=(
+                        (lambda *_a, **_k: (_ for _ in ()).throw(SimulatedKill('280s kill'))) if kill_in_pr_notices else (lambda *_a, **_k: [])
+                    )))
+                    stack.enter_context(patch.object(fw, 'github_rate_limit_remaining', return_value=5000))
+                    stack.enter_context(patch.object(fw, 'agy_probe_notices', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'claude_health_probe_notices', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'local_network_notices', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'claude_model_limit_detect', return_value={'notices': []}))
+                    stack.enter_context(patch.object(fw, 'claude_model_limit_restart', return_value={'notices': []}))
+                    stack.enter_context(patch.object(fw, 'start_unknown_reaper', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'quiet_ready_reaper', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'orphan_terminal_sweep', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'idle_seat_pass', return_value=([], [])))
+                    stack.enter_context(patch.object(fw, 'main_red_notices', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'backup_notices', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'usage_notices', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'cancelled_checks_pass', return_value=([], [])))
+                    stack.enter_context(patch.object(fw, 'workflow_notices', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'heavy_gate_notices', return_value=([], [])))
+                    stack.enter_context(patch.object(fw, 'wrap_up_notices', return_value=([], [])))
+                    stack.enter_context(patch.object(fw, 'stale_board_notices', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'fleet_pull_after_ship_notices', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'template_pin_notices', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'template_sync_reconcile', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'changelog_fragment_notices', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'stale_worktree_notices', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'orphan_reaper_notices', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'mailbox_alert_pass', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'parked_unread_pass', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'finished_worktree_sweep', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'tracking_epic_pass', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'open_handoff_pass', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'stage_budget_pass', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'worker_stall_pass', return_value=([], [])))
+                    stack.enter_context(patch.object(fw, 'hung_child_pass', return_value=([], None)))
+                    stack.enter_context(patch.object(fw, 'worker_budget_pass', return_value=([], [])))
+                    stack.enter_context(patch.object(fw, 'sim_stall_pass', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'heavy_jobs_pass', return_value=None))
+                    stack.enter_context(patch.object(fw, 'worker_signal_pass', return_value=([], [])))
+                    stack.enter_context(patch.object(fw, 'worker_duration_pass', return_value=([], [])))
+                    stack.enter_context(patch.object(fw, 'ci_hang_pass', return_value=([], [])))
+                    stack.enter_context(patch.object(fw, 'unread_nudge_pass', return_value=[]))
+                    stack.enter_context(patch.object(fw, 'maybe_log_hourly_metrics', return_value=None))
+                    stack.enter_context(patch.object(fw, 'prune_closed_issues', return_value=None))
+                    if kill_in_pr_notices:
+                        with self.assertRaises(SimulatedKill):
+                            fw.main()
+                    else:
+                        self.assertEqual(fw.main(), 0)
+
+            run_one(kill_in_pr_notices=True)
+            run_one(kill_in_pr_notices=False)
+            matches = [msg for msg in delivered if 'failed dispatch disp_failed_1a' in msg]
+            self.assertEqual(len(matches), 1, delivered)
+
+    def test_1b_housekeeping_stops_at_deadline_and_runs_main_red_first(self):
+        # Fix-round Fail-first test 1b: last start ends at 215s, pr_notices takes 13s, housekeeping checks take 60s
+        # total (none over 20s), worktree_sweep takes 20s. Pass ends < 280s, main_red ran, and skipped checks are
+        # named in pass_deadline_line(). At 0c81a2a8 the monolithic notices phase ran past 280s.
+        with tempfile.TemporaryDirectory() as directory:
+            cfg_path = Path(directory) / 'config.json'
+            state_path = Path(directory) / 'state.json'
+            cfg_path.write_text(json.dumps({
+                'runs': [{'id': 'r', 'terminal': 't', 'waiter_pattern': 'absent-waiter'}],
+                'babysit': {'repos': [REPO]},
+                'issue_scan': {'enabled': True, 'repos': [REPO], 'run': 'r', 'from_terminal': 't'},
+            }))
+            clock = Clock(0.0)
+            ran = []
+            logged_lines = []
+
+            def tick(name, seconds, ret):
+                def _fn(*_a, **_k):
+                    ran.append(name)
+                    clock.now += seconds
+                    return ret
+                return _fn
+
+            def rpc(*args):
+                if args[:2] == ('orchestration', 'inbox'):
+                    return {'messages': []}
+                if args[:2] == ('terminal', 'list'):
+                    return {'terminals': []}
+                return {'workers': [], 'terminals': [], 'tasks': [], 'worktrees': []}
 
             with contextlib.ExitStack() as stack:
                 stack.enter_context(patch('sys.argv', ['fleet-watch', '--config', str(cfg_path), '--state', str(state_path)]))
+                stack.enter_context(patch.object(fw.time, 'time', clock))
                 stack.enter_context(patch.object(fw, 'rpc', side_effect=rpc))
                 stack.enter_context(patch.object(fw.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)))
-                stack.enter_context(patch.object(fw, 'alerts', side_effect=fake_alerts))
+                stack.enter_context(patch.object(fw, 'alerts', return_value=[]))
                 stack.enter_context(patch.object(fw, 'fetch_prs', return_value=[]))
                 stack.enter_context(patch.object(fw, 'babysit_pass', return_value=([], [], [])))
-                stack.enter_context(patch.object(fw, 'issue_scan_pass', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'issue_scan_pass', side_effect=tick('issue_scan', 215.0, ([], []))))
                 stack.enter_context(patch.object(fw, 'tier0_audit_pass', return_value=([], [])))
-                stack.enter_context(patch.object(fw, 'deliver_notices', side_effect=fake_deliver))
-                stack.enter_context(patch.object(fw, 'pr_notices', side_effect=kill_in_housekeeping))
+                stack.enter_context(patch.object(fw, 'deliver_notices', return_value=None))
+                stack.enter_context(patch.object(fw, 'finish_pass', side_effect=lambda msg: logged_lines.append(msg)))
                 stack.enter_context(patch.object(fw, 'github_rate_limit_remaining', return_value=5000))
                 stack.enter_context(patch.object(fw, 'agy_probe_notices', return_value=[]))
                 stack.enter_context(patch.object(fw, 'claude_health_probe_notices', return_value=[]))
@@ -707,11 +813,121 @@ class CleanupFollowupsTests(unittest.TestCase):
                 stack.enter_context(patch.object(fw, 'quiet_ready_reaper', return_value=[]))
                 stack.enter_context(patch.object(fw, 'orphan_terminal_sweep', return_value=[]))
                 stack.enter_context(patch.object(fw, 'idle_seat_pass', return_value=([], [])))
-                with self.assertRaises(RuntimeError):
-                    fw.main()
-            self.assertIn('failed dispatch disp_failed_1', delivered)
-            saved = json.loads(state_path.read_text())
-            self.assertEqual(saved.get('failed'), ['disp_failed_1'])
+                stack.enter_context(patch.object(fw, 'pr_notices', side_effect=tick('pr_notices', 13.0, [])))
+                stack.enter_context(patch.object(fw, 'main_red_notices', side_effect=tick('main_red', 10.0, [])))
+                stack.enter_context(patch.object(fw, 'backup_notices', side_effect=tick('backup_notices', 10.0, [])))
+                stack.enter_context(patch.object(fw, 'usage_notices', side_effect=tick('usage_notices', 10.0, [])))
+                stack.enter_context(patch.object(fw, 'cancelled_checks_pass', side_effect=tick('cancelled_checks', 10.0, ([], []))))
+                stack.enter_context(patch.object(fw, 'workflow_notices', side_effect=tick('workflow_notices', 10.0, [])))
+                stack.enter_context(patch.object(fw, 'heavy_gate_notices', side_effect=tick('heavy_gate', 10.0, ([], []))))
+                stack.enter_context(patch.object(fw, 'wrap_up_notices', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'stale_board_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'fleet_pull_after_ship_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'template_pin_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'template_sync_reconcile', return_value=[]))
+                stack.enter_context(patch.object(fw, 'changelog_fragment_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'stale_worktree_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'orphan_reaper_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'mailbox_alert_pass', return_value=[]))
+                stack.enter_context(patch.object(fw, 'parked_unread_pass', return_value=[]))
+                stack.enter_context(patch.object(fw, 'finished_worktree_sweep', side_effect=tick('worktree_sweep', 20.0, [])))
+                stack.enter_context(patch.object(fw, 'tracking_epic_pass', return_value=[]))
+                stack.enter_context(patch.object(fw, 'open_handoff_pass', return_value=[]))
+                stack.enter_context(patch.object(fw, 'stage_budget_pass', return_value=[]))
+                stack.enter_context(patch.object(fw, 'worker_stall_pass', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'hung_child_pass', return_value=([], None)))
+                stack.enter_context(patch.object(fw, 'worker_budget_pass', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'sim_stall_pass', return_value=[]))
+                stack.enter_context(patch.object(fw, 'heavy_jobs_pass', return_value=None))
+                stack.enter_context(patch.object(fw, 'worker_signal_pass', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'worker_duration_pass', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'ci_hang_pass', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'unread_nudge_pass', return_value=[]))
+                stack.enter_context(patch.object(fw, 'maybe_log_hourly_metrics', return_value=None))
+                stack.enter_context(patch.object(fw, 'prune_closed_issues', return_value=None))
+                self.assertEqual(fw.main(), 0)
+            elapsed = clock.now - T0
+            self.assertLess(elapsed, 280.0, 'housekeeping ran past 280s kill: %.1fs (ran=%s)' % (elapsed, ran))
+            self.assertIn('main_red', ran)
+            self.assertNotIn('worktree_sweep', ran)
+            deadline_msg = ' '.join(logged_lines)
+            self.assertIn('pass deadline 250s: skipped', deadline_msg)
+            self.assertIn('worktree_sweep', deadline_msg)
+
+    def test_1c_quiet_pass_sends_each_notice_once_with_no_repeat(self):
+        # Fix-round Guard test 1c: a quiet pass with pre-housekeeping and housekeeping notices sends each notice once.
+        with tempfile.TemporaryDirectory() as directory:
+            cfg_path = Path(directory) / 'config.json'
+            state_path = Path(directory) / 'state.json'
+            cfg_path.write_text(json.dumps({
+                'runs': [{'id': 'r', 'terminal': 't', 'waiter_pattern': 'absent-waiter'}],
+                'babysit': {'repos': [REPO]},
+                'issue_scan': {'enabled': True, 'repos': [REPO], 'run': 'r', 'from_terminal': 't'},
+            }))
+            delivered = []
+
+            def rpc(*args):
+                if args[:2] == ('orchestration', 'inbox'):
+                    return {'messages': []}
+                if args[:2] == ('terminal', 'list'):
+                    return {'terminals': []}
+                return {'workers': [], 'terminals': [], 'tasks': [], 'worktrees': []}
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch('sys.argv', ['fleet-watch', '--config', str(cfg_path), '--state', str(state_path)]))
+                stack.enter_context(patch.object(fw, 'rpc', side_effect=rpc))
+                stack.enter_context(patch.object(fw.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)))
+                stack.enter_context(patch.object(fw, 'alerts', return_value=['early alert alpha']))
+                stack.enter_context(patch.object(fw, 'fetch_prs', return_value=[]))
+                stack.enter_context(patch.object(fw, 'babysit_pass', return_value=([], [], [])))
+                stack.enter_context(patch.object(fw, 'issue_scan_pass', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'tier0_audit_pass', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'deliver_notices', side_effect=lambda _c, _s, new, *a, **k: delivered.extend(str(x) for x in new)))
+                stack.enter_context(patch.object(fw, 'github_rate_limit_remaining', return_value=5000))
+                stack.enter_context(patch.object(fw, 'agy_probe_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'claude_health_probe_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'local_network_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'claude_model_limit_detect', return_value={'notices': []}))
+                stack.enter_context(patch.object(fw, 'claude_model_limit_restart', return_value={'notices': []}))
+                stack.enter_context(patch.object(fw, 'start_unknown_reaper', return_value=[]))
+                stack.enter_context(patch.object(fw, 'quiet_ready_reaper', return_value=[]))
+                stack.enter_context(patch.object(fw, 'orphan_terminal_sweep', return_value=[]))
+                stack.enter_context(patch.object(fw, 'idle_seat_pass', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'pr_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'main_red_notices', return_value=['late housekeeping beta']))
+                stack.enter_context(patch.object(fw, 'backup_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'usage_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'cancelled_checks_pass', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'workflow_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'heavy_gate_notices', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'wrap_up_notices', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'stale_board_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'fleet_pull_after_ship_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'template_pin_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'template_sync_reconcile', return_value=[]))
+                stack.enter_context(patch.object(fw, 'changelog_fragment_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'stale_worktree_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'orphan_reaper_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'mailbox_alert_pass', return_value=[]))
+                stack.enter_context(patch.object(fw, 'parked_unread_pass', return_value=[]))
+                stack.enter_context(patch.object(fw, 'finished_worktree_sweep', return_value=[]))
+                stack.enter_context(patch.object(fw, 'tracking_epic_pass', return_value=[]))
+                stack.enter_context(patch.object(fw, 'open_handoff_pass', return_value=[]))
+                stack.enter_context(patch.object(fw, 'stage_budget_pass', return_value=[]))
+                stack.enter_context(patch.object(fw, 'worker_stall_pass', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'hung_child_pass', return_value=([], None)))
+                stack.enter_context(patch.object(fw, 'worker_budget_pass', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'sim_stall_pass', return_value=[]))
+                stack.enter_context(patch.object(fw, 'heavy_jobs_pass', return_value=None))
+                stack.enter_context(patch.object(fw, 'worker_signal_pass', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'worker_duration_pass', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'ci_hang_pass', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'unread_nudge_pass', return_value=[]))
+                stack.enter_context(patch.object(fw, 'maybe_log_hourly_metrics', return_value=None))
+                stack.enter_context(patch.object(fw, 'prune_closed_issues', return_value=None))
+                self.assertEqual(fw.main(), 0)
+            self.assertEqual(delivered.count('early alert alpha'), 1, delivered)
+            self.assertEqual(delivered.count('late housekeeping beta'), 1, delivered)
 
     def test_ship_fleet_pull_after_merge_runs_detached_and_coalesces_under_lock(self):
         # Cold-review Blocker 2: concurrent post-merge fleet-pull calls return immediately (0s blocking) and
@@ -783,49 +999,6 @@ class CleanupFollowupsTests(unittest.TestCase):
             run_count = len([x for x in runs_file.read_text(encoding='utf-8').splitlines() if x.strip()])
             self.assertLessEqual(run_count, 2, '3 rapid merges should coalesce into at most 2 sequential pulls')
             self.assertFalse(lock_dir.exists(), 'lock dir was not released')
-
-    def test_late_builder_start_forbids_antigravity_so_it_never_hits_280s_kill(self):
-        # Cold-review Blocker 3: at 178s (under min_active), Antigravity (105s) cannot fit 280s so no-agent builders
-        # forbid Antigravity (--avoid-provider antigravity, or --avoid-family gemini when --avoid-provider grok is set).
-        issues = [_ready_issue(1, files=['src/a.py']), _ready_issue(2, files=['src/b.py'])]
-        with tempfile.TemporaryDirectory() as root, \
-             patch.object(fw, 'run_gh', return_value=0), \
-             patch.object(fw, 'lint_issue_body', return_value=('clean', [])), \
-             patch.object(fw, 'brief_lint_missing', return_value=[]), \
-             patch.object(fw, 'local_repo_selector', return_value='id:loc'):
-            cfg = tier_config(root)
-            cfg['host_caps'] = {'local': 6}
-            cfg['work_order'] = {'min_active': 12, 'target_workers': 18, 'max_workers': 18}
-            late_cmds = []
-            with patch.object(fw.time, 'time', Clock(178.0)):
-                fw.begin_pass_clock(now=T0)
-                _n, bits = fw.issue_scan_pass(
-                    cfg, {'issue_scan_backlog_sweep_at': T0}, T0, [],
-                    list_issues=lambda _r: list(issues), pr_fetch=lambda _r: [], list_claimed=lambda _r: [],
-                    gate_check=lambda _c: True,
-                    admit_fn=lambda *_a: {'admitted': True, 'occupied': 0, 'cap': 6},
-                    start_worker=lambda cmd: (late_cmds.append(cmd), 0)[1], act=lambda _c: 0,
-                )
-            self.assertEqual(len(late_cmds), 2, bits)
-            self.assertIn('--avoid-provider', late_cmds[0])
-            self.assertEqual(late_cmds[0][late_cmds[0].index('--avoid-provider') + 1], 'antigravity')
-            # Second wave slot already avoids grok, so it adds --avoid-family gemini to keep Antigravity off it too.
-            self.assertIn('--avoid-family', late_cmds[1])
-            self.assertEqual(late_cmds[1][late_cmds[1].index('--avoid-family') + 1], 'gemini')
-
-            early_cmds = []
-            with patch.object(fw.time, 'time', Clock(60.0)):
-                fw.begin_pass_clock(now=T0)
-                _n, bits = fw.issue_scan_pass(
-                    cfg, {'issue_scan_backlog_sweep_at': T0}, T0, [],
-                    list_issues=lambda _r: [_ready_issue(3, files=['src/c.py'])], pr_fetch=lambda _r: [], list_claimed=lambda _r: [],
-                    gate_check=lambda _c: True,
-                    admit_fn=lambda *_a: {'admitted': True, 'occupied': 0, 'cap': 6},
-                    start_worker=lambda cmd: (early_cmds.append(cmd), 0)[1], act=lambda _c: 0,
-                )
-            self.assertEqual(len(early_cmds), 1, bits)
-            self.assertNotIn('antigravity', early_cmds[0])
-            self.assertNotIn('--avoid-family', early_cmds[0])
 
 
 if __name__ == '__main__':

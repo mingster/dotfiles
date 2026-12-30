@@ -259,10 +259,10 @@ class WaveConstantsAndFloorGuarantee(unittest.TestCase):
         self.assertGreaterEqual(running['peak'], 2)
 
     def test_floor_wave_uses_real_start_cost(self):
-        # #3184, #3279: floor wave allows elapsed + cost + START_TAIL <= PASS_KILL_LIMIT (280s) using start_cost
-        # so under min_active NEVER has a tighter cutoff than above min_active (no 150s vs 180s inversion).
+        # Blocker 6: floor wave allows elapsed + cost + START_TAIL <= PASS_KILL_LIMIT (280s) using real cost;
+        # a command with no --agent counts as START_COST_AGY (105s) because worker-startup.sh may still pick Antigravity.
         self.assertEqual(fw.PASS_KILL_LIMIT, 280.0)
-        self.assertEqual(fw.floor_wave_start_cost(['bash', 'worker-startup.sh']), fw.START_COST_OTHER)
+        self.assertEqual(fw.floor_wave_start_cost(['bash', 'worker-startup.sh']), fw.START_COST_AGY)
         self.assertEqual(fw.floor_wave_start_cost(['bash', 'worker-startup.sh', '--agent', 'claude']), fw.START_COST_OTHER)
         self.assertEqual(fw.floor_wave_start_cost(['bash', 'worker-startup.sh', '--agent', 'antigravity']), fw.START_COST_AGY)
 
@@ -307,13 +307,11 @@ class WaveConstantsAndFloorGuarantee(unittest.TestCase):
         s200, b200 = run_case(200.0, qa_issue, claude_pick)
         self.assertEqual(len(s200), 1, b200)
         self.assertIn('issue_start=11', b200)
-        # No --agent at 178s: starts under min_active (178 + 45 + 25 = 248 <= 280) and forbids Antigravity (105s) so it never hits 280s kill (#3279).
+        # No --agent (defaults to 105s in floor branch): 178s is held.
         no_agent_issue = {APP_A: [make_issue(12, files=('r2.ts',))]}
         sno, bno = run_case(178.0, no_agent_issue, None)
-        self.assertEqual(len(sno), 1, bno)
-        self.assertIn('issue_start=12', bno)
-        self.assertIn('--avoid-provider', sno[0])
-        self.assertEqual(sno[0][sno[0].index('--avoid-provider') + 1], 'antigravity')
+        self.assertEqual(sno, [])
+        self.assertIn('issue_start_budget=12', bno)
 
 
 class OverlapAndCapEnforcement(unittest.TestCase):

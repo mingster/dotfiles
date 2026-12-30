@@ -188,7 +188,7 @@ expect_break ship-cap-back-to-3 fleet-watch.py "SHIP_PER_PASS = 8" "SHIP_PER_PAS
   pr-close-priority-and-caps & pids+=($!)
 expect_break babysit-cap-back-to-2 fleet-watch.py "BABYSIT_PASS_CAP = 8" "BABYSIT_PASS_CAP = 2" \
   pr-close-priority-and-caps & pids+=($!)
-expect_break floor-wave-inverted fleet-watch.py "    return start_cost(command)" "    return START_COST_AGY" \
+expect_break pr-close-no-agy-reserve fleet-watch.py "cost + START_COST_AGY + START_TAIL <= PASS_KILL_LIMIT" "cost + START_COST_OTHER + START_TAIL <= PASS_HARD_END" \
   agy-wave-fit-and-babysit-traps & pids+=($!)
 expect_break stale-checks-not-cleared fleet-watch.py "return has_newer_success" "return False" \
   agy-wave-fit-and-babysit-traps & pids+=($!)

@@ -222,18 +222,18 @@ class PassDeadline(unittest.TestCase):
                     self.assertIn('issue_start_budget=%d' % n, bits)
 
     def test_issue_scan_skips_placement_for_doomed_floor_wave_builders_but_starts_cheaper_claude(self):
-        # #3272, #3279: at 180s under floor_wave, explicit antigravity cost (105s) does not fit (180+105+25=310>280),
-        # so role:pm routed to antigravity skips remote placement, while role:qa routed to Claude (45s, 250<=280) starts.
+        # #3272: at 180s under floor_wave, builder cost (105s) does not fit (180+105+25=310>280),
+        # so builders must skip remote placement, while a role:qa Claude issue (45s, 180+45+25=250<=280) starts.
         cfg = tier_config('/tmp/app')
         cfg['host_caps'] = {'local': 1, 'host-a': 8}
         cfg['work_order'] = {'min_active': 12, 'target_workers': 18, 'max_workers': 18}
         issues = [
             {
                 'number': n,
-                'title': 'chore: pm %d' % n,
+                'title': 'feat: builder %d' % n,
                 'body': '## Acceptance\n- [ ] ok\n\n## Allowed files\n- src/b%d.py\n' % n,
                 'comments': [],
-                'labels': [{'name': 'ready-for-agent'}, {'name': 'P1'}, {'name': 'role:pm'}],
+                'labels': [{'name': 'ready-for-agent'}, {'name': 'P1'}],
                 'createdAt': '2026-01-01T00:00:00Z',
                 'updatedAt': '2026-01-01T00:00:00Z',
             }
@@ -255,11 +255,6 @@ class PassDeadline(unittest.TestCase):
             remote_admits.append(host)
             return {'admitted': True, 'occupied': 0, 'cap': 8}
 
-        def role_pick(role, **_kw):
-            if role == 'architect-pm':
-                return {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high'}}
-            return {'selected': {'provider': 'claude', 'model': 'opus'}}
-
         with patch.object(fw.time, 'time', Clock(180.0)), \
                 patch.object(fw, 'run_gh', return_value=0), \
                 patch.object(fw, 'lint_issue_body', return_value=('clean', [])), \
@@ -274,7 +269,7 @@ class PassDeadline(unittest.TestCase):
                 gate_check=lambda _c: True,
                 admit_fn=admit,
                 repo_id_lookup=lambda h, r: (lookups.append((h, r)), 'rem-1')[1],
-                pick_fn=role_pick,
+                pick_fn=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus'}},
                 start_worker=lambda cmd: (starts.append(cmd), 0)[1],
                 act=lambda _c: 0,
             )

@@ -857,14 +857,27 @@ def check_agy_wave_fit_and_babysit_traps():
     name = "agy-wave-fit-and-babysit-traps"
     fw = fleet_watch_module()
 
-    # 1. 150-180s window: under min_active at 155s MUST start builders (never tighter than above min_active).
+    # 1. Floor wave with unknown agent starts at 145s (145+105+25=275<=280), holds at 155s (285>280),
+    #    and pr_close_start_fits reserves START_COST_AGY against PASS_KILL_LIMIT (holds 45s wave at 110s, allows at 100s).
     order = {"min_active": 12, "target_workers": 18, "max_workers": 18}
     caps = {"local": 1, "host-a": 18}
     issues = [ready_issue(n) for n in range(1, 20)]
-    _n, bits, calls = scan_pass(fw, {"issue_scan_backlog_sweep_at": SCAN_T0}, SCAN_T0, issues, order, caps,
-                                elapsed=155.0, step=1.0)
-    if not calls["starts"]:
-        return record(name, False, f"floor wave at 155s dropped all issues with started=0 (inverted cutoff): {bits}")
+    _n, bits_145, calls_145 = scan_pass(fw, {"issue_scan_backlog_sweep_at": SCAN_T0}, SCAN_T0, issues, order, caps,
+                                        elapsed=145.0, step=1.0)
+    if not calls_145["starts"]:
+        return record(name, False, f"floor wave at 145s dropped all issues with started=0: {bits_145}")
+    _n, bits_155, calls_155 = scan_pass(fw, {"issue_scan_backlog_sweep_at": SCAN_T0}, SCAN_T0, issues, order, caps,
+                                        elapsed=155.0, step=1.0)
+    if calls_155["starts"]:
+        return record(name, False, f"floor wave with unknown agent wrongly started at 155s (risks 280s kill): {bits_155}")
+    with patch.object(fw.time, "time", return_value=SCAN_T0 + 110.0):
+        fw.begin_pass_clock(now=SCAN_T0)
+        if fw.pr_close_start_fits(45.0, {"work_order": order}, [], waves_done=1):
+            return record(name, False, "pr_close_start_fits failed to reserve START_COST_AGY at 110s under min_active")
+    with patch.object(fw.time, "time", return_value=SCAN_T0 + 100.0):
+        fw.begin_pass_clock(now=SCAN_T0)
+        if not fw.pr_close_start_fits(45.0, {"work_order": order}, [], waves_done=1):
+            return record(name, False, "pr_close_start_fits wrongly blocked 45s wave at 100s under min_active")
 
     # 2. Conflict-skipping wave packing: issue #2 conflicts with #1 on src/shared.py, #3..#7 are disjoint -> Wave 1 packs 6!
     packed_issues = [
@@ -967,7 +980,7 @@ def check_agy_wave_fit_and_babysit_traps():
         if len(unpark_starts) != 1:
             return record(name, False, "settled parked verifier did not auto-unpark after cooldown")
 
-    record(name, True, "155s floor wave ok, conflict-skipping packed 6, stale Checks FAIL cleared, dual-verdict qa-sdet ok, settled park unparked")
+    record(name, True, "145s floor wave ok, 155s held, 110s reserve ok, conflict-skipping packed 6, stale Checks FAIL cleared, dual-verdict qa-sdet ok, settled park unparked")
 
 
 # ---------------------------------------------------------------------------

@@ -12312,18 +12312,20 @@ def start_cost(command):
 
 
 def floor_wave_start_cost(command):
-    """Cost for a floor-wave start: never stricter than start_cost(command) so under min_active never inverts (#3279)."""
-    return start_cost(command)
+    """Cost for a floor-wave start: a command without --agent conservatively costs START_COST_AGY (105s) (#3184, #3279)."""
+    if isinstance(command, (list, tuple)) and '--agent' in command:
+        return start_cost(command)
+    return START_COST_AGY
 
 
 def pr_close_start_fits(cost, config, workers, host_loads=None, waves_done=0):
-    """True when a PR-close start fits PASS_HARD_END and, after the first wave under min_active, leaves room for a builder wave (#3279)."""
+    """True when a PR-close start fits PASS_HARD_END and, after the first wave under min_active, reserves START_COST_AGY against PASS_KILL_LIMIT for a builder wave (#3279)."""
     if not start_fits_pass(cost):
         return False
     if waves_done >= 1 and _PASS_BEGAN is not None:
         order = work_order_settings(config, host_loads=host_loads, workers=workers)
         if order is not None and active_worker_count(workers) < order[0]:
-            return time.time() - _PASS_BEGAN + cost + START_COST_OTHER + START_TAIL <= PASS_HARD_END
+            return time.time() - _PASS_BEGAN + cost + START_COST_AGY + START_TAIL <= PASS_KILL_LIMIT
     return True
 
 
@@ -18580,8 +18582,11 @@ def _issue_scan_pass(
             else:
                 planned_role = labelled[0] if labelled and is_builder_scan_role(labelled[0]) else (scan.get('role') or 'builder')
                 planned_agent = None if is_builder_scan_role(planned_role) else (scan.get('agent') or 'claude')
-            # Under min_active never uses a higher base cost than above min_active (#3279).
-            base_pre_cost = agent_start_cost(planned_agent) if planned_agent else START_COST_OTHER
+            # Under min_active, a builder with no explicit agent may still pick Antigravity (105s), so use START_COST_AGY (#3184, #3279).
+            if floor_wave:
+                base_pre_cost = agent_start_cost(planned_agent) if planned_agent else START_COST_AGY
+            else:
+                base_pre_cost = agent_start_cost(planned_agent) if planned_agent else START_COST_OTHER
             if floor_wave:
                 pre_cost = base_pre_cost
             else:
@@ -18687,13 +18692,6 @@ def _issue_scan_pass(
                     stop_all = True
                     break
                 continue
-            # When a builder command omits --agent and Antigravity (105s) no longer fits this pass, forbid
-            # Antigravity so worker-startup.sh picks only fast providers (<=45s) and never hits the 280s kill (#3279).
-            if '--agent' not in command and not start_fits_pass(START_COST_AGY, floor_wave=floor_wave):
-                if '--avoid-provider' not in command:
-                    command = list(command) + ['--avoid-provider', 'antigravity']
-                elif '--avoid-family' not in command:
-                    command = list(command) + ['--avoid-family', 'gemini']
             waiting.append(IssueStart(repo, row, command, placement, start_agent, cost, fix_pr))
         if waiting:
             flush()
@@ -22120,6 +22118,7 @@ def _main():
         save_state(args.state, state)
 
     # Housekeeping and notice checks run AFTER PR close / issue_scan using remaining pass time (#3279).
+    # Each check runs through run_phase so PASS_HARD_END (250s) is tested between checks; urgent main_red and backup run first.
     backup_age = backup_age_seconds(config, now)
     cancelled_log = []
     heavy_log = []
@@ -22131,48 +22130,27 @@ def _main():
             lambda: pr_notices(config, state, now, fetch=fetch_once),
             [],
         )
-
-    def notices_housekeeping_phase():
-        out = []
-        c_log = []
-        h_log = []
-        w_log = []
-        out += usage_notices(config)
-        if not gh_read_only and not pass_deadline_reached():
-            c_extra, c_log = cancelled_checks_pass(config, state, now, fetch=fetch_once)
-            out += c_extra
-            if not pass_deadline_reached():
-                out += workflow_notices(config, state, now)
-            if not pass_deadline_reached():
-                out += main_red_notices(config, state, now)
-        if not pass_deadline_reached():
-            out += backup_notices(config, state, now)
-        if not pass_deadline_reached():
-            h_extra, h_log = heavy_gate_notices(config, state, now)
-            out += h_extra
-        if not pass_deadline_reached():
-            w_extra, w_log = wrap_up_notices(config, state, now)
-            out += w_extra
-        if not pass_deadline_reached():
-            out += stale_board_notices(config, state, now)
-        if not pass_deadline_reached():
-            out += fleet_pull_after_ship_notices(config, state, now)
-        if not pass_deadline_reached():
-            out += template_pin_notices(config, state, now)
-        if not pass_deadline_reached():
-            out += template_sync_reconcile(config, state, now)
-        if not pass_deadline_reached():
-            out += changelog_fragment_notices(config, state)
-        if not pass_deadline_reached():
-            out += stale_worktree_notices(config, state, now)
-        if not pass_deadline_reached():
-            out += orphan_reaper_notices(config)
-        return out, c_log, h_log, w_log
-
-    hk_notices, cancelled_log, heavy_log, wrap_log = run_phase(
-        'notices', notices_housekeeping_phase, ([], [], [], []),
-    )
-    notices += hk_notices
+        notices += run_phase('main_red', lambda: main_red_notices(config, state, now), [])
+    notices += run_phase('backup_notices', lambda: backup_notices(config, state, now), [])
+    notices += run_phase('usage_notices', lambda: usage_notices(config), [])
+    if not gh_read_only:
+        c_extra, cancelled_log = run_phase(
+            'cancelled_checks',
+            lambda: cancelled_checks_pass(config, state, now, fetch=fetch_once),
+            ([], []),
+        )
+        notices += c_extra
+        notices += run_phase('workflow_notices', lambda: workflow_notices(config, state, now), [])
+    h_extra, heavy_log = run_phase('heavy_gate', lambda: heavy_gate_notices(config, state, now), ([], []))
+    w_extra, wrap_log = run_phase('wrap_up', lambda: wrap_up_notices(config, state, now), ([], []))
+    notices += h_extra + w_extra
+    notices += run_phase('stale_board', lambda: stale_board_notices(config, state, now), [])
+    notices += run_phase('fleet_pull_notices', lambda: fleet_pull_after_ship_notices(config, state, now), [])
+    notices += run_phase('template_pin', lambda: template_pin_notices(config, state, now), [])
+    notices += run_phase('template_sync', lambda: template_sync_reconcile(config, state, now), [])
+    notices += run_phase('changelog_fragments', lambda: changelog_fragment_notices(config, state), [])
+    notices += run_phase('stale_worktree', lambda: stale_worktree_notices(config, state, now), [])
+    notices += run_phase('orphan_reaper', lambda: orphan_reaper_notices(config), [])
     mailbox_log = run_phase('mailbox_alert', lambda: mailbox_alert_pass(config), [])
     if inventory_ok:
         notices += run_phase('parked_unread', lambda: parked_unread_pass(config, state, now, workers, rpc), [], catch=True)
