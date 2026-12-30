@@ -1708,131 +1708,153 @@ PM_INTENT_DECISION = re.compile(r"(?im)^\s*(?:[*_#>-]\s*)*status(?:\*\*|__)?\s*:
 PM_INTENT_REJECTED = re.compile(r"(?im)^\s*(?:[*_#>-]\s*)*status(?:\*\*|__)?\s*:[^\n]*\brejected\b")
 PM_INTENT_STATUS_LINE = re.compile(r"(?im)^\s*(?:[*_#>-]\s*)*status(?:\*\*|__)?\s*:(.*)$")
 PM_INTENT_DECISION_TOKEN = re.compile(r"(?i)\b(accepted|rejected)\b(?:[*_]*\s+(\d{4}-\d{2}-\d{2}))?")
+PM_INTENT_TOP_STATUS_LINE = re.compile(r"^(?:\*\*Status\*\*:|\*\*Status:\*\*|Status:)\s*(.*)$")
 PM_INTENT_FENCE = re.compile(r"^\s*(?:```|~~~)")
-PM_INTENT_SECTION = re.compile(r"^\s*##\s+")
-PM_INTENT_ACCEPTED_WORD = re.compile(r"(?i)\baccepted\b")
+PM_INTENT_ACCEPTED_EXACT = re.compile(r"\bAccepted\b")
 PM_INTENT_NOT_ACCEPTED = re.compile(r"(?i)\bnot\s+(?:[a-z]+\s+){0,2}accepted\b")
 PM_INTENT_REJECTED_WORD = re.compile(r"(?i)\brejected\b")
-PM_INTENT_APPROVAL_HEADER = re.compile(
-    r"(?i)^\s*(?:[*_#>-]\s*)*(owner[- ]approved|owner[- ]approval|approved(?:\s+by)?|grill[- ]approved)(?:\*\*|__)?\s*:\s*(.+?)\s*$"
+PM_OWNER_APPROVED_TRAILER = re.compile(r"(?i)^owner-approved:[ \t]*(.*)$")
+PM_OWNER_TRAILER_NON_OWNER = re.compile(
+    r"(?i)^(?:(?:by|from)\s+)?(?:the\s+)?(?:coordinator|elon|architect-pm|fullstack-dev|qa-sdet|release-manager|secops-finops|ux-uat|muggle)\b"
 )
-PM_INTENT_PENDING_VALUE = re.compile(
-    r"(?i)^(?:none|n/a|na|no|pending|tbd|todo|unapproved|not\s+yet|not\s+approved)\b"
+PM_OWNER_TRAILER_INVALID = re.compile(
+    r"(?i)(?:^(?:none|n/a|na|no|pending|tbd|todo|required|awaiting|needed|missing|unapproved|not\s+(?:yet|approved))\b"
+    r"|\b(?:required|awaiting|pending|tbd|todo|unapproved|not\s+(?:yet|approved))\b)"
 )
-PM_INTENT_NON_OWNER_APPROVER = re.compile(
-    r"(?i)^(?:coordinator|elon|architect-pm|fullstack-dev|qa-sdet|release-manager|secops-finops|ux-uat|muggle)\b"
-)
-PM_INTENT_STATUS_APPROVAL_REF = re.compile(
-    r"(?i)(?:#[0-9]+\b|\bpr\s*#?[0-9]+\b|\bcomment\s+[0-9]+\b|https?://|"
-    r"\bowner[- ]approved\b|"
-    r"\b(?:approved|accepted)\s+by\s+(?!(?:coordinator|elon|architect-pm|fullstack-dev|qa-sdet|release-manager|secops-finops|ux-uat|muggle)\b)[a-z0-9@._-]+|"
-    r"\bby\s+(?:the\s+)?owner\b|"
-    r"\b(?:the\s+)?owner\s+(?:approved|accepted|confirmed|signed)\b|\(\s*(?:the\s+)?owner\b|"
-    r"\baccepted\s+\d{4}-\d{2}-\d{2}\s+by\s+(?!(?:coordinator|elon|architect-pm|fullstack-dev|qa-sdet|release-manager|secops-finops|ux-uat|muggle)\b)[a-z0-9@._-]+)"
-)
-PM_INTENT_HEADER_OWNER_APPROVAL = re.compile(
-    r"(?i)(?:\b(?:the\s+)?owner\s+(?:approved|accepted|confirmed|signed)\b|"
-    r"\b(?:approved|accepted)\s+by\s+(?:the\s+)?owner\b)"
-)
-PM_INTENT_NEGATED_APPROVAL = re.compile(
-    r"(?i)\b(?:not|never|un|pending|awaiting|without)\s+(?:[a-z]+\s+){0,2}(?:approved|accepted|approval)\b"
+PM_OWNER_TRAILER_INTENT_REF = re.compile(r"(?i)^intent\s+\S+#\S+\s+accepted\b")
+PM_INTENT_DECISION_DENY = (
+    "{tool} on `{full}` is refused for `architect-pm`: never mark `docs/intent/**` as "
+    "Accepted or Rejected (only `docs/intent/<folder>/spec.md` may carry `Status: Accepted` "
+    "when its sibling `intent.md` has a top-level `Status:` containing `Accepted` and an "
+    "`Owner-approved:` commit trailer in git history). "
+    'Commit the accepted sibling intent.md with an "Owner-approved: <owner>" commit trailer first. '
+    "Otherwise write `Status: Proposed YYYY-MM-DD` and let the owner or coordinator record acceptance."
 )
 
 
-def _pm_spec_sibling_intent_path(full):
-    """Return the regular sibling intent.md path when `full` is `docs/intent/<folder>/spec.md`, else None."""
+def _pm_spec_sibling_intent_info(full):
+    """Return (repo_root, sibling_path, rel_intent) for regular `docs/intent/<folder>/spec.md` in git, else None."""
     if not full or os.path.islink(full):
         return None
     parent = os.path.dirname(full)
     if not parent or os.path.islink(parent):
         return None
-    norm = os.path.normpath(full).replace("\\", "/")
     root = git_root_of(full)
-    if root:
-        rel = os.path.relpath(os.path.realpath(full), os.path.realpath(root)).replace("\\", "/")
-        parts = rel.split("/")
-        if not (
-            len(parts) == 4
-            and parts[0] == "docs"
-            and parts[1] == "intent"
-            and parts[2] not in ("", ".", "..")
-            and parts[3] == "spec.md"
-        ):
-            return None
-    else:
-        if norm.startswith("docs/intent/"):
-            tail = norm[len("docs/intent/"):]
-        elif "/docs/intent/" in norm:
-            tail = norm.rsplit("/docs/intent/", 1)[1]
-        else:
-            return None
-        parts = tail.split("/")
-        if not (len(parts) == 2 and parts[0] not in ("", ".", "..") and parts[1] == "spec.md"):
-            return None
+    if not root:
+        return None
+    docs_dir = os.path.join(root, "docs")
+    intent_dir = os.path.join(docs_dir, "intent")
+    if os.path.islink(docs_dir) or os.path.islink(intent_dir):
+        return None
+    try:
+        real_root = os.path.realpath(root)
+        real_full = os.path.realpath(full)
+        rel_full = os.path.relpath(real_full, real_root).replace("\\", "/")
+    except (OSError, ValueError):
+        return None
+    parts = rel_full.split("/")
+    if not (
+        len(parts) == 4
+        and parts[0] == "docs"
+        and parts[1] == "intent"
+        and parts[2] not in ("", ".", "..")
+        and parts[3] == "spec.md"
+    ):
+        return None
     sibling = os.path.join(parent, "intent.md")
     if os.path.islink(sibling) or not os.path.isfile(sibling):
         return None
-    return sibling
+    try:
+        real_sibling = os.path.realpath(sibling)
+    except OSError:
+        return None
+    expected_sibling = os.path.join(real_root, "docs", "intent", parts[2], "intent.md")
+    if real_sibling != expected_sibling:
+        return None
+    return real_root, sibling, f"docs/intent/{parts[2]}/intent.md"
 
 
-def _pm_intent_has_accepted_and_owner_ref(text):
-    """True when an intent.md text has an Accepted Status line (not negated/rejected) and an owner approval reference."""
+def _pm_intent_is_accepted_top_level(text):
+    """True when text has a top-level Status: line matching check-intent-roots.sh containing Accepted (not negated/rejected)."""
     in_fence = False
-    in_header = True
     status_val = None
-    has_ref = False
     for raw in text.splitlines():
         if PM_INTENT_FENCE.match(raw):
             in_fence = not in_fence
             continue
         if in_fence:
             continue
-        if PM_INTENT_SECTION.match(raw):
-            in_header = False
-        sm = PM_INTENT_STATUS_LINE.match(raw)
-        if sm:
-            val = sm.group(1).strip().lstrip("*_").strip()
-            if PM_INTENT_REJECTED_WORD.search(val):
-                return False
-            if status_val is None:
-                status_val = val
-                if PM_INTENT_STATUS_APPROVAL_REF.search(val) and not PM_INTENT_NEGATED_APPROVAL.search(val):
-                    has_ref = True
+        m = PM_INTENT_TOP_STATUS_LINE.match(raw)
+        if not m:
             continue
-        hm = PM_INTENT_APPROVAL_HEADER.match(raw)
-        if hm:
-            val = hm.group(2).strip().lstrip("*_").strip()
-            if (
-                val
-                and not PM_INTENT_PENDING_VALUE.match(val)
-                and not PM_INTENT_NEGATED_APPROVAL.search(val)
-                and not (PM_INTENT_NON_OWNER_APPROVER.match(val) and not re.search(r"(?i)\bowner\b", val))
-            ):
-                has_ref = True
-        elif in_header and PM_INTENT_HEADER_OWNER_APPROVAL.search(raw) and not PM_INTENT_NEGATED_APPROVAL.search(raw):
-            has_ref = True
+        val = m.group(1).strip()
+        if PM_INTENT_REJECTED_WORD.search(val):
+            return False
+        if status_val is None:
+            status_val = val
     if not status_val:
         return False
-    if (
-        not PM_INTENT_ACCEPTED_WORD.search(status_val)
-        or PM_INTENT_NOT_ACCEPTED.search(status_val)
-        or PM_INTENT_REJECTED_WORD.search(status_val)
-    ):
+    return bool(
+        PM_INTENT_ACCEPTED_EXACT.search(status_val)
+        and not PM_INTENT_NOT_ACCEPTED.search(status_val)
+    )
+
+
+def _pm_valid_owner_approved_value(val):
+    val = val.strip()
+    if not val or not re.search(r"[A-Za-z0-9]", val):
         return False
-    return has_ref
+    if PM_OWNER_TRAILER_INTENT_REF.match(val):
+        return False
+    if PM_OWNER_TRAILER_NON_OWNER.match(val):
+        return False
+    if PM_OWNER_TRAILER_INVALID.search(val):
+        return False
+    return True
+
+
+def _pm_intent_has_git_owner_approval(repo_root, rel_intent):
+    """True when recent git history on rel_intent has a valid Owner-approved: commit trailer."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo_root, "log", "--format=%B%x1e", "-n", "20", "--", rel_intent],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if proc.returncode != 0 or not proc.stdout:
+        return False
+    for record in proc.stdout.split("\x1e"):
+        record = record.lstrip("\r\n")
+        if not record:
+            continue
+        lines = record.splitlines()
+        for line in lines[1:]:
+            m = PM_OWNER_APPROVED_TRAILER.match(line)
+            if m and _pm_valid_owner_approved_value(m.group(1)):
+                return True
+    return False
 
 
 def _pm_spec_inherits_accepted_intent(full):
-    """True only for `docs/intent/<folder>/spec.md` whose regular sibling `intent.md` is Accepted with an owner approval reference."""
-    sibling = _pm_spec_sibling_intent_path(full)
-    if not sibling:
+    """True only for `docs/intent/<folder>/spec.md` whose regular UTF-8 sibling `intent.md` is Accepted and has an Owner-approved: git commit trailer."""
+    info = _pm_spec_sibling_intent_info(full)
+    if not info:
         return False
+    repo_root, sibling, rel_intent = info
     try:
         with open(sibling, encoding="utf-8") as fh:
             text = fh.read()
     except (OSError, UnicodeDecodeError):
         return False
-    return _pm_intent_has_accepted_and_owner_ref(text)
+    if not _pm_intent_is_accepted_top_level(text):
+        return False
+    return _pm_intent_has_git_owner_approval(repo_root, rel_intent)
 
 
 def _pm_intent_decisions(text):
@@ -1899,12 +1921,7 @@ def check_role_write_boundary(tool, full, tool_input=None, cwd=None, bash_conten
                             "Rejected. Write `Status: Proposed YYYY-MM-DD` and let the owner or coordinator record decisions."
                         )
                 elif PM_INTENT_DECISION.search(written):
-                    deny(
-                        f"{tool} on `{full}` is refused for `architect-pm`: never mark `docs/intent/**` as "
-                        "Accepted or Rejected (only `docs/intent/<folder>/spec.md` may carry `Status: Accepted` "
-                        "when its sibling `intent.md` already has `Status: Accepted` and an owner approval reference). "
-                        "Write `Status: Proposed YYYY-MM-DD` and let the owner or coordinator record acceptance."
-                    )
+                    deny(PM_INTENT_DECISION_DENY.format(tool=tool, full=full))
                 current = ""
                 if os.path.lexists(full):
                     try:
@@ -1927,12 +1944,7 @@ def check_role_write_boundary(tool, full, tool_input=None, cwd=None, bash_conten
                                 "Rejected. Write `Status: Proposed YYYY-MM-DD` and let the owner or coordinator record decisions."
                             )
                     elif added:
-                        deny(
-                            f"{tool} on `{full}` is refused for `architect-pm`: never mark `docs/intent/**` as "
-                            "Accepted or Rejected (only `docs/intent/<folder>/spec.md` may carry `Status: Accepted` "
-                            "when its sibling `intent.md` already has `Status: Accepted` and an owner approval reference). "
-                            "Write `Status: Proposed YYYY-MM-DD` and let the owner or coordinator record acceptance."
-                        )
+                        deny(PM_INTENT_DECISION_DENY.format(tool=tool, full=full))
         if _is_cache_or_state_write(full):
             return
         if not (norm.endswith(".md") or "/docs/" in norm):
