@@ -632,7 +632,7 @@ review_run_invoke() {
     printf '%s' "$REVIEW_RUN_PROMPT" >"$prompt_f"
     # Per-host remote token loading (never forward local token, never source/eval, never print token) + explicit < /dev/null.
     remote_claude_cmd='_tok=""; _has=0; _ef="${CLAUDE_HEADLESS_OAUTH_ENV:-$HOME/.claude/headless-oauth.env}"; if [ -n "$_ef" ] && [ -f "$_ef" ] && [ -r "$_ef" ]; then _ok=0; if [ -O "$_ef" ]; then _ok=1; else _pm=$(stat -f "%Lp" "$_ef" 2>/dev/null || stat -c "%a" "$_ef" 2>/dev/null || true); [ "$_pm" = "600" ] || [ "$_pm" = "0600" ] && _ok=1; fi; if [ "$_ok" -eq 1 ]; then _nc=0; _bare=""; while IFS= read -r _l || [ -n "$_l" ]; do _l=${_l%$'\''\r'\''}; _t=$_l; _t=${_t#"${_t%%[![:space:]]*}"}; _t=${_t%"${_t##*[![:space:]]}"}; [ -n "$_t" ] || continue; case "$_t" in "#"*) continue ;; esac; _nc=$((_nc+1)); case "$_t" in export[[:space:]]*) _t=${_t#export}; _t=${_t#"${_t%%[![:space:]]*}"} ;; esac; case "$_t" in CLAUDE_CODE_OAUTH_TOKEN=*) _v=${_t#CLAUDE_CODE_OAUTH_TOKEN=}; if [[ "$_v" == \'\''*\'\'' ]] && [ "${#_v}" -ge 2 ]; then _v=${_v#\'\''}; _v=${_v%\'\''}; elif [[ "$_v" == \"*\" ]] && [ "${#_v}" -ge 2 ]; then _v=${_v#\"}; _v=${_v%\"}; fi; if [ -n "$_v" ]; then _tok=$_v; _has=1; break; fi ;; *) if [ "$_nc" -eq 1 ] && [[ ! "$_t" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then _bare=$_t; fi ;; esac; done <"$_ef"; if [ "$_has" -eq 0 ] && [ "$_nc" -eq 1 ] && [ -n "$_bare" ]; then if [[ "$_bare" == \'\''*\'\'' ]] && [ "${#_bare}" -ge 2 ]; then _bare=${_bare#\'\''}; _bare=${_bare%\'\''}; elif [[ "$_bare" == \"*\" ]] && [ "${#_bare}" -ge 2 ]; then _bare=${_bare#\"}; _bare=${_bare%\"}; fi; if [ -n "$_bare" ] && [[ "$_bare" != *[[:space:]]* ]]; then _tok=$_bare; _has=1; fi; fi; fi; fi; if [ "$_has" -eq 0 ] && [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then _tok=$CLAUDE_CODE_OAUTH_TOKEN; _has=1; fi; if [ "$_has" -eq 1 ]; then CLAUDE_CODE_OAUTH_TOKEN="$_tok" claude -p "$p"'"${q_args}"' --allowedTools Read,Grep,Glob --disallowedTools Bash,Edit,Write,WebFetch,WebSearch </dev/null; else if [ "${PR_REVIEW_REMOTE_OS:-$(uname -s)}" = Darwin ]; then _pf=$(mktemp); _ps=$(date +%s); claude auth status --json </dev/null >"$_pf" 2>&1 & _pp=$!; while kill -0 "$_pp" 2>/dev/null; do if [ $(($(date +%s) - _ps)) -ge 15 ]; then kill "$_pp" 2>/dev/null || true; sleep 0.2; kill -9 "$_pp" 2>/dev/null || true; wait "$_pp" 2>/dev/null || true; rm -f "$_pf"; echo "Not logged in (remote macOS Keychain preflight timed out)" >&2; exit 76; fi; sleep 0.1; done; wait "$_pp" 2>/dev/null || true; if grep -qiE "\"loggedIn\"[[:space:]]*:[[:space:]]*false|not logged in|please run /login|user interaction is not allowed|seckeychain" "$_pf" 2>/dev/null; then rm -f "$_pf"; echo "Not logged in (remote macOS Keychain unavailable)" >&2; exit 76; fi; rm -f "$_pf"; fi; claude -p "$p"'"${q_args}"' --allowedTools Read,Grep,Glob --disallowedTools Bash,Edit,Write,WebFetch,WebSearch </dev/null; fi'
-    remote_cmd="set -euo pipefail; export PATH=\"\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH\"; rdir=\$(mktemp -d); trap 'rm -rf \"\$rdir\"' EXIT; tar -xzf - -C \"\$rdir\"; p=\$(cat \"\$rdir/.pr-review-prompt.txt\"); cd \"\$rdir\"; case ${q_agent} in antigravity) \"\$HOME/dotfiles/bin/agy\"${q_args} --dangerously-skip-permissions -p \"\$p\" ;; claude) ${remote_claude_cmd} ;; *) exit 1 ;; esac"
+    remote_cmd="set -euo pipefail; export PATH=\"\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH\"; _tmp=\"\${TMPDIR:-/tmp}\"; _tmp=\"\${_tmp%/}\"; rdir=\$(mktemp -d \"\${_tmp:-/tmp}/pr-review.XXXXXX\"); trap 'rm -rf \"\$rdir\"' EXIT; trap 'rm -rf \"\$rdir\"; exit 1' INT TERM HUP; tar -xzf - -C \"\$rdir\"; p=\$(cat \"\$rdir/.pr-review-prompt.txt\"); cd \"\$rdir\"; case ${q_agent} in antigravity) \"\$HOME/dotfiles/bin/agy\"${q_args} --dangerously-skip-permissions -p \"\$p\" ;; claude) ${remote_claude_cmd} ;; *) exit 1 ;; esac"
     out=$(tar -czf - -C "$REVIEW_RUN_WORKDIR" . | "${PR_REVIEW_SSH:-ssh}" -o BatchMode=yes -o ConnectTimeout=8 "$REVIEW_RUN_HOST" "bash -c $(printf '%q' "$remote_cmd")" 2>"$errf") || status=$?
     err_text=$(<"$errf")
     rm -f "$prompt_f" "$errf"
@@ -854,7 +854,10 @@ post_review_status() {
   gh api --method POST "repos/$repo/statuses/$head" -f state="$state" -f context=review -f description="Independent PR review"
 }
 
-pr_meta_dir=$(mktemp -d)
+_pr_tmp_base=${TMPDIR:-/tmp}
+_pr_tmp_base=${_pr_tmp_base%/}
+_pr_tmp_base=${_pr_tmp_base:-/tmp}
+pr_meta_dir=$(mktemp -d "$_pr_tmp_base/pr-review.XXXXXX")
 pr_meta_json="$pr_meta_dir/pr.json"
 pr_diff_file="$pr_meta_dir/diff.patch"
 pr_files_raw="$pr_meta_dir/files.json"
@@ -867,6 +870,9 @@ cleanup_all() {
   rm -rf "$pr_meta_dir" ${gate_conf:+"$gate_conf"} ${work:+"$work"} ${review_f:+"$review_f"}
 }
 trap cleanup_all EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # #2750: single gh pr view fetch for all PR metadata; every field below is read via jq.
 gh pr view "$pr" --repo "$repo" \
@@ -1217,7 +1223,7 @@ if [ "$docs_only" -eq 1 ] && [ "$none_at_head" -eq 0 ] && [ "$verdict_fail_at_he
   exit 0
 fi
 
-work=$(mktemp -d)
+work=$(mktemp -d "$_pr_tmp_base/pr-review.XXXXXX")
 mkdir "$work/head"
 jq '{title, body}' "$pr_meta_json" >"$work/pr.json"
 for issue in $closing_issues; do gh issue view "$issue" --repo "$repo" --json number,title,body; done >"$work/issues.json" 2>/dev/null || : >"$work/issues.json"

@@ -1,0 +1,1 @@
+- fix(pr-review,wrap-up): tag `pr-review.sh` temp directories with a `pr-review.` prefix and clean them up on `EXIT INT TERM HUP`, and sweep stale (>120m) `pr-review.*` and legacy `tmp.*` (`pr.json` + `diff.patch`) review directories under `${TMPDIR:-/tmp}` during `wrap-up.sh --daily` (#3300).

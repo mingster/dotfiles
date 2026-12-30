@@ -1507,6 +1507,55 @@ daily_gradle_prune_dir() { # <dry:0|1> <gradle_dir> <daemon_days> <cache_days>
   [ "$failed" = 0 ] || return 1
   [ "$refused" = 0 ] || return 2
 }
+# #3300: sweep stale pr-review temp directories under ${TMPDIR:-/tmp} older than 120 minutes:
+# any pr-review.* directory, and legacy tmp.* directories containing both pr.json and diff.patch.
+# Never removes unrelated tmp.* dirs, active (<120m) dirs, symlinks, or dirs held open in lsof.
+daily_pr_review_tmp_prune_dir() { # <dry:0|1> <tmp_root> <min_age_minutes>
+  local dry=$1 root=$2 mins=$3 real_root dir_open_loaded=0
+  local dir_open_arr=() item base item_real recent rc=0 failed=0 refused=0
+  scratch_lsof_init
+  while [ "${root%/}" != "$root" ]; do root=${root%/}; done
+  [ -n "$root" ] && [ "$root" != / ] || { echo "Skip ${2:-/}: invalid tmp root"; return 2; }
+  case "$root/" in
+    /*) ;;
+    *) echo "Skip $root: not an absolute path"; return 2 ;;
+  esac
+  case "$root/" in
+    */../*|*/./*|*//*) echo "Skip $root: not a plain path"; return 2 ;;
+  esac
+  [ -d "$root" ] || return 0
+  real_root=$(real "$root")
+  [ -n "$real_root" ] && [ "$real_root" != / ] || { echo "Skip $root: invalid resolved tmp root"; return 2; }
+  if [ ! -r "$real_root" ] || [ ! -x "$real_root" ]; then echo "skip $real_root (unreadable)"; return 2; fi
+  while IFS= read -r -d '' item; do
+    [ -e "$item" ] || [ -L "$item" ] || continue
+    if [ -L "$item" ]; then echo "skip $item (symlink)"; refused=1; continue; fi
+    [ -d "$item" ] || continue
+    [ -O "$item" ] || continue
+    base=${item##*/}
+    case "$base" in
+      pr-review.*) ;;
+      tmp.*)
+        if [ ! -f "$item/pr.json" ] || [ -L "$item/pr.json" ] || [ ! -f "$item/diff.patch" ] || [ -L "$item/diff.patch" ]; then
+          continue
+        fi
+        ;;
+      *) continue ;;
+    esac
+    if [ ! -r "$item" ] || [ ! -x "$item" ]; then echo "skip $item (unreadable)"; refused=1; continue; fi
+    recent=$(find "$item" -maxdepth 1 ! -mmin "+$mins" -print -quit 2>/dev/null) || { echo "skip $item (cannot inspect mtime)"; refused=1; continue; }
+    [ -z "$recent" ] || continue
+    if ! scratch_require_lsof; then echo "skip $item (cannot list open files)"; refused=1; continue; fi
+    if [ "$dir_open_loaded" = 0 ]; then scratch_load_open_arr "$real_root" "$open"; dir_open_loaded=1; fi
+    item_real="$real_root/$base"
+    if scratch_in_open_arr "$item_real"; then echo "skip $item (in use)"; continue; fi
+    if [ "$dry" = 1 ]; then echo "would remove $item"; continue; fi
+    rc=0; guarded_scratch_entry_rm "$item" "$real_root" || rc=$?
+    if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; fi
+  done < <(find "$real_root" -mindepth 1 -maxdepth 1 -type d \( -name 'pr-review.*' -o -name 'tmp.*' \) -mmin "+$mins" -print0 2>/dev/null)
+  [ "$failed" = 0 ] || return 1
+  [ "$refused" = 0 ] || return 2
+}
 daily_scratch_prune() {
   local dry=0 scratch_root scratch_days retired_root retired_days legacy_screenshots_root
   local claude_dir claude_projects_root muggle_transcript_days claude_transcript_days
@@ -1514,6 +1563,7 @@ daily_scratch_prune() {
   local grok_dir grok_days cursor_browser_dir
   local local_share_dir regression_days
   local gradle_dir gradle_daemon_days gradle_cache_days
+  local pr_review_tmp_root
   local out rc=0
   [ "${scheduled_dry:-0}" != 1 ] || dry=1
   scratch_root=${AGENT_SCRATCH_ROOT:-$HOME/.cache/agent-team}
@@ -1536,6 +1586,7 @@ daily_scratch_prune() {
   gradle_dir=${WRAP_UP_GRADLE_DIR:-$HOME/.gradle}
   gradle_daemon_days=$(scratch_ttl_days "${WRAP_UP_GRADLE_DAEMON_LOG_TTL_DAYS:-7}" 7)
   gradle_cache_days=$(scratch_ttl_days "${WRAP_UP_GRADLE_CACHE_TTL_DAYS:-14}" 14)
+  pr_review_tmp_root=${TMPDIR:-/tmp}
   daily_detail=$detail_file
   # shellcheck disable=SC2016 # env vars and merge_rc belong to the child
   out=$(
@@ -1550,7 +1601,7 @@ daily_scratch_prune() {
       daily_aged_entries_prune_dir daily_browser_profile_cache_prune_dir \
       daily_gemini_prune_dir is_grok_daemon_protected_name is_grok_daemon_log_or_temp \
       daily_grok_daemon_prune_dir daily_grok_downloads_prune_dir daily_grok_prune_dir daily_regression_prune_dir \
-      daily_gradle_prune_cache_children daily_gradle_prune_dir
+      daily_gradle_prune_cache_children daily_gradle_prune_dir daily_pr_review_tmp_prune_dir
     run_limited "${WRAP_UP_SCRATCH_PRUNE_LIMIT:-120}" env \
       SP_DRY="$dry" \
       SP_SCRATCH_ROOT="$scratch_root" SP_SCRATCH_DAYS="$scratch_days" \
@@ -1563,6 +1614,7 @@ daily_scratch_prune() {
       SP_CURSOR_BROWSER="$cursor_browser_dir" \
       SP_LOCAL_SHARE="$local_share_dir" SP_REGRESSION_DAYS="$regression_days" \
       SP_GRADLE_DIR="$gradle_dir" SP_GRADLE_DAEMON_DAYS="$gradle_daemon_days" SP_GRADLE_CACHE_DAYS="$gradle_cache_days" \
+      SP_PR_REVIEW_TMPDIR="$pr_review_tmp_root" \
       bash -c '
         scratch_lsof_init
         worst=0
@@ -1585,6 +1637,7 @@ daily_scratch_prune() {
         run_step daily_browser_profile_cache_prune_dir "$SP_DRY" "$SP_CURSOR_BROWSER"
         run_step daily_regression_prune_dir "$SP_DRY" "$SP_LOCAL_SHARE" "$SP_REGRESSION_DAYS"
         run_step daily_gradle_prune_dir "$SP_DRY" "$SP_GRADLE_DIR" "$SP_GRADLE_DAEMON_DAYS" "$SP_GRADLE_CACHE_DAYS"
+        run_step daily_pr_review_tmp_prune_dir "$SP_DRY" "$SP_PR_REVIEW_TMPDIR" 120
         exit "$worst"
       ' 2>&1
   ) || rc=$?
