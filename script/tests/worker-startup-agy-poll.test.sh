@@ -65,6 +65,9 @@ case "$*" in
     [ ! -f "$count_file" ] || n=$(cat "$count_file")
     n=$((n + 1))
     printf '%s\n' "$n" >"$count_file"
+    if [ -f "${ORCA_SCREEN_DIR:?}/poll-${n}.fail" ]; then
+      exit 1
+    fi
     screen_file="${ORCA_SCREEN_DIR:?}/poll-${n}.txt"
     [ -f "$screen_file" ] || screen_file="${ORCA_SCREEN_DIR:?}/default.txt"
     jq -Rsc '{ok:true,result:{terminal:{tail:split("\n")}}}' "$screen_file"
@@ -219,6 +222,37 @@ run_surface "$s10" WORKER_STARTUP_AGY_WAIT=1 WORKER_STARTUP_AGY_POLL=1 WORKER_ST
   antigravity "$start_json"
 [ "$surface_ec" = 0 ] && ok || bad "case 10: neutral screen exits 0 after max wait (ec=$surface_ec)"
 ! grep -q 'terminal send' "$tmp/orca.log" && ok || bad "case 10: neutral non-unsent screen does not resend brief"
+
+# 11. Transient terminal read failure on poll 1 keeps polling and catches sign-in on poll 2.
+s11="$tmp/s11"; mkdir -p "$s11"
+: >"$s11/poll-1.fail"
+printf '%s\n' 'STUB_SIGNIN: You are currently not signed in.' >"$s11/default.txt"
+run_surface "$s11" WORKER_STARTUP_AGY_WAIT=20 WORKER_STARTUP_AGY_POLL=1 WORKER_STARTUP_AGY_SETTLE=0 -- \
+  antigravity "$start_json"
+[ "$surface_ec" = 10 ] && [ "$surface_reads" = 2 ] && [ "$surface_elapsed" -lt 10 ] && ok \
+  || bad "case 11: transient read failure retries and catches sign-in on poll 2 (ec=$surface_ec reads=$surface_reads elapsed=${surface_elapsed}s)"
+grep -q 'orchestration worker-stop --dispatch ctx_poll' "$tmp/orca.log" && ok \
+  || bad "case 11: sign-in after transient read failure stops dispatch"
+
+# 12. Last good unsent screen is kept if a later poll read fails transiently, so resend_agy_brief still runs on timeout.
+s12="$tmp/s12"; mkdir -p "$s12"
+printf '%s\n' '  Antigravity CLI v1.4.2' '>' '  ? for shortcuts   ctx: 0%' >"$s12/poll-1.txt"
+: >"$s12/poll-2.fail"
+printf '%s\n' '  Antigravity CLI v1.4.2' '>' '  ? for shortcuts   ctx: 0%' >"$s12/default.txt"
+run_surface "$s12" WORKER_STARTUP_AGY_WAIT=1 WORKER_STARTUP_AGY_POLL=1 WORKER_STARTUP_AGY_SETTLE=0 -- \
+  antigravity "$start_json"
+[ "$surface_ec" = 0 ] && ok || bad "case 12: transient later read failure still exits 0 after resend (ec=$surface_ec)"
+[ "$(grep -c 'terminal send --terminal term_poll --text BRIEF-PREAMBLE --enter' "$tmp/orca.log")" = 1 ] && ok \
+  || bad "case 12: last good unsent screen triggers resend_agy_brief once ($(cat "$tmp/orca.log"))"
+
+# 13. Path line containing 'running' (e.g. /Users/worker/fix-running-jobs) does not trigger false active progress before sign-in renders.
+s13="$tmp/s13"; mkdir -p "$s13"
+printf '%s\n' '  Antigravity CLI v1.4.2' '  /Users/worker/orca/workspaces/app/fix-running-jobs' >"$s13/poll-1.txt"
+printf '%s\n' 'STUB_SIGNIN: You are currently not signed in.' >"$s13/default.txt"
+run_surface "$s13" WORKER_STARTUP_AGY_WAIT=20 WORKER_STARTUP_AGY_POLL=1 WORKER_STARTUP_AGY_SETTLE=0 -- \
+  antigravity "$start_json"
+[ "$surface_ec" = 10 ] && [ "$surface_reads" = 2 ] && ok \
+  || bad "case 13: path containing running does not short-circuit before sign-in (ec=$surface_ec reads=$surface_reads)"
 
 echo "worker-startup-agy-poll: $pass passed, $fail failed"
 [ "$fail" = 0 ]

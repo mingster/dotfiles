@@ -1829,11 +1829,13 @@ agy_prompt_unsent() { # <orca terminal read json>
 
 # True when the agy screen shows active agent progress (not an unsent prompt, and active markers or non-zero ctx; #3305).
 agy_screen_active() { # <orca terminal read json>
-  local text
+  local text non_path
   ! agy_prompt_unsent "${1:-}" || return 1
   text=$(agy_screen_text "${1:-}")
   [ -n "$text" ] || return 1
-  grep -qiE 'esc to (interrupt|cancel)|(^|[^[:alnum:]_])(thinking|working|generating|running)([^[:alnum:]_]|$)|ctx:[[:space:]]*[1-9]' <<<"$text"
+  non_path=$(grep -vE '^[[:space:]]*(/|~/)' <<<"$text" || true)
+  [ -n "$non_path" ] || return 1
+  grep -qiE 'esc to (interrupt|cancel)|(^|[^[:alnum:]_])(thinking|working|generating|running)([^[:alnum:]_]|$)|ctx:[[:space:]]*[1-9]' <<<"$non_path"
 }
 
 # agy can take its brief at 0.0s, before its prompt renders, and drop it (#2359). When the screen still shows an unsent
@@ -1862,7 +1864,7 @@ resend_agy_brief() { # <worker-start json> <terminal handle> <first screen json>
 # A 4th argument `nostop` leaves the dispatch running: the caller undoes the start itself (agy_signin_hold).
 AGY_SIGNIN_EXIT=10
 surface_antigravity_screen() { # <agent> <worker-start json> [environment] [nostop]
-  local agent=$1 start_json=$2 env=${3:-} nostop=${4:-} dispatch handle shown screen='' max_wait poll end rem step
+  local agent=$1 start_json=$2 env=${3:-} nostop=${4:-} dispatch handle shown screen='' read_screen max_wait poll end rem step
   [ "$agent" = antigravity ] || return 0
   dispatch=$(jq -r '.result.dispatchId // empty' <<<"$start_json" 2>/dev/null || true)
   [ -n "$dispatch" ] || die "antigravity start returned no dispatch"
@@ -1880,8 +1882,8 @@ surface_antigravity_screen() { # <agent> <worker-start json> [environment] [nost
       shown=$("$orca" orchestration worker-show --dispatch "$dispatch" --json ${env:+--environment "$env"} 2>/dev/null) || shown=
       handle=$(jq -r '.result.terminal | if type == "object" then (.handle // .id // empty) else (. // empty) end' <<<"$shown" 2>/dev/null || true)
     fi
-    if [ -n "$handle" ]; then
-      screen=$("$orca" terminal read --terminal "$handle" --screen --json ${env:+--environment "$env"} 2>/dev/null) || return 0
+    if [ -n "$handle" ] && read_screen=$("$orca" terminal read --terminal "$handle" --screen --json ${env:+--environment "$env"} 2>/dev/null); then
+      screen=$read_screen
       if "$python3" "$here/agy-signin.py" match <<<"$screen"; then
         [ "$nostop" = nostop ] || agy_stop_dispatch "$dispatch" "$env"
         return "$AGY_SIGNIN_EXIT"
