@@ -309,22 +309,42 @@ rest_comments_jq='map({
     (.includesCreatedEdit // .edited // false)
     or (((.created_at // "") != "") and ((.updated_at // "") != "") and (.updated_at != .created_at))
   ),
-  isMinimized: (.isMinimized // .minimized // false)
+  isMinimized: (((.isMinimized // false) != false) or ((.minimized // false) != false))
 })'
 rest_state_jq='if (($pr.merged // false) == true or ($pr.merged_at // null) != null) then "MERGED" else (($pr.state // "") | ascii_upcase) end'
 
 read_pr() {
-  local pr_raw comments_raw checks_raw pr_head
-  pr_raw=$(bash "$gh_rest" get-pull --repo "$repo" --number "$pr" 2>/dev/null) || refuse "cannot read PR $pr"
-  comments_raw=$(bash "$gh_rest" list-comments --repo "$repo" --number "$pr" 2>/dev/null) || refuse "cannot read PR $pr"
-  pr_head=$(jq -r '.head.sha // empty' <<<"$pr_raw" 2>/dev/null) || refuse "cannot read PR $pr"
-  if [ -n "$pr_head" ]; then
-    checks_raw=$(bash "$gh_rest" list-check-runs --repo "$repo" --ref "$pr_head" 2>/dev/null) || refuse "cannot read PR $pr"
-  else
-    checks_raw='[]'
+  local pr_tmp pr_head
+  pr_tmp=$(mktemp -d) || refuse "cannot create a temp directory for PR $pr"
+  if ! bash "$gh_rest" get-pull --repo "$repo" --number "$pr" >"$pr_tmp/pr.json" 2>/dev/null; then
+    rm -rf "$pr_tmp"; refuse "cannot read PR $pr"
   fi
-  info=$(jq -n --argjson pr "$pr_raw" --argjson comments "$comments_raw" --argjson checks "$checks_raw" "
-    {
+  if ! bash "$gh_rest" list-comments --repo "$repo" --number "$pr" >"$pr_tmp/comments.json" 2>/dev/null; then
+    rm -rf "$pr_tmp"; refuse "cannot read PR $pr"
+  fi
+  if ! pr_head=$(jq -r '.head.sha // empty' "$pr_tmp/pr.json" 2>/dev/null); then
+    rm -rf "$pr_tmp"; refuse "cannot read PR $pr"
+  fi
+  if [ -n "$pr_head" ]; then
+    if ! bash "$gh_rest" list-check-runs --repo "$repo" --ref "$pr_head" >"$pr_tmp/checks.json" 2>/dev/null; then
+      rm -rf "$pr_tmp"; refuse "cannot read PR $pr"
+    fi
+    if ! gh api --paginate "repos/$repo/commits/$pr_head/status" >"$pr_tmp/status.json" 2>/dev/null; then
+      rm -rf "$pr_tmp"; refuse "cannot read PR $pr"
+    fi
+  else
+    printf '[]\n' >"$pr_tmp/checks.json"
+    printf '{"statuses":[]}\n' >"$pr_tmp/status.json"
+  fi
+  if ! info=$(jq -n --slurpfile pr_arr "$pr_tmp/pr.json" --slurpfile comments_arr "$pr_tmp/comments.json" \
+      --slurpfile checks_arr "$pr_tmp/checks.json" --slurpfile status_pages "$pr_tmp/status.json" "
+    (\$pr_arr[0]) as \$pr
+    | (\$comments_arr[0]) as \$comments
+    | (\$checks_arr[0]) as \$checks
+    | (if (\$status_pages | length) == 0 or (\$status_pages | all(.[]; type == \"object\" and ((.statuses // null) | type) == \"array\") | not)
+       then error(\"invalid commit status response\")
+       else [\$status_pages[] | .statuses[]] end) as \$statuses
+    | {
       state: ($rest_state_jq),
       title: (\$pr.title // \"\"),
       isDraft: (\$pr.draft // false),
@@ -343,20 +363,32 @@ read_pr() {
       repoVisibility: (if (\$pr.base.repo.visibility // null) != null then (\$pr.base.repo.visibility | ascii_upcase) else null end),
       repoDefaultBranch: (\$pr.base.repo.default_branch // \"\"),
       comments: (\$comments | $rest_comments_jq),
-      statusCheckRollup: (\$checks | map(
-        (if has(\"name\") then {name: .name} else {} end)
-        + (if has(\"context\") then {context: .context} else {} end)
-        + (if (.status // null) != null then {status: (.status | ascii_upcase)} else {} end)
-        + (if (.conclusion // null) != null then {conclusion: (.conclusion | ascii_upcase)} elif has(\"conclusion\") then {conclusion: null} else {} end)
-        + (if (.state // null) != null then {state: (.state | ascii_upcase)} else {} end)
-        + {
-            startedAt: (.started_at // .startedAt // \"\"),
-            completedAt: (.completed_at // .completedAt // \"\")
+      statusCheckRollup: (
+        (\$checks | map(
+          (if has(\"name\") then {name: .name} else {} end)
+          + (if (.status // null) != null then {status: (.status | ascii_upcase)} else {} end)
+          + (if (.conclusion // null) != null then {conclusion: (.conclusion | ascii_upcase)} elif has(\"conclusion\") then {conclusion: null} else {} end)
+          + {
+              startedAt: (.started_at // .startedAt // \"\"),
+              completedAt: (.completed_at // .completedAt // \"\")
+            }
+          + (if has(\"isRequired\") then {isRequired: .isRequired} else {} end)
+        ))
+        + (\$statuses | map(
+          {
+            context: (.context // \"\"),
+            state: ((.state // \"\") | ascii_upcase),
+            startedAt: (.updated_at // .created_at // .startedAt // \"\"),
+            completedAt: (.updated_at // .created_at // .completedAt // \"\")
           }
-        + (if has(\"isRequired\") then {isRequired: .isRequired} else {} end)
-      ))
+          + (if has(\"isRequired\") then {isRequired: .isRequired} else {} end)
+        ))
+      )
     }
-  ") || refuse "cannot read PR $pr"
+  " 2>/dev/null); then
+    rm -rf "$pr_tmp"; refuse "cannot read PR $pr"
+  fi
+  rm -rf "$pr_tmp"
 }
 read_pr
 field() { jq -r "$1" <<<"$info"; }
@@ -1190,7 +1222,7 @@ size_m_backend_lane() {
   while IFS= read -r n; do
     [ -n "$n" ] || continue
     one=$(bash "$gh_rest" get-issue --repo "$repo" --number "$n" 2>/dev/null) || return 1
-    issues=$(jq -c --argjson o "$one" '. + [[[$o.labels[]?.name], ($o.body // "")]]' <<<"$issues" 2>/dev/null) || return 1
+    issues=$(printf '%s\n%s\n' "$issues" "$one" | jq -sc '.[0] + [[[(.[1].labels // [])[]?.name], (.[1].body // "")]]' 2>/dev/null) || return 1
   done < <(perl -ne 'print "$1\n" while /\b(?:closes|fixes|resolves)\s+#(\d+)\b/gi' <<<"$pr_body" | sort -un)
   # The same newest Review at the head the docs|small lane reads below; an edited or minimized PASS does not count.
   review_model=$(jq -r --arg h "$head" '
@@ -1372,16 +1404,22 @@ generated)
   git -C "$sync_dir" init -q 2>/dev/null || true
   (export DOTFILES="$dotfiles_root"; bash "$dotfiles_root/script/agent-team.sh" check --pinned "$sync_dir" >&2) \
     || refuse "agent-team.sh check fails at head $head"
-  src_pr_raw=$(bash "$gh_rest" get-pull --repo "$src_repo" --number "$src_pr" 2>/dev/null) || refuse "cannot read $verdict_from"
-  src_comments_raw=$(bash "$gh_rest" list-comments --repo "$src_repo" --number "$src_pr" 2>/dev/null) || refuse "cannot read $verdict_from"
-  src=$(jq -n --argjson pr "$src_pr_raw" --argjson comments "$src_comments_raw" "
-    {
-      state: ($rest_state_jq),
-      headRefOid: (\$pr.head.sha // \"\"),
-      body: (\$pr.body // \"\"),
-      comments: (\$comments | $rest_comments_jq)
-    }
-  ") || refuse "cannot read $verdict_from"
+  src_tmp=$(mktemp -d) || refuse "cannot create a temp directory for $verdict_from"
+  if ! bash "$gh_rest" get-pull --repo "$src_repo" --number "$src_pr" >"$src_tmp/pr.json" 2>/dev/null \
+    || ! bash "$gh_rest" list-comments --repo "$src_repo" --number "$src_pr" >"$src_tmp/comments.json" 2>/dev/null \
+    || ! src=$(jq -n --slurpfile pr_arr "$src_tmp/pr.json" --slurpfile comments_arr "$src_tmp/comments.json" "
+      (\$pr_arr[0]) as \$pr
+      | (\$comments_arr[0]) as \$comments
+      | {
+        state: ($rest_state_jq),
+        headRefOid: (\$pr.head.sha // \"\"),
+        body: (\$pr.body // \"\"),
+        comments: (\$comments | $rest_comments_jq)
+      }
+    " 2>/dev/null); then
+    rm -rf "$src_tmp"; refuse "cannot read $verdict_from"
+  fi
+  rm -rf "$src_tmp"
   [ "$(jq -r .state <<<"$src")" = MERGED ] || refuse "$verdict_from is not MERGED"
   src_head=$(jq -r .headRefOid <<<"$src")
   src_pass_agent="" src_pass_model="" src_pass_tag="" src_fail=false src_edited=0
@@ -1548,12 +1586,12 @@ fi
 merge_out=$(gh pr merge "$pr" --repo "$repo" --squash --match-head-commit "$head" 2>&1) \
   || refuse "gh pr merge failed for PR $pr: ${merge_out%%$'\n'*}"
 final_raw=$(bash "$gh_rest" get-pull --repo "$repo" --number "$pr" 2>/dev/null) || refuse "cannot read back PR $pr after merge"
-final=$(jq -n --argjson pr "$final_raw" "
-  {
+final=$(jq "
+  . as \$pr | {
     state: ($rest_state_jq),
     mergeCommit: (if (\$pr.merge_commit_sha // \"\") != \"\" then {oid: \$pr.merge_commit_sha} else null end)
   }
-") || refuse "cannot read back PR $pr after merge"
+" <<<"$final_raw" 2>/dev/null) || refuse "cannot read back PR $pr after merge"
 [ "$(jq -r .state <<<"$final")" = MERGED ] || refuse "PR $pr is not MERGED after merge"
 merge_sha=$(jq -r '.mergeCommit.oid // empty' <<<"$final")
 [ -n "$merge_sha" ] || refuse "MERGED read-back for PR $pr has no merge commit"

@@ -178,20 +178,18 @@ def to_rest_comments(pr: dict) -> list:
 def to_rest_check_runs(pr: dict) -> list:
     out = []
     for r in pr.get("statusCheckRollup") or []:
+        if "context" in r and "name" not in r:
+            continue
         row = {
             "started_at": r.get("startedAt") or r.get("started_at") or "",
             "completed_at": r.get("completedAt") or r.get("completed_at") or "",
         }
         if "name" in r:
             row["name"] = r["name"]
-        if "context" in r:
-            row["context"] = r["context"]
         if "status" in r and r["status"] is not None:
             row["status"] = str(r["status"]).lower()
         if "conclusion" in r:
             row["conclusion"] = None if r["conclusion"] is None else str(r["conclusion"]).lower()
-        if "state" in r and r["state"] is not None:
-            row["state"] = str(r["state"]).lower()
         if "isRequired" in r:
             row["isRequired"] = r["isRequired"]
         out.append(row)
@@ -383,11 +381,12 @@ _mf_write_gh() {
 echo "gh $*" >> "$MF_GH_LOG"
 all_args=("$@")
 cmd="$1 ${2:-}"; shift 2 || true
-  want_commits="" pr="" commit_sha="" content="" repo_slug="" body="" body_file="" json="" match="" base="" jq_expr="" head_ref=""
+  want_commits="" pr="" commit_sha="" status_sha="" content="" repo_slug="" body="" body_file="" json="" match="" base="" jq_expr="" head_ref=""
   case "$cmd" in
     api*) for a in "${all_args[@]}"; do case "$a" in
       repos/*/pulls/*/files) pr=${a#*/pulls/}; pr=${pr%%/*} ;;
       repos/*/pulls/*/commits) pr=${a#*/pulls/}; pr=${pr%%/*}; want_commits=1 ;;
+      repos/*/commits/*/status) status_sha=${a#*/commits/}; status_sha=${status_sha%/status} ;;
       repos/*/commits/*) commit_sha=${a##*/} ;;
       repos/*/compare/*) commit_sha=compare-${a##*/compare/} ;;
       repos/*/contents/*) content=${a#repos/*/*/contents/} ;;
@@ -456,6 +455,35 @@ case "$cmd" in
     if [ -n "$want_commits" ]; then jq '.commits // []' "$file"; exit 0; fi
     # a default branch file comes from $MF_GH_DIR/contents/<path>; a missing one is a 404
     if [ -n "$content" ]; then cat "$MF_GH_DIR/contents/$content" 2>/dev/null || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }; exit 0; fi
+    if [ -n "$status_sha" ]; then
+      python3 - "$MF_GH_DIR" "$status_sha" <<'PY'
+import glob, json, sys
+from pathlib import Path
+gh_dir, ref = Path(sys.argv[1]), sys.argv[2]
+matches = []
+for p_str in glob.glob(str(gh_dir / "pr-*.json")):
+    p_obj = Path(p_str)
+    pr = json.loads(p_obj.read_text(encoding="utf-8"))
+    if pr.get("headRefOid") == ref:
+        matches.append((p_obj.stat().st_mtime, pr))
+statuses = []
+if matches:
+    matches.sort(key=lambda row: row[0], reverse=True)
+    for r in matches[0][1].get("statusCheckRollup") or []:
+        if "context" in r and "name" not in r:
+            row = {
+                "context": r["context"],
+                "state": str(r.get("state") or "").lower(),
+                "created_at": r.get("startedAt") or r.get("created_at") or "",
+                "updated_at": r.get("completedAt") or r.get("updated_at") or r.get("startedAt") or "",
+            }
+            if "isRequired" in r:
+                row["isRequired"] = r["isRequired"]
+            statuses.append(row)
+print(json.dumps({"state": "success" if statuses else "pending", "total_count": len(statuses), "statuses": statuses}))
+PY
+      exit 0
+    fi
     if [ -n "$repo_slug" ]; then
       [ ! -f "$MF_GH_DIR/visibility-fails" ] || { echo "gh: HTTP 502" >&2; exit 1; }
       vis=PUBLIC; [ ! -f "$MF_GH_DIR/visibility-${repo_slug//\//__}" ] || vis=$(cat "$MF_GH_DIR/visibility-${repo_slug//\//__}")

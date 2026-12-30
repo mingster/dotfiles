@@ -114,6 +114,13 @@ PY
   api*)
     for a in "\$@"; do
       case "\$a" in
+        repos/*/commits/*/status)
+          sha=\${a#*/commits/}; sha=\${sha%/status}
+          if [ -f "$STATE_DIR/status-err-\$sha" ]; then
+            echo "gh: HTTP 500" >&2; exit 1
+          fi
+          cat "$STATE_DIR/status-\$sha.json" 2>/dev/null || echo '{"state":"pending","total_count":0,"statuses":[]}'
+          exit 0 ;;
         repos/*/pulls/*/commits)
           echo '[]'; exit 0 ;;
         repos/*/pulls/*/files)
@@ -513,6 +520,73 @@ if [ "$SHIP_RC" -ne 0 ] && grep -Fq "missing Verdict comment" <<<"$SHIP_OUT"; th
   ok "edited Verdict PASS (updated_at != created_at) is ignored and refused"
 else
   bad "edited Verdict PASS was not refused" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+# Minimized Verdict PASS (REST minimized object) must be ignored and refused.
+jq -n --arg h "$h104" '[{id:1, body:("Verdict: PASS head=" + $h + " verifier=ctx_v author=ctx_a agent=claude model=opus"), created_at:"2026-12-30T09:05:00Z", updated_at:"2026-12-30T09:05:00Z", minimized:{reason:"OUTDATED"}}]' \
+  > "$STATE_DIR/comments-104.json"
+run_ship --repo example/repo --pr 104 --dry-run
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "missing Verdict comment" <<<"$SHIP_OUT"; then
+  ok "minimized Verdict PASS (REST minimized object) is ignored and refused"
+else
+  bad "minimized Verdict PASS was not refused" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+# Commit statuses (/commits/{sha}/status): failure, pending, fetch error, and status-only PR.
+jq -n --arg h "$h104" '[{id:1, body:("Verdict: PASS head=" + $h + " verifier=ctx_v author=ctx_a agent=claude model=opus"), created_at:"2026-12-30T09:05:00Z", updated_at:"2026-12-30T09:05:00Z"}]' \
+  > "$STATE_DIR/comments-104.json"
+echo '{"state":"failure","statuses":[{"context":"review","state":"failure","created_at":"2026-12-30T09:05:00Z","updated_at":"2026-12-30T09:05:00Z"}]}' \
+  > "$STATE_DIR/status-$h104.json"
+run_ship --repo example/repo --pr 104 --dry-run
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "required checks are not all SUCCESS" <<<"$SHIP_OUT"; then
+  ok "failing commit status blocks merge even when check runs are green"
+else
+  bad "failing commit status did not block merge" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+echo '{"state":"pending","statuses":[{"context":"deploy","state":"pending","created_at":"2026-12-30T09:05:00Z","updated_at":"2026-12-30T09:05:00Z"}]}' \
+  > "$STATE_DIR/status-$h104.json"
+run_ship --repo example/repo --pr 104 --dry-run
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "required checks are not all SUCCESS" <<<"$SHIP_OUT"; then
+  ok "pending commit status blocks merge even when check runs are green"
+else
+  bad "pending commit status did not block merge" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+: > "$STATE_DIR/status-err-$h104"
+run_ship --repo example/repo --pr 104 --dry-run
+rm -f "$STATE_DIR/status-err-$h104"
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "cannot read PR 104" <<<"$SHIP_OUT"; then
+  ok "commit status fetch error fails closed"
+else
+  bad "commit status fetch error did not fail closed" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+echo '[]' > "$STATE_DIR/checks-$h104.json"
+echo '{"state":"success","statuses":[{"context":"ci","state":"success","created_at":"2026-12-30T09:05:00Z","updated_at":"2026-12-30T09:05:00Z"}]}' \
+  > "$STATE_DIR/status-$h104.json"
+run_ship --repo example/repo --pr 104 --dry-run
+if [ "$SHIP_RC" -eq 0 ] && grep -Fq "would ship PR 104" <<<"$SHIP_OUT"; then
+  ok "status-only PR with green commit status succeeds"
+else
+  bad "status-only PR failed" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+rm -f "$STATE_DIR/status-$h104.json"
+seed_green_checks "$h104"
+
+# Large comments payload (>150 KB, exceeding Linux 128 KB MAX_ARG_STRLEN) must succeed via --slurpfile.
+python3 - "$STATE_DIR/comments-104.json" "$h104" <<'PY'
+import json, sys
+out_path, head = sys.argv[1], sys.argv[2]
+comments = [{"id": i, "body": f"log {i}: " + ("x" * 2048), "created_at": "2026-12-30T09:00:00Z", "updated_at": "2026-12-30T09:00:00Z"} for i in range(1, 90)]
+comments.append({"id": 999, "body": f"Verdict: PASS head={head} verifier=ctx_v author=ctx_a agent=claude model=opus", "created_at": "2026-12-30T09:05:00Z", "updated_at": "2026-12-30T09:05:00Z"})
+open(out_path, "w", encoding="utf-8").write(json.dumps(comments))
+PY
+run_ship --repo example/repo --pr 104 --dry-run
+if [ "$SHIP_RC" -eq 0 ] && grep -Fq "would ship PR 104" <<<"$SHIP_OUT"; then
+  ok "large (>150 KB) REST comment list succeeds without argv overflow"
+else
+  bad "large REST comment list failed" "rc=$SHIP_RC out=$SHIP_OUT"
 fi
 
 jq -n --arg h "$h104" '[{id:1, body:("Verdict: PASS+NOTES head=" + $h + " verifier=ctx_v author=ctx_a agent=claude model=opus\n\nNotes:\n- verify timeout handling"), created_at:"2026-12-30T09:05:00Z", updated_at:"2026-12-30T09:05:00Z"}]' \
