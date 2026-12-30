@@ -634,3 +634,102 @@ FAKE_OLD_ORCA=1 WRAP_UP_CALL_TIMEOUT=2 bash "$here/wrap-up.sh" --dry-run > "$tmp
 grep -q 'worker-list --run run-3 ' "$fake/calls" || { echo 'FAIL no per-Run fallback'; cat "$fake/calls"; exit 1; }
 grep -Fq "Remove worktree $real/idle-2836" "$tmp/output" || { echo 'FAIL fallback kept the idle worktree'; cat "$tmp/output" "$tmp/stderr"; exit 1; }
 echo 'ok an Orca without --terminal-state falls back to the per-Run read'
+
+# #3275: orphan agent-browser daemons survive neither standing Chrome Dev (9223) nor unrelated active workers;
+# stale old-hash orca-terminal-host binaries with zero children are reaped when a newer hash is active.
+rm -rf "$fake"; mkdir -p "$fake/cwd" "$fake/active-wt" "$fake/other-wt"
+cat > "$tmp/bin/orca-3275" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  'environment list'*) echo '{"ok":true,"result":{"environments":[]}}' ;;
+  'terminal list --json') echo '{"ok":true,"result":{"terminals":[]}}' ;;
+  'orchestration worker-list'*)
+    if [ -n "${FAKE_ACTIVE_WT:-}" ]; then
+      echo '{"ok":true,"result":{"workers":[{"dispatchId":"d-active","dispatchStatus":"running"}],"page":{"hasMore":false}}}'
+    else
+      echo '{"ok":true,"result":{"workers":[],"page":{"hasMore":false}}}'
+    fi ;;
+  'orchestration worker-show --dispatch d-active --json')
+    printf '{"ok":true,"result":{"dispatchId":"d-active","state":"running","liveness":"running","terminal":"term_a","workspace":"wt-id::%s"}}\n' "$FAKE_ACTIVE_WT" ;;
+  'worktree list'*) echo '{"ok":true,"result":{"worktrees":[]}}' ;;
+  *) echo '{"ok":true,"result":{"workers":[],"page":{"hasMore":false}}}' ;;
+esac
+FAKE
+cat > "$tmp/ps-3275" <<'FAKE'
+#!/usr/bin/env bash
+case "$1" in
+  list) cat "$FAKE_PS" ;;
+  show) awk -F'\t' -v p="$2" '$1 == p' "$FAKE_PS" ;;
+  cwd) [ -f "$FAKE_CWDS/$2" ] || exit 1; cat "$FAKE_CWDS/$2" ;;
+esac
+FAKE
+cat > "$tmp/kill-3275" <<'FAKE'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE_KILLS"
+FAKE
+chmod +x "$tmp/bin/orca-3275" "$tmp/ps-3275" "$tmp/kill-3275"
+export FAKE_PS="$tmp/ps-3275-table" FAKE_CWDS="$fake/cwd" FAKE_KILLS="$tmp/kills-3275"
+DEV3275='/Applications/Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev'
+ORCA_NEW='/Users/someone/Library/Application Support/orca/daemon-host/macos/terminal-host-ba643312a9b58d17e74225ed42721d4cd86fd205/app.noindex/Orca Agents.app/Contents/MacOS'
+ORCA_OLD='/Users/someone/Library/Application Support/orca/daemon-host/macos/terminal-host-ab14416900000000000000000000000000000000/app.noindex/Orca Agents.app/Contents/MacOS'
+p3275() { printf '%s\t%s\t%s\tstart-%s\t%s\n' "$1" "$2" "$3" "$1" "$4" >> "$FAKE_PS"; }
+c3275() { printf '%s\n' "$2" > "$FAKE_CWDS/$1"; }
+r3275() { (ORCA_CLI_COMMAND="$tmp/bin/orca-3275" WRAP_UP_PS_CMD="$tmp/ps-3275" WRAP_UP_KILL_CMD="$tmp/kill-3275" bash "$here/wrap-up.sh" --worktrees-only "$@" > "$tmp/output" 2>&1) || true; }
+
+# Positive + negative paths with standing Chrome Dev 9223 AND an unrelated active worker.
+: > "$FAKE_PS"; : > "$FAKE_KILLS"; rm -f "${FAKE_CWDS:?}"/*
+p3275 9001 1 90000 "$DEV3275 --user-data-dir=/Users/someone/.cursor/chrome-dev-agent-profile --remote-debugging-port=9223"; c3275 9001 "$fake/other-wt"
+p3275 9002 1 90000 "/opt/homebrew/lib/node_modules/agent-browser/bin/agent-browser-darwin-arm64 daemon"; c3275 9002 "$fake/other-wt"
+p3275 9003 1 90000 "/opt/homebrew/lib/node_modules/agent-browser/bin/agent-browser-darwin-arm64 daemon"; c3275 9003 "$tmp/deleted-wt-3275"
+p3275 9004 1 90000 "/opt/homebrew/lib/node_modules/agent-browser/bin/agent-browser-darwin-arm64 daemon --cdp 9223"; c3275 9004 "$fake/other-wt"
+p3275 9005 1 90000 "/opt/homebrew/lib/node_modules/agent-browser/bin/agent-browser-darwin-arm64 daemon"; c3275 9005 "$fake/active-wt"
+p3275 9006 1 3600 "/opt/homebrew/lib/node_modules/agent-browser/bin/agent-browser-darwin-arm64 daemon"; c3275 9006 "$fake/other-wt"
+p3275 9007 1 90000 "/opt/homebrew/lib/node_modules/agent-browser/bin/agent-browser-darwin-arm64 daemon"; c3275 9007 "$fake/other-wt"
+p3275 9008 9007 90000 "$DEV3275 --user-data-dir=/Users/someone/non-temp-profile"; c3275 9008 "$fake/other-wt"
+FAKE_ACTIVE_WT="$fake/active-wt" r3275 --dry-run
+[ ! -s "$FAKE_KILLS" ] || { echo 'FAIL dry-run killed a daemon or terminal-host'; cat "$FAKE_KILLS"; exit 1; }
+grep -Fxq 'Close browser 9002 (stale agent-browser daemon)' "$tmp/output" || { echo 'FAIL dry-run missed orphan daemon 9002'; cat "$tmp/output"; exit 1; }
+FAKE_ACTIVE_WT="$fake/active-wt" r3275 --apply
+[ "$(sort "$FAKE_KILLS" | tr '\n' ' ')" = '9002 9003 ' ] || { echo "FAIL unexpected daemon kills: $(cat "$FAKE_KILLS")"; cat "$tmp/output"; exit 1; }
+grep -Fxq 'Kept browser 9004 (drives a browser outside temp)' "$tmp/output" || { echo 'FAIL --cdp daemon 9004 not spared while dispatch active'; cat "$tmp/output"; exit 1; }
+grep -Fxq 'Kept browser 9005 (inside an active dispatch path)' "$tmp/output" || { echo 'FAIL active-worktree daemon 9005 not spared'; cat "$tmp/output"; exit 1; }
+grep -Fxq 'Kept browser 9006 (younger than 2 hours)' "$tmp/output" || { echo 'FAIL young daemon 9006 not spared'; cat "$tmp/output"; exit 1; }
+grep -Fxq 'Kept browser 9007 (drives a browser outside temp)' "$tmp/output" || { echo 'FAIL daemon 9007 with non-temp child browser not spared'; cat "$tmp/output"; exit 1; }
+! grep -Fq 'browser 9001' "$tmp/output" || { echo 'FAIL standing Chrome Dev 9001 became a candidate'; cat "$tmp/output"; exit 1; }
+echo 'ok #3275 orphan agent-browser daemons reaped alongside Chrome Dev 9223 and active worker'
+
+# With no active dispatch or gated run, a stale --cdp daemon outside active paths is reaped too.
+: > "$FAKE_PS"; : > "$FAKE_KILLS"; rm -f "${FAKE_CWDS:?}"/*
+p3275 9010 1 90000 "$DEV3275 --user-data-dir=/Users/someone/.cursor/chrome-dev-agent-profile --remote-debugging-port=9223"; c3275 9010 "$fake/other-wt"
+p3275 9011 1 90000 "/opt/homebrew/lib/node_modules/agent-browser/bin/agent-browser-darwin-arm64 daemon --cdp 9223"; c3275 9011 "$fake/other-wt"
+unset FAKE_ACTIVE_WT
+r3275 --apply
+[ "$(cat "$FAKE_KILLS")" = '9011' ] || { echo "FAIL expected only 9011 killed, got: $(cat "$FAKE_KILLS")"; cat "$tmp/output"; exit 1; }
+echo 'ok #3275 idle --cdp daemon reaped when no run or dispatch is active'
+
+# Stale old-hash orca-terminal-host sweep: positive and negative paths.
+: > "$FAKE_PS"; : > "$FAKE_KILLS"; rm -f "${FAKE_CWDS:?}"/*
+p3275 9101 1 26800 "$ORCA_NEW/Orca Agents --max-semi-space-size=4 daemon-entry.js"
+p3275 9102 9101 26800 "$ORCA_NEW/orca-terminal-host --listen /tmp/pty-host-v2.sock"
+p3275 9103 1 345600 "$ORCA_OLD/orca-terminal-host --listen /tmp/pty-host-old.sock"
+p3275 9104 1 345600 "$ORCA_OLD/orca-terminal-host --listen /tmp/pty-host-busy.sock"
+p3275 9105 9104 345600 "/bin/zsh -l"
+p3275 9106 1 3600 "$ORCA_OLD/orca-terminal-host --listen /tmp/pty-host-young.sock"
+r3275 --dry-run
+[ ! -s "$FAKE_KILLS" ] || { echo 'FAIL dry-run killed a terminal-host'; cat "$FAKE_KILLS"; exit 1; }
+grep -Fxq 'Close stale orca-terminal-host 9103 (hash ab14416900000000000000000000000000000000)' "$tmp/output" || { echo 'FAIL dry-run missed stale terminal-host 9103'; cat "$tmp/output"; exit 1; }
+r3275 --apply
+[ "$(cat "$FAKE_KILLS")" = '9103' ] || { echo "FAIL expected only 9103 killed, got: $(cat "$FAKE_KILLS")"; cat "$tmp/output"; exit 1; }
+grep -Fxq 'Kept stale orca-terminal-host 9104 (has child processes)' "$tmp/output" || { echo 'FAIL old terminal-host 9104 with child not spared'; cat "$tmp/output"; exit 1; }
+grep -Fxq 'Kept stale orca-terminal-host 9106 (younger than 2 hours)' "$tmp/output" || { echo 'FAIL young old-hash terminal-host 9106 not spared'; cat "$tmp/output"; exit 1; }
+! grep -Eq 'orca-terminal-host 910[12]' "$tmp/output" || { echo 'FAIL active Orca Agents or terminal-host became a candidate'; cat "$tmp/output"; exit 1; }
+grep -Fxq 'terminal-hosts closed=1 kept=2' "$tmp/output" || { echo 'FAIL unexpected terminal-hosts count'; cat "$tmp/output"; exit 1; }
+echo 'ok #3275 stale old-hash orca-terminal-host with zero children reaped while active and busy hosts stay'
+
+# Negative path: when only a single hash is running, old orca-terminal-host with zero children is spared.
+: > "$FAKE_PS"; : > "$FAKE_KILLS"; rm -f "${FAKE_CWDS:?}"/*
+p3275 9201 1 345600 "$ORCA_OLD/orca-terminal-host --listen /tmp/pty-host-only.sock"
+r3275 --apply
+[ ! -s "$FAKE_KILLS" ] || { echo 'FAIL killed sole terminal-host hash'; cat "$FAKE_KILLS"; exit 1; }
+! grep -Fq 'orca-terminal-host' "$tmp/output" || { echo 'FAIL sole terminal-host became a candidate'; cat "$tmp/output"; exit 1; }
+echo 'ok #3275 sole terminal-host hash spared when no newer hash is active'
