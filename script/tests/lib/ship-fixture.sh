@@ -49,6 +49,7 @@ exec "$REAL_FAKE_GH" "$@"
 EOS
 chmod +x "$so_dir/bin/gh"
 export SO_DIR="$so_dir" REAL_FAKE_GH="$MF_BIN/gh"
+printf '%s\n' "$so_dir" > "$MF_GH_DIR/so-dir"
 PATH="$so_dir/bin:$PATH"
 echo 'no secops line' > "$so_dir/issue-4242.txt"
 pass=0 fail=0

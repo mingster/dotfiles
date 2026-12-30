@@ -7,14 +7,14 @@ mf_setup() {
   MF_DIR=$(mktemp -d)
   MF_REPO="$MF_DIR/repo" MF_ORIGIN="$MF_DIR/origin.git" MF_BIN="$MF_DIR/bin"
   MF_GH_DIR="$MF_DIR/gh" MF_ORCA_DIR="$MF_DIR/orca"
-  MF_GH_LOG="$MF_DIR/gh.log" MF_ORCA_LOG="$MF_DIR/orca.log"
+  MF_GH_LOG="$MF_DIR/gh.log" MF_ORCA_LOG="$MF_DIR/orca.log" MF_REST_LOG="$MF_DIR/rest.log"
   MF_REAL_GIT=$(command -v git)
-  mkdir -p "$MF_BIN" "$MF_GH_DIR" "$MF_ORCA_DIR"
-  : > "$MF_GH_LOG"; : > "$MF_ORCA_LOG"
+  mkdir -p "$MF_BIN" "$MF_GH_DIR" "$MF_ORCA_DIR" "$MF_DIR/gh-rest-cache"
+  : > "$MF_GH_LOG"; : > "$MF_ORCA_LOG"; : > "$MF_REST_LOG"
   echo '{"runs":[]}' > "$MF_ORCA_DIR/runs.json"
   echo '{"workers":[]}' > "$MF_ORCA_DIR/workers.json"
   echo '{"terminals":[]}' > "$MF_ORCA_DIR/terminals.json"
-  export MF_DIR MF_REPO MF_ORIGIN MF_BIN MF_GH_DIR MF_ORCA_DIR MF_GH_LOG MF_ORCA_LOG MF_REAL_GIT
+  export MF_DIR MF_REPO MF_ORIGIN MF_BIN MF_GH_DIR MF_ORCA_DIR MF_GH_LOG MF_ORCA_LOG MF_REST_LOG MF_REAL_GIT
   export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
   # shellcheck source=git-identity.sh
   . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/git-identity.sh"
@@ -29,7 +29,7 @@ mf_setup() {
   "$MF_REAL_GIT" -C "$MF_REPO" push -q origin main
   "$MF_REAL_GIT" -C "$MF_REPO" fetch -q origin
 
-  _mf_write_git; _mf_write_gh; _mf_write_orca
+  _mf_write_git; _mf_write_gh; _mf_write_orca; _mf_start_rest_stub
   chmod +x "$MF_BIN/git" "$MF_BIN/gh" "$MF_BIN/orca"
   export PATH="$MF_BIN:$PATH"
   # find_orca_dir prepends its hit to PATH; keep orca separate from MF_BIN so fixture git/gh stay visible.
@@ -39,7 +39,308 @@ mf_setup() {
   export MF_ORCA_APP_BIN WRAP_UP_ORCA_APP_BIN="$MF_ORCA_APP_BIN"
 }
 
-mf_teardown() { [ -n "${MF_DIR:-}" ] && rm -rf "$MF_DIR"; }
+mf_teardown() {
+  if [ -n "${MF_REST_PID:-}" ]; then
+    kill "$MF_REST_PID" 2>/dev/null || true
+    MF_REST_PID=""
+  fi
+  [ -n "${MF_DIR:-}" ] && rm -rf "$MF_DIR"
+}
+
+_mf_start_rest_stub() {
+  local port_file="$MF_DIR/rest.port" pid_file="$MF_DIR/rest.pid" i
+  cat > "$MF_DIR/rest-stub.py" <<'PY'
+import glob
+import hashlib
+import http.server
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+gh_dir = Path(sys.argv[1])
+port_file = Path(sys.argv[2])
+log_file = Path(sys.argv[3])
+owner_pid = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+
+
+def _watch_owner() -> None:
+    if owner_pid <= 1:
+        return
+    while True:
+        time.sleep(2)
+        try:
+            os.kill(owner_pid, 0)
+        except OSError:
+            os._exit(0)
+
+
+def log_req(path: str, status: int) -> None:
+    with log_file.open("a", encoding="utf-8") as fh:
+        fh.write(f"GET {path} {status}\n")
+
+
+def read_json(path: Path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_json_atomic(path: Path, obj) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def repo_meta(owner: str, name: str) -> dict:
+    if (gh_dir / "visibility-fails").exists():
+        return {"default_branch": "main"}
+    vis_file = gh_dir / f"visibility-{owner}__{name}"
+    vis = vis_file.read_text(encoding="utf-8").strip() if vis_file.exists() else "PUBLIC"
+    return {"visibility": vis.lower(), "default_branch": "main"}
+
+
+def to_rest_pull(owner: str, name: str, pr: dict) -> dict:
+    st = (pr.get("state") or "OPEN").upper()
+    merged = st == "MERGED"
+    m_raw = pr.get("mergeable")
+    if isinstance(m_raw, bool) or m_raw is None:
+        mergeable = m_raw
+    elif str(m_raw).upper() == "MERGEABLE":
+        mergeable = True
+    elif str(m_raw).upper() == "CONFLICTING":
+        mergeable = False
+    else:
+        mergeable = None
+    mc = pr.get("mergeCommit")
+    merge_sha = mc.get("oid") if isinstance(mc, dict) else None
+    return {
+        "number": pr.get("number"),
+        "state": "open" if st == "OPEN" else "closed",
+        "merged": merged,
+        "merged_at": "2026-12-30T00:00:00Z" if merged else None,
+        "merge_commit_sha": merge_sha,
+        "title": pr.get("title", ""),
+        "draft": bool(pr.get("isDraft", False)),
+        "mergeable": mergeable,
+        "head": {"ref": pr.get("headRefName", ""), "sha": pr.get("headRefOid", "")},
+        "base": {
+            "ref": pr.get("baseRefName", "main"),
+            "sha": pr.get("baseRefOid", ""),
+            "repo": repo_meta(owner, name),
+        },
+        "body": pr.get("body", ""),
+    }
+
+
+def maybe_flip_mergeable(pr_num: str, pr_path: Path, pr: dict) -> dict:
+    flip_file = gh_dir / f"flip-mergeable-{pr_num}"
+    if not flip_file.exists():
+        return pr
+    try:
+        threshold = int(flip_file.read_text(encoding="utf-8").strip())
+    except ValueError:
+        return pr
+    cnt_file = gh_dir / f"flip-mergeable-{pr_num}.count"
+    count = 0
+    if cnt_file.exists():
+        try:
+            count = int(cnt_file.read_text(encoding="utf-8").strip())
+        except ValueError:
+            count = 0
+    count += 1
+    cnt_file.write_text(f"{count}\n", encoding="utf-8")
+    if count >= threshold and pr.get("mergeable") == "UNKNOWN":
+        pr["mergeable"] = "MERGEABLE"
+        write_json_atomic(pr_path, pr)
+    return pr
+
+
+def to_rest_comments(pr: dict) -> list:
+    out = []
+    for idx, c in enumerate(pr.get("comments") or [], 1):
+        edited = bool(c.get("edited") or c.get("includesCreatedEdit"))
+        item = {
+            "id": idx,
+            "body": c.get("body", ""),
+            "html_url": c.get("url", ""),
+            "created_at": "2026-12-30T00:00:00Z",
+            "updated_at": "2026-12-30T00:01:00Z" if edited else "2026-12-30T00:00:00Z",
+        }
+        if c.get("minimized") or c.get("isMinimized"):
+            item["isMinimized"] = True
+        out.append(item)
+    return out
+
+
+def to_rest_check_runs(pr: dict) -> list:
+    out = []
+    for r in pr.get("statusCheckRollup") or []:
+        if "context" in r and "name" not in r:
+            continue
+        row = {
+            "started_at": r.get("startedAt") or r.get("started_at") or "",
+            "completed_at": r.get("completedAt") or r.get("completed_at") or "",
+        }
+        if "name" in r:
+            row["name"] = r["name"]
+        if "status" in r and r["status"] is not None:
+            row["status"] = str(r["status"]).lower()
+        if "conclusion" in r:
+            row["conclusion"] = None if r["conclusion"] is None else str(r["conclusion"]).lower()
+        if "isRequired" in r:
+            row["isRequired"] = r["isRequired"]
+        out.append(row)
+    return out
+
+
+def resolve_so_dir() -> Path | None:
+    so_ptr = gh_dir / "so-dir"
+    if so_ptr.exists():
+        raw = so_ptr.read_text(encoding="utf-8").strip()
+        if raw:
+            return Path(raw)
+    raw_env = os.environ.get("SO_DIR", "").strip()
+    return Path(raw_env) if raw_env else None
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+
+    def _send_json(self, body, status: int = 200) -> None:
+        payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        if status == 200:
+            etag = '"' + hashlib.sha256(payload).hexdigest()[:16] + '"'
+            if self.headers.get("If-None-Match") == etag:
+                log_req(self.path, 304)
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.end_headers()
+                return
+            log_req(self.path, 200)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("ETag", etag)
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        log_req(self.path, status)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        m = re.fullmatch(r"/repos/([^/]+)/([^/]+)/pulls/(\d+)", path)
+        if m:
+            owner, name, pr_num = m.groups()
+            pr_path = gh_dir / f"pr-{pr_num}.json"
+            if not pr_path.exists():
+                self._send_json({"message": "Not Found"}, 404)
+                return
+            pr = maybe_flip_mergeable(pr_num, pr_path, read_json(pr_path))
+            self._send_json(to_rest_pull(owner, name, pr))
+            return
+
+        m = re.fullmatch(r"/repos/([^/]+)/([^/]+)/pulls", path)
+        if m:
+            owner, name = m.groups()
+            want_state = (qs.get("state") or ["open"])[0].lower()
+            raw_head = (qs.get("head") or [""])[0]
+            want_head = raw_head.split(":", 1)[1] if ":" in raw_head else raw_head
+            rows = []
+            for p_str in sorted(glob.glob(str(gh_dir / "pr-*.json"))):
+                pr = read_json(Path(p_str))
+                st = (pr.get("state") or "OPEN").upper()
+                if want_state == "open" and st != "OPEN":
+                    continue
+                if want_state == "closed" and st == "OPEN":
+                    continue
+                if want_head and pr.get("headRefName") != want_head:
+                    continue
+                rows.append(to_rest_pull(owner, name, pr))
+            self._send_json(rows)
+            return
+
+        m = re.fullmatch(r"/repos/([^/]+)/([^/]+)/issues/(\d+)/comments", path)
+        if m:
+            pr_num = m.group(3)
+            pr_path = gh_dir / f"pr-{pr_num}.json"
+            if not pr_path.exists():
+                self._send_json({"message": "Not Found"}, 404)
+                return
+            self._send_json(to_rest_comments(read_json(pr_path)))
+            return
+
+        m = re.fullmatch(r"/repos/([^/]+)/([^/]+)/commits/([^/]+)/check-runs", path)
+        if m:
+            ref = urllib.parse.unquote(m.group(3))
+            matches = []
+            for p_str in glob.glob(str(gh_dir / "pr-*.json")):
+                p_obj = Path(p_str)
+                pr = read_json(p_obj)
+                if pr.get("headRefOid") == ref:
+                    matches.append((p_obj.stat().st_mtime, pr))
+            if not matches:
+                self._send_json({"total_count": 0, "check_runs": []})
+                return
+            matches.sort(key=lambda row: row[0], reverse=True)
+            runs = to_rest_check_runs(matches[0][1])
+            self._send_json({"total_count": len(runs), "check_runs": runs})
+            return
+
+        m = re.fullmatch(r"/repos/([^/]+)/([^/]+)/issues/(\d+)", path)
+        if m:
+            issue_num = m.group(3)
+            so_dir = resolve_so_dir()
+            if so_dir is None:
+                self._send_json({"message": "Not Found"}, 404)
+                return
+            body_file = so_dir / f"issue-{issue_num}.txt"
+            if not body_file.exists():
+                self._send_json({"message": "Not Found"}, 404)
+                return
+            body = body_file.read_text(encoding="utf-8")
+            labels_file = so_dir / f"issue-{issue_num}.labels"
+            labels = []
+            if labels_file.exists():
+                for ln in labels_file.read_text(encoding="utf-8").splitlines():
+                    if ln:
+                        labels.append({"name": ln})
+            self._send_json({"number": int(issue_num), "body": body, "labels": labels})
+            return
+
+        self._send_json({"message": "Not Found"}, 404)
+
+
+threading.Thread(target=_watch_owner, daemon=True).start()
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+port_file.write_text(str(server.server_address[1]), encoding="utf-8")
+server.serve_forever()
+PY
+  # Start in a subshell so the caller's shell job table stays empty and bare `wait` never blocks on the stub.
+  ( python3 "$MF_DIR/rest-stub.py" "$MF_GH_DIR" "$port_file" "$MF_REST_LOG" "$$" </dev/null >/dev/null 2>&1 &
+    printf '%s\n' "$!" > "$pid_file" )
+  MF_REST_PID=$(cat "$pid_file" 2>/dev/null || true)
+  for i in $(seq 1 50); do
+    [ -s "$port_file" ] && break
+    sleep 0.05
+  done
+  [ -s "$port_file" ] || { echo "merge-fixture: rest stub failed to start" >&2; return 1; }
+  GH_REST_API_BASE="http://127.0.0.1:$(cat "$port_file")"
+  GH_REST_CACHE_DIR="$MF_DIR/gh-rest-cache"
+  GH_TOKEN="ghp_fixture_test_token"
+  export MF_REST_PID GH_REST_API_BASE GH_REST_CACHE_DIR GH_TOKEN
+}
 
 _mf_write_git() {
   cat > "$MF_BIN/git" <<'EOS'
@@ -80,14 +381,16 @@ _mf_write_gh() {
 echo "gh $*" >> "$MF_GH_LOG"
 all_args=("$@")
 cmd="$1 ${2:-}"; shift 2 || true
-  want_commits="" pr="" commit_sha="" content="" body="" body_file="" json="" match="" base="" jq_expr="" head_ref=""
+  want_commits="" pr="" commit_sha="" status_sha="" content="" repo_slug="" body="" body_file="" json="" match="" base="" jq_expr="" head_ref=""
   case "$cmd" in
     api*) for a in "${all_args[@]}"; do case "$a" in
       repos/*/pulls/*/files) pr=${a#*/pulls/}; pr=${pr%%/*} ;;
       repos/*/pulls/*/commits) pr=${a#*/pulls/}; pr=${pr%%/*}; want_commits=1 ;;
+      repos/*/commits/*/status) status_sha=${a#*/commits/}; status_sha=${status_sha%/status} ;;
       repos/*/commits/*) commit_sha=${a##*/} ;;
       repos/*/compare/*) commit_sha=compare-${a##*/compare/} ;;
       repos/*/contents/*) content=${a#repos/*/*/contents/} ;;
+      repos/*/*) [[ "$a" =~ ^repos/([^/]+/[^/]+)$ ]] && repo_slug=${BASH_REMATCH[1]} ;;
     esac; done ;;
     *)
       # A missing PR number means the PR of the current branch, as with the real gh.
@@ -152,6 +455,42 @@ case "$cmd" in
     if [ -n "$want_commits" ]; then jq '.commits // []' "$file"; exit 0; fi
     # a default branch file comes from $MF_GH_DIR/contents/<path>; a missing one is a 404
     if [ -n "$content" ]; then cat "$MF_GH_DIR/contents/$content" 2>/dev/null || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }; exit 0; fi
+    if [ -n "$status_sha" ]; then
+      python3 - "$MF_GH_DIR" "$status_sha" <<'PY'
+import glob, json, sys
+from pathlib import Path
+gh_dir, ref = Path(sys.argv[1]), sys.argv[2]
+matches = []
+for p_str in glob.glob(str(gh_dir / "pr-*.json")):
+    p_obj = Path(p_str)
+    pr = json.loads(p_obj.read_text(encoding="utf-8"))
+    if pr.get("headRefOid") == ref:
+        matches.append((p_obj.stat().st_mtime, pr))
+statuses = []
+if matches:
+    matches.sort(key=lambda row: row[0], reverse=True)
+    for r in matches[0][1].get("statusCheckRollup") or []:
+        if "context" in r and "name" not in r:
+            row = {
+                "context": r["context"],
+                "state": str(r.get("state") or "").lower(),
+                "created_at": r.get("startedAt") or r.get("created_at") or "",
+                "updated_at": r.get("completedAt") or r.get("updated_at") or r.get("startedAt") or "",
+            }
+            if "isRequired" in r:
+                row["isRequired"] = r["isRequired"]
+            statuses.append(row)
+print(json.dumps({"state": "success" if statuses else "pending", "total_count": len(statuses), "statuses": statuses}))
+PY
+      exit 0
+    fi
+    if [ -n "$repo_slug" ]; then
+      [ ! -f "$MF_GH_DIR/visibility-fails" ] || { echo "gh: HTTP 502" >&2; exit 1; }
+      vis=PUBLIC; [ ! -f "$MF_GH_DIR/visibility-${repo_slug//\//__}" ] || vis=$(cat "$MF_GH_DIR/visibility-${repo_slug//\//__}")
+      out=$(jq -n --arg v "$vis" '{visibility:($v | ascii_downcase), default_branch:"main"}')
+      if [ -n "$jq_expr" ]; then jq -r "$jq_expr" <<<"$out"; else printf '%s\n' "$out"; fi
+      exit 0
+    fi
     # a commit's files come from $MF_GH_DIR/commit-<sha>.txt, one path per line, as --jq prints them;
     # a compare range's files from commit-compare-<base>...<head>.txt
     if [ -n "$commit_sha" ]; then cat "$MF_GH_DIR/commit-$commit_sha.txt"
