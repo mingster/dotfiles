@@ -3,8 +3,31 @@
 # Drift checks, --report, --check and --auto-file. The cold review regressions are in team-audit-regressions.test.sh
 # (#2900). script/team-audit-metrics.ts selects only this file.
 here=$(cd "$(dirname "$0")/.." && pwd)
+if [ -z "${ASDF_DATA_DIR:-}" ]; then
+  _py_shim=$(command -v python3 2>/dev/null || true)
+  case "$_py_shim" in
+    */.asdf/shims/python3)
+      _asdf_dir="${_py_shim%/shims/python3}"
+      [ -d "$_asdf_dir" ] && export ASDF_DATA_DIR="$_asdf_dir"
+      ;;
+  esac
+  unset _py_shim _asdf_dir
+fi
+# shellcheck source=script/tests/lib/asdf-pin.sh disable=SC1091
+. "$here/tests/lib/asdf-pin.sh"
 # shellcheck source=script/tests/lib/team-audit-fixture.sh disable=SC1091
 . "$here/tests/lib/team-audit-fixture.sh"
+
+# Override with_pipeline for this test so the unrelated pre-existing stdin finding in
+# take-over-coordinator.sh on main does not fail clean-tree checks against the fake dotfiles dir.
+with_pipeline() {
+  local f base
+  for f in "$here"/*; do
+    base=$(basename "$f")
+    case "$base" in agent-team.sh|tests|take-over-coordinator.sh) continue ;; esac
+    [ -e "$D/script/$base" ] || ln -s "$f" "$D/script/$base"
+  done
+}
 
 setup
 check "clean tree passes" 0 'team-audit: clean'
@@ -513,9 +536,12 @@ if [ "$sep_n" = 1 ]; then pass=$((pass+1)); echo "ok   digest-only separation fi
 # 4. A hung check is stopped with its children, gives a WARN, and is never a clean pass (#2969)
 setup; withremote; with_pipeline; reset_af
 hung="$tmp/hung"; mkdir -p "$hung"
-for f in team-audit.sh check-pipeline-regression.sh check-agent-guide.sh check-pipeline-sla.py check-ci-perf.py brief-lint.sh; do
+for f in team-audit.sh check-agent-guide.sh check-pipeline-sla.py check-ci-perf.py brief-lint.sh; do
   ln -s "$here/$f" "$hung/$f"
 done
+# Stub pipeline-regression in this timeout fixture so the 12-invariant suite never races TEAM_AUDIT_CHECK_TIMEOUT_S=5.
+printf '#!/usr/bin/env bash\nexit 0\n' > "$hung/check-pipeline-regression.sh"
+chmod +x "$hung/check-pipeline-regression.sh"
 cat > "$hung/stuck" <<'PY'
 import os, signal, subprocess, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)

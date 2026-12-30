@@ -1,0 +1,1 @@
+check-pipeline-regression: seed a self-contained fixture HOME with kickoff and role files inside the synthetic harness, mock remaining gh calls in pr-close-priority-and-caps, and recover asdf shims under a temp HOME so pipeline-regression and team-audit tests pass cleanly on GitHub Actions and locally (#3361).

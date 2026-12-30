@@ -21,6 +21,35 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 default_root=$(cd "$script_dir/.." && pwd)
 target_root="$default_root"
 
+# Recover ASDF_DATA_DIR when invoked under an empty temp HOME on a host using asdf shims,
+# and pin tool versions from .tool-versions so python3 does not exit 126.
+if [ -z "${ASDF_DATA_DIR:-}" ]; then
+  _py_shim=$(command -v python3 2>/dev/null || true)
+  case "$_py_shim" in
+    */.asdf/shims/python3)
+      _asdf_dir="${_py_shim%/shims/python3}"
+      [ -d "$_asdf_dir" ] && export ASDF_DATA_DIR="$_asdf_dir"
+      ;;
+  esac
+  unset _py_shim _asdf_dir
+fi
+_pin_root="$default_root"
+if [ ! -r "$_pin_root/script/tests/lib/asdf-pin.sh" ] && [ -L "${BASH_SOURCE[0]}" ]; then
+  _link_target=$(readlink "${BASH_SOURCE[0]}" 2>/dev/null || true)
+  if [ -n "$_link_target" ]; then
+    case "$_link_target" in
+      /*) _pin_root=$(cd "$(dirname "$_link_target")/.." 2>/dev/null && pwd -P || echo "$_pin_root") ;;
+      *) _pin_root=$(cd "$script_dir/$(dirname "$_link_target")/.." 2>/dev/null && pwd -P || echo "$_pin_root") ;;
+    esac
+  fi
+  unset _link_target
+fi
+if [ -r "$_pin_root/script/tests/lib/asdf-pin.sh" ]; then
+  # shellcheck source=script/tests/lib/asdf-pin.sh disable=SC1091
+  . "$_pin_root/script/tests/lib/asdf-pin.sh"
+fi
+unset _pin_root
+
 usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' >&2; exit "${1:-2}"; }
 
 while [ $# -gt 0 ]; do
@@ -63,6 +92,31 @@ from unittest.mock import patch
 root = pathlib.Path(sys.argv[1])
 tmp = pathlib.Path(sys.argv[2])
 scripts = root / "script"
+
+# Self-contained fixture HOME so worker-preamble.py resolves required kickoff and role files
+# without reading the real $HOME (empty on GitHub Actions runners and under temp HOME).
+fixture_home = tmp / "fixture-home"
+for _rel in (
+    ".agents/skills/poteto-mode/worker.md",
+    ".agents/skills/poteto-mode/SKILL.md",
+    ".agents/skills/orca-adapter/ORCA-ADAPTER.md",
+    ".claude/agents/fullstack-dev.md",
+    ".claude/agents/architect-pm.md",
+    ".claude/agents/qa-sdet.md",
+    ".claude/agents/secops-finops.md",
+):
+    _p = fixture_home / _rel
+    _p.parent.mkdir(parents=True, exist_ok=True)
+    _p.write_text("# synthetic regression fixture\n", encoding="utf-8")
+os.environ["HOME"] = str(fixture_home)
+# Keep in-process helpers strictly offline and isolated from caller fake gh on PATH;
+# subprocess invariants (2, 5, 11) prepend their own binpath ahead of PATH.
+offline_bin = tmp / "offline-bin"
+offline_bin.mkdir(parents=True, exist_ok=True)
+offline_gh = offline_bin / "gh"
+offline_gh.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+offline_gh.chmod(0o755)
+os.environ["PATH"] = str(offline_bin) + os.pathsep + os.environ.get("PATH", "")
 
 results = []
 
@@ -786,6 +840,8 @@ def check_pr_close_priority_and_caps():
             patch.object(fw, "github_rate_limit_remaining", return_value=4500),
             patch.object(fw, "fetch_prs", return_value=[]),
             patch.object(fw, "fetch_open_prs", return_value=[]),
+            patch.object(fw, "fetch_open_issue_rows", return_value=[]),
+            patch.object(fw, "fetch_tracking_prs", return_value=[]),
             patch.object(fw, "babysit_pass", side_effect=lambda *a, **k: (order.append("babysit"), ([], [], []))[1]),
             patch.object(fw, "issue_scan_pass", side_effect=lambda *a, **k: (order.append("issue_scan"), ([], []))[1]),
             patch.object(fw, "finished_worktree_sweep", side_effect=lambda *a, **k: (order.append("worktree_sweep"), [])[1]),
@@ -849,6 +905,7 @@ def check_pr_close_priority_and_caps():
     with patch.object(fw, "run_gh", return_value=0):
         _n, bits = fw.issue_scan_pass(
             cfg, stale_state, SCAN_T0, [], list_issues=lambda _r: [], pr_fetch=lambda _r: [rw_pr, sh_pr],
+            list_claimed=lambda _r: [], list_backlog=lambda _r: 0,
             gate_check=lambda _c: True, admit_fn=lambda *_a: {"admitted": True, "occupied": 0, "cap": 4},
             start_worker=lambda cmd: (heal_starts.append(cmd), 0)[1], act=lambda _c: 0,
         )
@@ -948,7 +1005,10 @@ def check_agy_wave_fit_and_babysit_traps():
         "issue_scan": {"run": "run_x", "from_terminal": "term_x", "repo_roots": {SCAN_REPO: str(tmp)}},
         "babysit": {"repos": [SCAN_REPO], "startup": "/bin/true"},
     }
-    with patch.object(fw, "pr_base_ref", return_value="main"), patch.object(fw, "run_gh", return_value=0):
+    with patch.object(fw, "pr_base_ref", return_value="main"), patch.object(fw, "run_gh", return_value=0), \
+            patch.object(fw, "issue_label_names_or_none", return_value=[]), \
+            patch.object(fw, "issue_labels_and_body_or_none", return_value=None), \
+            patch.object(fw, "fetch_lint_issue", return_value=None):
         _n, _lines, _b = fw.babysit_pass(
             cfg, dual_state, [{"dispatchId": "ctx_s", "dispatchStatus": "completed", "workerState": "succeeded"}],
             pr_fetch=lambda _r: [money_pr],
@@ -968,7 +1028,10 @@ def check_agy_wave_fit_and_babysit_traps():
     unpark_starts = []
     running_row = {"dispatchId": "ctx_dead1", "dispatchStatus": "running", "terminalState": "active", "projection": {"liveness": {"verdict": "live"}}}
     settled_row = {"dispatchId": "ctx_dead1", "dispatchStatus": "failed", "workerState": "failed", "terminalState": "released"}
-    with patch.object(fw, "pr_base_ref", return_value="main"), patch.object(fw, "run_gh", return_value=0):
+    with patch.object(fw, "pr_base_ref", return_value="main"), patch.object(fw, "run_gh", return_value=0), \
+            patch.object(fw, "issue_label_names_or_none", return_value=[]), \
+            patch.object(fw, "issue_labels_and_body_or_none", return_value=None), \
+            patch.object(fw, "fetch_lint_issue", return_value=None):
         def run_park(w):
             return fw.babysit_pass(
                 cfg, park_state, w, pr_fetch=lambda _r: [p_pr],
