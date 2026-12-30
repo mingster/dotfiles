@@ -634,7 +634,7 @@ def scan_pass(fw, state, now, issues=(), work_order=None, host_caps=None, elapse
                 config, state, now, list(workers), list_issues=lambda _r: list(issues), pr_fetch=lambda _r: [],
                 list_claimed=lambda _r: [], list_backlog=lambda _r: 0, gate_check=lambda _c: True, admit_fn=admit,
                 repo_id_lookup=lookup, start_worker=start, act=lambda _c: 0,
-                pick_fn=lambda _role, **_kw: {"selected": {"provider": "claude", "model": "opus"}},
+                pick_fn=lambda _role, **_kw: {"selected": {"provider": "claude", "model": "m"}},
             )
         finally:
             fw.end_pass_clock()
