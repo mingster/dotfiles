@@ -44,13 +44,262 @@ export type Pr = {
   size?: "S" | "M" | "L";
   reviewPassAt?: string | null;
   verdictPassAt?: string | null;
+  reviewFailRounds?: number;
+  allowedFilesTestBounce?: boolean;
+  mechanicalRedesignKill?: boolean;
+  duplicateChecksPassCount?: number;
+  duplicateChecksPassMax?: number;
+};
+
+export type OpenPr = {
+  number: number;
+  title?: string;
+  createdAt?: string;
+  isDraft?: boolean;
+  body?: string;
+  labels?: string[];
+  files?: string[];
+  closingIssueNumbers?: number[];
+};
+
+export type ClosedUnmergedPr = {
+  number: number;
+  title?: string;
+  closedAt?: string;
+  allowedFilesTestBounce?: boolean;
+  mechanicalRedesignKill?: boolean;
 };
 
 export const TOTAL_BUDGET_MINUTES = { S: 30, M: 45, L: 60 } as const;
-export type Issue = { number: number; createdAt: string; labels: string[] };
-export type Data = { now: string; prs: Pr[]; issues: Issue[] };
+export const P0_CYCLE_TIME_MAX_MINUTES = 30;
+export const P0_REWORK_MAX_ROUNDS = 1;
+export const P0_STARVATION_WAIT_MINUTES = 20;
+
+export type Issue = {
+  number: number;
+  createdAt: string;
+  labels: string[];
+  state?: "OPEN" | "CLOSED";
+  body?: string;
+  assignees?: string[];
+  readyAt?: string | null;
+};
+
+export type Data = {
+  now: string;
+  prs: Pr[];
+  issues: Issue[];
+  openIssues?: Issue[];
+  openPrs?: OpenPr[];
+  closedUnmergedPrs?: ClosedUnmergedPr[];
+};
 
 const UNKNOWN = "unknown";
+const CLAIM_LABEL = "status:\u9032\u884c\u4e2d";
+const HOLD_LABELS = new Set([
+  "blocked",
+  "owner",
+  "deferred",
+  "tracking",
+  "needs-triage",
+  "needs-elon",
+  "needs-redesign",
+  "ready-for-human",
+  "status:\u7b49\u4f60\u6c7a\u5b9a",
+]);
+const ALLOWED_FILES_RE = /\ballowed[\s_-]+files\b|\boutside\s+allowed\b|\bnot\s+in\s+allowed\b/i;
+const TEST_SEED_FILE_RE = /\b(?:tests?|specs?|seeds?|seeders?|fixtures?)\b|\.test\.|\btest_[a-z0-9_]+|\b__tests__\b/i;
+const FAILURE_BOUNCE_RE = /^(?:Review|Verdict|Checks|PR body gate):\s*FAIL\b|\b(?:bounced?|refused|blocked|out\s+of\s+scope|outside\s+allowed)\b/i;
+const REDESIGN_DUE_RE = /\bredesign\s+due\b/i;
+const MECHANICAL_RE = /\bclass:\s*mechanical\b|\bmechanical\b/i;
+const CHECKS_PASS_HEAD_RE = /^Checks:\s*PASS\b.*\bhead=([0-9a-f]{7,40})\b/i;
+const REVIEW_FAIL_RE = /^Review:\s*FAIL\b/;
+const BLOCKED_BY_LINE_RE = /^\s*(?:[-*]\s+)?blocked by\b:?(?!\s+red gate\b)(.*)$/i;
+const BLOCKED_BY_HEADING_RE = /^#{1,6}\s*blocked by\b:?(.*)$/i;
+const ALLOWED_FILES_HEADING_RE = /^#{1,6}\s*allowed\s+files\b/i;
+const ANY_HEADING_RE = /^#{1,6}\s/;
+const ISSUE_REF_RE = /(?:[\w.-]+\/[\w.-]+)?#(\d+)\b/g;
+
+export function hasP0Label(labels: string[] | undefined): boolean {
+  return (labels ?? []).some((l) => l.toLowerCase() === "p0");
+}
+
+export function extractBlockedByNumbers(body: string | undefined, selfNumber?: number): number[] {
+  if (!body) return [];
+  const found = new Set<number>();
+  let inSection = false;
+  for (const raw of body.split("\n")) {
+    const trimmed = raw.trim();
+    let text = "";
+    if (ANY_HEADING_RE.test(trimmed)) {
+      const m = trimmed.match(BLOCKED_BY_HEADING_RE);
+      inSection = m !== null;
+      if (m) text = m[1] ?? "";
+    } else {
+      const m = raw.match(BLOCKED_BY_LINE_RE);
+      if (m) text = m[1] ?? "";
+      else if (inSection) text = raw;
+    }
+    if (!text.trim()) continue;
+    for (const m of text.matchAll(ISSUE_REF_RE)) {
+      const n = Number(m[1]);
+      if (Number.isInteger(n) && n > 0 && n !== selfNumber) found.add(n);
+    }
+  }
+  return [...found];
+}
+
+export function extractAllowedFiles(body: string | undefined): string[] {
+  if (!body) return [];
+  const paths: string[] = [];
+  let inSection = false;
+  for (const raw of body.split("\n")) {
+    const trimmed = raw.trim();
+    if (ANY_HEADING_RE.test(trimmed)) {
+      inSection = ALLOWED_FILES_HEADING_RE.test(trimmed);
+      continue;
+    }
+    if (!inSection) continue;
+    const item = trimmed.match(/^[-*]\s+(.+)$/);
+    if (!item) continue;
+    const token = item[1].split(/\s+\(/, 1)[0].trim().replace(/^`+|`+$/g, "").replace(/^\.\//, "");
+    if (!token || token.startsWith("changelog.d/") || token === "changelog.d" || token === "CHANGELOG.md") continue;
+    paths.push(token);
+  }
+  return paths;
+}
+
+export function pathsOverlap(a: string[], b: string[]): boolean {
+  if (a.length === 0 || b.length === 0) return false;
+  for (const pa of a) {
+    const na = pa.replace(/\/+$/, "");
+    for (const pb of b) {
+      const nb = pb.replace(/\/+$/, "");
+      if (!na || !nb) continue;
+      if (na === nb || na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`)) return true;
+    }
+  }
+  return false;
+}
+
+export function analyzePrComments(
+  comments: { createdAt?: string; body: string | null }[],
+): Pick<Pr, "reviewFailRounds" | "allowedFilesTestBounce" | "mechanicalRedesignKill" | "duplicateChecksPassCount" | "duplicateChecksPassMax"> {
+  let reviewFailRounds = 0;
+  let allowedFilesTestBounce = false;
+  let sawRedesignDue = false;
+  let sawMechanicalOrTestBounce = false;
+  const checksBySha = new Map<string, number>();
+
+  for (const c of comments) {
+    const body = c.body ?? "";
+    const first = body.split("\n")[0]?.trim() ?? "";
+    if (REVIEW_FAIL_RE.test(first)) reviewFailRounds += 1;
+    const checksMatch = first.match(CHECKS_PASS_HEAD_RE);
+    if (checksMatch) {
+      const sha = checksMatch[1].toLowerCase();
+      checksBySha.set(sha, (checksBySha.get(sha) ?? 0) + 1);
+    }
+    if (FAILURE_BOUNCE_RE.test(body) && ALLOWED_FILES_RE.test(body) && TEST_SEED_FILE_RE.test(body)) {
+      allowedFilesTestBounce = true;
+      sawMechanicalOrTestBounce = true;
+    }
+    if (MECHANICAL_RE.test(body)) sawMechanicalOrTestBounce = true;
+    if (REDESIGN_DUE_RE.test(body)) sawRedesignDue = true;
+  }
+
+  let duplicateChecksPassCount = 0;
+  let duplicateChecksPassMax = 0;
+  for (const cnt of checksBySha.values()) {
+    if (cnt >= 2) {
+      duplicateChecksPassCount += 1;
+      if (cnt > duplicateChecksPassMax) duplicateChecksPassMax = cnt;
+    }
+  }
+
+  const out: Pick<
+    Pr,
+    "reviewFailRounds" | "allowedFilesTestBounce" | "mechanicalRedesignKill" | "duplicateChecksPassCount" | "duplicateChecksPassMax"
+  > = {};
+  if (reviewFailRounds > 0) out.reviewFailRounds = reviewFailRounds;
+  if (allowedFilesTestBounce) out.allowedFilesTestBounce = true;
+  if (sawRedesignDue && sawMechanicalOrTestBounce) out.mechanicalRedesignKill = true;
+  if (duplicateChecksPassCount > 0) {
+    out.duplicateChecksPassCount = duplicateChecksPassCount;
+    out.duplicateChecksPassMax = duplicateChecksPassMax;
+  }
+  return out;
+}
+
+const CLOSING_REF_RE = /\b(?:closes?|fix(?:es|ed)?|resolves?)\s+(?:[\w.-]+\/[\w.-]+)?#(\d+)\b/gi;
+
+export function extractClosingIssueNumbers(body: string | undefined): number[] {
+  if (!body) return [];
+  const found = new Set<number>();
+  for (const m of body.matchAll(CLOSING_REF_RE)) {
+    const n = Number(m[1]);
+    if (Number.isInteger(n) && n > 0) found.add(n);
+  }
+  return [...found];
+}
+
+export function countP0OverlapStarvation(openIssues: Issue[], openPrs: OpenPr[], nowMs: number): number {
+  const dependents = new Map<number, Set<number>>();
+  for (const iss of openIssues) {
+    for (const blocker of extractBlockedByNumbers(iss.body, iss.number)) {
+      let set = dependents.get(blocker);
+      if (!set) {
+        set = new Set<number>();
+        dependents.set(blocker, set);
+      }
+      set.add(iss.number);
+    }
+  }
+  const depCount = (num: number) => dependents.get(num)?.size ?? 0;
+
+  const openPrClosedIssues = new Set<number>();
+  const activeBlockers: { files: string[]; deps: number; issueNum: number | null }[] = [];
+
+  for (const pr of openPrs) {
+    if (pr.isDraft) continue;
+    const linked = [...new Set([...(pr.closingIssueNumbers ?? []), ...extractClosingIssueNumbers(pr.body)])];
+    for (const n of linked) openPrClosedIssues.add(n);
+    const files = (pr.files ?? []).filter((f) => f && !f.startsWith("changelog.d/") && f !== "CHANGELOG.md");
+    const prDeps = linked.length ? Math.max(...linked.map(depCount)) : 0;
+    if (files.length > 0) activeBlockers.push({ files, deps: prDeps, issueNum: linked[0] ?? null });
+  }
+
+  for (const iss of openIssues) {
+    const labels = new Set(iss.labels);
+    const isClaimed = labels.has(CLAIM_LABEL) || (iss.assignees?.length ?? 0) > 0;
+    if (!isClaimed) continue;
+    const files = extractAllowedFiles(iss.body);
+    if (files.length > 0) activeBlockers.push({ files, deps: depCount(iss.number), issueNum: iss.number });
+  }
+
+  let starved = 0;
+  for (const iss of openIssues) {
+    if (!hasP0Label(iss.labels)) continue;
+    const labels = new Set(iss.labels);
+    if (!labels.has("ready-for-agent")) continue;
+    if (labels.has(CLAIM_LABEL) || (iss.assignees?.length ?? 0) > 0) continue;
+    if ([...labels].some((l) => HOLD_LABELS.has(l))) continue;
+    if (openPrClosedIssues.has(iss.number)) continue;
+
+    const p0Deps = depCount(iss.number);
+    if (p0Deps < 1) continue;
+    const waitSince = Date.parse(iss.readyAt ?? iss.createdAt);
+    if (!Number.isFinite(waitSince)) continue;
+    if ((nowMs - waitSince) / 60000 <= P0_STARVATION_WAIT_MINUTES) continue;
+
+    const p0Files = extractAllowedFiles(iss.body);
+    if (p0Files.length === 0) continue;
+    if (activeBlockers.some((b) => b.issueNum !== iss.number && b.deps < p0Deps && pathsOverlap(p0Files, b.files))) {
+      starved += 1;
+    }
+  }
+  return starved;
+}
 
 // Nearest rank percentile, matching the report table.
 export function percentile(values: number[], p: number): number | null {
@@ -196,6 +445,53 @@ export function computeMetrics(
     out[`${k}_max`] = num(v.length ? Math.max(...v) : null);
     out[`${k}_n`] = String(v.length);
   }
+
+  // P0 and pipeline bottleneck detectors (#3352)
+  const p0CycleMins: number[] = [];
+  let p0CycleBreaches = 0;
+  let allowedFilesTestBounces = 0;
+  let mechanicalRedesignKills = 0;
+  let dupChecksPairs = 0;
+  let dupChecksMax = 0;
+
+  for (const p of prs) {
+    const isP0 = hasP0Label(p.labels) || hasP0Label(p.closingIssue?.labels);
+    if (isP0) {
+      const cycle = minutes(p.createdAt, p.mergedAt);
+      if (cycle !== null) p0CycleMins.push(cycle);
+      if ((cycle !== null && cycle > P0_CYCLE_TIME_MAX_MINUTES) || (p.reviewFailRounds ?? 0) > P0_REWORK_MAX_ROUNDS) {
+        p0CycleBreaches += 1;
+      }
+    }
+    if (p.allowedFilesTestBounce) allowedFilesTestBounces += 1;
+    if (p.mechanicalRedesignKill) mechanicalRedesignKills += 1;
+    if (p.duplicateChecksPassCount) {
+      dupChecksPairs += p.duplicateChecksPassCount;
+      if ((p.duplicateChecksPassMax ?? 0) > dupChecksMax) dupChecksMax = p.duplicateChecksPassMax ?? 0;
+    }
+  }
+  for (const cp of data.closedUnmergedPrs ?? []) {
+    if (cp.closedAt) {
+      const ct = Date.parse(cp.closedAt);
+      if (!Number.isFinite(ct) || ct < since || ct > now) continue;
+    }
+    if (cp.allowedFilesTestBounce) allowedFilesTestBounces += 1;
+    if (cp.mechanicalRedesignKill) mechanicalRedesignKills += 1;
+  }
+
+  out.p0_cycle_time_median_minutes = num(median(p0CycleMins));
+  out.p0_cycle_time_max_minutes = num(p0CycleMins.length ? Math.max(...p0CycleMins) : null);
+  out.p0_cycle_time_n = String(p0CycleMins.length);
+  out.p0_cycle_time_breaches = String(p0CycleBreaches);
+  out.allowed_files_test_bounces = String(allowedFilesTestBounces);
+  out.mechanical_redesign_kills = String(mechanicalRedesignKills);
+  out.duplicate_head_checks_per_sha = String(dupChecksPairs);
+  out.duplicate_head_checks_per_sha_max = String(dupChecksMax);
+
+  const openIssues = data.openIssues ?? data.issues.filter((i) => i.state === "OPEN");
+  const openPrs = data.openPrs ?? [];
+  out.p0_overlap_downstream_starvation = String(countP0OverlapStarvation(openIssues, openPrs, now));
+
   return out;
 }
 
@@ -232,7 +528,7 @@ function gh(args: string[]): unknown {
   return JSON.parse(r.stdout.toString() || "null");
 }
 
-const PR_QUERY = `query($q: String!) {
+const PR_QUERY = `query($q: String!, $owner: String!, $name: String!) {
   search(query: $q, type: ISSUE, first: 100) {
     nodes { ... on PullRequest {
       number title mergedAt createdAt body
@@ -246,9 +542,55 @@ const PR_QUERY = `query($q: String!) {
           __typename ... on LabeledEvent { createdAt label { name } } } } } }
     } }
   }
+  repository(owner: $owner, name: $name) {
+    openIssues: issues(states: OPEN, first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes {
+        number createdAt body
+        labels(first: 20) { nodes { name } }
+        assignees(first: 5) { nodes { login } }
+      }
+    }
+    openPrs: pullRequests(states: OPEN, first: 50, orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes {
+        number title createdAt isDraft body
+        labels(first: 10) { nodes { name } }
+        files(first: 50) { nodes { path } }
+        closingIssuesReferences(first: 5) { nodes { number } }
+      }
+    }
+    closedPrs: pullRequests(states: CLOSED, first: 30, orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes {
+        number title closedAt
+        comments(first: 50) { nodes { createdAt body } }
+      }
+    }
+  }
 }`;
 
 type Run = { conclusion: string | null; completedAt: string | null };
+type RawOpenIssue = {
+  number: number;
+  createdAt: string;
+  body?: string | null;
+  labels?: { nodes: { name: string }[] };
+  assignees?: { nodes: { login: string }[] };
+};
+type RawOpenPr = {
+  number: number;
+  title?: string;
+  createdAt?: string;
+  isDraft?: boolean;
+  body?: string | null;
+  labels?: { nodes: { name: string }[] };
+  files?: { nodes: { path: string }[] };
+  closingIssuesReferences?: { nodes: { number: number }[] };
+};
+type RawClosedPr = {
+  number: number;
+  title?: string;
+  closedAt?: string;
+  comments?: { nodes: { createdAt: string; body: string | null }[] };
+};
 type RawPr = {
   number: number;
   title: string;
@@ -325,6 +667,7 @@ export function toPr(p: RawPr): Pr {
     size: sizeOf(issue?.labels?.nodes.map((l) => l.name) ?? []),
     ...passTimes(p.comments?.nodes ?? []),
     ...builderAndVerdict(p),
+    ...analyzePrComments(p.comments?.nodes ?? []),
   };
 }
 
@@ -332,10 +675,55 @@ export function fetchData(repo: string, days: number): Data {
   const now = process.env.TEAM_AUDIT_NOW ? new Date(process.env.TEAM_AUDIT_NOW) : new Date(); // fixed clock for tests
   const since = new Date(now.getTime() - days * 86400000).toISOString().slice(0, 10);
   const monthStart = now.toISOString().slice(0, 7) + "-01";
+  const [owner = "", name = ""] = repo.split("/");
   const res = gh([
     "api", "graphql", "-f", `query=${PR_QUERY}`, "-f", `q=repo:${repo} is:pr is:merged merged:>=${since}`,
-  ]) as { data: { search: { nodes: RawPr[] } } };
+    "-f", `owner=${owner}`, "-f", `name=${name}`,
+  ]) as {
+    data: {
+      search: { nodes: RawPr[] };
+      repository?: {
+        openIssues?: { nodes: RawOpenIssue[] };
+        openPrs?: { nodes: RawOpenPr[] };
+        closedPrs?: { nodes: RawClosedPr[] };
+      };
+    };
+  };
   const prs = res.data.search.nodes.filter((p) => p && p.number).map(toPr);
+  const openIssues: Issue[] = (res.data.repository?.openIssues?.nodes ?? [])
+    .filter((i) => i && i.number)
+    .map((i) => ({
+      number: i.number,
+      createdAt: i.createdAt,
+      labels: (i.labels?.nodes ?? []).map((l) => l.name),
+      state: "OPEN",
+      body: i.body ?? "",
+      assignees: (i.assignees?.nodes ?? []).map((a) => a.login),
+    }));
+  const openPrs: OpenPr[] = (res.data.repository?.openPrs?.nodes ?? [])
+    .filter((p) => p && p.number)
+    .map((p) => ({
+      number: p.number,
+      title: p.title,
+      createdAt: p.createdAt,
+      isDraft: p.isDraft,
+      body: p.body ?? "",
+      labels: (p.labels?.nodes ?? []).map((l) => l.name),
+      files: (p.files?.nodes ?? []).map((f) => f.path),
+      closingIssueNumbers: (p.closingIssuesReferences?.nodes ?? []).map((c) => c.number),
+    }));
+  const closedUnmergedPrs: ClosedUnmergedPr[] = (res.data.repository?.closedPrs?.nodes ?? [])
+    .filter((p) => p && p.number)
+    .map((p) => {
+      const analysis = analyzePrComments(p.comments?.nodes ?? []);
+      return {
+        number: p.number,
+        title: p.title,
+        closedAt: p.closedAt,
+        ...(analysis.allowedFilesTestBounce ? { allowedFilesTestBounce: true } : {}),
+        ...(analysis.mechanicalRedesignKill ? { mechanicalRedesignKill: true } : {}),
+      };
+    });
   const issues = (gh([
     "issue", "list", "--repo", repo, "--state", "all", "--limit", "500",
     "--search", `created:>=${monthStart}`, "--json", "number,createdAt,labels",
@@ -344,7 +732,7 @@ export function fetchData(repo: string, days: number): Data {
     createdAt: i.createdAt,
     labels: i.labels.map((l) => l.name),
   }));
-  return { now: now.toISOString(), prs, issues };
+  return { now: now.toISOString(), prs, issues, openIssues, openPrs, closedUnmergedPrs };
 }
 
 function main(argv: string[]): number {

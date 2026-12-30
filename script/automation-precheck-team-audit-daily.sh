@@ -1,13 +1,37 @@
 #!/usr/bin/env bash
 # Append team-audit.sh --check --auto-file output for fleet automations and emit a one-line summary plus digest.
 # Then self-regression-daily-brief.py turns that output into the owner's daily brief. A brief failure never fails the audit job.
+# Pass --bottleneck-check (or TEAM_AUDIT_BOTTLENECK_ONLY=1) for the lightweight 2h P0 bottleneck scan (<15s) that sends
+# a compact <=15-line Top-3 urgent status alert directly to Elon's active run without running the full daily audit.
 set -uo pipefail
 usage='Usage: automation-precheck-team-audit-daily.sh [-h|--help]'
-if [ $# -gt 0 ]; then
-  if [ $# -eq 1 ] && { [ "$1" = -h ] || [ "$1" = --help ]; }; then echo "$usage"; exit 0; fi
-  echo "$usage" >&2
-  exit 2
+help_usage='Usage: automation-precheck-team-audit-daily.sh [-h|--help] [--bottleneck-check]'
+bottleneck_only=0
+if [ "${TEAM_AUDIT_BOTTLENECK_ONLY:-0}" = "1" ]; then
+  bottleneck_only=1
 fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h)
+      if [ $# -eq 1 ]; then echo "$usage"; exit 0; fi
+      echo "$usage" >&2
+      exit 2
+      ;;
+    --help)
+      if [ $# -eq 1 ]; then echo "$help_usage"; exit 0; fi
+      echo "$help_usage" >&2
+      exit 2
+      ;;
+    --bottleneck-check)
+      bottleneck_only=1
+      shift
+      ;;
+    *)
+      echo "$usage" >&2
+      exit 2
+      ;;
+  esac
+done
 DOTFILES="${DOTFILES:-$HOME/dotfiles}"
 log=${TEAM_AUDIT_DAILY_LOG:-$HOME/.local/state/agent-team/team-audit-daily.log}
 mkdir -p "$(dirname "$log")"
@@ -17,6 +41,22 @@ set_trace_summary() {
     printf '%s\n' "$1" >"$AUTOMATION_TRACE_SUMMARY_FILE"
   fi
 }
+
+if [ "$bottleneck_only" -eq 1 ]; then
+  brief_script="$DOTFILES/script/self-regression-daily-brief.py"
+  if [ -f "$brief_script" ]; then
+    bn_out=$(python3 "$brief_script" --bottleneck-check 2>>"$log") || bn_out="breaches=unknown fresh=0 notice=failed"
+    summary="bottleneck-check: ${bn_out:-breaches=unknown fresh=0 notice=failed}"
+  else
+    summary="bottleneck-check: brief=missing $brief_script"
+  fi
+  set_trace_summary "$summary"
+  {
+    printf '%s team-audit-bottleneck-check\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')"
+    printf '%s\n' "$summary"
+  } >>"$log" 2>&1
+  exit $?
+fi
 
 script_path="$DOTFILES/script/team-audit.sh"
 # Orca kills this job at 600 seconds and the brief needs up to 110, so the audit gets 480 at most. This stops

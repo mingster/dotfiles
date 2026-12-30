@@ -2,7 +2,19 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { computeMetrics, countDispatches, median, parseDispatches, passTimes, percentile, sizeOf, toPr, type Data } from "../team-audit-metrics";
+import {
+  analyzePrComments,
+  computeMetrics,
+  countDispatches,
+  countP0OverlapStarvation,
+  median,
+  parseDispatches,
+  passTimes,
+  percentile,
+  sizeOf,
+  toPr,
+  type Data,
+} from "../team-audit-metrics";
 
 const dir = import.meta.dir;
 const script = join(dir, "..", "team-audit-metrics.ts");
@@ -282,4 +294,190 @@ test("worker starts count rows keyed by the PR number as well as the closing iss
   // PR 50: 3 rows under issue 7 plus 1 verifier row under 50. PR 51: only a verifier row under 51.
   const m = computeMetrics(d, 7, new Map(), new Map([[7, 3], [50, 1], [51, 1]]));
   expect([m.worker_starts_per_pr_s_n, m.worker_starts_per_pr_s_max, m.worker_starts_per_pr_s_median]).toEqual(["2", "4", "2.5"]);
+});
+
+test("p0_cycle_time detects slow (>30m) and reworked (>1 Review FAIL) P0 PRs separately from P2s", () => {
+  const at = (m: number) => new Date(Date.parse("2026-12-30T00:00:00Z") + m * 60000).toISOString();
+  const makePr = (
+    number: number,
+    opts: { labels?: string[]; issueLabels?: string[]; durationMin: number; comments?: string[] },
+  ) =>
+    toPr({
+      number,
+      title: `PR ${number}`,
+      createdAt: at(0),
+      mergedAt: at(opts.durationMin),
+      labels: { nodes: (opts.labels ?? []).map((name) => ({ name })) },
+      commits: { nodes: [] },
+      closingIssuesReferences: {
+        nodes: opts.issueLabels
+          ? [{ number: 100 + number, labels: { nodes: opts.issueLabels.map((name) => ({ name })) }, timelineItems: { nodes: [] } }]
+          : [],
+      },
+      comments: {
+        nodes: (opts.comments ?? []).map((body, idx) => ({ createdAt: at(idx + 1), body })),
+      },
+    });
+
+  const prs = [
+    // P0 via PR label: 45m -> breach
+    makePr(1, { labels: ["P0"], durationMin: 45 }),
+    // P0 via closing issue label: 20m but 2 Review FAIL rounds -> breach
+    makePr(2, {
+      issueLabels: ["P0"],
+      durationMin: 20,
+      comments: ["Review: FAIL head=aaaa111", "Review: FAIL head=bbbb222", "Review: PASS head=cccc333"],
+    }),
+    // Fast clean P0: 15m, 1 Review FAIL -> NOT a breach
+    makePr(3, {
+      issueLabels: ["P0"],
+      durationMin: 15,
+      comments: ["Review: FAIL head=aaaa111", "Review: PASS head=bbbb222"],
+    }),
+    // Slow P2 with 3 Review FAILs -> ignored by P0 detector
+    makePr(4, {
+      labels: ["P2"],
+      durationMin: 90,
+      comments: ["Review: FAIL head=1111111", "Review: FAIL head=2222222", "Review: FAIL head=3333333"],
+    }),
+  ];
+  const m = computeMetrics({ now: at(120), prs, issues: [] }, 7);
+  expect(m.p0_cycle_time_n).toBe("3");
+  expect(m.p0_cycle_time_median_minutes).toBe("20");
+  expect(m.p0_cycle_time_max_minutes).toBe("45");
+  expect(m.p0_cycle_time_breaches).toBe("2");
+});
+
+test("allowed_files_test_bounces, mechanical_redesign_kills, and duplicate_head_checks_per_sha", () => {
+  const shaA = "a".repeat(40);
+  const shaB = "b".repeat(40);
+  const a1 = analyzePrComments([
+    { body: `Review: FAIL head=${shaA}\nClass: mechanical\nModified script/tests/foo.test.ts outside Allowed files.` },
+    { body: `Review: FAIL head=${shaA}\nClass: mechanical\nRedesign due: second FAIL.` },
+    { body: `Checks: PASS head=${shaA}` },
+    { body: `Checks: PASS head=${shaA}` },
+    { body: `Checks: PASS head=${shaA}` },
+    { body: `Checks: PASS head=${shaB}` },
+  ]);
+  expect(a1.reviewFailRounds).toBe(2);
+  expect(a1.allowedFilesTestBounce).toBe(true);
+  expect(a1.mechanicalRedesignKill).toBe(true);
+  expect(a1.duplicateChecksPassCount).toBe(1);
+  expect(a1.duplicateChecksPassMax).toBe(3);
+
+  // Different SHAs and design-only redesign must not trigger duplicate checks or mechanical kills.
+  const a2 = analyzePrComments([
+    { body: `Checks: PASS head=${shaA}` },
+    { body: `Checks: PASS head=${shaB}` },
+    { body: `Review: FAIL head=${shaB}\nClass: design\nRedesign due: architectural mismatch.` },
+  ]);
+  expect(a2.allowedFilesTestBounce).toBeUndefined();
+  expect(a2.mechanicalRedesignKill).toBeUndefined();
+  expect(a2.duplicateChecksPassCount).toBeUndefined();
+
+  const m = computeMetrics({
+    now: "2026-12-30T12:00:00Z",
+    prs: [
+      {
+        number: 18769,
+        title: "fix: checkout",
+        mergedAt: "2026-12-30T11:00:00Z",
+        labels: ["P0"],
+        firstChecksConclusion: "success",
+        closingIssue: null,
+        ...a1,
+      },
+    ],
+    closedUnmergedPrs: [
+      {
+        number: 18770,
+        title: "fix: killed mechanical",
+        closedAt: "2026-12-30T10:00:00Z",
+        mechanicalRedesignKill: true,
+        allowedFilesTestBounce: true,
+      },
+    ],
+    issues: [],
+  }, 7);
+  expect(m.allowed_files_test_bounces).toBe("2");
+  expect(m.mechanical_redesign_kills).toBe("2");
+  expect(m.duplicate_head_checks_per_sha).toBe("1");
+  expect(m.duplicate_head_checks_per_sha_max).toBe("3");
+});
+
+test("p0_overlap_downstream_starvation flags waiting P0 unblockers and ignores negative cases", () => {
+  const nowMs = Date.parse("2026-12-30T12:00:00Z");
+  const minsAgo = (m: number) => new Date(nowMs - m * 60000).toISOString();
+
+  const openIssues = [
+    // #10: P0 unblocker (2 open dependents #11, #12), waiting 35m behind claimed leaf #20 (0 deps) on src/auth.ts -> STARVED
+    {
+      number: 10,
+      createdAt: minsAgo(35),
+      labels: ["P0", "ready-for-agent"],
+      state: "OPEN" as const,
+      body: "## Allowed files\n- src/auth.ts\n- changelog.d/\n",
+    },
+    { number: 11, createdAt: minsAgo(30), labels: ["P0", "blocked"], state: "OPEN" as const, body: "Blocked by: #10" },
+    { number: 12, createdAt: minsAgo(25), labels: ["P1", "blocked"], state: "OPEN" as const, body: "## Blocked by\n- #10" },
+    // #20: claimed leaf overlapping src/auth.ts with 0 dependents
+    {
+      number: 20,
+      createdAt: minsAgo(40),
+      labels: ["P1", "status:\u9032\u884c\u4e2d"],
+      state: "OPEN" as const,
+      body: "## Allowed files\n- src/auth.ts\n",
+    },
+    // #30: P0 unblocker waiting only 15m (<=20m) -> NOT starved
+    {
+      number: 30,
+      createdAt: minsAgo(15),
+      labels: ["P0", "ready-for-agent"],
+      state: "OPEN" as const,
+      body: "## Allowed files\n- src/auth.ts\n",
+    },
+    { number: 31, createdAt: minsAgo(10), labels: ["P1", "blocked"], state: "OPEN" as const, body: "Blocked by #30" },
+    // #40: P0 in triage (not ready-for-agent) -> NOT starved
+    {
+      number: 40,
+      createdAt: minsAgo(60),
+      labels: ["P0", "needs-triage"],
+      state: "OPEN" as const,
+      body: "## Allowed files\n- src/auth.ts\n",
+    },
+    { number: 41, createdAt: minsAgo(50), labels: ["P1", "blocked"], state: "OPEN" as const, body: "Blocked by #40" },
+    // #50: P0 unblocker overlapping ONLY changelog.d/ -> NOT starved
+    {
+      number: 50,
+      createdAt: minsAgo(50),
+      labels: ["P0", "ready-for-agent"],
+      state: "OPEN" as const,
+      body: "## Allowed files\n- src/other.ts\n- changelog.d/\n",
+    },
+    { number: 51, createdAt: minsAgo(45), labels: ["P1", "blocked"], state: "OPEN" as const, body: "Blocked by #50" },
+    // #60: P0 unblocker already covered by an open PR (Closes #60) -> NOT starved
+    {
+      number: 60,
+      createdAt: minsAgo(50),
+      labels: ["P0", "ready-for-agent"],
+      state: "OPEN" as const,
+      body: "## Allowed files\n- src/auth.ts\n",
+    },
+    { number: 61, createdAt: minsAgo(45), labels: ["P1", "blocked"], state: "OPEN" as const, body: "Blocked by #60" },
+  ];
+
+  const openPrs = [
+    {
+      number: 600,
+      title: "fix: #60",
+      createdAt: minsAgo(10),
+      isDraft: false,
+      body: "Closes #60",
+      files: ["src/auth.ts"],
+    },
+  ];
+
+  expect(countP0OverlapStarvation(openIssues, openPrs, nowMs)).toBe(1);
+  const m = computeMetrics({ now: new Date(nowMs).toISOString(), prs: [], issues: [], openIssues, openPrs }, 7);
+  expect(m.p0_overlap_downstream_starvation).toBe("1");
 });
