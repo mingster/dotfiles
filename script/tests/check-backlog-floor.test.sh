@@ -108,16 +108,16 @@ JSON
 # acme/alpha: 10 issues, only 2 eligible (#1 and #8; #9 tests unrelated PR #9 & cross-repo ref, so #1, #8, #9 => 3 eligible)
 cat >"$FAKE/issues-acme_alpha.json" <<'JSON'
 [
-  {"number": 1, "title": "Eligible one", "labels": [{"name": "ready-for-agent"}], "assignees": []},
-  {"number": 2, "title": "In progress", "labels": [{"name": "ready-for-agent"}, {"name": "status:進行中"}], "assignees": []},
-  {"number": 3, "title": "Blocked hold", "labels": [{"name": "ready-for-agent"}, {"name": "blocked"}], "assignees": []},
-  {"number": 4, "title": "Assigned issue", "labels": [{"name": "ready-for-agent"}], "assignees": [{"login": "alice"}]},
-  {"number": 5, "title": "Closed by PR body", "labels": [{"name": "ready-for-agent"}], "assignees": []},
-  {"number": 6, "title": "Referenced by PR branch", "labels": [{"name": "ready-for-agent"}], "assignees": []},
-  {"number": 7, "title": "Needs triage hold", "labels": [{"name": "ready-for-agent"}, {"name": "needs-triage"}], "assignees": []},
-  {"number": 8, "title": "Eligible two", "labels": [{"name": "ready-for-agent"}, {"name": "P1"}], "assignees": []},
-  {"number": 9, "title": "Same num as unrelated PR and cross-repo ref", "labels": [{"name": "ready-for-agent"}], "assignees": []},
-  {"number": 10, "title": "Closed with full repo ref", "labels": [{"name": "ready-for-agent"}], "assignees": []}
+  {"number": 1, "title": "Eligible one", "body": "## Allowed files\n- src/f1.py\n", "labels": [{"name": "ready-for-agent"}], "assignees": []},
+  {"number": 2, "title": "In progress", "body": "## Allowed files\n- src/f2.py\n", "labels": [{"name": "ready-for-agent"}, {"name": "status:進行中"}], "assignees": []},
+  {"number": 3, "title": "Blocked hold", "body": "## Allowed files\n- src/f3.py\n", "labels": [{"name": "ready-for-agent"}, {"name": "blocked"}], "assignees": []},
+  {"number": 4, "title": "Assigned issue", "body": "## Allowed files\n- src/f4.py\n", "labels": [{"name": "ready-for-agent"}], "assignees": [{"login": "alice"}]},
+  {"number": 5, "title": "Closed by PR body", "body": "## Allowed files\n- src/f5.py\n", "labels": [{"name": "ready-for-agent"}], "assignees": []},
+  {"number": 6, "title": "Referenced by PR branch", "body": "## Allowed files\n- src/f6.py\n", "labels": [{"name": "ready-for-agent"}], "assignees": []},
+  {"number": 7, "title": "Needs triage hold", "body": "## Allowed files\n- src/f7.py\n", "labels": [{"name": "ready-for-agent"}, {"name": "needs-triage"}], "assignees": []},
+  {"number": 8, "title": "Eligible two", "body": "## Allowed files\n- src/f8.py\n", "labels": [{"name": "ready-for-agent"}, {"name": "P1"}], "assignees": []},
+  {"number": 9, "title": "Same num as unrelated PR and cross-repo ref", "body": "## Allowed files\n- src/f9.py\n", "labels": [{"name": "ready-for-agent"}], "assignees": []},
+  {"number": 10, "title": "Closed with full repo ref", "body": "## Allowed files\n- src/f10.py\n", "labels": [{"name": "ready-for-agent"}], "assignees": []}
 ]
 JSON
 cat >"$FAKE/prs-acme_alpha.json" <<'JSON'
@@ -131,7 +131,7 @@ JSON
 # acme/beta: 1 eligible issue, no local root -> falls back to gh api tree lookup
 cat >"$FAKE/issues-acme_beta.json" <<'JSON'
 [
-  {"number": 21, "title": "Beta ready", "labels": [{"name": "ready-for-agent"}], "assignees": []}
+  {"number": 21, "title": "Beta ready", "body": "## Allowed files\n- src/b21.py\n", "labels": [{"name": "ready-for-agent"}], "assignees": []}
 ]
 JSON
 echo '[]' >"$FAKE/prs-acme_beta.json"
@@ -335,7 +335,7 @@ cat >"$TMP/config-default-floor.json" <<JSON
 JSON
 ready_issues() {
   python3 -c 'import json, sys
-print(json.dumps([{"number": n, "title": f"Ready {n}", "labels": [{"name": "ready-for-agent"}], "assignees": []} for n in range(1, int(sys.argv[1]) + 1)]))' "$1"
+print(json.dumps([{"number": n, "title": f"Ready {n}", "body": f"## Allowed files\n- src/r{n}.py\n- changelog.d/\n", "labels": [{"name": "ready-for-agent"}], "assignees": []} for n in range(1, int(sys.argv[1]) + 1)]))' "$1"
 }
 ready_issues 15 >"$FAKE/issues-acme_delta.json"
 run --config "$TMP/config-default-floor.json"
@@ -373,6 +373,30 @@ if [ "$rc" -eq 2 ] && grep -qiF "expected JSON list" <<<"$out"; then
   ok "non-list JSON from gh issue list exits 2"
 else
   bad "non-list JSON (rc=$rc, $out)"
+fi
+
+# Disjoint startable supply (#3280): overlapping ready issues collapse, open PR files and claimed issues subtract, changelog.d/ does not collapse
+cat >"$FAKE/issues-acme_overlap.json" <<'JSON'
+[
+  {"number": 1, "title": "Shared A", "body": "## Allowed files\n- src/shared.py\n- changelog.d/\n", "labels": [{"name": "ready-for-agent"}], "assignees": []},
+  {"number": 2, "title": "Shared B", "body": "## Allowed files\n- src/shared.py\n- changelog.d/\n", "labels": [{"name": "ready-for-agent"}], "assignees": []},
+  {"number": 3, "title": "Blocked by open PR", "body": "## Allowed files\n- src/pr_file.py\n", "labels": [{"name": "ready-for-agent"}], "assignees": []},
+  {"number": 4, "title": "Blocked by claimed issue", "body": "## Allowed files\n- src/claimed_file.py\n", "labels": [{"name": "ready-for-agent"}], "assignees": []},
+  {"number": 5, "title": "Disjoint with changelog", "body": "## Allowed files\n- src/unique.py\n- changelog.d/\n", "labels": [{"name": "ready-for-agent"}], "assignees": []},
+  {"number": 6, "title": "Claimed holder", "body": "## Allowed files\n- src/claimed_file.py\n", "labels": [{"name": "status:進行中"}], "assignees": []}
+]
+JSON
+cat >"$FAKE/prs-acme_overlap.json" <<'JSON'
+[
+  {"number": 99, "title": "Active PR", "body": "", "headRefName": "dev/active", "state": "OPEN", "files": [{"path": "src/pr_file.py"}]}
+]
+JSON
+run --config "$TMP/config.json" --repo acme/overlap --floor 3
+if [ "$rc" -eq 1 ] && grep -qF "backlog floor: 2 unassigned ready-for-agent across 1 repo(s) (floor 3, target 24)" <<<"$out" \
+  && grep -qF "STATUS: UNDER FLOOR (supply 2 < floor 3;" <<<"$out"; then
+  ok "disjoint startable supply collapses overlapping issues, subtracts open PR & claimed overlaps, and ignores changelog.d/"
+else
+  bad "disjoint startable supply (rc=$rc, $out)"
 fi
 
 echo "pass=$pass fail=$fail"

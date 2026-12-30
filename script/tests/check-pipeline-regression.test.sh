@@ -21,14 +21,15 @@ if ! out=$(bash "$runner" --help 2>&1); then
 fi
 grep -qF "check-pipeline-regression.sh" <<<"$out" || bad "--help missing script name"
 
-# 2. Clean repo passes all 11 invariants.
+# 2. Clean repo passes all 12 invariants.
 if ! out=$(bash "$runner" --root "$repo" 2>&1); then
   bad "clean repo failed: $out"
 else
   grep -qF "pipeline-regression: PASS" <<<"$out" || bad "missing PASS summary: $out"
   for inv in pr-body-gate checks-pass-triggers-review cross-family-strong-review fleet-watch-wake-and-unpark backlog-supply-floor \
     issue-scan-no-budget-death-spiral backlog-sweep-pending-self-heal auto-scale-and-starvation-alarm \
-    pr-close-priority-and-caps agy-wave-fit-and-babysit-traps daily-brief-pr-close-metrics; do
+    pr-close-priority-and-caps agy-wave-fit-and-babysit-traps daily-brief-pr-close-metrics \
+    supply-fairness-and-unlabeled-guard; do
     grep -qF "PASS: $inv" <<<"$out" || bad "missing PASS line for $inv: $out"
   done
 fi
@@ -198,6 +199,15 @@ expect_break parked-never-unparks fleet-watch.py "parked.pop(park_key, None)" "r
   agy-wave-fit-and-babysit-traps & pids+=($!)
 expect_break brief-missing-close-metrics self-regression-daily-brief.py "out += pr_close_time_lines(github)" "pass" \
   daily-brief-pr-close-metrics & pids+=($!)
+expect_break supply-ignores-shared-paths fleet-watch.py "return _paths_overlap_ignoring_shared(paths_a, paths_b, config)" \
+  "return any(_paths_meet(a, b) for a in paths_a for b in paths_b)" supply-fairness-and-unlabeled-guard & pids+=($!)
+expect_break refill-starves-secondary fleet-watch.py "return [repo for _idx, repo in indexed]" \
+  "return list(unexhausted_repos or ())" supply-fairness-and-unlabeled-guard & pids+=($!)
+expect_break audit-pm-silences-alarm fleet-watch.py "_is_live_backlog_refill_worker(w, state) for w in workers or ()" \
+  "isinstance(w, dict) and str(w.get('_task_title') or '').endswith('|architect-pm') and worker_row_is_live(w) for w in workers or ()" \
+  supply-fairness-and-unlabeled-guard & pids+=($!)
+expect_break heavy-job-not-skipped fleet-watch.py "if kind in _HEAVY_ALONE_JOB_KINDS or (is_local and owner == 'head-checks'):" \
+  "if False:" supply-fairness-and-unlabeled-guard & pids+=($!)
 for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
 
 [ "$fail" -eq 0 ] && echo "check-pipeline-regression.test: PASS"

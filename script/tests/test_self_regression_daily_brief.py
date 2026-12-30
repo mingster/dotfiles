@@ -249,13 +249,15 @@ class DailyBriefTest(unittest.TestCase):
                 self.assertIn(f"did not finish (exit {code})", self.section(text, "Degraded mode"))
 
     def test_capacity_section_states_the_target_and_ready_work(self):
-        ready = [{**issue(40 + n, f"feat: unit {n}"), "labels": [{"name": "ready-for-agent"}]} for n in range(15)]
+        ready = [{**issue(40 + n, f"feat: unit {n}"), "body": f"## Allowed files\n- src/unit_{n}.py\n- changelog.d/\n",
+                  "labels": [{"name": "ready-for-agent"}]} for n in range(15)]
         self.github({"mingster/dotfiles": {"issue open": ready}})
         cap = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
         self.assertIn("fill every free fleet slot", cap)
         self.assertIn('`target_workers: "auto"`, `max_workers: "auto"`', cap)
         self.assertNotRegex(cap, r"\d+ to \d+ (?:concurrent workers|builders)")
         self.assertIn("Ready work: 15 open ready-for-agent issues, which meets the floor.", cap)
+        self.assertIn("Unlabeled open issues: 0.", cap)
         self.assertIn("Bottlenecks: 0\n\nNone seen.", cap)
         self.assertIn("dispatches a fix for each bottleneck", cap)
 
@@ -280,11 +282,14 @@ class DailyBriefTest(unittest.TestCase):
 
     def test_partial_read_never_claims_the_backlog_floor_was_missed(self):
         self.github({"fail": ["example-org/app"],
-                     "mingster/dotfiles": {"issue open": [{**issue(40, "feat: a"), "labels": [{"name": "ready-for-agent"}]}]}})
+                     "mingster/dotfiles": {"issue open": [{**issue(40, "feat: a"), "body": "## Allowed files\n- src/a.py\n",
+                                                           "labels": [{"name": "ready-for-agent"}]}]}})
         text = self.brief(CLEAN)
         cap = self.section(text, "Fleet capacity and bottlenecks")
         self.assertIn("Ready work: at least 1 open ready-for-agent issues. The floor cannot be checked until every repo "
                       "is read (1 of 2 read).", cap)
+        self.assertIn("Unlabeled open issues: at least 0 (1 of 2 repos read).", cap)
+        self.assertNotIn("Unlabeled open issues: 0.", cap)
         self.assertNotIn("under the floor", cap)
         self.assertNotIn("backlog_floor", cap)
         self.assertIn("Fleet bottlenecks: 0.", self.call.read_text())
@@ -415,6 +420,45 @@ class DailyBriefTest(unittest.TestCase):
         self.assertIn("[mingster/dotfiles#501](https://example.test/pull/501) stale pr (125m open)", cap)
         self.assertNotIn("#502", cap)
         self.assertNotIn("#503", cap)
+
+    def test_disjoint_startable_supply_and_unlabeled_issues_alert(self):
+        opened = [
+            # 3 issues on same file -> collapse to 1
+            {**issue(1, "feat: shared a"), "body": "## Allowed files\n- src/shared.py\n- changelog.d/\n", "labels": [{"name": "ready-for-agent"}]},
+            {**issue(2, "feat: shared b"), "body": "## Allowed files\n- src/shared.py\n- changelog.d/\n", "labels": [{"name": "ready-for-agent"}]},
+            {**issue(3, "feat: shared c"), "body": "## Allowed files\n- src/shared.py\n", "labels": [{"name": "ready-for-agent"}]},
+            # 1 blocked by open PR file, 1 blocked by claimed issue, 1 disjoint -> total ready = 2 (< 15)
+            {**issue(4, "feat: pr blocked"), "body": "## Allowed files\n- src/pr_file.py\n", "labels": [{"name": "ready-for-agent"}]},
+            {**issue(5, "feat: claimed blocked"), "body": "## Allowed files\n- src/claimed.py\n", "labels": [{"name": "ready-for-agent"}]},
+            {**issue(6, "feat: unique"), "body": "## Allowed files\n- src/unique.py\n- changelog.d/\n", "labels": [{"name": "ready-for-agent"}]},
+            {**issue(7, "feat: claimed"), "body": "## Allowed files\n- src/claimed.py\n", "labels": [{"name": "status:\u9032\u884c\u4e2d"}]},
+            # Unlabeled open issues (no workflow state label) -> MUST be flagged!
+            {**issue(18079, "P0 bug no state", label="P0"), "labels": [{"name": "P0"}, {"name": "bug"}]},
+            {**issue(18092, "Bare issue"), "labels": []},
+            # Workflow-labeled issues -> MUST NOT be flagged as unlabeled!
+            {**issue(201, "Tracking"), "labels": [{"name": "tracking"}]},
+            {**issue(202, "Blocked"), "labels": [{"name": "blocked"}]},
+            {**issue(203, "Triage"), "labels": [{"name": "needs-triage"}]},
+            {**issue(204, "Human"), "labels": [{"name": "ready-for-human"}]},
+        ]
+        self.github({
+            "mingster/dotfiles": {
+                "issue open": opened,
+                "pr open": [
+                    {"number": 700, "title": "active pr", "url": "https://example.test/pull/700",
+                     "headRefName": "dev/700", "mergeable": "MERGEABLE", "createdAt": ago(0.2), "isDraft": False,
+                     "body": "", "files": [{"path": "src/pr_file.py"}]},
+                ],
+            },
+        })
+        cap = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
+        self.assertIn("Ready work: 2 open ready-for-agent issues, which is under the floor.", cap)
+        self.assertIn("Unlabeled open issues: 2.", cap)
+        self.assertIn("`unlabeled_issues`", cap)
+        self.assertIn("#18079", cap)
+        self.assertIn("#18092", cap)
+        for safe in ("#201", "#202", "#203", "#204"):
+            self.assertNotIn(safe, cap)
 
     def test_pr_close_time_metrics_degrade_when_gh_fails(self):
         self.github({"fail": ["mingster/dotfiles", "example-org/app"]})

@@ -61,6 +61,38 @@ CAPACITY_TARGET = ("fill every free fleet slot whenever ready work allows, sized
                    "headroom, warm cross-family verifiers on the coordinator, and one release or walk lane.")
 READY_FLOOR = 15
 READY_LABEL = "ready-for-agent"
+CLAIM_LABEL = "status:\u9032\u884c\u4e2d"
+WORKFLOW_STATE_LABELS = frozenset((
+    READY_LABEL,
+    "needs-triage",
+    "ready-for-human",
+    CLAIM_LABEL,
+    "blocked",
+    "tracking",
+    "owner",
+    "deferred",
+    "needs-elon",
+    "needs-redesign",
+    "status:\u7b49\u4f60\u6c7a\u5b9a",
+))
+_FW_CACHE = {}
+
+
+def _load_fleet_watch():
+    if "mod" not in _FW_CACHE:
+        path = HERE / "fleet-watch.py"
+        mod = None
+        if path.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location("_brief_fleet_watch", path)
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[spec.name] = mod
+                    spec.loader.exec_module(mod)
+            except Exception:
+                mod = None
+        _FW_CACHE["mod"] = mod
+    return _FW_CACHE["mod"]
 # Audit findings and warnings that hold the fleet under capacity, each with the fix to dispatch.
 BOTTLENECKS = (
     (re.compile(r"pr_cycle_time", re.I), "pr_cycle_time",
@@ -96,7 +128,8 @@ class GitHub:
     backlog: list = field(default_factory=list)
     read: int = 0
     notes: list = field(default_factory=list)
-    ready: int = 0  # open ready-for-agent issues in the repos read
+    ready: int = 0  # disjoint startable open ready-for-agent issues in the repos read
+    unlabeled_issues: list = field(default_factory=list)  # open issues with no workflow state label
     conflicts: list = field(default_factory=list)  # open PRs GitHub marks CONFLICTING
     conflicts_read: int = 0
     open_prs_over_60m: list = field(default_factory=list)  # open non-draft PRs older than 60 minutes
@@ -183,13 +216,15 @@ def priority(row):
     return min((name for name in names if re.fullmatch(r"P[0-3]", name)), default="no priority")
 
 
-def read_github(repos, now):
+def read_github(repos, now, config=None):
     result = GitHub()
     since = now - WINDOW
     stamp = since.strftime("%Y-%m-%dT%H:%M:%SZ")
     deadline = time.monotonic() + GH_BUDGET
-    issue_fields = "number,title,url,createdAt,labels"
+    issue_fields = "number,title,url,createdAt,labels,body,assignees"
     issues, pulls = {}, []
+    fw = _load_fleet_watch()
+    state_labels = getattr(fw, "WORKFLOW_STATE_LABELS", WORKFLOW_STATE_LABELS) if fw is not None else WORKFLOW_STATE_LABELS
     for repo in repos:
         try:
             opened = gh_list(["issue", "list", "--repo", repo, "--state", "open", "--json", issue_fields], deadline)
@@ -201,13 +236,14 @@ def read_github(repos, now):
             result.notes.append(f"gh: {repo} was not read ({exc}).")
             continue
         result.read += 1
-        result.ready += sum(1 for row in opened if READY_LABEL in {label.get("name") for label in row.get("labels") or []})
+        repo_prs = []
         try:
             prs = gh_list(["pr", "list", "--repo", repo, "--state", "open", "--json",
-                           "number,title,url,headRefName,mergeable,createdAt,isDraft"], deadline)
+                           "number,title,url,headRefName,mergeable,createdAt,isDraft,body,files"], deadline)
         except RuntimeError as exc:
-            result.notes.append(f"gh: open PRs in {repo} were not read for conflicts ({exc}).")
+            result.notes.append(f"gh: open PRs in {repo} were not read for conflicts or overlap-adjusted supply ({exc}).")
         else:
+            repo_prs = prs
             result.conflicts_read += 1
             result.conflicts += [{**row, "repo": repo} for row in prs if row.get("mergeable") == "CONFLICTING"]
             for row in prs:
@@ -219,6 +255,27 @@ def read_github(repos, now):
                 age_minutes = (now - created).total_seconds() / 60.0
                 if age_minutes > 60.0:
                     result.open_prs_over_60m.append({**row, "repo": repo, "age_minutes": age_minutes})
+
+        ready_rows = []
+        claimed_rows = []
+        for row in opened:
+            labels = {label.get("name") for label in row.get("labels") or [] if isinstance(label, dict) and label.get("name")}
+            if not (labels & state_labels):
+                result.unlabeled_issues.append({**row, "repo": repo})
+            if CLAIM_LABEL in labels:
+                claimed_rows.append(row)
+            if READY_LABEL in labels and not row.get("assignees"):
+                ready_rows.append(row)
+        if fw is not None and hasattr(fw, "ready_supply"):
+            result.ready += fw.ready_supply(
+                [(repo, row) for row in ready_rows],
+                lambda _r, _i: False,
+                claimed_by_repo={repo: claimed_rows},
+                prs_by_repo={repo: repo_prs},
+                config=config,
+            )
+        else:
+            result.ready += len(ready_rows)
         if LIST_LIMIT in (len(opened), len(closed), len(merged)):
             result.notes.append(f"gh: {repo} hit the {LIST_LIMIT} row limit, so its counts may be low.")
         for row in opened + closed:
@@ -239,6 +296,7 @@ def read_github(repos, now):
         if created is not None and merged_at is not None and merged_at >= created:
             result.pr_close_minutes.append((merged_at - created).total_seconds() / 60.0)
     result.open_prs_over_60m.sort(key=lambda row: -row["age_minutes"])
+    result.unlabeled_issues.sort(key=lambda row: (priority(row) == "no priority", priority(row), row.get("number") or 0))
 
     result.filed = [row for row in issues.values()
                     if FILED_TITLE_RE.match(row["title"]) and in_window(row.get("createdAt"))]
@@ -293,6 +351,14 @@ def bottlenecks(audit, github, repos):
             and not any(name == "backlog_floor" for name, _, _ in found):
         remedy = next(remedy for _, name, remedy in BOTTLENECKS if name == "backlog_floor")
         found.append(("backlog_floor", f"{github.ready} open {READY_LABEL} issues, floor {READY_FLOOR}", remedy))
+    if github.unlabeled_issues:
+        shown = ", ".join(link(row) for row in github.unlabeled_issues[:TOP_BACKLOG])
+        more = f" (+{len(github.unlabeled_issues) - TOP_BACKLOG} more)" if len(github.unlabeled_issues) > TOP_BACKLOG else ""
+        found.append((
+            "unlabeled_issues",
+            f"{len(github.unlabeled_issues)} open issue(s) with no workflow state label: {shown}{more}",
+            "run issue-label-gate.sh --apply on the affected repo(s) and triage them",
+        ))
     for row in github.conflicts:
         found.append(("conflicting_pr", f"{link(row)} on `{row.get('headRefName') or '?'}`",
                       "tell its builder to merge origin/main now; CI does not run on a conflicting PR"))
@@ -349,6 +415,18 @@ def capacity_lines(audit, github, repos):
                        f"until every repo is read ({github.read} of {len(repos)} read).")
     if github.conflicts_read == 0:
         out.append("Conflicting PRs: unknown, open PRs could not be read.")
+    if github.read == 0:
+        out.append("Unlabeled open issues: unknown, gh could not be read.")
+    elif github.read < len(repos):
+        out.append(f"Unlabeled open issues: at least {len(github.unlabeled_issues)} ({github.read} of {len(repos)} repos read).")
+        for row in github.unlabeled_issues[:TOP_BACKLOG]:
+            out.append(f"- {priority(row)}: {link(row)}")
+    elif not github.unlabeled_issues:
+        out.append("Unlabeled open issues: 0.")
+    else:
+        out.append(f"Unlabeled open issues: {len(github.unlabeled_issues)}.")
+        for row in github.unlabeled_issues[:TOP_BACKLOG]:
+            out.append(f"- {priority(row)}: {link(row)}")
     out += pr_close_time_lines(github)
     found = bottlenecks(audit, github, repos)
     out += ["", f"Bottlenecks: {len(found)}", ""]
@@ -455,7 +533,7 @@ def main(argv=None):
     if not audit.finished:
         notes.append(f"audit: team-audit.sh did not finish (exit {args.audit_exit}), so findings may be missing.")
     config, repos = load_config(notes)
-    github = read_github(repos, now)
+    github = read_github(repos, now, config=config)
     notes += github.notes
 
     try:

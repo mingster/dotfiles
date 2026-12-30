@@ -7865,6 +7865,64 @@ def _fetch_all_open(kind, repo, fields, run):
     return rows if isinstance(rows, list) and len(rows) < 1000 else None
 
 
+WORKFLOW_STATE_LABELS = ISSUE_HOLD_LABELS | frozenset((
+    'ready-for-agent', 'ready-for-human', ISSUE_CLAIM_LABEL, 'status:\u7b49\u4f60\u6c7a\u5b9a',
+))
+
+
+def unlabeled_open_issues(issues):
+    """Open issues carrying no workflow state label (ready-for-agent, needs-triage, ready-for-human, status:進行中,
+    blocked, tracking, or other hold labels), sorted by priority then number (#3280)."""
+    found = []
+    for row in issues or ():
+        if not isinstance(row, dict) or row.get('number') is None or 'pull_request' in row:
+            continue
+        labels = _issue_label_names(row)
+        if not (labels & WORKFLOW_STATE_LABELS):
+            found.append(row)
+    def _p_rank(row):
+        return min(
+            (int(lbl[1]) for lbl in _issue_label_names(row) if len(lbl) == 2 and lbl[0] == 'P' and lbl[1].isdigit()),
+            default=9,
+        )
+    found.sort(key=lambda r: (_p_rank(r), int(r['number'])))
+    return found
+
+
+def unlabeled_issues_line(repo, issues):
+    """One clear alert line when ``repo`` has open issues missing all workflow state labels, else None (#3280)."""
+    if not issues:
+        return None
+    shown = ', '.join('#%s' % row['number'] for row in issues[:10])
+    more = ' (+%d more)' % (len(issues) - 10) if len(issues) > 10 else ''
+    return (
+        'unlabeled_issues: %s has %d open issue(s) with no workflow state label (%s%s); '
+        'run issue-label-gate.sh --apply --repo %s'
+        % (repo, len(issues), shown, more, repo)
+    )
+
+
+def unlabeled_issues_notices(config, state, now, list_open=None, log_bits=None):
+    """Flag open issues missing every workflow state label so none falls into a silent backlog black hole (#3280)."""
+    notices = []
+    fetcher = fetch_open_issue_rows if list_open is None else list_open
+    for repo in (config.get('issue_scan') or {}).get('repos') or []:
+        rows = fetcher(repo)
+        if not isinstance(rows, list):
+            if log_bits is not None:
+                log_bits.append('unlabeled_list_failed=%s' % repo)
+            continue
+        flagged = unlabeled_open_issues(rows)
+        if not flagged:
+            continue
+        if log_bits is not None:
+            log_bits.append('unlabeled_issues=%s:%d' % (repo, len(flagged)))
+        line = unlabeled_issues_line(repo, flagged)
+        if line:
+            notices.append(Relisted(line, 'unlabeled_issues|%s' % repo))
+    return notices
+
+
 def fetch_open_issue_rows(repo, run=subprocess.run):
     return _fetch_all_open('issue', repo, 'number,body,labels', run)
 
@@ -9578,13 +9636,22 @@ _DEFAULT_OVERLAP_SHARED_PATHS = (
 
 def _is_overlap_shared_path(path, config=None):
     """True when ``path`` matches a shared append-only glob (locales, changelog.d/, or overlap_shared_paths)."""
-    norm = str(path or '').lstrip('./')
+    norm = str(path or '').strip()
+    while norm.startswith('./'):
+        norm = norm[2:]
     globs = list(_DEFAULT_OVERLAP_SHARED_PATHS)
     configured = config.get('overlap_shared_paths') if isinstance(config, dict) else None
     if isinstance(configured, list):
         globs.extend(str(g) for g in configured if isinstance(g, str) and g.strip())
-    for glob in globs:
+    for raw_glob in globs:
+        glob = raw_glob.strip()
+        while glob.startswith('./'):
+            glob = glob[2:]
+        if not glob:
+            continue
         if fnmatch.fnmatchcase(norm, glob):
+            return True
+        if glob.endswith('/') and (fnmatch.fnmatchcase(norm, glob + '*') or fnmatch.fnmatchcase(norm, glob[:-1])):
             return True
     return False
 
@@ -9655,21 +9722,23 @@ def _issue_conflict_key(row):
     return bundles, issue_scan_allowed_paths(row)
 
 
-def _conflict_keys_meet(key_a, key_b):
+def _conflict_keys_meet(key_a, key_b, config=None):
     bundles_a, paths_a = key_a
     bundles_b, paths_b = key_b
     if bundles_a & bundles_b:
         return True
-    return not paths_a or not paths_b or any(_paths_meet(a, b) for a in paths_a for b in paths_b)
+    if not paths_a or not paths_b:
+        return True
+    return _paths_overlap_ignoring_shared(paths_a, paths_b, config)
 
 
-def issue_starts_conflict(repo, row, other_repo, other_row):
-    """True when two issue starts must not overlap (#2702, #3259): same repo with shared files,
+def issue_starts_conflict(repo, row, other_repo, other_row, config=None):
+    """True when two issue starts must not overlap (#2702, #3259, #3280): same repo with shared non-exempt files,
     a shared bundle issue, or a file list that names nothing. Different repos never conflict:
     worker-startup.sh allows another repo alongside dotfiles when FLEET_WATCH_DOTFILES_LANE=scheduled (#3185)."""
     if repo != other_repo:
         return False
-    return _conflict_keys_meet(_issue_conflict_key(row), _issue_conflict_key(other_row))
+    return _conflict_keys_meet(_issue_conflict_key(row), _issue_conflict_key(other_row), config=config)
 
 
 def start_may_take_grok(command):
@@ -10057,6 +10126,18 @@ def _backlog_sweep_worker_matches(worker, dispatch_id):
     return title.startswith(_BACKLOG_SWEEP_TITLE) or name == 'backlog-architect-pm'
 
 
+def _is_live_backlog_refill_worker(worker, state=None):
+    """True only for a live backlog-refill/triage PM (#0|architect-pm, backlog-architect-pm, or recorded refill
+    dispatch), never an unrelated audit/issue PM (#3280)."""
+    if not isinstance(worker, dict) or not worker_row_is_live(worker):
+        return False
+    run = (state or {}).get('issue_scan_backlog_sweep_run')
+    run_did = str(run.get('dispatch_id') or '') if isinstance(run, dict) else ''
+    if run_did and _backlog_sweep_worker_matches(worker, run_did):
+        return True
+    return _backlog_sweep_worker_matches(worker, '')
+
+
 def heal_backlog_sweep_pending(state, now, workers):
     """Clear a refill's pending flag that outlived its start, and return its log bits (#3273).
 
@@ -10281,17 +10362,118 @@ def build_backlog_sweep_command(config, repo, agent, model, supply=0, placement=
     return command
 
 
-def local_host_block_reason(host, config, admission, extra_starts, host_loads=None, local_waiting=0):
-    """None when the local host can take one more start under admission, hardware headroom and host cap (#3239, #3259)."""
+HEAVY_JOBS_FRESH_SECONDS = 900  # heavy_jobs report stays valid for 15 minutes (~3 passes)
+_HEAVY_YES_RE = re.compile(r'^\s*Heavy:\s*yes\b', re.I | re.M)
+# Only true heavy-alone process kinds count (#2068, #2292); plain unit tests (`tests`), `tsc`, and `build` never block.
+_HEAVY_ALONE_JOB_KINDS = frozenset(('xcodebuild', 'simulator', 'emulator', 'gradle', 'playwright', 'deploy'))
+
+
+def _issue_is_heavy(row):
+    """True when an issue brief carries a `Heavy: yes` line (#2292, #3280)."""
+    if not isinstance(row, dict):
+        return False
+    return bool(_HEAVY_YES_RE.search(issue_scan_brief_text(row)))
+
+
+def _host_heavy_job_reason(
+    host, config, state, now, workers=(), waiting_items=(),
+    starting_heavy=False, host_occupied=0, started_heavy_hosts=(),
+):
+    """Reason string when ``host`` cannot take this start under the heavy-job-alone rule, else None (#2229, #2292, #3280).
+
+    Matches worker-placement.py:
+    - Coordinator host (`is_local`): runs small jobs OR 1 heavy job, never both (a running heavy job blocks any new
+      start, and a `Heavy: yes` start cannot share the coordinator with existing workers).
+    - Remote host: only a `Heavy: yes` start is blocked when another heavy job already runs there; plain unit tests
+      (`tests`), `tsc`, or unowned (`no live worker`) processes never block any start.
+    """
+    is_local = _is_local_coordinator_host(host, config)
+    if not is_local and not starting_heavy:
+        return None
+    if is_local and starting_heavy and host_occupied > 0:
+        return 'heavy_job:coordinator_busy'
+
+    target_key = _host_start_key(host, config).lower()
+    aliases = {str(host or '').lower(), target_key}
+    if is_local:
+        aliases.add('local')
+        local_name = (config.get('local_host') or '').strip().lower()
+        if local_name:
+            aliases.add(local_name)
+
+    if started_heavy_hosts and (aliases & {str(h).lower() for h in started_heavy_hosts}):
+        return 'heavy_job:started'
+
+    report = (state or {}).get('heavy_jobs') if isinstance(state, dict) else None
+    if isinstance(report, dict):
+        at = report.get('at')
+        fresh = True
+        if at is not None and now is not None:
+            try:
+                fresh = (float(now) - float(at)) <= HEAVY_JOBS_FRESH_SECONDS
+            except (TypeError, ValueError):
+                fresh = False
+        if fresh:
+            hosts_map = report.get('hosts')
+            if isinstance(hosts_map, dict):
+                for h_name, info in hosts_map.items():
+                    if not isinstance(info, dict):
+                        continue
+                    h_env = str(info.get('env') or '').strip().lower()
+                    if str(h_name).strip().lower() not in aliases and (not h_env or h_env not in aliases):
+                        continue
+                    for job in info.get('jobs') or ():
+                        if not isinstance(job, dict):
+                            continue
+                        owner = str(job.get('worker') or '').strip()
+                        kind = str(job.get('kind') or '').strip().lower()
+                        if not owner or owner == 'no live worker':
+                            continue
+                        if kind in _HEAVY_ALONE_JOB_KINDS or (is_local and owner == 'head-checks'):
+                            return 'heavy_job:%s' % (kind or owner)
+
+    for w in workers or ():
+        if not isinstance(w, dict) or not worker_row_is_live(w):
+            continue
+        is_heavy_w = bool(w.get('heavy')) or bool(_HEAVY_YES_RE.search(str(w.get('_task_spec') or '')))
+        if not is_heavy_w:
+            continue
+        w_host = (w.get('_host') or projection_host_id(w) or '').strip().lower() or 'local'
+        w_key = _host_start_key(w_host, config).lower()
+        if w_host in aliases or w_key in aliases:
+            return 'heavy_job:worker'
+
+    for item in waiting_items or ():
+        item_host = item.placement[0] if getattr(item, 'placement', None) else 'local'
+        item_key = _host_start_key(item_host, config).lower()
+        if (item_host.lower() in aliases or item_key in aliases) and _issue_is_heavy(getattr(item, 'row', None)):
+            return 'heavy_job:wave'
+
+    return None
+
+
+def local_host_block_reason(
+    host, config, admission, extra_starts, host_loads=None, local_waiting=0,
+    state=None, now=None, workers=(), waiting_items=(), starting_heavy=False, started_heavy_hosts=(),
+):
+    """None when the local host can take one more start under admission, heavy-job-alone, hardware headroom and host cap (#3239, #3259, #3280)."""
     if isinstance(admission, dict) and not admission.get('admitted', True):
         return refusal_token(admission.get('reason') or 'unknown') or 'load'
+    base_occupied = (admission.get('occupied') or 0) if isinstance(admission, dict) else 0
     pending_local = max(extra_starts, pass_host_started(host, config)) + local_waiting
+    heavy_why = _host_heavy_job_reason(
+        host, config, state, now, workers=workers, waiting_items=waiting_items,
+        starting_heavy=starting_heavy, host_occupied=base_occupied + pending_local,
+        started_heavy_hosts=started_heavy_hosts,
+    )
+    if heavy_why:
+        return heavy_why
     effective_loads = pass_host_loads(host_loads)
     host_key = _host_start_key(host, config)
     if isinstance(effective_loads, dict) and host_key in effective_loads:
         local_hw = hardware_host_headroom(
             host_key, config, effective_loads,
-            occupied=(admission.get('occupied') or 0) if isinstance(admission, dict) else 0,
+            occupied=base_occupied,
             pending=pending_local,
         )
         if local_hw['breached'] or (local_hw['addable'] is not None and local_hw['addable'] <= 0):
@@ -10301,13 +10483,34 @@ def local_host_block_reason(host, config, admission, extra_starts, host_loads=No
     return None
 
 
+def order_refill_repos(unexhausted_repos, state=None, supply_by_repo=None):
+    """Order refill repos fairly: lowest startable ready_supply first, then least-recently refilled, then config order (#3280)."""
+    repo_at = (state or {}).get('issue_scan_backlog_sweep_repo_at') if isinstance(state, dict) else None
+    if not isinstance(repo_at, dict):
+        repo_at = {}
+
+    def _last_at(repo):
+        try:
+            return float(repo_at.get(repo) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    indexed = list(enumerate(unexhausted_repos or ()))
+    if isinstance(supply_by_repo, dict):
+        indexed.sort(key=lambda pair: (int(supply_by_repo.get(pair[1], 0)), _last_at(pair[1]), pair[0]))
+    else:
+        indexed.sort(key=lambda pair: (_last_at(pair[1]), pair[0]))
+    return [repo for _idx, repo in indexed]
+
+
 def prepare_backlog_sweep(
     config, state, now, repos, supply, host, admission, extra_starts, workers,
     pick_fn=None, triage_started=False, place_remote=None, host_loads=None,
     waiting_items=(), check_budget=True, extra_cost=0.0, floor_wave=False,
     list_needs_triage=None, list_backlog=None, persist_state=None, unexhausted_repos=None,
+    supply_by_repo=None,
 ):
-    """Validate every refill guard and build a RefillPlan, or return (None, skip_log_bits) (#2613, #2943, #3259)."""
+    """Validate every refill guard and build a RefillPlan, or return (None, skip_log_bits) (#2613, #2943, #3259, #3280)."""
     scan = config.get('issue_scan') or {}
     if any((state.get('issue_scan_pending') or {}).values()):
         return None, ['backlog_sweep_skip_issue_pending']
@@ -10328,6 +10531,7 @@ def prepare_backlog_sweep(
         unexhausted_repos = [r for r in rooted if r in unexhausted_repos]
     if not unexhausted_repos:
         return None, ['backlog_sweep_skip_exhausted']
+    unexhausted_repos = order_refill_repos(unexhausted_repos, state=state, supply_by_repo=supply_by_repo)
     interval = scan.get('backlog_sweep_interval_seconds', _BACKLOG_SWEEP_INTERVAL)
     if not issue_scan_backlog_sweep_due(state, now, interval):
         return None, ['backlog_sweep_skip_recent']
@@ -10335,10 +10539,7 @@ def prepare_backlog_sweep(
         return None, ['backlog_sweep_skip_pending']
     # worker-startup.sh refuses a second live architect-pm on #0. The workers list predates this pass, so it misses
     # a triage worker started a moment ago.
-    if triage_started or any(
-        isinstance(w, dict) and str(w.get('_task_title') or '').startswith(_BACKLOG_SWEEP_TITLE) and worker_row_is_live(w)
-        for w in workers or []
-    ):
+    if triage_started or any(_is_live_backlog_refill_worker(w, state) for w in workers or []):
         return None, ['backlog_sweep_skip_live']
     if at_max_workers(config, workers, slack=-len(waiting_items), host_loads=host_loads):
         return None, ['backlog_sweep_max_workers']
@@ -10348,6 +10549,7 @@ def prepare_backlog_sweep(
     local_waiting = sum(1 for item in waiting_items if not item.placement)
     local_seat = local_host_block_reason(
         host, config, admission, extra_starts, host_loads=host_loads, local_waiting=local_waiting,
+        state=state, now=now, workers=workers, waiting_items=waiting_items,
     ) is None
     if not local_seat and place_remote is None:
         return None, ['backlog_sweep_skip_load']
@@ -10388,6 +10590,12 @@ def settle_backlog_sweep(
         succeeded = True
         target_repo = repo or (repos[0] if repos else '')
         state['issue_scan_backlog_sweep_at'] = now
+        if target_repo:
+            repo_at = state.get('issue_scan_backlog_sweep_repo_at')
+            if not isinstance(repo_at, dict):
+                repo_at = {}
+                state['issue_scan_backlog_sweep_repo_at'] = repo_at
+            repo_at[target_repo] = now
         exhausted_map = state.get('issue_scan_backlog_sweep_exhausted')
         if isinstance(exhausted_map, dict):
             exhausted_map.pop(target_repo, None)
@@ -10416,6 +10624,7 @@ def issue_scan_try_backlog_sweep(
     config, state, now, repos, supply, host, admission, extra_starts, workers,
     start_worker, persist_state, pick_fn=None, triage_started=False, place_remote=None,
     host_loads=None, list_needs_triage=None, list_backlog=None, unexhausted_repos=None,
+    supply_by_repo=None,
 ):
     """Ready supply under the floor: start one architect-pm that promotes clear needs-triage issues, files the missing
     tickets of accepted specs and reports held issues whose hold looks finished (#2613, #2943, #3037, #3259).
@@ -10428,6 +10637,7 @@ def issue_scan_try_backlog_sweep(
         pick_fn=pick_fn, triage_started=triage_started, place_remote=place_remote,
         host_loads=host_loads, list_needs_triage=list_needs_triage, list_backlog=list_backlog,
         persist_state=persist_state, unexhausted_repos=unexhausted_repos,
+        supply_by_repo=supply_by_repo,
     )
     if plan is None:
         return skip_bits
@@ -11093,34 +11303,58 @@ def backlog_floor(config):
     return raw
 
 
-def ready_supply(rows, blocked):
-    """How many unblocked ready-for-agent issues can run side by side using the wave file/bundle conflict rules (#2920, #3259).
+def ready_supply_by_repo(rows, blocked, claimed_by_repo=None, prs_by_repo=None, config=None):
+    """Per-repo count of unblocked ready-for-agent issues that can run side by side, excluding issues already covered
+    by an open PR or whose Allowed files overlap open PRs or claimed status:進行中 issues (#2920, #3259, #3280).
 
     blocked(repo, issue) answers for the blockers the body names; GitHub's own blocked-by link is read here."""
     off = ISSUE_HOLD_LABELS | MANUAL_DISPATCH_ROLE_LABELS | {'ready-for-human', ISSUE_CLAIM_LABEL}
     by_repo = collections.defaultdict(list)
+    claimed_map = claimed_by_repo if isinstance(claimed_by_repo, dict) else {}
+    prs_map = prs_by_repo if isinstance(prs_by_repo, dict) else {}
     for repo, issue in rows:
         labels = _issue_label_names(issue)
-        if ('ready-for-agent' in labels and not labels & off and not issue_bot_handoff_target(issue)
+        if not ('ready-for-agent' in labels and not labels & off and not issue_bot_handoff_target(issue)
                 and not issue_scan_blocked(issue) and not blocked(repo, issue)):
-            by_repo[repo].append(issue)
-    total = 0
-    for issues in by_repo.values():
+            continue
+        repo_prs = prs_map.get(repo) or ()
+        repo_claimed = claimed_map.get(repo) or ()
+        num = issue.get('number')
+        is_fix_round = fix_round_ready_issue(issue)
+        if num is not None and repo_prs and open_pr_for_issue(repo_prs, num) is not None and not is_fix_round:
+            continue
+        if (repo_claimed or repo_prs) and cross_pass_overlap_blocker(
+            repo, issue, claimed_issues=repo_claimed, pr_rows=repo_prs, config=config,
+            is_fix_round=is_fix_round,
+        ) is not None:
+            continue
+        by_repo[repo].append(issue)
+    counts = {}
+    for repo, issues in by_repo.items():
         keys = [_issue_conflict_key(row) for row in issues]
         n = len(issues)
         adj = [set() for _ in range(n)]
         for i in range(n):
             for j in range(i + 1, n):
-                if _conflict_keys_meet(keys[i], keys[j]):
+                if _conflict_keys_meet(keys[i], keys[j], config=config):
                     adj[i].add(j)
                     adj[j].add(i)
         remaining = set(range(n))
+        repo_total = 0
         while remaining:
             pick = min(remaining, key=lambda idx: (len(adj[idx] & remaining), issues[idx].get('number', idx)))
-            total += 1
+            repo_total += 1
             remaining.discard(pick)
             remaining -= adj[pick]
-    return total
+        counts[repo] = repo_total
+    return counts
+
+
+def ready_supply(rows, blocked, claimed_by_repo=None, prs_by_repo=None, config=None):
+    """How many unblocked ready-for-agent issues can start side by side against open PRs and claimed issues (#2920, #3259, #3280)."""
+    return sum(ready_supply_by_repo(
+        rows, blocked, claimed_by_repo=claimed_by_repo, prs_by_repo=prs_by_repo, config=config,
+    ).values())
 
 
 def backlog_floor_line(config, supply):
@@ -16904,8 +17138,7 @@ def starvation_notice(config, state, workers, log_bits, deferred, floor, slots, 
     refillable = any(_issue_scan_repo_root(config, repo) and repo not in exhausted
                      for repo in (config.get('issue_scan') or {}).get('repos') or ())
     pm_working = any(bit.startswith(('backlog_sweep_start=', 'triage_start=')) for bit in log_bits) or any(
-        isinstance(w, dict) and str(w.get('_task_title') or w.get('title') or '').endswith('|architect-pm')
-        and worker_row_is_live(w) for w in workers or ())
+        _is_live_backlog_refill_worker(w, state) for w in workers or ())
     order = work_order_settings(config, host_loads=host_loads, workers=workers)
     full = order is not None and fleet_live_count(workers) >= order[1]
     if supply is not None and refillable and not pm_working and not full:
@@ -17040,7 +17273,7 @@ def _issue_scan_pass(
     issue_state=None,
     deferred=None, list_claimed=None, notify_worker=None, fetch_issue=None, list_blocked=None,
     rate_limit_check=None, github_read_only=False, terminal_titles=None, host_loads=None,
-    triage_activity=None, messages=None, read_full=None, list_needs_triage=None,
+    triage_activity=None, messages=None, read_full=None, list_needs_triage=None, list_open=None,
 ):
     """Start every eligible ready issue the host caps and the usage gate allow, and one rework worker per new failing review head."""
     notices = []
@@ -17119,14 +17352,17 @@ def _issue_scan_pass(
     lookup = repo_id_lookup or default_repo_id_lookup
     # The workers inventory is a snapshot from before this pass, so count this pass's starts per host.
     pass_starts = {}
+    pass_heavy_hosts = set()
     host_key = _host_start_key(host, config)
 
-    def local_block_reason(local_waiting=0):
-        """None when the local host can take one more start, else the refusal reason token (#3239, #3259)."""
+    def local_block_reason(local_waiting=0, waiting_items=(), starting_heavy=False):
+        """None when the local host can take one more start, else the refusal reason token (#3239, #3259, #3280)."""
         if refused:
             return refusal_token(reason)
         return local_host_block_reason(
             host, config, admission, extra_starts, host_loads=effective_loads, local_waiting=local_waiting,
+            state=state, now=now, workers=workers, waiting_items=waiting_items, starting_heavy=starting_heavy,
+            started_heavy_hosts=pass_heavy_hosts,
         )
 
     remote_admit_cache = {}
@@ -17150,14 +17386,22 @@ def _issue_scan_pass(
             remote_repo_id_cache[key] = lookup(candidate, target_repo)
         return remote_repo_id_cache[key]
 
-    def host_has_room(candidate, waiting_there=0, pending_refusals=None):
-        """True when a remote host admits one more start under its cap and hardware headroom. Logs why not."""
+    def host_has_room(candidate, waiting_there=0, pending_refusals=None, waiting_items=(), starting_heavy=False):
+        """True when a remote host admits one more start under its cap, heavy-job-alone rule, and hardware headroom."""
         def record_refusal(tok):
             if pending_refusals is not None:
                 pending_refusals.append(tok)
             else:
                 count_refused(tok)
 
+        heavy_why = _host_heavy_job_reason(
+            candidate, config, state, now, workers=workers, waiting_items=waiting_items,
+            starting_heavy=starting_heavy, started_heavy_hosts=pass_heavy_hosts,
+        )
+        if heavy_why:
+            log_bits.append('issue_scan_refused_%s=%s' % (candidate, heavy_why))
+            record_refusal('heavy_job')
+            return False
         receipt = cached_admit_remote(candidate)
         if not receipt.get('admitted'):
             why = re.sub(r'[,;\s]+', ' ', str(receipt.get('reason') or 'unknown')).strip()
@@ -17184,7 +17428,7 @@ def _issue_scan_pass(
             return False
         return True
 
-    def place_on_remote(target_repo, start_agent=None, waiting_items=(), exclude_hosts=()):
+    def place_on_remote(target_repo, start_agent=None, waiting_items=(), exclude_hosts=(), starting_heavy=False):
         """Pick the first remote host with room and a repo mapping. Returns (placement, unmapped, agy_out, refusals)."""
         unmapped = agy_out = 0
         pending_refusals = []
@@ -17193,7 +17437,10 @@ def _issue_scan_pass(
             if candidate in excluded:
                 continue
             waiting_there = sum(1 for item in waiting_items if item.placement and item.placement[0] == candidate)
-            if not host_has_room(candidate, waiting_there, pending_refusals=pending_refusals):
+            if not host_has_room(
+                candidate, waiting_there, pending_refusals=pending_refusals,
+                waiting_items=waiting_items, starting_heavy=starting_heavy,
+            ):
                 continue
             if start_agent and not _agy_signin().usable(start_agent, candidate, config):
                 log_bits.append('issue_scan_agy_%s' % candidate)
@@ -17777,6 +18024,8 @@ def _issue_scan_pass(
     if fetch_issue is None:
         # Same rule for the lint sweep: an injected ready list gets a sweep whose fetch fails (#2310).
         fetch_issue = fetch_lint_issue if list_issues is None else (lambda _repo, _number: None)
+    if list_open is None and list_issues is None:
+        list_open = fetch_open_issue_rows
     if list_issues is None:
         list_issues = fetch_ready_issues
     if issue_state is None:
@@ -17880,6 +18129,8 @@ def _issue_scan_pass(
     fix_round_prs = {}  # (repo, issue_number) -> open PR dict for a due fix round (#3239)
     ready_queue_count = 0
     list_failed = False
+    failed_list_repos = []
+    supply_read_failed_repos = []
     body_lint = {}  # (repo, number) -> this pass's settle_body_lint outcome, read again by the start path (#2310)
     ready_numbers = {}  # repo -> numbers on this pass's ready list, for the lint sweep
     ready_rows = []  # every (repo, row) listed this pass, for the backlog floor (#2920)
@@ -17892,9 +18143,17 @@ def _issue_scan_pass(
         issues = ready_issues_cache.pop(repo) if repo in ready_issues_cache else list_issues(repo)
         if issues is None:
             log_bits.append('issue_scan_list_failed')
+            log_bits.append('issue_scan_list_failed_repo=%s' % repo)
+            failed_list_repos.append(repo)
             list_failed = True
             continue
-        claimed_by_repo[repo] = list_claimed(repo) or []
+        claimed_raw = list_claimed(repo)
+        if claimed_raw is None:
+            log_bits.append('issue_scan_claimed_list_failed=%s' % repo)
+            supply_read_failed_repos.append('%s (claimed)' % repo)
+            claimed_by_repo[repo] = []
+        else:
+            claimed_by_repo[repo] = claimed_raw
         ready_queue_count += len(issues)
         ready_rows += [(repo, row) for row in issues]
         for row in issues:
@@ -18063,21 +18322,64 @@ def _issue_scan_pass(
             if persist_state:
                 persist_state()
 
+    if list_open is not None and not deadline_hit(log_bits, 'issue_scan_deadline'):
+        notices.extend(unlabeled_issues_notices(config, state, now, list_open=list_open, log_bits=log_bits))
+
     supply_line = None if list_failed else work_order_supply_line(
         config, now, workers, len(candidates), host, admission, waiting_on_coordinator(state, workers),
         host_loads=effective_loads,
     )
     if supply_line:
         notices.append(supply_line)
+    for repo in ready_numbers:
+        if repo not in listed:
+            listed[repo] = pr_fetch(repo)
+        if listed[repo] is None:
+            log_bits.append('issue_scan_pr_list_failed=%s' % repo)
+            supply_read_failed_repos.append('%s (prs)' % repo)
+    supply_by_repo = ready_supply_by_repo(
+        ready_rows,
+        lambda repo, row: any(issue_open_blockers(row, repo, issue_state, blocker_states)),
+        claimed_by_repo=claimed_by_repo,
+        prs_by_repo=listed,
+        config=config,
+    ) if ready_numbers else {}
+    supply_degraded = list_failed or bool(supply_read_failed_repos)
+    degraded_sources = failed_list_repos + supply_read_failed_repos
     ready_count = None
-    if repos and all(repo in ready_numbers for repo in repos):  # a list that failed or was cut off by the deadline proves nothing
-        ready_count = ready_supply(ready_rows, lambda repo, row: any(issue_open_blockers(row, repo, issue_state, blocker_states)))
+    if repos and all(repo in ready_numbers for repo in repos) and not supply_degraded:  # failed reads must not overcount
+        ready_count = sum(supply_by_repo.values())
         low = backlog_floor_line(config, ready_count)
         if low:
             notices.append(low)
             log_bits.append('backlog_floor_low=%d' % ready_count)
+    elif supply_degraded:
+        # Still emit supply/refill/alarm diagnostics when a repo, PR, or claimed list failed (#3280).
+        floor_val = backlog_floor(config)
+        floor_str = str(floor_val) if floor_val is not None else 'off'
+        degraded_reason = (
+            'list_issues failed for %s' % ', '.join(failed_list_repos)
+            if failed_list_repos and not supply_read_failed_repos
+            else 'supply read failed for %s' % ', '.join(degraded_sources)
+        )
+        if ready_numbers:
+            partial_supply = sum(supply_by_repo.values())
+            log_bits.append('ready_supply_partial=%d' % partial_supply)
+            notices.append(
+                'issue_scan supply_degraded: %s; readable ready_supply=%d floor=%s '
+                '(refill and low-supply alarm paused until all repos read)'
+                % (degraded_reason, partial_supply, floor_str)
+            )
+        else:
+            notices.append(
+                'issue_scan supply_degraded: %s; ready_supply=unknown floor=%s '
+                '(refill and low-supply alarm paused)'
+                % (degraded_reason, floor_str)
+            )
 
     if refused and not remote_hosts:
+        if supply_degraded and 'backlog_sweep_list_failed' not in log_bits:
+            log_bits.append('backlog_sweep_list_failed')
         # Local admission refused and no other host exists: every ready issue is deferred, and elon hears the gap (#1778).
         if candidates:
             count_local_refusal_once()
@@ -18098,11 +18400,14 @@ def _issue_scan_pass(
 
     def place_refill(agent, rooted, waiting_items=()):
         pending_refusals = []
+        admitted_hosts = []
         for candidate in spill_hosts:
             waiting_there = sum(1 for item in waiting_items if item.placement and item.placement[0] == candidate)
-            if not host_has_room(candidate, waiting_there, pending_refusals=pending_refusals) or not _agy_signin().usable(agent, candidate, config):
-                continue
-            for repo in rooted:
+            if (host_has_room(candidate, waiting_there, pending_refusals=pending_refusals, waiting_items=waiting_items)
+                    and _agy_signin().usable(agent, candidate, config)):
+                admitted_hosts.append(candidate)
+        for repo in rooted:
+            for candidate in admitted_hosts:
                 repo_id = cached_repo_id_lookup(candidate, repo) if cached_host_maps_repo(candidate, repo) else None
                 if repo_id:
                     return repo, (candidate, repo_id)
@@ -18124,7 +18429,7 @@ def _issue_scan_pass(
             config, state, now, repos, supply, host, admission, extra_starts, workers,
             start_worker, persist_state, pick_fn, triage_started, place_remote,
             host_loads=effective_loads, list_needs_triage=list_needs_triage, list_backlog=list_backlog,
-            unexhausted_repos=refill_unexhausted_repos,
+            unexhausted_repos=refill_unexhausted_repos, supply_by_repo=supply_by_repo,
         )
         log_bits.extend(bits)
         return any(bit.startswith('backlog_sweep_start=') for bit in bits)
@@ -18152,26 +18457,23 @@ def _issue_scan_pass(
 
     candidates = order_candidates_multilane(candidates, config, repos)
     if at_max_workers(config, workers, host_loads=effective_loads):
+        if supply_degraded and 'backlog_sweep_list_failed' not in log_bits:
+            log_bits.append('backlog_sweep_list_failed')
         count_refused(MAX_WORKERS_REASON)
         for repo, row in candidates:
             defer_issue(state, now, repo, row['number'], MAX_WORKERS_REASON, deferred, notices, log_bits, persist_state)
         return notices, log_bits
-    if not spill_hosts and not _issue_scan_has_slot(host, config, admission, extra_starts):
-        count_refused('host_cap')
-        for repo, row in candidates:
-            defer_issue(state, now, repo, row['number'], 'host_cap', deferred, notices, log_bits, persist_state)
-        return notices, log_bits
-    if not spill_hosts and isinstance(effective_loads, dict) and host_key in effective_loads:
-        local_hw = hardware_host_headroom(
-            host_key, config, effective_loads,
-            occupied=(admission.get('occupied') or 0), pending=max(extra_starts, pass_host_started(host_key, config)),
-        )
-        if local_hw['breached'] or (local_hw['addable'] is not None and local_hw['addable'] <= 0):
-            why = local_hw['reason'] or 'load_ceiling'
-            count_refused(why)
-            log_bits.append('issue_scan_refused_%s=%s' % (host, why))
+    if not spill_hosts:
+        local_why = local_block_reason()
+        if local_why is not None:
+            if supply_degraded and 'backlog_sweep_list_failed' not in log_bits:
+                log_bits.append('backlog_sweep_list_failed')
+            refusal_tok = 'heavy_job' if local_why.startswith('heavy_job') else local_why
+            count_refused(refusal_tok)
+            if local_why != 'host_cap':
+                log_bits.append('issue_scan_refused_%s=%s' % (host, local_why))
             for repo, row in candidates:
-                defer_issue(state, now, repo, row['number'], why, deferred, notices, log_bits, persist_state)
+                defer_issue(state, now, repo, row['number'], refusal_tok, deferred, notices, log_bits, persist_state)
             return notices, log_bits
 
     per_pass = issue_starts_per_pass(config)
@@ -18181,10 +18483,7 @@ def _issue_scan_pass(
     refill_wave_tried = False
     refill_started_in_wave = False
     refill_interval = scan.get('backlog_sweep_interval_seconds', _BACKLOG_SWEEP_INTERVAL)
-    refill_live = any(
-        isinstance(w, dict) and str(w.get('_task_title') or '').startswith(_BACKLOG_SWEEP_TITLE) and worker_row_is_live(w)
-        for w in workers or []
-    )
+    refill_live = any(_is_live_backlog_refill_worker(w, state) for w in workers or [])
 
     def refill_can_join_wave():
         floor = backlog_floor(config)
@@ -18219,9 +18518,11 @@ def _issue_scan_pass(
         pass_total = _PASS.worker_starts if _PASS is not None else 0
         return active_worker_count(workers) + max(tally, pass_total) + len(waiting) >= order[1]
 
-    def local_is_full():
+    def local_is_full(starting_heavy=False):
         local_waiting = sum(1 for item in waiting if not item.placement)
-        return not remote_hosts and local_block_reason(local_waiting) is not None
+        return not remote_hosts and local_block_reason(
+            local_waiting, waiting_items=waiting, starting_heavy=starting_heavy,
+        ) is not None
 
     def must_run_first(repo, row):
         """True when the waiting starts have to finish before this issue is looked at."""
@@ -18303,6 +18604,8 @@ def _issue_scan_pass(
             else:
                 extra_starts += 1
                 count_host_started(host, config)
+            if _issue_is_heavy(row):
+                pass_heavy_hosts.add(_host_start_key(placement[0] if placement else host, config).lower())
             if fix_pr:
                 if fix_head:
                     rework_heads.setdefault(repo, {})[fix_head] = True
@@ -18357,6 +18660,7 @@ def _issue_scan_pass(
                     floor_wave=floor_wave,
                     list_needs_triage=list_needs_triage, list_backlog=list_backlog,
                     persist_state=persist_state, unexhausted_repos=refill_unexhausted_repos,
+                    supply_by_repo=supply_by_repo,
                 )
                 if plan is not None:
                     grok_conflict = False
@@ -18486,7 +18790,7 @@ def _issue_scan_pass(
             if waiting and any(
                 item.kind == 'issue' and (
                     (fix_pr and item.fix_pr and fix_pr.get('number') == item.fix_pr.get('number'))
-                    or (not (fix_pr and item.fix_pr) and issue_starts_conflict(repo, row, item.repo, item.row))
+                    or (not (fix_pr and item.fix_pr) and issue_starts_conflict(repo, row, item.repo, item.row, config=config))
                 )
                 for item in waiting
             ):
@@ -18529,8 +18833,13 @@ def _issue_scan_pass(
                 stop_all = True
                 break
             # The local cap is full when local admission passed but this pass's starts and the occupied seats reach it (#2012).
-            local_full = local_is_full()
+            cand_heavy = _issue_is_heavy(row)
+            local_full = local_is_full(starting_heavy=cand_heavy)
             if local_full and not spill_hosts:
+                if cand_heavy and not local_is_full(starting_heavy=False):
+                    count_refused('heavy_job')
+                    defer_issue(state, now, repo, row['number'], 'heavy_job', deferred, notices, log_bits, persist_state)
+                    continue
                 count_refused('host_cap')
                 defer_rest('host_cap')
                 stop_all = True
@@ -18604,7 +18913,7 @@ def _issue_scan_pass(
                     continue
             if remote_hosts or local_full:
                 placement, unmapped, agy_out, cand_refusals = place_on_remote(
-                    repo, start_agent=start_agent, waiting_items=waiting,
+                    repo, start_agent=start_agent, waiting_items=waiting, starting_heavy=cand_heavy,
                 )
                 if not placement:
                     count_local_refusal_once()
@@ -18622,6 +18931,16 @@ def _issue_scan_pass(
                         if not refused and not cand_refusals:
                             count_refused('agy_signin')
                         defer_issue(state, now, repo, row['number'], 'agy_signin', deferred, notices, log_bits, persist_state)
+                        continue
+                    # A Heavy: yes start that cannot be placed defers only this issue so light starts behind it can still
+                    # use the coordinator or a remote host that is running a heavy job with free light capacity (#3280).
+                    if cand_heavy:
+                        why = 'heavy_job' if ('heavy_job' in cand_refusals or not local_is_full(starting_heavy=False)) else (
+                            cand_refusals[0] if cand_refusals else 'host_cap'
+                        )
+                        if not refused and not cand_refusals:
+                            count_refused(why)
+                        defer_issue(state, now, repo, row['number'], why, deferred, notices, log_bits, persist_state)
                         continue
                     if not refused and not cand_refusals:
                         count_refused('host_cap')
@@ -22053,6 +22372,7 @@ def _main():
             print('fleet-watch: closed %d orphan terminal(s): %s' % (len(swept), ' '.join(swept)))
 
     open_prs_cache = {}
+    open_issues_cache = {}
 
     def fetch_open_once(repo):
         if gh_read_only:
@@ -22060,6 +22380,13 @@ def _main():
         if repo not in open_prs_cache:
             open_prs_cache[repo] = fetch_open_prs(repo)
         return open_prs_cache[repo]
+
+    def fetch_open_issues_once(repo):
+        if gh_read_only:
+            return None
+        if repo not in open_issues_cache:
+            open_issues_cache[repo] = fetch_open_issue_rows(repo)
+        return open_issues_cache[repo]
 
     # PR close pipeline (babysit verifiers + issue_scan ship/rework/builders) runs BEFORE slow housekeeping (#3279).
     workflow_watch_prior = copy.deepcopy(state.get('workflow_watch') or {})
@@ -22091,6 +22418,7 @@ def _main():
             host_loads=pass_loads,
             messages=inv['messages'] if inventory_ok else None,
             read_full=read_full_inbox_bodies,
+            list_open=fetch_open_issues_once,
         ), ([], []))
         notices += scan_extra
 
@@ -22170,7 +22498,7 @@ def _main():
     if inventory_ok and not gh_read_only:
         def tracking_epics():
             try:
-                return tracking_epic_pass(config, state, now, workers)
+                return tracking_epic_pass(config, state, now, workers, list_issues=fetch_open_issues_once)
             except Exception as error:
                 print('fleet-watch: tracking epic check skipped: %s' % (repr(error),), file=sys.stderr)
                 return []
