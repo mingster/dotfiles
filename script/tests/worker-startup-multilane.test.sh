@@ -227,7 +227,41 @@ exit 0
 EOS
 chmod +x "$ml_gh/gh"
 
+cat >"$ml_gh/gh-rest" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GH_STUB_LOG"
+case "$1" in
+  list-issues)
+    case "$*" in
+      *"--label ready-for-agent"*)
+        printf '%s\n' "${GH_STUB_ISSUES:-[]}" ;;
+      *)
+        printf '[]\n' ;;
+    esac ;;
+  get-issue)
+    if [ -n "${ML_ISSUE_LABELS:-}" ]; then
+      printf '%s\n' "$ML_ISSUE_LABELS" | jq -Rsc 'split("\n") | map(select(length > 0) | {name: .}) | {labels: ., title: "feat: x"}'
+    else
+      printf '%s\n' "${GH_STUB_VIEW:-{\"labels\":[],\"title\":\"feat: x\"}}"
+    fi ;;
+  list-pulls)
+    case "$*" in
+      *"--state open"*)
+        printf '%s\n' "${ML_OPEN_PRS:-[]}" ;;
+      *)
+        printf '[]\n' ;;
+    esac ;;
+  get-pull)
+    printf '%s\n' "${ML_PR_VIEW:-{\"state\":\"open\",\"merged\":false,\"merged_at\":null,\"head\":{\"ref\":\"mingster/fix-3185\",\"repo\":{\"full_name\":\"acme/app\"}},\"base\":{\"repo\":{\"full_name\":\"acme/app\"}}}}" ;;
+  list-comments|list-check-runs|search-issues)
+    printf '[]\n' ;;
+esac
+exit 0
+EOS
+chmod +x "$ml_gh/gh-rest"
+
 ml_path="$ml_gh:$run_path_saved"
+export GH_REST_CLI="$ml_gh/gh-rest"
 ml_run() { # <title> <spec> [extra args...]
   local t=$1 s=$2
   shift 2
@@ -235,7 +269,7 @@ ml_run() { # <title> <spec> [extra args...]
   : >"$GH_STUB_LOG"
   set +e
   env -u BASH_ENV \
-    PATH="$ml_path" ORCA_CLI_COMMAND="$tmp/orca-ml" ORCA_STUB_LOG="$tmp/orca-ml.log" \
+    PATH="$ml_path" GH_REST_CLI="$ml_gh/gh-rest" ORCA_CLI_COMMAND="$tmp/orca-ml" ORCA_STUB_LOG="$tmp/orca-ml.log" \
     FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
     USAGE_GATE_PICK="$tmp/pick-stub.py" USAGE_GATE_PRESETS="$root/.orca/presets.json" \
     PICK_STUB_MODE=sonnet PICK_STUB_LOG="$tmp/pick-stub.log" \
@@ -581,7 +615,7 @@ cap_run() { # <title> <spec> [extra args...]
   : >"$tmp/orca-ml.log"
   set +e
   env -u BASH_ENV \
-    PATH="$ml_path" ORCA_CLI_COMMAND="$tmp/orca-cap" ORCA_STUB_LOG="$tmp/orca-ml.log" \
+    PATH="$ml_path" GH_REST_CLI="$ml_gh/gh-rest" ORCA_CLI_COMMAND="$tmp/orca-cap" ORCA_STUB_LOG="$tmp/orca-ml.log" \
     FLEET_PULL_CONFIG="$tmp/fleet-rel.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
     USAGE_GATE_PICK="$tmp/pick-stub.py" USAGE_GATE_PRESETS="$root/.orca/presets.json" \
     PICK_STUB_MODE=sonnet PICK_STUB_LOG="$tmp/pick-stub.log" \

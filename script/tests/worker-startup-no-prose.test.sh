@@ -19,12 +19,14 @@ np_run() { # <label> <orca_bin> <extra_path> <args...>
   local label=$1 orca_bin=$2 extra_path=$3
   shift 3
   local full_path="$run_path"
+  local rest_cli="${GH_REST_CLI:-}"
   [ -z "$extra_path" ] || full_path="$extra_path:$full_path"
+  [ -z "$extra_path" ] || [ ! -x "$extra_path/gh-rest" ] || rest_cli="$extra_path/gh-rest"
   : >"$tmp/np-orca.log"
   set +e
   env -u BASH_ENV -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u ANTIGRAVITY_AGENT \
     -u COORDINATOR_FAMILY -u COORDINATOR_AGENT -u COORDINATOR_MODEL \
-    PATH="$full_path" ORCA_CLI_COMMAND="$orca_bin" ORCA_STUB_LOG="$tmp/np-orca.log" \
+    PATH="$full_path" ${rest_cli:+GH_REST_CLI="$rest_cli"} ORCA_CLI_COMMAND="$orca_bin" ORCA_STUB_LOG="$tmp/np-orca.log" \
     FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
     WORKER_STARTUP_STATE="$launch_state" WORKER_STARTUP_AGY_WAIT=0 \
     ${NP_ENV_COORDINATOR_FAMILY:+COORDINATOR_FAMILY="$NP_ENV_COORDINATOR_FAMILY"} \
@@ -169,21 +171,21 @@ ln -sfn "$(command -v git)" "$bin/git"
 
 gh_pr="$tmp/gh-np-pr"
 mkdir -p "$gh_pr"
-cat >"$gh_pr/gh" <<'EOS'
+cat >"$gh_pr/gh-rest" <<'EOS'
 #!/usr/bin/env bash
-case "$*" in
-  *"pr view 420"*"headRefOid"*)
-    printf '%s\n' "${NP_PR_COMMENTS_JSON:?}" ;;
-  *"pr view 420"*)
-    printf '{"state":"OPEN","mergedAt":null,"headRefName":"mingster/feat-3181","headRefOid":"%s","isCrossRepository":false}\n' "${NP_PR_HEAD:?}" ;;
-  *"pr list"*)
-    printf '[]\n' | jq -r "${@: -1}" ;;
-  *"issue view"*)
-    exit 0 ;;
+case "$1" in
+  get-pull)
+    printf '{"state":"open","merged":false,"merged_at":null,"head":{"ref":"mingster/feat-3181","sha":"%s","repo":{"full_name":"acme/demo"}},"base":{"repo":{"full_name":"acme/demo"}}}\n' "${NP_PR_HEAD:?}" ;;
+  list-comments)
+    printf '%s\n' "${NP_PR_COMMENTS_JSON:-[]}" | jq -c 'if type == "object" then (.comments // []) else . end' ;;
+  get-issue)
+    printf '{"labels":[],"title":""}\n' ;;
+  *)
+    printf '[]\n' ;;
 esac
 exit 0
 EOS
-chmod +x "$gh_pr/gh"
+chmod +x "$gh_pr/gh-rest"
 
 orca_pr="$tmp/orca-np-pr"
 cat >"$orca_pr" <<EOS

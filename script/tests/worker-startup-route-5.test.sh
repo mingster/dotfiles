@@ -166,13 +166,19 @@ mkdir -p "$agyx_gh"
 cat >"$agyx_gh/gh" <<'EOS'
 #!/usr/bin/env bash
 printf 'gh %s\n' "$*" >>"$ORCA_STUB_LOG"
-case "$1 $2" in
-  "issue view") printf '%s\n' "${GH_LABELS:-}" ;;
-  "pr list") printf '[]\n' | jq -r "${@: -1}" ;;
-esac
 exit 0
 EOS
 chmod +x "$agyx_gh/gh"
+cat >"$agyx_gh/gh-rest" <<'EOS'
+#!/usr/bin/env bash
+printf 'gh-rest %s\n' "$*" >>"$ORCA_STUB_LOG"
+case "$1" in
+  get-issue) printf '%s\n' "${GH_LABELS:-}" | jq -Rsc 'split("\n") | map(select(length > 0) | {name: .}) | {labels: ., title: ""}' ;;
+  *) printf '[]\n' ;;
+esac
+exit 0
+EOS
+chmod +x "$agyx_gh/gh-rest"
 cat >"$tmp/orca-agyx" <<'EOS'
 #!/usr/bin/env bash
 log="${ORCA_STUB_LOG:-/dev/null}"
@@ -207,7 +213,7 @@ agyx_local() { # <title> [state file] (env WORKER_STARTUP_AGY_SIGNIN=exit unless
   set +e
   unset -f python3 2>/dev/null || true
   env -u BASH_ENV ${AGY_X_NOENV:-WORKER_STARTUP_AGY_SIGNIN=exit} \
-    PATH="$agyx_gh:$run_path" ORCA_CLI_COMMAND="$tmp/orca-agyx" ORCA_STUB_LOG="$tmp/orca-agyx.log" \
+    PATH="$agyx_gh:$run_path" GH_REST_CLI="$agyx_gh/gh-rest" ORCA_CLI_COMMAND="$tmp/orca-agyx" ORCA_STUB_LOG="$tmp/orca-agyx.log" \
     FLEET_PULL_CONFIG="$tmp/fleet.json" FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" \
     PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" USAGE_GATE_PICK="$tmp/agy-pick-stub.py" GH_LABELS="${GH_LABELS:-}" \
     AGY_WT="$wt_proof" AGY_SCREEN="$tmp/agy-login.txt" WORKER_STARTUP_AGY_WAIT=0 \
@@ -254,17 +260,18 @@ agyx_local "#7951|qa-sdet"
 grep -q 'issue edit' "$tmp/orca-agyx.log" && bad "1832: a qa-sdet start edits no label" || ok
 rm -f "$tmp/agyx-state.json"
 printf 'Refs acme/app#7952\n\n# fullstack-dev - issue 7952\n\n%s\n' "$(cat "$spec_file")" >"$agyx_spec"
-cp "$agyx_gh/gh" "$agyx_gh/gh.real"
-cat >"$agyx_gh/gh" <<'EOS'
+cp "$agyx_gh/gh-rest" "$agyx_gh/gh-rest.real"
+cat >"$agyx_gh/gh-rest" <<'EOS'
 #!/usr/bin/env bash
-printf 'gh %s\n' "$*" >>"$ORCA_STUB_LOG"
-[ "$1 $2" != "issue view" ] || exit 1
+printf 'gh-rest %s\n' "$*" >>"$ORCA_STUB_LOG"
+[ "$1" != "get-issue" ] || exit 1
+printf '[]\n'
 exit 0
 EOS
 AGY_X_EXTRA="labels unreadable" agyx_local "#7952|fullstack-dev"
 [ "$agyx_ec" = 10 ] && ok || bad "1832: an unclaimed builder start exits 10 ($agyx_ec)"
 grep -q 'issue edit' "$tmp/orca-agyx.log" && bad "1832: an unclaimed start edits no label" || ok
-mv "$agyx_gh/gh.real" "$agyx_gh/gh"
+mv "$agyx_gh/gh-rest.real" "$agyx_gh/gh-rest"
 # Without the variable (a verifier, fixer, rework or hand start) the in process fallback is unchanged.
 rm -f "$tmp/agyx-state.json"
 AGY_X_NOENV=A=B agyx_local "#7952|fullstack-dev"

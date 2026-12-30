@@ -137,18 +137,20 @@ git -C "$pr_checkout" remote set-url origin git@github.com:mingster/dotfiles.git
 git -C "$pr_checkout" config url."$pr_origin".insteadOf git@github.com:mingster/dotfiles.git
 ln -sfn "$(command -v git)" "$bin/git"
 mkdir -p "$tmp/gh-pr"
-cat >"$tmp/gh-pr/gh" <<'EOS'
+cat >"$tmp/gh-pr/gh-rest" <<'EOS'
 #!/bin/sh
 printf '%s\n' "$*" >>"${GH_CALL_LOG:-/dev/null}"
 case "$*" in
-  *"pr view 2508"*) printf '%s\n' '{"state":"OPEN","mergedAt":null,"headRefName":"mingster/fix-13347"}' ;;
-  *"pr view 2509"*) printf '%s\n' '{"state":"CLOSED","mergedAt":null,"headRefName":"mingster/fix-13347"}' ;;
-  *"pr view 2510"*) printf '%s\n' '{"state":"MERGED","mergedAt":"2026-12-13T00:00:00Z","headRefName":"mingster/fix-13347"}' ;;
-  *"pr view 2511"*) printf '%s\n' '{"state":"OPEN","mergedAt":null,"isCrossRepository":true,"headRefName":"fork/fix"}' ;;
+  *"get-pull"*"--number 2508"*) printf '%s\n' '{"state":"open","merged":false,"merged_at":null,"head":{"ref":"mingster/fix-13347","repo":{"full_name":"mingster/dotfiles"}},"base":{"repo":{"full_name":"mingster/dotfiles"}}}' ;;
+  *"get-pull"*"--number 2509"*) printf '%s\n' '{"state":"closed","merged":false,"merged_at":null,"head":{"ref":"mingster/fix-13347","repo":{"full_name":"mingster/dotfiles"}},"base":{"repo":{"full_name":"mingster/dotfiles"}}}' ;;
+  *"get-pull"*"--number 2510"*) printf '%s\n' '{"state":"closed","merged":true,"merged_at":"2026-12-13T00:00:00Z","head":{"ref":"mingster/fix-13347","repo":{"full_name":"mingster/dotfiles"}},"base":{"repo":{"full_name":"mingster/dotfiles"}}}' ;;
+  *"get-pull"*"--number 2511"*) printf '%s\n' '{"state":"open","merged":false,"merged_at":null,"head":{"ref":"fork/fix","repo":{"full_name":"other/dotfiles"}},"base":{"repo":{"full_name":"mingster/dotfiles"}}}' ;;
+  get-issue*) printf '{"labels":[],"title":""}\n' ;;
+  *) printf '[]\n' ;;
 esac
 exit 0
 EOS
-chmod +x "$tmp/gh-pr/gh"
+chmod +x "$tmp/gh-pr/gh-rest"
 cat >"$tmp/orca-pr" <<EOS
 #!/usr/bin/env bash
 log="\${ORCA_STUB_LOG:-/dev/null}"
@@ -180,7 +182,7 @@ pr_run() { # <log> <err> <run-id> <title> <pr>
   : >"$1"
   set +e
   env -u BASH_ENV \
-    PATH="$tmp/gh-pr:$run_path" ORCA_CLI_COMMAND="$tmp/orca-pr" ORCA_STUB_LOG="$1" \
+    PATH="$run_path" GH_REST_CLI="$tmp/gh-pr/gh-rest" ORCA_CLI_COMMAND="$tmp/orca-pr" ORCA_STUB_LOG="$1" \
     FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
     bash --noprofile --norc "$script" --run "$3" --spec "$spec_file" --title "$4" --agent claude --model claude-sonnet-5-5-medium \
     --from term_coord --name "n_$3" --repo mingster/dotfiles --pr "$5" >"$2.out" 2>"$2"
@@ -225,7 +227,7 @@ if git -C "$pr_checkout" rev-parse --verify -q refs/remotes/origin/mingster/fix-
 fi
 set +e
 env -u BASH_ENV \
-  PATH="$tmp/gh-pr:$run_path" ORCA_CLI_COMMAND="$tmp/orca-pr-remote" ORCA_STUB_LOG="$tmp/orca-pr-remote.log" \
+  PATH="$run_path" GH_REST_CLI="$tmp/gh-pr/gh-rest" ORCA_CLI_COMMAND="$tmp/orca-pr-remote" ORCA_STUB_LOG="$tmp/orca-pr-remote.log" \
   FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
   FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" FLEET_LOAD_SCRIPT="$tmp/load-remote-map.sh" \
   bash --noprofile --norc "$script" --run run_pr_remote --spec "$spec_file" --title "#2508|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \

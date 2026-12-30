@@ -186,14 +186,16 @@ git -C "$pr_co" config url."$pr_bare".insteadOf git@github.com:acme/prff.git
 origin_commit "$dotfiles_bare"
 dt_tip=$(git --git-dir="$dotfiles_bare" rev-parse refs/heads/main)
 mkdir -p "$tmp/gh-prff"
-cat >"$tmp/gh-prff/gh" <<'EOS'
+cat >"$tmp/gh-prff/gh-rest" <<'EOS'
 #!/bin/sh
 case "$*" in
-  *"pr view 42"*) printf '%s\n' '{"state":"OPEN","mergedAt":null,"headRefName":"feat/pr-ff","isCrossRepository":false}' ;;
+  *"get-pull"*"--number 42"*) printf '%s\n' '{"state":"open","merged":false,"merged_at":null,"head":{"ref":"feat/pr-ff","repo":{"full_name":"acme/prff"}},"base":{"repo":{"full_name":"acme/prff"}}}' ;;
+  get-issue*) printf '{"labels":[],"title":""}\n' ;;
+  *) printf '[]\n' ;;
 esac
 exit 0
 EOS
-chmod +x "$tmp/gh-prff/gh"
+chmod +x "$tmp/gh-prff/gh-rest"
 cat >"$tmp/orca-prff" <<EOS
 #!/usr/bin/env bash
 case " \$* " in
@@ -205,7 +207,7 @@ chmod +x "$tmp/orca-prff"
 : >"$tmp/orca-prff.log"
 set +e
 env -u BASH_ENV \
-  PATH="$tmp/gh-prff:$run_path" ORCA_CLI_COMMAND="$tmp/orca-prff" ORCA_STUB_LOG="$tmp/orca-prff.log" \
+  PATH="$run_path" GH_REST_CLI="$tmp/gh-prff/gh-rest" ORCA_CLI_COMMAND="$tmp/orca-prff" ORCA_STUB_LOG="$tmp/orca-prff.log" \
   FLEET_PULL_CONFIG="$tmp/fleet-ff.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
   WORKER_STARTUP_STATE="$ff_state" DOTFILES_DIR="$dotfiles_dir" \
   bash --noprofile --norc "$script" --run run_prff --spec "$spec_file" --title "#42|fullstack-dev" \

@@ -10,23 +10,25 @@ set -e
 
 # Hand dispatch obeys the start order: a builder for another repo is refused while a ready dotfiles issue waits (#1286).
 run_path="$ghbin:$run_path_saved"
+export GH_REST_CLI="$ghbin/gh-rest"
 printf 'Refs acme/app#7950\n\n# fullstack-dev - issue 7950\n\n%s\n' "$spec_saved" >"$spec_file"
 : >"$GH_STUB_LOG"
 GH_STUB_ISSUES=$ready_issue DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium
 [ "$route_ec" -ne 0 ] && ok || bad "a project builder should be refused while a dotfiles issue is ready (ec=$route_ec)"
 grep -Fq 'dotfiles issue #5 is ready and not started' "$tmp/route.err" && ok || bad "refusal should name the waiting issue ($(cat "$tmp/route.err"))"
 grep -q 'worker-start' "$tmp/orca-route.log" && bad "refused start must not reach worker-start" || ok
-grep -Fq -- 'issue list --repo acme/dots --label ready-for-agent' "$GH_STUB_LOG" && ok || bad "the check should read the dotfiles repo ($(cat "$GH_STUB_LOG"))"
+grep -Fq -- 'list-issues --repo acme/dots --label ready-for-agent' "$GH_STUB_LOG" && ok || bad "the check should read the dotfiles repo ($(cat "$GH_STUB_LOG"))"
 GH_STUB_ISSUES=$ready_issue DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium --skip-dotfiles-first "owner asked for this one"
 [ "$route_ec" = 0 ] && ok || bad "--skip-dotfiles-first should start anyway (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -Fq 'skip-dotfiles-first' "$tmp/route.err" && grep -Fq 'owner asked for this one' "$tmp/route.err" && ok || bad "the skip reason should be logged ($(cat "$tmp/route.err"))"
-grep -q 'issue list --repo acme/dots .*--json [a-z,]*comments' "$GH_STUB_LOG" && ok || bad "2047: the check should ask for comments ($(cat "$GH_STUB_LOG"))"
 # 2047: a ready dotfiles issue with no acceptance criteria is never started by fleet-watch, so it does not hold a start back.
-unaccepted='[{"number":5,"body":"no criteria","comments":[{"body":"a note"}],"labels":[{"name":"ready-for-agent"},{"name":"P2"}]}]'
-GH_STUB_ISSUES=$unaccepted DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium
+unaccepted='[{"number":5,"body":"no criteria","comments":1,"labels":[{"name":"ready-for-agent"},{"name":"P2"}]}]'
+: >"$GH_STUB_LOG"
+GH_STUB_COMMENTS='[{"body":"a note"}]' GH_STUB_ISSUES=$unaccepted DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium
 [ "$route_ec" = 0 ] && ok || bad "2047: a ready issue with no acceptance must not refuse a start (ec=$route_ec) $(cat "$tmp/route.err")"
-commented='[{"number":5,"body":"no criteria","comments":[{"body":"## Agent Brief\n\n**Acceptance criteria:**\n- [ ] x"}],"labels":[{"name":"ready-for-agent"},{"name":"P2"}]}]'
-GH_STUB_ISSUES=$commented DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium
+grep -Fq -- 'list-comments --repo acme/dots --number 5' "$GH_STUB_LOG" && ok || bad "2047: the check should fetch REST comments when body lacks acceptance ($(cat "$GH_STUB_LOG"))"
+commented='[{"number":5,"body":"no criteria","comments":1,"labels":[{"name":"ready-for-agent"},{"name":"P2"}]}]'
+GH_STUB_COMMENTS='[{"body":"## Agent Brief\n\n**Acceptance criteria:**\n- [ ] x"}]' GH_STUB_ISSUES=$commented DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium
 [ "$route_ec" -ne 0 ] && ok || bad "2047: acceptance in a comment still goes first (ec=$route_ec)"
 held='[{"number":5,"body":"## Acceptance\n- [ ] x","labels":[{"name":"ready-for-agent"},{"name":"blocked"}]},{"number":6,"labels":[{"name":"needs-triage"}]}]'
 GH_STUB_ISSUES=$held DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium
