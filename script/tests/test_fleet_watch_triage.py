@@ -170,6 +170,8 @@ class TriageWorker(unittest.TestCase):
         template_text = (repo / 'templates/agent-team/docs/agents/triage-worker-brief.md').read_text(encoding='utf-8')
         self.assertNotIn('every open', template_text.lower())
         self.assertIn('<!-- fleet-triage -->', template_text)
+        self.assertIn('issue-label-gate.sh', template_text)
+        self.assertNotIn('never touch issues labeled `blocked`', template_text.lower())
         for backlog, expected_snippet in (
             (3, 'All open `needs-triage` and `ready-for-human` issues of'),
             ({7: '2026-01-01T00:00:00Z', 12: '2026-01-01T00:00:00Z'}, '- #7\n- #12'),

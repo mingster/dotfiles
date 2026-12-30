@@ -10734,78 +10734,7 @@ def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=
 
 
 _BACKLOG_SWEEP_TITLE = '#0|architect-pm'  # a sweep has no issue, so it uses #0, the title triage starts with too
-_BACKLOG_SWEEP_BRIEF = """Role: architect-pm. Refill and backlog sweep: take stock of every open issue, fix its labels, batch small fixes, promote clear `needs-triage` issues, file the missing tickets of accepted specs, and close finished parents. No code.
-
-Refs #0
-Setup: none
-Grill approved: owner 2026-12-25 (#2940, #2943), 2026-12-26 (#3037)
-
-Ready supply is {supply}, under the floor. The target is {target}, so make at most {room} tickets ready.
-
-Jobs 1a and 1b share that one limit of {room}. Do 1a first, then fill what is left from 1b. Spread the tickets of both over 5 to 6 groups whose Allowed files do not overlap, so many builders can work at once. Keep at least 15 `ready-for-agent` issues that can run side by side, and stop only when no work is left.
-
-## Before Job 1: inventory, labels and groups
-1. List every open issue in this repo (`gh issue list --state open --limit 500 --json number,title,labels,body`), unlabeled ones too.
-2. Run `bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo>`. It gives an issue with no state label `needs-triage`, so Job 1a can read it.
-3. Group the candidates by the files they change. Fold small fixes that touch the same files into one issue: move each one's facts, Acceptance and Allowed files into the issue you keep, then close the others with a comment that names it. Two ready issues on one file cannot run side by side (`overlap_held`), so they do not fill the floor.
-4. Never add `Blocked by` or `blocked` for a file overlap alone. Batch the issues, or leave the later one on `needs-triage`. `Blocked by` is only for work that needs the other issue's result.
-
-## Job 1a: promote clear `needs-triage` issues
-Read every open issue in this repo labeled `needs-triage`. Skip one that also carries `ready-for-human`, `blocked`, `deferred`, `tracking`, `owner`, `needs-elon` or `needs-redesign`.
-
-Promote an issue only when its root cause is concrete or its fix is clear, and it needs no owner product decision. Check the cause against the code on the default branch first, and skip an issue that main already fixes or that repeats another one (report it). Leave an ambiguous issue, or one that needs a product decision, as it is and report why. For each issue you promote:
-1. Rewrite the body in a file. Keep the facts the reporter gave, and add nothing you did not find in the issue or the code. It must pass `bash ~/dotfiles/script/brief-lint.sh --issue-body --labels ready-for-agent,<its other labels> <file>`. Then save it with `gh issue edit <issue> --body-file <file>`.
-2. Run `bash ~/dotfiles/script/check-issue-overlap.sh --repo <owner/repo> <issue>`. When it exits 0, swap `needs-triage` for `ready-for-agent`. Otherwise leave `needs-triage` on and report the overlap.
-
-## Job 1b: file tickets from accepted specs
-Read `docs/intent/*/spec.md` on the default branch of this repo. Use a spec only when its `Status:` line says Accepted and neither it nor its `intent.md` says Shipped. A spec that is only Proposed or Draft is not approved, even when its intent is: skip it.
-
-For each such spec, find the tickets that have no issue yet. Take them from its `tickets.md`, or slice the spec with `~/.agents/skills/to-tickets/SKILL.md` when it has none. Search open and closed issues first (`gh issue list --state all --search "<words>"`), so no ticket is filed twice and no finished work is filed again.
-
-For each ticket, until the limit is reached:
-1. Write the body to a file. It must pass `bash ~/dotfiles/script/brief-lint.sh --issue-body --labels ready-for-agent,<its other labels> <file>`.
-2. Create the issue with the label `needs-triage`, so nothing starts it yet.
-3. Run `bash ~/dotfiles/script/check-issue-overlap.sh --repo <owner/repo> <issue>`. When it exits 0, swap `needs-triage` for `ready-for-agent`. Otherwise leave `needs-triage` on and report the overlap.
-A ticket that waits for another one gets a `Blocked by: #<n>` line and the label `blocked` in place of `ready-for-agent`. Sharing a file is not waiting.
-
-When no accepted spec has a ticket without an issue, say so and file nothing. Never invent work to reach the target.
-
-## Job 2: held issues and finished parents
-Read the rest of the held backlog: every open issue in this repo labeled `blocked`, `deferred`, `tracking` or `owner`. Find the ones whose hold looks finished.
-
-For each issue, read the body and the comments, then check the hold against the facts:
-1. `blocked`: every blocker the issue names is closed, or what it waited for has arrived.
-2. `deferred`: the milestone or date it was parked for has passed.
-3. `tracking`: every child slice is closed.
-4. `owner`: the owner already answered. `~/dotfiles/script/owner-decisions.sh <owner/repo> <issue>` exits 0 and prints the decision. Exit 2 means the check failed: say so.
-
-Close a `tracking` parent epic when every child is closed and its own Acceptance is met, with a comment that lists the children. Leave it open when a child or an Acceptance box is still open. For the other holds Job 2 only reports: do not change their labels, edit or close them. Do not answer an owner decision, in any job.
-
-## Acceptance
-- [ ] Every open issue has a state label, and small fixes on the same files are one issue.
-- [ ] No issue got `Blocked by` or `blocked` for a file overlap alone.
-- [ ] Each issue promoted from `needs-triage` has a concrete cause or a clear fix, needed no owner decision, and passed both checks before it got `ready-for-agent`.
-- [ ] Each ticket filed comes from a spec whose status is Accepted, had no issue before, and passed both checks before it got `ready-for-agent`.
-- [ ] `worker_done` lists each promoted issue with its file group, each `needs-triage` issue left alone with the reason, and each filed issue with its spec and file group, or says that no accepted spec has an unfiled ticket.
-- [ ] When no unblocked `needs-triage` issue can be promoted and no accepted spec has an unfiled ticket, `worker_done` includes the exact line `Refill: nothing left`.
-- [ ] Every open issue labeled `blocked`, `deferred`, `tracking` or `owner` in this repo was read.
-- [ ] `worker_done` has one line per issue whose hold looks finished: number, label, and the evidence (a closed issue, a merged PR, a commit or a comment link). When there are none, it says so.
-- [ ] Each closed issue is a parent whose children are all closed, or a small fix whose facts and Acceptance moved to the issue named in its closing comment.
-- [ ] No other issue that was open before this run was changed, except for its missing labels and the `needs-triage` issues of Job 1a, and no file was changed.
-
-## Out of scope
-- Changes to issues beyond the inventory, Job 1a, Job 1b and finished parents, any issue labeled `status:進行中` or `ready-for-human`, code changes, builds, and new or edited specs.
-
-## Allowed files
-None (issues only, no file edits)
-
-## Verify
-`bash script/checks-local.sh` still passes (this worker changes no files).
-
-## Finish
-Run `orca worktree set --worktree active --workspace-status completed` before worker_done.
-Send worker_done with the lines above. If no unblocked `needs-triage` issue can be promoted and no accepted spec has an unfiled ticket, include the exact line `Refill: nothing left`. The coordinator decides each label change on a `blocked`, `deferred` or `owner` issue.
-"""
+_BACKLOG_REFILL_BRIEF = Path(__file__).resolve().parent.parent / 'templates/agent-team/docs/agents/backlog-refill-brief.md'
 _BACKLOG_SWEEP_INTERVAL = 1800
 _BACKLOG_SWEEP_QUEUE_MAX = 3  # the trigger with work_order null or false, which has no floor
 BACKLOG_REFILL_TARGET = 24  # ready supply a refill works up to, above the 18 worker target so held issues leave enough (#3037)
@@ -11188,19 +11117,35 @@ def backlog_refill_target(config):
 
 
 def backlog_sweep_brief(config, supply):
-    target = max(backlog_refill_target(config), backlog_floor(config) or 0)
-    return _BACKLOG_SWEEP_BRIEF.format(supply=supply, target=target, room=max(target - supply, 0))
+    floor = backlog_floor(config)
+    effective_floor = _BACKLOG_SWEEP_QUEUE_MAX if floor is None else floor
+    target = max(backlog_refill_target(config), floor or 0)
+    try:
+        template = Path(_BACKLOG_REFILL_BRIEF).read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError) as error:
+        log_fleet_watch('backlog_sweep_brief_unreadable=%s: %s' % (_BACKLOG_REFILL_BRIEF, one_line_reason(str(error))))
+        return None
+    return template.format(
+        supply=supply,
+        target=target,
+        room=max(target - supply, 0),
+        floor=effective_floor,
+    )
 
 
 @_guard_missing_kickoff(lambda *_a, **_kw: _BACKLOG_SWEEP_TITLE)
-def build_backlog_sweep_command(config, repo, agent, model, supply=0, placement=None):
+def build_backlog_sweep_command(config, repo, agent, model, supply=0, placement=None, brief=None):
     """placement is (host, repo_id) to start on a remote host, as in build_issue_start_command."""
+    if brief is None:
+        brief = backlog_sweep_brief(config, supply)
+        if brief is None:
+            return None
     scan = config['issue_scan']
     root = _issue_scan_repo_root(config, repo)
     command = [
         'bash', _issue_scan_startup_script(config),
         '--run', scan['run'],
-        '--spec', _write_issue_scan_spec(_with_preamble(backlog_sweep_brief(config, supply), 'architect-pm', repo=root)),
+        '--spec', _write_issue_scan_spec(_with_preamble(brief, 'architect-pm', repo=root)),
         '--title', _BACKLOG_SWEEP_TITLE,
         '--agent', agent,
         '--model', model,
@@ -11418,7 +11363,10 @@ def prepare_backlog_sweep(
         if not placed:
             return None, ['backlog_sweep_skip_load']
         repo, placement = placed
-    command = build_backlog_sweep_command(config, repo, chosen[0], chosen[1], supply, placement)
+    brief = backlog_sweep_brief(config, supply)
+    if brief is None:
+        return None, ['backlog_sweep_brief_unreadable=%s' % _BACKLOG_REFILL_BRIEF]
+    command = build_backlog_sweep_command(config, repo, chosen[0], chosen[1], supply, placement, brief=brief)
     if command is None:
         return None, ['backlog_sweep_kickoff_missing=%s' % repo]
     return RefillPlan(repo, command, placement, chosen[0], cost), []

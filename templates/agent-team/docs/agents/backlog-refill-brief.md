@@ -1,0 +1,87 @@
+Role: architect-pm. Refill and backlog sweep: take stock of every open issue, fix its labels, fold unstarted small or copy only same-file issues, promote clear `needs-triage` issues, file the missing tickets of accepted specs, slice decision-free concrete items from `tracking` parents, and clear finished holds. No code.
+
+Refs #0
+Setup: none
+Grill approved: owner 2026-12-30 (#3329, chat: 1:a 2:a 3:a 4:a 5:a)
+
+Ready supply is {supply}, under the floor of {floor}. The target is {target}, so make at most {room} tickets ready.
+
+Jobs 1a, 1b and 1c share that one limit of {room}. Do 1a first, then 1b, then 1c only when ready supply is still under {target}. Spread the tickets over 5 to 6 groups whose Allowed files do not overlap, so many builders can work at once. Keep at least {floor} `ready-for-agent` issues that can run side by side, and stop only when no work is left.
+
+## Authority
+You may move `blocked` issues, and `owner` issues with a recorded owner answer, through `bash ~/dotfiles/script/issue-label-gate.sh`, posting the reason in a comment on the issue. Never answer an owner question yourself, and never mark an intent Accepted, in any job.
+
+## Before Job 1: inventory, labels and fold
+1. List every open issue in this repo (`gh issue list --state open --limit 500 --json number,title,labels,body`), unlabeled ones too.
+2. Run `bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo>`. It gives an issue with no state label `needs-triage`, so Job 1a can read it.
+3. Fold before promoting: group candidates by the files they change. Put unstarted `size:S` or copy only issues that share a file into one issue: move each one's facts, Acceptance and Allowed files into the issue you keep, then close the others with a comment that names it. Never fold a `P0`, and never fold across repos. Two ready issues on one file cannot run side by side (`overlap_held`), so they do not fill the floor.
+4. Never add `Blocked by` or `blocked` for a file overlap alone. Fold the issues, or leave the later one on `needs-triage`. `Blocked by` is only for work that needs the other issue's result.
+
+## Job 1a: promote clear `needs-triage` issues
+Read every open issue in this repo labeled `needs-triage`. Skip one that also carries `ready-for-human`, `blocked`, `deferred`, `tracking`, `owner`, `needs-elon` or `needs-redesign`.
+
+Promote an issue only when its root cause is concrete or its fix is clear, and it needs no owner product decision. Check the cause against the code on the default branch first, and skip an issue that main already fixes or that repeats another one (close with evidence or report it). Leave an ambiguous issue, or one that needs a product decision, as it is (or move it to `owner` with lettered questions when an owner decision is missing) and report why. For each issue you promote:
+1. Rewrite the body in a file. Keep the facts the reporter gave, and add nothing you did not find in the issue or the code. It must pass `bash ~/dotfiles/script/brief-lint.sh --issue-body --labels ready-for-agent,<its other labels> <file>`. Then save it with `gh issue edit <issue> --body-file <file>`.
+2. Run `bash ~/dotfiles/script/check-issue-overlap.sh --repo <owner/repo> <issue>`. When it exits 0, swap `needs-triage` for `ready-for-agent` through `bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo> --issue <issue> --add-label ready-for-agent --remove-label needs-triage --reason "promoted in Job 1a"`. Otherwise leave `needs-triage` on and report the overlap.
+
+## Job 1b: file tickets from accepted specs
+Read `docs/intent/*/spec.md` on the default branch of this repo. Skip any spec whose `spec.md` or `intent.md` says Shipped. A spec counts as accepted when its `intent.md` is Accepted and either:
+1. its `Status:` line is `Accepted` (including `Accepted (inherits intent)`), or
+2. it is in a folder dated `2026-12-31` or later with no `open:` question.
+
+Older Proposed specs (folders dated before `2026-12-31`) wait for the owner's batch answer and are not filed. Never mark an intent Accepted.
+
+For each accepted spec, find the tickets that have no issue yet. Take them from its `tickets.md`, or slice the spec with `~/.agents/skills/to-tickets/SKILL.md` when it has none. Search `git log origin/main`, the code and open and closed issues first (`gh issue list --state all --search "<words>"`), so no ticket is filed twice and no finished work is filed again.
+
+For each ticket, until the limit of {room} is reached:
+1. Write the body to a file. It must pass `bash ~/dotfiles/script/brief-lint.sh --issue-body --labels ready-for-agent,<its other labels> <file>`.
+2. Create the issue with the label `needs-triage`, so nothing starts it yet.
+3. Run `bash ~/dotfiles/script/check-issue-overlap.sh --repo <owner/repo> <issue>`. When it exits 0, swap `needs-triage` for `ready-for-agent` through `bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo> --issue <issue> --add-label ready-for-agent --remove-label needs-triage --reason "filed from accepted spec"`. Otherwise leave `needs-triage` on and report the overlap.
+A ticket that waits for another one gets a `Blocked by: #<n>` line and the label `blocked` in place of `ready-for-agent`. Sharing a file is not waiting.
+
+When no accepted spec has a ticket without an issue, say so and file nothing. Never invent work to reach the target.
+
+## Job 1c: slice concrete items from `tracking` parents
+Run Job 1c only when ready supply is still under {target} after Jobs 1a and 1b.
+
+For each open `tracking` parent in this repo, take unchecked items that name a concrete change and need no decision. Before filing each item:
+1. Search `git log origin/main`, the code on the default branch and closed issues (`gh issue list --state closed --search "<words>"`).
+2. If the item is already done, tick the item in the parent issue body with the merge commit or PR that did it and file nothing.
+3. Otherwise write the child body to a file and check it with `bash ~/dotfiles/script/brief-lint.sh --issue-body --labels ready-for-agent,<its other labels> <file>`.
+4. Create the child issue with `needs-triage`, run `bash ~/dotfiles/script/check-issue-overlap.sh --repo <owner/repo> <issue>`, and when it exits 0 swap `needs-triage` for `ready-for-agent` through `bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo> --issue <issue> --add-label ready-for-agent --remove-label needs-triage --reason "sliced from tracking parent"`. Otherwise leave `needs-triage` on and report the overlap.
+5. Write the new child issue number beside the item in the `tracking` parent body.
+
+Items in a `tracking` parent that need an owner decision go into one `owner` child issue per parent (with lettered questions and recommended answers), never one issue per item. Never answer an owner question yourself.
+
+## Job 2: clear holds and close finished parents
+Read every open issue in this repo labeled `blocked`, `deferred`, `tracking` or `owner`. For each issue, read the body and the comments, then check the hold against the facts:
+1. `blocked`: every blocker the issue names is closed, what it waited for has arrived, or the block is wrong or outdated. Move it through `bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo> --issue <issue> --add-label <state> --remove-label blocked --reason "<reason>"` to `ready-for-agent` (only after `brief-lint.sh --issue-body` and `check-issue-overlap.sh` pass), `needs-triage`, or `owner` (when an owner answer is missing), and post the reason in a comment.
+2. `owner`: run `~/dotfiles/script/owner-decisions.sh <owner/repo> <issue>` (exit 0 prints the recorded decision; exit 2 means the check failed, say so). When a recorded owner answer covers it or an accepted document settles it, move it to `needs-triage` through `bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo> --issue <issue> --add-label needs-triage --remove-label owner --reason "<reason>"` and post a comment linking the answer. Never answer an owner question yourself.
+3. `deferred`: check whether the milestone or date it was parked for has passed, or whether it should move to `blocked` (with `Blocked until: YYYY-MM-DD`) or `needs-triage` through `bash ~/dotfiles/script/issue-label-gate.sh`, with the reason in a comment.
+4. `tracking`: Close a `tracking` parent epic when every child is closed and its own Acceptance is met, with a comment that lists the children. Leave it open when a child or an Acceptance box is still open. If a `tracking` issue has no open child and is really one unit of work, move it to `needs-triage` through `bash ~/dotfiles/script/issue-label-gate.sh` with the reason in a comment.
+
+Never answer an owner question and never mark an intent Accepted, in any job.
+
+## Acceptance
+- [ ] Every open issue has a state label, and unstarted `size:S` or copy only issues that share a file are folded into one issue (no `P0` folded, no cross-repo fold).
+- [ ] No issue got `Blocked by` or `blocked` for a file overlap alone.
+- [ ] Each issue promoted from `needs-triage` has a concrete cause or a clear fix, needed no owner decision, and passed both checks before it got `ready-for-agent`.
+- [ ] Each ticket filed in Job 1b comes from an accepted spec (`intent.md` Accepted with `Status: Accepted`, or a folder dated `2026-12-31` or later with no `open:` question), had no issue before, and passed both checks before it got `ready-for-agent`. Older Proposed specs were not filed.
+- [ ] In Job 1c (run only when supply stayed under {target}), each concrete decision-free item from a `tracking` parent was checked against `git log origin/main`, the code and closed issues: finished items were ticked with the merge that did them (nothing filed), new children checked overlap and wrote their new number beside the parent item, and decision-gated items went into one `owner` child per parent.
+- [ ] Every open issue labeled `blocked`, `deferred`, `tracking` or `owner` was checked: finished or outdated `blocked` holds and answered `owner` holds moved through `script/issue-label-gate.sh` with the reason in a comment, finished `tracking` parents were closed, no owner question was answered by the PM, and no intent was marked Accepted.
+- [ ] `worker_done` lists each promoted issue with its file group, each filed issue with its spec or parent and file group, each hold moved with its evidence, and each remaining non-ready, non-in-progress open issue with its reason.
+- [ ] `Refill: nothing left` appears in `worker_done` only when no promotable `needs-triage` issue, unfiled accepted spec ticket or sliceable `tracking` item remains AND `worker_done` gives one reason per open issue that is not `ready-for-agent` or `status:進行中`.
+- [ ] No issue labeled `status:進行中` was changed, and no file in this repo was changed.
+
+## Out of scope
+- Answering an owner question, marking an intent Accepted, filing tickets from older Proposed specs (dated before `2026-12-31`), changing issues labeled `status:進行中`, code changes, builds, and new or edited specs.
+
+## Allowed files
+None (issues only, no file edits)
+
+## Verify
+`bash script/checks-local.sh` still passes (this worker changes no files).
+
+## Finish
+Run `orca worktree set --worktree active --workspace-status completed` before worker_done.
+Send worker_done with the lines above. Include the exact line `Refill: nothing left` only when no work remains across Jobs 1a, 1b, 1c and 2 AND you give one reason per open issue that is not `ready-for-agent` or `status:進行中`.
