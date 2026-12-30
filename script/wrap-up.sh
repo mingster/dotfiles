@@ -1621,10 +1621,26 @@ daily_extras() {
     if [ "$rc" -eq 124 ]; then late="$late, $tool timed out"; round_defer "$tool" 'timed out'
     elif [ "$rc" -ne 0 ]; then fail="${fail:+$fail, }$tool exit $rc"; fi
   done
-  # Node versions outside the keep set (#2218): one line per version kept or uninstalled; skipped when asdf is missing.
-  local node_args=() node_out node_rc=0 r
+  # Node versions outside the keep set (#2218, #3298): one line per version kept or uninstalled; skipped when asdf is missing.
+  local node_args=() node_out node_rc=0 r r_real orca_rh_dir rh_entry rh_real node_seen=$'\n'
   extras_limit 4
-  for r in ${daily_repos[@]+"${daily_repos[@]}"}; do node_args+=(--repo "$r"); done
+  for r in ${daily_repos[@]+"${daily_repos[@]}"}; do
+    r_real=$(real "$r" 2>/dev/null) || r_real=$r
+    case "$node_seen" in *$'\n'"$r_real"$'\n'*) continue ;; esac
+    node_seen+="$r_real"$'\n'
+    node_args+=(--repo "$r")
+  done
+  orca_rh_dir=${ORCA_RH_DIR:-${WRAP_UP_ORCA_RH_ROOT:-$HOME/orca-rh}}
+  orca_rh_dir=${orca_rh_dir%/}
+  if [ -n "$orca_rh_dir" ] && [ -d "$orca_rh_dir" ]; then
+    for rh_entry in "$orca_rh_dir"/*; do
+      [ -d "$rh_entry" ] && [ -e "$rh_entry/.git" ] || continue
+      rh_real=$(real "$rh_entry" 2>/dev/null) || rh_real=$rh_entry
+      case "$node_seen" in *$'\n'"$rh_real"$'\n'*) continue ;; esac
+      node_seen+="$rh_real"$'\n'
+      node_args+=(--repo "$rh_entry")
+    done
+  fi
   [ "${scheduled_dry:-0}" != 1 ] || node_args+=(--dry-run)
   if [ ! -x "$here/prune-node-versions.sh" ]; then :
   elif [ "$limit" -lt 10 ]; then daily_say 'Skip node prune: round budget spent'; round_defer 'node prune' 'round budget spent'

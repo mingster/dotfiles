@@ -3,7 +3,7 @@
 # shellcheck source=script/tests/lib/asdf-pin.sh
 . "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
 here=$(cd "$(dirname "$0")/.." && pwd)
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d); trap 'for _ in 1 2 3 4 5; do rm -rf "$tmp" 2>/dev/null && break; sleep 1; done' EXIT
 pass=0; fail=0
 check() { if [ "$2" = 0 ]; then pass=$((pass+1)); echo "ok   $1"; else fail=$((fail+1)); echo "FAIL $1"; fi; }
 mkdir -p "$tmp/bin" "$tmp/home"
@@ -82,5 +82,127 @@ git -C "$tmp/n" worktree add -q "$tmp/nwt" -b nwt; mkdir "$tmp/nwt/web"; echo 'n
 : > "$tmp/log"; run --repo "$tmp/n" >/dev/null
 [ ! -s "$tmp/log" ]; check 'a subdirectory pin of a live worktree is kept' $?
 rm -f "$HOME/.tool-versions"
+
+# wrap-up.sh --daily passes direct git checkouts under ORCA_RH_DIR (default $HOME/orca-rh) to prune-node-versions.sh (#3298).
+wu="$tmp/wrap-up-rh"
+mkdir -p "$wu/bin" "$wu/home" "$wu/state" "$wu/logs" "$wu/agent-state" "$wu/scripts" "$wu/orca-rh"
+printf 'coordinator other-host\n' > "$wu/agent-state/coordinator.conf"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$wu/noop.sh"
+cat > "$wu/bin/orca" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  'status --json') echo '{"ok":true,"result":{"runtime":{"state":"ready"}}}' ;;
+  'repo list --json') cat "$FAKE_REPOS_JSON" ;;
+  *) echo '{"ok":true,"result":{"workers":[],"worktrees":[],"terminals":[],"page":{"hasMore":false}}}' ;;
+esac
+FAKE
+for tool in brew bun; do
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$wu/bin/$tool"
+done
+ln -s "$here/lib" "$wu/scripts/lib"
+ln -s "$here/wrap-up.sh" "$wu/scripts/wrap-up.sh"
+cat > "$wu/scripts/prune-node-versions.sh" <<FAKE
+#!/usr/bin/env bash
+printf '%s\n' "\$@" > "\$FAKE_PRUNE_ARGS"
+exec "$here/prune-node-versions.sh" "\$@"
+FAKE
+chmod +x "$wu/noop.sh" "$wu/bin/"* "$wu/scripts/prune-node-versions.sh"
+
+# Project repo in daily_repos (via orca repo list), plus checkouts under ORCA_RH_DIR.
+mk "$wu/proj"
+mkdir -p "$wu/proj/.agents"
+: > "$wu/proj/.agents/head-checks.conf"
+echo 'nodejs 22.12.0' > "$wu/proj/.tool-versions"
+git -C "$wu/proj" add .tool-versions
+
+mk "$wu/orca-rh/remote-app"
+mkdir -p "$wu/orca-rh/remote-app/web"
+echo 'nodejs 26.13.1' > "$wu/orca-rh/remote-app/web/.tool-versions"
+git -C "$wu/orca-rh/remote-app" add web/.tool-versions
+
+# A git worktree under ORCA_RH_DIR has a .git file (not a directory); it must also be detected.
+mk "$wu/wt-origin"
+git -C "$wu/wt-origin" worktree add -q "$wu/orca-rh/rh-wt" -b rh-wt
+mkdir -p "$wu/orca-rh/rh-wt/web"
+echo 'nodejs 24.5.0' > "$wu/orca-rh/rh-wt/web/.tool-versions"
+git -C "$wu/orca-rh/rh-wt" add web/.tool-versions
+
+# A checkout present in both daily_repos and ORCA_RH_DIR must not be passed twice.
+mk "$wu/orca-rh/dup"
+mkdir -p "$wu/orca-rh/dup/.agents"
+: > "$wu/orca-rh/dup/.agents/head-checks.conf"
+
+# Non-git directory and regular file under ORCA_RH_DIR must be skipped.
+mkdir -p "$wu/orca-rh/not-a-git-dir"
+: > "$wu/orca-rh/plain.lock"
+
+jq -n --arg a "$wu/proj" --arg b "$wu/orca-rh/dup" \
+  '{ok:true,result:{repos:[{path:$a,kind:"git"},{path:$b,kind:"git"}]}}' > "$wu/repos.json"
+
+run_wrap_up_daily() {
+  local rh_mode=$1 rh_val=${2:-} repos_json=$3
+  : > "$tmp/log"
+  : > "$wu/prune-args.log"
+  (
+    export PATH="$wu/bin:$tmp/bin:$PATH"
+    export HOME="$wu/home"
+    export FAKE_REPOS_JSON="$repos_json"
+    export FAKE_PRUNE_ARGS="$wu/prune-args.log"
+    export WRAP_UP_ORCA_APP_BIN="$wu/bin"
+    export WRAP_UP_EXTRA_BIN=''
+    export WRAP_UP_WORKSPACES_ROOT="$wu/workspaces"
+    export AGENT_STATE_DIR="$wu/agent-state"
+    export BOARD_DONE_COORDINATOR_CONF="$wu/agent-state/coordinator.conf"
+    export WRAP_UP_SCHEDULED_LOAD_CMD='echo 0.1'
+    export WRAP_UP_SCHEDULED_CORES_CMD='echo 4'
+    export WRAP_UP_SCHEDULED_WRAP_UP="$wu/noop.sh"
+    export WRAP_UP_WEEKLY_CLEAN="$wu/noop.sh"
+    export WRAP_UP_NEXT_PRUNE="$wu/noop.sh"
+    export WRAP_UP_GIT_CLEAR="$wu/noop.sh"
+    export WRAP_UP_LOW_DISK_GB=0
+    export WRAP_UP_STATE_DIR="$wu/state"
+    export WRAP_UP_DAILY_LOG="$wu/logs/daily.log"
+    unset WRAP_UP_ORCA_RH_ROOT
+    if [ "$rh_mode" = set ]; then
+      export ORCA_RH_DIR="$rh_val"
+    else
+      unset ORCA_RH_DIR
+    fi
+    bash "$wu/scripts/wrap-up.sh" --daily >/dev/null 2>&1
+  )
+}
+
+repo_arg_count() {
+  awk -v p="$1" 'prev == "--repo" && $0 == p { c++ } { prev = $0 } END { print c + 0 }' "$wu/prune-args.log"
+}
+
+FAKE_NODES='16.0.0 18.20.0 22.12.0 24.5.0 26.13.0 26.13.1' run_wrap_up_daily set "$wu/orca-rh" "$wu/repos.json"; rc=$?
+[ "$rc" = 0 ]; check 'wrap-up --daily exits 0 with ORCA_RH_DIR checkouts' $?
+[ "$(repo_arg_count "$wu/orca-rh/remote-app")" = 1 ]; check 'wrap-up --daily passes ORCA_RH_DIR git checkout via --repo' $?
+[ "$(repo_arg_count "$wu/orca-rh/rh-wt")" = 1 ]; check 'wrap-up --daily passes ORCA_RH_DIR git worktree via --repo' $?
+[ "$(repo_arg_count "$wu/orca-rh/dup")" = 1 ]; check 'wrap-up --daily does not duplicate checkout already in daily_repos' $?
+! grep -Fq 'not-a-git-dir' "$wu/prune-args.log" && ! grep -Fq 'plain.lock' "$wu/prune-args.log"; check 'wrap-up --daily skips non-git dirs and files in ORCA_RH_DIR' $?
+[ "$(cat "$tmp/log")" = 16.0.0 ]; check 'wrap-up --daily protects web/.tool-versions pinned Node in ORCA_RH_DIR checkout' $?
+
+# Default path ($HOME/orca-rh) when ORCA_RH_DIR is unset and daily_repos is empty.
+mkdir -p "$wu/home/orca-rh"
+mk "$wu/home/orca-rh/default-app"
+mkdir -p "$wu/home/orca-rh/default-app/web"
+echo 'nodejs 26.13.1' > "$wu/home/orca-rh/default-app/web/.tool-versions"
+git -C "$wu/home/orca-rh/default-app" add web/.tool-versions
+printf '{"ok":true,"result":{"repos":[]}}\n' > "$wu/repos-empty.json"
+FAKE_NODES='16.0.0 26.13.0 26.13.1' run_wrap_up_daily unset '' "$wu/repos-empty.json"; rc=$?
+[ "$rc" = 0 ] && [ "$(repo_arg_count "$wu/home/orca-rh/default-app")" = 1 ] && [ "$(cat "$tmp/log")" = 16.0.0 ]; check 'wrap-up --daily defaults to $HOME/orca-rh when ORCA_RH_DIR is unset' $?
+
+# Negative path: missing ORCA_RH_DIR succeeds cleanly without error.
+FAKE_NODES='16.0.0 22.11.0 22.12.0' run_wrap_up_daily set "$wu/does-not-exist" "$wu/repos.json"; rc=$?
+[ "$rc" = 0 ] && [ "$(cat "$tmp/log")" = 16.0.0 ]; check 'wrap-up --daily succeeds cleanly when ORCA_RH_DIR does not exist' $?
+
+# Negative path: ORCA_RH_DIR with only non-git folders and files succeeds cleanly without error.
+mkdir -p "$wu/non-git-only/scratch-dir"
+: > "$wu/non-git-only/notes.txt"
+FAKE_NODES='16.0.0 22.11.0 22.12.0' run_wrap_up_daily set "$wu/non-git-only" "$wu/repos.json"; rc=$?
+[ "$rc" = 0 ] && ! grep -Fq 'scratch-dir' "$wu/prune-args.log" && ! grep -Fq 'notes.txt' "$wu/prune-args.log" && [ "$(cat "$tmp/log")" = 16.0.0 ]; check 'wrap-up --daily succeeds cleanly when ORCA_RH_DIR has only non-git folders' $?
+
 [ "$fail" = 0 ] || { echo "$fail failed"; exit 1; }
 echo "all $pass passed"

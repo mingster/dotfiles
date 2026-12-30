@@ -1,0 +1,1 @@
+- fix(wrap-up): scan direct git checkouts under `${ORCA_RH_DIR:-$HOME/orca-rh}/*` and pass them via `--repo` (deduplicated against `daily_repos`) to `script/prune-node-versions.sh` during `--daily`, keeping pinned Node versions on remote-checks hosts (#3298).
