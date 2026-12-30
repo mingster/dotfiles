@@ -241,7 +241,7 @@ def read_github(repos, now, config=None):
             prs = gh_list(["pr", "list", "--repo", repo, "--state", "open", "--json",
                            "number,title,url,headRefName,mergeable,createdAt,isDraft,body,files"], deadline)
         except RuntimeError as exc:
-            result.notes.append(f"gh: open PRs in {repo} were not read for conflicts ({exc}).")
+            result.notes.append(f"gh: open PRs in {repo} were not read for conflicts or overlap-adjusted supply ({exc}).")
         else:
             repo_prs = prs
             result.conflicts_read += 1
@@ -417,6 +417,10 @@ def capacity_lines(audit, github, repos):
         out.append("Conflicting PRs: unknown, open PRs could not be read.")
     if github.read == 0:
         out.append("Unlabeled open issues: unknown, gh could not be read.")
+    elif github.read < len(repos):
+        out.append(f"Unlabeled open issues: at least {len(github.unlabeled_issues)} ({github.read} of {len(repos)} repos read).")
+        for row in github.unlabeled_issues[:TOP_BACKLOG]:
+            out.append(f"- {priority(row)}: {link(row)}")
     elif not github.unlabeled_issues:
         out.append("Unlabeled open issues: 0.")
     else:

@@ -1131,18 +1131,32 @@ def check_supply_fairness_and_unlabeled_guard():
     if [r["number"] for r in flagged] != [18079]:
         return record(name, False, f"unlabeled_open_issues mismatch: {[r['number'] for r in flagged]}")
 
-    # 6. Heavy-job-alone placement skips a host busy with a heavy job.
+    # 6. Heavy-job-alone placement: a Heavy: yes start skips a remote host busy with xcodebuild, while plain tests never block.
     heavy_state = {
         "issue_scan_backlog_sweep_at": SCAN_T0,
-        "heavy_jobs": {"at": SCAN_T0 - 30, "hosts": {"host-a": {"env": "host-a", "jobs": [{"worker": "ctx_h", "kind": "xcodebuild", "minutes": 3}], "orphans": []}}},
+        "heavy_jobs": {"at": SCAN_T0 - 30, "hosts": {
+            "host-a": {"env": "host-a", "jobs": [{"worker": "ctx_h", "kind": "xcodebuild", "minutes": 3}], "orphans": []},
+        }},
     }
-    _nh, bh, ch = scan_pass(fw, heavy_state, SCAN_T0, [ready_issue(1)],
+    heavy_issue = {**ready_issue(1), "body": "Heavy: yes\n\n" + ready_issue(1)["body"]}
+    _nh, bh, ch = scan_pass(fw, heavy_state, SCAN_T0, [heavy_issue],
                             {"min_active": 1, "target_workers": 4, "max_workers": 4},
                             {"local": 1, "host-a": 4, "host-b": 4})
     if not ch["starts"] or "--on" not in ch["starts"][0] or ch["starts"][0][ch["starts"][0].index("--on") + 1] != "host-b":
-        return record(name, False, f"heavy-job-alone failed to skip busy host-a: starts={ch['starts']} bits={bh}")
+        return record(name, False, f"heavy-job-alone failed to skip busy host-a for Heavy: yes issue: starts={ch['starts']} bits={bh}")
+    tests_state = {
+        "issue_scan_backlog_sweep_at": SCAN_T0,
+        "heavy_jobs": {"at": SCAN_T0 - 30, "hosts": {
+            "host-a": {"env": "host-a", "jobs": [{"worker": "ctx_t", "kind": "tests", "minutes": 1}], "orphans": []},
+        }},
+    }
+    _nt, bt, ct = scan_pass(fw, tests_state, SCAN_T0, [ready_issue(2)],
+                            {"min_active": 1, "target_workers": 4, "max_workers": 4},
+                            {"local": 1, "host-a": 4, "host-b": 4})
+    if not ct["starts"] or "--on" not in ct["starts"][0] or ct["starts"][0][ct["starts"][0].index("--on") + 1] != "host-a":
+        return record(name, False, f"plain tests wrongly blocked light start on host-a: starts={ct['starts']} bits={bt}")
 
-    record(name, True, "disjoint supply=10, changelog.d/=40, fair refill order, non-refill PM alarm, unlabeled guard, heavy-job skip ok")
+    record(name, True, "disjoint supply=10, changelog.d/=40, fair refill order, non-refill PM alarm, unlabeled guard, heavy-job-alone ok")
 
 
 check_pr_body_gate()

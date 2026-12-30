@@ -206,8 +206,8 @@ expect_break refill-starves-secondary fleet-watch.py "return [repo for _idx, rep
 expect_break audit-pm-silences-alarm fleet-watch.py "_is_live_backlog_refill_worker(w, state) for w in workers or ()" \
   "isinstance(w, dict) and str(w.get('_task_title') or '').endswith('|architect-pm') and worker_row_is_live(w) for w in workers or ()" \
   supply-fairness-and-unlabeled-guard & pids+=($!)
-expect_break heavy-job-not-skipped fleet-watch.py "heavy_why = _host_heavy_job_reason(candidate, config, state, now, workers=workers, waiting_items=waiting_items)" \
-  "heavy_why = None" supply-fairness-and-unlabeled-guard & pids+=($!)
+expect_break heavy-job-not-skipped fleet-watch.py "if kind in _HEAVY_ALONE_JOB_KINDS or (is_local and owner == 'head-checks'):" \
+  "if False:" supply-fairness-and-unlabeled-guard & pids+=($!)
 for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
 
 [ "$fail" -eq 0 ] && echo "check-pipeline-regression.test: PASS"

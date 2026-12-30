@@ -291,6 +291,35 @@ class StarvationAlarmAndListFailureDiagnostics(unittest.TestCase):
         self.assertTrue(any('supply_degraded' in str(n) and APP in str(n) and 'readable ready_supply=2' in str(n) for n in notices), notices)
         self.assertFalse(any(str(n).startswith('backlog_floor_low') for n in notices), notices)
 
+    def test_failed_pr_or_claimed_list_degrades_supply_instead_of_overcounting(self):
+        cfg = scan_config('/work/app')
+        cfg['work_order'] = {'backlog_floor': 15}
+        cfg['host_caps'] = {'local': 4}
+        cfg['issue_scan'].update({'repos': [APP], 'pr_repos': [APP], 'repo_roots': {APP: '/work/app'}})
+        issues = [make_issue(n, [f'src/m_{n}.py']) for n in range(1, 17)]
+        for label, prs_val, claimed_val, expected_bit in (
+            ('pr_failed', None, [], f'issue_scan_pr_list_failed={APP}'),
+            ('claimed_failed', [], None, f'issue_scan_claimed_list_failed={APP}'),
+        ):
+            with self.subTest(case=label), patch.object(fw, 'rpc', side_effect=fake_rpc):
+                fw.begin_pass_counts()
+                notices, bits = fw.issue_scan_pass(
+                    cfg, {}, NOW, [],
+                    pr_fetch=lambda _r: prs_val,
+                    list_issues=lambda _r: issues,
+                    list_claimed=lambda _r: claimed_val,
+                    gate_check=lambda _c: True,
+                    admit_fn=lambda *_a: {'admitted': True, 'occupied': 0, 'cap': 4},
+                    start_worker=lambda _c: 0,
+                    act=lambda _c: 0,
+                    pick_fn=triage.pick,
+                    list_backlog=lambda _r: 0,
+                )
+                self.assertIn(expected_bit, bits)
+                self.assertIn('ready_supply_partial=16', bits)
+                self.assertIn('backlog_sweep_list_failed', bits)
+                self.assertTrue(any('supply_degraded' in str(n) for n in notices), notices)
+
 
 class UnlabeledIssuesGuard(unittest.TestCase):
     def setUp(self):
@@ -345,24 +374,12 @@ class HeavyJobAlonePlacement(unittest.TestCase):
         fleet_watch_test_env.guard_gh_writes(self)
         fw.end_pass_clock()
 
-    def test_issue_scan_skips_host_busy_with_heavy_job_and_uses_free_host(self):
+    def _run_placement(self, issues, state, caps=None, occupied=None):
         cfg = scan_config('/work/app')
         cfg['local_host'] = 'coord'
-        cfg['host_caps'] = {'coord': 2, 'host-a': 4, 'host-b': 4}
+        cfg['host_caps'] = caps or {'coord': 2, 'host-a': 4, 'host-b': 4}
         cfg['work_order'] = {'min_active': 4, 'target_workers': 8, 'max_workers': 8}
         cfg['issue_scan'].update({'repos': [APP], 'pr_repos': [APP], 'repo_roots': {APP: '/work/app'}})
-        state = {
-            'issue_scan_backlog_sweep_at': NOW,
-            'heavy_jobs': {
-                'at': NOW - 60,
-                'hosts': {
-                    'coord': {'env': '', 'jobs': [{'worker': 'head-checks', 'kind': 'bun', 'minutes': 2}], 'orphans': []},
-                    'host-a': {'env': 'host-a', 'jobs': [{'worker': 'ctx_1', 'kind': 'xcodebuild', 'minutes': 5}], 'orphans': []},
-                    'host-b': {'env': 'host-b', 'jobs': [], 'orphans': [{'type': 'sim', 'name': 'orphan', 'minutes': 10}]},
-                },
-                'unread': [],
-            },
-        }
         starts = []
         with patch.object(fw, 'rpc', side_effect=fake_rpc), \
                 patch.object(fw, '_host_maps_repo', return_value=True), \
@@ -371,18 +388,80 @@ class HeavyJobAlonePlacement(unittest.TestCase):
             _n, bits = fw.issue_scan_pass(
                 cfg, state, NOW, [],
                 pr_fetch=lambda _r: [],
-                list_issues=lambda _r: [make_issue(1)],
+                list_issues=lambda _r: list(issues),
                 gate_check=lambda _c: True,
-                admit_fn=lambda h, *_a: {'admitted': True, 'occupied': 0, 'cap': 4},
+                admit_fn=lambda h, *_a: {'admitted': True, 'occupied': (occupied or {}).get(h, 0), 'cap': cfg['host_caps'].get(h, 2)},
                 start_worker=lambda cmd: (starts.append(cmd), 0)[1],
                 act=lambda _c: 0,
                 repo_id_lookup=lambda h, _r: f'id-{h}',
                 pick_fn=triage.pick,
                 list_backlog=lambda _r: 0,
             )
+        return starts, bits
+
+    def test_heavy_issue_skips_remote_host_busy_with_heavy_job_and_coordinator_running_head_checks(self):
+        state = {
+            'issue_scan_backlog_sweep_at': NOW,
+            'heavy_jobs': {
+                'at': NOW - 60,
+                'hosts': {
+                    'coord': {'env': '', 'jobs': [{'worker': 'head-checks', 'kind': 'tests', 'minutes': 2}], 'orphans': []},
+                    'host-a': {'env': 'host-a', 'jobs': [{'worker': 'ctx_1', 'kind': 'xcodebuild', 'minutes': 5}], 'orphans': []},
+                    'host-b': {'env': 'host-b', 'jobs': [], 'orphans': [{'type': 'sim', 'name': 'orphan', 'minutes': 10}]},
+                },
+                'unread': [],
+            },
+        }
+        heavy_issue = make_issue(1, extra_body='Heavy: yes')
+        starts, bits = self._run_placement([heavy_issue], state)
         self.assertEqual(len(starts), 1, bits)
         self.assertEqual(flag(starts[0], '--on'), 'host-b')
         self.assertIn('issue_scan_refused_host-a=heavy_job:xcodebuild', bits)
+
+    def test_plain_unit_tests_and_unowned_processes_never_block_light_or_heavy_starts(self):
+        state = {
+            'issue_scan_backlog_sweep_at': NOW,
+            'heavy_jobs': {
+                'at': NOW - 30,
+                'hosts': {
+                    'coord': {'env': '', 'jobs': [
+                        {'worker': 'ctx_t', 'kind': 'tests', 'minutes': 1},
+                        {'worker': 'no live worker', 'kind': 'xcodebuild', 'minutes': 5},
+                    ], 'orphans': []},
+                    'host-a': {'env': 'host-a', 'jobs': [
+                        {'worker': 'ctx_t2', 'kind': 'tests', 'minutes': 2},
+                        {'worker': 'ctx_tsc', 'kind': 'tsc', 'minutes': 1},
+                    ], 'orphans': []},
+                },
+                'unread': [],
+            },
+        }
+        starts, bits = self._run_placement([make_issue(1)], state)
+        self.assertEqual(len(starts), 1, bits)
+        self.assertNotIn('--on', starts[0], 'plain tests/unowned process must not block coordinator')
+
+    def test_light_start_still_uses_remote_host_with_heavy_job_while_coordinator_heavy_spills(self):
+        state = {
+            'issue_scan_backlog_sweep_at': NOW,
+            'heavy_jobs': {
+                'at': NOW - 30,
+                'hosts': {
+                    'coord': {'env': '', 'jobs': [{'worker': 'ctx_c', 'kind': 'xcodebuild', 'minutes': 2}], 'orphans': []},
+                    'host-a': {'env': 'host-a', 'jobs': [{'worker': 'ctx_r', 'kind': 'xcodebuild', 'minutes': 5}], 'orphans': []},
+                },
+                'unread': [],
+            },
+        }
+        # Coordinator is busy with xcodebuild -> spills to remote; remote host-a allows light start!
+        starts, bits = self._run_placement([make_issue(1)], state)
+        self.assertEqual(len(starts), 1, bits)
+        self.assertEqual(flag(starts[0], '--on'), 'host-a')
+
+    def test_heavy_issue_spills_off_coordinator_when_light_worker_is_occupied(self):
+        heavy_issue = make_issue(1, extra_body='Heavy: yes')
+        starts, bits = self._run_placement([heavy_issue], {'issue_scan_backlog_sweep_at': NOW}, occupied={'local': 1, 'coord': 1})
+        self.assertEqual(len(starts), 1, bits)
+        self.assertEqual(flag(starts[0], '--on'), 'host-a')
 
     def test_stale_heavy_jobs_report_does_not_block_placement(self):
         cfg = scan_config('/work/app')

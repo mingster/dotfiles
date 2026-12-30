@@ -288,6 +288,8 @@ class DailyBriefTest(unittest.TestCase):
         cap = self.section(text, "Fleet capacity and bottlenecks")
         self.assertIn("Ready work: at least 1 open ready-for-agent issues. The floor cannot be checked until every repo "
                       "is read (1 of 2 read).", cap)
+        self.assertIn("Unlabeled open issues: at least 0 (1 of 2 repos read).", cap)
+        self.assertNotIn("Unlabeled open issues: 0.", cap)
         self.assertNotIn("under the floor", cap)
         self.assertNotIn("backlog_floor", cap)
         self.assertIn("Fleet bottlenecks: 0.", self.call.read_text())
