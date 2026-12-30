@@ -11125,6 +11125,9 @@ def backlog_sweep_brief(config, supply):
     except (OSError, UnicodeDecodeError) as error:
         log_fleet_watch('backlog_sweep_brief_unreadable=%s: %s' % (_BACKLOG_REFILL_BRIEF, one_line_reason(str(error))))
         return None
+    if not template.strip():
+        log_fleet_watch('backlog_sweep_brief_unreadable=%s: empty brief file' % (_BACKLOG_REFILL_BRIEF,))
+        return None
     return template.format(
         supply=supply,
         target=target,

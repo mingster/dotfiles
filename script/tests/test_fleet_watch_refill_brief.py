@@ -106,7 +106,9 @@ class BacklogRefillBrief(unittest.TestCase):
             missing = Path(tmp) / 'missing-backlog-refill-brief.md'
             bad_utf8 = Path(tmp) / 'corrupt-backlog-refill-brief.md'
             bad_utf8.write_bytes(b'\xff\xfe\xfd')
-            for label, bad_path in (('missing', missing), ('unreadable_utf8', bad_utf8)):
+            empty_file = Path(tmp) / 'empty-backlog-refill-brief.md'
+            empty_file.write_text('   \n', encoding='utf-8')
+            for label, bad_path in (('missing', missing), ('unreadable_utf8', bad_utf8), ('empty', empty_file)):
                 with self.subTest(case=label):
                     fw.end_pass_clock()
                     fw.begin_pass_counts()
@@ -142,6 +144,45 @@ class BacklogRefillBrief(unittest.TestCase):
                     self.assertEqual(fw._PASS.failed, 0)
                     self.assertNotIn('issue_scan_backlog_sweep_at', state)
                     self.assertNotIn('issue_scan_backlog_sweep_pending', state)
+
+    def test_triage_and_refill_label_moves_align_with_issue_state_table(self):
+        # Verify every transition prescribed by triage-worker-brief.md and backlog-refill-brief.md
+        # is accepted by issue_state.py, and ready-for-human visibility is preserved.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('issue_state_d1', ROOT / 'script/issue_state.py')
+        issue_state = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(issue_state)
+
+        # Direct ready-for-human -> ready-for-agent is refused; two-step via needs-triage succeeds.
+        ok_direct, _ = issue_state.check_transition(['ready-for-human'], 'ready-for-agent', 'pm')
+        self.assertFalse(ok_direct)
+        ok_step1, _ = issue_state.check_transition(['ready-for-human'], 'needs-triage', 'pm')
+        ok_step2, _ = issue_state.check_transition(['needs-triage'], 'ready-for-agent', 'pm')
+        self.assertTrue(ok_step1 and ok_step2)
+
+        # All other PM moves prescribed in Job 2 and triage are allowed by issue_state.py.
+        for current, target in (
+            (['blocked'], 'ready-for-agent'),
+            (['blocked'], 'needs-triage'),
+            (['blocked'], 'owner'),
+            (['owner'], 'needs-triage'),
+            (['deferred'], 'needs-triage'),
+            (['deferred'], 'blocked'),
+            (['tracking'], 'needs-triage'),
+            (['tracking'], 'closed'),
+        ):
+            with self.subTest(current=current, target=target):
+                allowed, note = issue_state.check_transition(current, target, 'pm')
+                self.assertTrue(allowed, note)
+
+        triage_text = TRIAGE_TEMPLATE.read_text(encoding='utf-8')
+        self.assertIn('keep off `ready-for-agent` (`ready-for-human`)', triage_text)
+        self.assertIn('--add-label needs-triage --remove-label ready-for-human', triage_text)
+
+        refill_text = REFILL_TEMPLATE.read_text(encoding='utf-8')
+        self.assertIn('also tagged `ready-for-human`', refill_text)
+        self.assertIn('--remove-label deferred', refill_text)
+        self.assertIn('counts against the {room} limit', refill_text)
 
 
 if __name__ == '__main__':
