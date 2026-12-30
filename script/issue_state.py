@@ -44,7 +44,7 @@ OLD_HOLD_LABELS: tuple[str, ...] = (
 ACTORS: tuple[str, ...] = ("cron", "pm", "worker", "ship", "owner")
 
 # Healing precedence (docs/design/dispatch-decision-tree-redesign.md section 2.3):
-# never starts work by mistake.
+# never starts work by mistake. status:進行中 leads only when a live worker or open PR holds it.
 HEAL_PRECEDENCE: tuple[str, ...] = (
     "status:進行中",
     "owner",
@@ -52,6 +52,14 @@ HEAL_PRECEDENCE: tuple[str, ...] = (
     "blocked",
     "needs-triage",
     "ready-for-agent",
+)
+DEAD_IN_PROGRESS_HEAL_PRECEDENCE: tuple[str, ...] = (
+    "owner",
+    "tracking",
+    "blocked",
+    "needs-triage",
+    "ready-for-agent",
+    "status:進行中",
 )
 
 # Allowed transitions from docs/design/dispatch-decision-tree-redesign.md section 2.3
@@ -190,9 +198,10 @@ def old_holds_on(labels: Iterable[str]) -> list[str]:
     return [hold for hold in OLD_HOLD_LABELS if hold in present]
 
 
-def heal_target(labels: Iterable[str]) -> str | None:
+def heal_target(labels: Iterable[str], *, in_progress_live: bool = True) -> str | None:
     present = set(labels)
-    for state in HEAL_PRECEDENCE:
+    order = HEAL_PRECEDENCE if in_progress_live else DEAD_IN_PROGRESS_HEAL_PRECEDENCE
+    for state in order:
         if state in present:
             return state
     return None
@@ -202,6 +211,8 @@ def check_transition(
     current_labels: Iterable[str],
     to_state: str,
     actor: str,
+    *,
+    in_progress_live: bool = True,
 ) -> tuple[bool, str]:
     if to_state not in VALID_TARGETS:
         raise IssueStateUsageError(f"unknown target state: {to_state!r}")
@@ -260,7 +271,7 @@ def check_transition(
     if to_state in states:
         if actor in ("pm", "owner"):
             return True, "allowed (heal duplicate states)"
-        winner = heal_target(labels)
+        winner = heal_target(labels, in_progress_live=in_progress_live)
         if to_state == winner:
             return True, "allowed (cron heal)"
         return (
@@ -489,6 +500,7 @@ def move_issue(
     add_labels: Iterable[str] = (),
     remove_labels: Iterable[str] = (),
     current_labels: Iterable[str] | None = None,
+    in_progress_live: bool = True,
     run: Callable[..., Any] = subprocess.run,
     read_issue_fn: Callable[[str, int], dict[str, Any]] | None = None,
 ) -> MoveResult:
@@ -512,7 +524,7 @@ def move_issue(
     else:
         labels = [lbl.strip() for lbl in current_labels if lbl and lbl.strip()]
 
-    allowed, note = check_transition(labels, to_state, actor)
+    allowed, note = check_transition(labels, to_state, actor, in_progress_live=in_progress_live)
     if not allowed:
         return MoveResult(
             exit_code=1,

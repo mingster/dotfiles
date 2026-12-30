@@ -39,6 +39,9 @@
   },
   "board_stale_check": false,
   "overlap_shared_paths": [],
+  "deploy_build_urls": {
+    "owner/app": "https://example.invalid/api/health"
+  },
   "orphan_reaper": {"enabled": true},
   "worker_limits": {"soft_minutes": 60, "hard_minutes": 90, "types": {}},
   "leads": [],

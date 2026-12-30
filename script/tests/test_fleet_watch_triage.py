@@ -347,75 +347,25 @@ class TriageAlertsAndStaleInProgress(unittest.TestCase):
         self.assertIn('issue_lint_relabel_fail=3273', bits)
         self.assertFalse(any('#3273' in str(n) and 'needs-triage' in str(n) for n in notices), notices)
 
-    def test_stale_in_progress_flagged_and_tracking_or_active_excluded(self):
+    def test_stale_in_progress_coordinator_notices_removed(self):
+        """#3338: stale status:進行中 issues are requeued by reconcile_pass, not reported to the coordinator."""
         config = scan_config('/work/app')
-        repo = config['issue_scan']['repos'][0]
-        # NOW = 100000.0 -> 1970-01-02T03:46:40Z
-        stale_ts = '1970-01-02T03:00:00Z'   # 46m40s before NOW (>30m)
-        fresh_ts = '1970-01-02T03:35:00Z'   # 11m40s before NOW (<30m)
+        stale_ts = '1970-01-02T03:00:00Z'
         claimed = [
             {'number': 401, 'title': 'stale build', 'body': '', 'updatedAt': stale_ts,
              'labels': [{'name': 'status:進行中'}, {'name': 'P1'}]},
-            {'number': 402, 'title': 'tracking epic', 'body': '', 'updatedAt': stale_ts,
-             'labels': [{'name': 'status:進行中'}, {'name': 'tracking'}]},
-            {'number': 403, 'title': 'fresh build', 'body': '', 'updatedAt': fresh_ts,
-             'labels': [{'name': 'status:進行中'}]},
-            {'number': 404, 'title': 'has worker', 'body': '', 'updatedAt': stale_ts,
-             'labels': [{'name': 'status:進行中'}]},
-            {'number': 405, 'title': 'has open pr', 'body': '', 'updatedAt': stale_ts,
-             'labels': [{'name': 'status:進行中'}]},
         ]
-        workers = [{
-            'dispatchId': 'd404', 'dispatchStatus': 'running', 'terminalState': 'active',
-            '_task_title': '#404|fullstack-dev',
-            'projection': {'liveness': {'verdict': 'live'}, 'host': {'id': 'local'}},
-        }]
-        prs = [{
-            'number': 55, 'state': 'OPEN', 'isDraft': False, 'headRefOid': 'a' * 40,
-            'headRefName': 'fix-405', 'body': 'Closes #405', 'comments': [],
-            'statusCheckRollup': [], 'labels': [],
-        }]
         state = {'issue_scan_backlog_sweep_at': NOW}
         with patch.object(fw, 'rpc', side_effect=fake_rpc):
             notices, bits = fw.issue_scan_pass(
-                config, state, NOW, workers,
-                pr_fetch=lambda _r: prs, list_issues=lambda _r: [], list_claimed=lambda _r: claimed,
-                gate_check=lambda _c: True, admit_fn=lambda *_a: {'admitted': True, 'occupied': 1},
-                start_worker=lambda _c: 0, act=lambda _c: 0, repo_id_lookup=lambda _h, _r: 'repo-id',
-                pick_fn=pick, list_backlog=lambda _r: 0,
-            )
-        self.assertIn('issue_stale_in_progress=401', bits)
-        stale_notices = [str(n) for n in notices if 'status:進行中' in str(n) and '#401' in str(n)]
-        self.assertEqual(len(stale_notices), 1, notices)
-        self.assertIn(repo, stale_notices[0])
-        for excluded in (402, 403, 404, 405):
-            self.assertNotIn('issue_stale_in_progress=%d' % excluded, bits)
-            self.assertFalse(any('#%d' % excluded in str(n) for n in notices), notices)
-
-    def test_stale_in_progress_without_updated_at_flags_after_30m_in_state(self):
-        config = scan_config('/work/app')
-        claimed = [{'number': 410, 'title': 'no ts', 'body': '', 'labels': [{'name': 'status:進行中'}]}]
-        state = {'issue_scan_backlog_sweep_at': NOW}
-        with patch.object(fw, 'rpc', side_effect=fake_rpc):
-            notices1, bits1 = fw.issue_scan_pass(
                 config, state, NOW, [],
                 pr_fetch=lambda _r: [], list_issues=lambda _r: [], list_claimed=lambda _r: claimed,
                 gate_check=lambda _c: True, admit_fn=lambda *_a: {'admitted': True, 'occupied': 0},
                 start_worker=lambda _c: 0, act=lambda _c: 0, repo_id_lookup=lambda _h, _r: 'repo-id',
                 pick_fn=pick, list_backlog=lambda _r: 0,
             )
-            state['issue_scan_backlog_sweep_at'] = NOW + 1801.0
-            notices2, bits2 = fw.issue_scan_pass(
-                config, state, NOW + 1801.0, [],
-                pr_fetch=lambda _r: [], list_issues=lambda _r: [], list_claimed=lambda _r: claimed,
-                gate_check=lambda _c: True, admit_fn=lambda *_a: {'admitted': True, 'occupied': 0},
-                start_worker=lambda _c: 0, act=lambda _c: 0, repo_id_lookup=lambda _h, _r: 'repo-id',
-                pick_fn=pick, list_backlog=lambda _r: 0,
-            )
-        self.assertNotIn('issue_stale_in_progress=410', bits1)
-        self.assertFalse(any('#410' in str(n) for n in notices1), notices1)
-        self.assertIn('issue_stale_in_progress=410', bits2)
-        self.assertTrue(any('status:進行中' in str(n) and '#410' in str(n) for n in notices2), notices2)
+        self.assertFalse(any(b.startswith('issue_stale_in_progress=') for b in bits), bits)
+        self.assertFalse(any('stale status:進行中' in str(n) for n in notices), notices)
 
 
 def sweep_bits(bits):
