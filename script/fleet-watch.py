@@ -18825,43 +18825,181 @@ def _redesign_fail_links(repo, pr_num, comments):
     return bullets, raw_links
 
 
-def _pr_has_live_worker_or_terminal(workers, pr_row, repo, config, terminal_branches=None):
-    if pr_has_live_worker(workers, pr_row, repo=repo, config=config):
+def _pr_has_live_worker_or_terminal(
+    repo_workers, all_workers, pr_row, repo, config, *,
+    targets=(), terminal_titles=None, pending_by_repo=None, terminal_branches=None,
+):
+    if pr_has_live_worker(repo_workers, pr_row, repo=repo, config=config):
         return True
     branch = str(pr_row.get('headRefName') or '').strip()
-    if not branch or not isinstance(terminal_branches, dict):
-        return False
-    for w in workers or ():
-        if not isinstance(w, dict) or worker_terminal_released(w) or worker_freed_by_terminal_exit(w):
-            continue
-        if worker_inventory_status(w) in ('completed', 'succeeded', 'failed', 'released', 'cancelled', 'abandoned', 'stopped'):
-            continue
-        if repo:
-            w_repo = w.get('_repo') or (repo_for_worker(w, config) if config else None)
-            if w_repo and w_repo.lower() != repo.lower():
+    if branch and isinstance(terminal_branches, dict):
+        for w in repo_workers or ():
+            if not isinstance(w, dict) or worker_terminal_released(w) or worker_freed_by_terminal_exit(w):
                 continue
-        handle = w.get('_host_terminal') or worker_terminal_handle(w)
-        if handle and terminal_branches.get(handle) == branch:
+            if worker_inventory_status(w) in ('completed', 'succeeded', 'failed', 'released', 'cancelled', 'abandoned', 'stopped'):
+                continue
+            handle = w.get('_host_terminal') or worker_terminal_handle(w)
+            if handle and terminal_branches.get(handle) == branch:
+                return True
+    live_title_issues = live_terminal_issue_numbers(None, terminal_titles)
+    for irepo, inum in targets or ():
+        if irepo.lower() == repo.lower():
+            t_workers = repo_workers
+        else:
+            t_workers = [
+                w for w in (all_workers or ())
+                if isinstance(w, dict) and (w.get('_repo') or repo_for_worker(w, config) or irepo).lower() == irepo.lower()
+            ]
+        t_pending = set((pending_by_repo or {}).get(irepo) or ())
+        if _reconcile_issue_live(t_workers, inum, live_title_issues, t_pending):
             return True
     return False
+
+
+def _redesign_issue_comment_body(pr_repo, pr_num, bullet_lines, *, moved_to_triage):
+    if moved_to_triage:
+        header = 'fleet-watch: closed %s#%d (`needs-redesign`) and moved this issue to `needs-triage`.' % (pr_repo, pr_num)
+    else:
+        header = 'fleet-watch: closed %s#%d (`needs-redesign`).' % (pr_repo, pr_num)
+    return '%s\n\nFailed Reviews and Verdicts:\n%s' % (header, '\n'.join(bullet_lines))
+
+
+def _settle_redesign_pending_entry(
+    entry, repo, open_issues_by_num, state, *,
+    runner, changed_repos, absent, log_bits, issue_meta_fn, protected_issue_nums,
+):
+    """Execute pending move and/or comment for one closed redesign PR's target issue. True when fully settled."""
+    irepo = str(entry.get('issue_repo') or '')
+    inum = int(entry['issue_num'])
+    pr_repo = str(entry.get('pr_repo') or repo)
+    pr_num = int(entry['pr_num'])
+    bullet_lines = list(entry.get('bullet_lines') or ())
+    same_repo = irepo.lower() == repo.lower()
+
+    if entry.get('need_move'):
+        if same_repo and inum in open_issues_by_num:
+            irow = open_issues_by_num[inum]
+            is_open = True
+        else:
+            irow = issue_meta_fn(irepo, inum)
+            if not isinstance(irow, dict):
+                if same_repo:
+                    protected_issue_nums.add(inum)
+                log_bits.append('reconcile_fail=%d:redesign:needs-triage' % inum)
+                return False
+            is_open = str(irow.get('state') or 'OPEN').upper() == 'OPEN'
+
+        if is_open:
+            ilabels = _issue_label_names(irow)
+            if move_issue_state(
+                irepo, inum, 'needs-triage',
+                'reconcile: PR %s#%d closed with needs-redesign' % (pr_repo, pr_num),
+                act=runner, current_labels=sorted(ilabels),
+            ):
+                entry['need_move'] = False
+                entry['moved'] = True
+                changed_repos.add(irepo)
+                _clear_started_record(state, irepo, inum)
+                if same_repo:
+                    absent.pop(str(inum), None)
+                    protected_issue_nums.add(inum)
+                log_bits.append('reconcile=%d:redesign:needs-triage' % inum)
+            else:
+                if same_repo:
+                    protected_issue_nums.add(inum)
+                log_bits.append('reconcile_fail=%d:redesign:needs-triage' % inum)
+                return False
+        else:
+            entry['need_move'] = False
+            entry['moved'] = False
+
+    if entry.get('need_comment'):
+        body = _redesign_issue_comment_body(
+            pr_repo, pr_num, bullet_lines, moved_to_triage=bool(entry.get('moved')),
+        )
+        if runner(['gh', 'issue', 'comment', str(inum), '--repo', irepo, '--body', body]) == 0:
+            entry['need_comment'] = False
+        else:
+            log_bits.append('redesign_comment_fail=%d:%d' % (pr_num, inum))
+            return False
+
+    return not entry.get('need_move') and not entry.get('need_comment')
+
+
+def _drain_redesign_pending(
+    repo, open_issues_by_num, state, *,
+    runner, changed_repos, absent, log_bits, issue_meta_fn, protected_issue_nums, deadline=None,
+):
+    """Retry pending post-close issue moves/comments recorded by earlier passes (#3339)."""
+    pending_root = state.get('reconcile_redesign_pending')
+    if not isinstance(pending_root, dict) or not pending_root:
+        return False
+    deadline_expired = False
+    for irepo in sorted(list(pending_root.keys())):
+        repo_bucket = pending_root.get(irepo)
+        if not isinstance(repo_bucket, dict):
+            pending_root.pop(irepo, None)
+            continue
+        for key in sorted(list(repo_bucket.keys()), key=lambda k: int(k) if str(k).isdigit() else 0):
+            entries = repo_bucket.get(key)
+            if not isinstance(entries, list):
+                repo_bucket.pop(key, None)
+                continue
+            remaining = []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                if irepo.lower() != repo.lower() and str(entry.get('pr_repo') or '').lower() != repo.lower():
+                    remaining.append(entry)
+                    continue
+                if _early_recovery_expired(deadline):
+                    deadline_expired = True
+                    if irepo.lower() == repo.lower() and entry.get('need_move'):
+                        protected_issue_nums.add(int(entry['issue_num']))
+                    remaining.append(entry)
+                    continue
+                settled = _settle_redesign_pending_entry(
+                    entry, repo, open_issues_by_num, state,
+                    runner=runner, changed_repos=changed_repos, absent=absent,
+                    log_bits=log_bits, issue_meta_fn=issue_meta_fn,
+                    protected_issue_nums=protected_issue_nums,
+                )
+                if not settled:
+                    remaining.append(entry)
+            if remaining:
+                repo_bucket[key] = remaining
+            else:
+                repo_bucket.pop(key, None)
+        if not repo_bucket:
+            pending_root.pop(irepo, None)
+    return deadline_expired
 
 
 def reconcile_redesign_prs(
     repo, open_prs, open_issues_by_num, repo_workers, config, state, now, *,
     runner, changed_repos, absent, log_bits,
-    inventory_ok=True, terminal_branches=None, deadline=None,
+    all_workers=None, inventory_ok=True, terminal_list_ok=True,
+    terminal_titles=None, pending_by_repo=None, terminal_branches=None, deadline=None,
     pr_timeline=None, pr_comments=None, issue_comments=None, issue_meta=None,
     notices_out=None,
 ):
     """Close open PRs carrying `needs-redesign` once all guards pass (#3339)."""
     closed_pr_nums = set()
-    moved_issue_nums = set()
-    deadline_expired = False
+    protected_issue_nums = set()
     needs_redesign = ((config or {}).get('worker_stall') or {}).get('needs_redesign_label', 'needs-redesign')
     timeline_fn = fetch_pr_timeline if pr_timeline is None else pr_timeline
     pr_comments_fn = fetch_issue_or_pr_comments if pr_comments is None else pr_comments
     issue_comments_fn = fetch_issue_or_pr_comments if issue_comments is None else issue_comments
     issue_meta_fn = fetch_issue_meta if issue_meta is None else issue_meta
+
+    deadline_expired = _drain_redesign_pending(
+        repo, open_issues_by_num, state,
+        runner=runner, changed_repos=changed_repos, absent=absent,
+        log_bits=log_bits, issue_meta_fn=issue_meta_fn,
+        protected_issue_nums=protected_issue_nums, deadline=deadline,
+    )
+    if deadline_expired:
+        return closed_pr_nums, protected_issue_nums, True
 
     candidates = [
         pr for pr in open_prs
@@ -18880,6 +19018,9 @@ def reconcile_redesign_prs(
         if not inventory_ok or not isinstance(repo_workers, list):
             log_bits.append('redesign_hold=%d:workers' % pr_num)
             continue
+        if not terminal_list_ok:
+            log_bits.append('redesign_hold=%d:terminals' % pr_num)
+            continue
 
         head = str(pr_row.get('headRefOid') or '').strip()
         if not head:
@@ -18890,8 +19031,15 @@ def reconcile_redesign_prs(
             log_bits.append('redesign_hold=%d:branch' % pr_num)
             continue
 
-        # Guard: no live worker on the PR or its branch.
-        if _pr_has_live_worker_or_terminal(repo_workers, pr_row, repo, config, terminal_branches=terminal_branches):
+        targets = redesign_target_issues(repo, pr_row.get('body'))
+
+        # Guard: no live worker on the PR, its branch, or its target issue(s).
+        if _pr_has_live_worker_or_terminal(
+            repo_workers, all_workers if all_workers is not None else repo_workers,
+            pr_row, repo, config,
+            targets=targets, terminal_titles=terminal_titles,
+            pending_by_repo=pending_by_repo, terminal_branches=terminal_branches,
+        ):
             log_bits.append('redesign_hold=%d:live_worker' % pr_num)
             continue
 
@@ -18920,7 +19068,6 @@ def reconcile_redesign_prs(
             continue
 
         # Guards on target issues: `owner` label or open `Owner question:` on any target issue.
-        targets = redesign_target_issues(repo, pr_row.get('body'))
         resolved_targets = []
         target_hold = None
         for irepo, inum in targets:
@@ -18949,7 +19096,7 @@ def reconcile_redesign_prs(
             log_bits.append('redesign_hold=%d:%s' % (pr_num, target_hold))
             continue
 
-        # All guards passed: close the PR (keep branch), post links, relabel target issues, track three strikes.
+        # All guards passed: close the PR (keep branch), persist pending issue updates, execute, track three strikes.
         bullet_lines, raw_links = _redesign_fail_links(repo, pr_num, comments)
         pr_comment = (
             'fleet-watch: closing this `needs-redesign` PR after 10 minutes with all guards clear '
@@ -18963,28 +19110,33 @@ def reconcile_redesign_prs(
         changed_repos.add(repo)
         log_bits.append('redesign_closed=%d' % pr_num)
 
+        pending_root = state.setdefault('reconcile_redesign_pending', {})
         closed_root = state.setdefault('reconcile_redesign_closed', {})
-        for irepo, inum, is_open, ilabels in resolved_targets:
-            issue_comment = (
-                'fleet-watch: closed %s#%d (`needs-redesign`) and moved this issue to `needs-triage`.\n\n'
-                'Failed Reviews and Verdicts:\n%s' % (repo, pr_num, '\n'.join(bullet_lines))
+        for irepo, inum, is_open, _ilabels in resolved_targets:
+            entry = {
+                'issue_repo': irepo,
+                'issue_num': inum,
+                'pr_repo': repo,
+                'pr_num': pr_num,
+                'bullet_lines': list(bullet_lines),
+                'need_move': bool(is_open),
+                'moved': False,
+                'need_comment': True,
+            }
+            settled = _settle_redesign_pending_entry(
+                entry, repo, open_issues_by_num, state,
+                runner=runner, changed_repos=changed_repos, absent=absent,
+                log_bits=log_bits, issue_meta_fn=issue_meta_fn,
+                protected_issue_nums=protected_issue_nums,
             )
-            if runner(['gh', 'issue', 'comment', str(inum), '--repo', irepo, '--body', issue_comment]) != 0:
-                log_bits.append('redesign_comment_fail=%d:%d' % (pr_num, inum))
-            if is_open:
-                if move_issue_state(
-                    irepo, inum, 'needs-triage',
-                    'reconcile: PR %s#%d closed with needs-redesign' % (repo, pr_num),
-                    act=runner, current_labels=sorted(ilabels),
+            if not settled:
+                repo_pending = pending_root.setdefault(irepo, {})
+                entries = repo_pending.setdefault(str(inum), [])
+                if not any(
+                    isinstance(e, dict) and e.get('pr_repo') == repo and e.get('pr_num') == pr_num
+                    for e in entries
                 ):
-                    changed_repos.add(irepo)
-                    _clear_started_record(state, irepo, inum)
-                    if irepo.lower() == repo.lower():
-                        absent.pop(str(inum), None)
-                        moved_issue_nums.add(inum)
-                    log_bits.append('reconcile=%d:redesign:needs-triage' % inum)
-                else:
-                    log_bits.append('reconcile_fail=%d:redesign:needs-triage' % inum)
+                    entries.append(entry)
 
             repo_closed = closed_root.setdefault(irepo, {})
             rec = repo_closed.get(str(inum))
@@ -19009,13 +19161,13 @@ def reconcile_redesign_prs(
                     notices_out.append(Urgent(notice_text))
                 log_bits.append('redesign_three_strikes=%d' % inum)
 
-    return closed_pr_nums, moved_issue_nums, deadline_expired
+    return closed_pr_nums, protected_issue_nums, deadline_expired
 
 
 def reconcile_pass(
     config, state, now, workers, *,
     list_open=None, list_prs=None, issue_state=None, act=None,
-    inventory_ok=True, terminal_titles=None, terminal_branches=None, deadline=None,
+    inventory_ok=True, terminal_list_ok=True, terminal_titles=None, terminal_branches=None, deadline=None,
     lint_fn=None, has_unpushed_work=None, fetch_deploy_sha=None, is_ancestor=None,
     changed_out=None, pr_timeline=None, pr_comments=None, issue_comments=None,
     issue_meta=None, notices_out=None,
@@ -19104,10 +19256,12 @@ def reconcile_pass(
         rows.sort(key=lambda r: int(r['number']))
         open_issues_by_num = {int(r['number']): r for r in rows}
 
-        closed_pr_nums, redesign_moved_issues, redesign_deadline = reconcile_redesign_prs(
+        closed_pr_nums, redesign_protected_issues, redesign_deadline = reconcile_redesign_prs(
             repo, open_prs, open_issues_by_num, repo_workers, config, state, now,
             runner=runner, changed_repos=changed_repos, absent=absent, log_bits=log_bits,
-            inventory_ok=inventory_ok, terminal_branches=terminal_branches, deadline=deadline,
+            all_workers=workers, inventory_ok=inventory_ok, terminal_list_ok=terminal_list_ok,
+            terminal_titles=terminal_titles, pending_by_repo=pending_by_repo,
+            terminal_branches=terminal_branches, deadline=deadline,
             pr_timeline=pr_timeline, pr_comments=pr_comments, issue_comments=issue_comments,
             issue_meta=issue_meta, notices_out=notices_out,
         )
@@ -19139,7 +19293,7 @@ def reconcile_pass(
                 break
 
             number = int(row['number'])
-            if number in redesign_moved_issues:
+            if number in redesign_protected_issues:
                 continue
             key = str(number)
             labels = _issue_label_names(row)
@@ -19952,10 +20106,11 @@ def _issue_scan_pass(
             if not has_live_fix and rounds.get(pr_key, 0) >= 2:
                 if act(['gh', 'pr', 'edit', str(pr_num), '--repo', repo, '--add-label', needs_redesign]) != 0:
                     log_bits.append('rework_cap_label_fail=%d' % pr_num)
-                escalated[pr_key] = True
-                log_bits.append('rework_cap=%d' % pr_num)
-                if persist_state:
-                    persist_state()
+                else:
+                    escalated[pr_key] = True
+                    log_bits.append('rework_cap=%d' % pr_num)
+                    if persist_state:
+                        persist_state()
                 continue
             if explicit_off:
                 log_bits.append('rework_drained=%d' % pr_num)
@@ -24453,28 +24608,29 @@ def _main():
         def reconcile_phase():
             changed = set()
             reconcile_notices = []
+            bits = []
             try:
                 bits, _ = reconcile_pass(
                     config, state, now, workers,
                     list_open=fetch_open_issues_once,
                     list_prs=fetch_open_pr_rows_once,
                     inventory_ok=inventory_ok,
+                    terminal_list_ok=terminal_list_ok,
                     terminal_titles=term_titles,
                     terminal_branches=term_branches,
                     deadline=early_recovery_deadline,
                     changed_out=changed,
                     notices_out=reconcile_notices,
                 )
-                return bits, reconcile_notices
             except Exception as error:
                 print('fleet-watch: reconcile skipped: %s' % (repr(error),), file=sys.stderr)
-                return [], []
             finally:
                 for changed_repo in changed:
                     open_issues_cache.pop(changed_repo, None)
                     open_pr_rows_cache.pop(changed_repo, None)
                     open_prs_cache.pop(changed_repo, None)
                     pass_prs.pop(changed_repo, None)
+            return bits, reconcile_notices
 
         reconcile_log, reconcile_extra = run_phase('reconcile', reconcile_phase, ([], []))
         notices += reconcile_extra

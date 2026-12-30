@@ -98,6 +98,8 @@ def run_reconcile(
     state=None,
     now=NOW,
     inventory_ok=True,
+    terminal_list_ok=True,
+    terminal_titles=None,
     terminal_branches=None,
     timeline=None,
     pr_comments=None,
@@ -122,6 +124,8 @@ def run_reconcile(
         list_prs=lambda _r: list(prs) if prs is not None else [redesign_pr()],
         act=runner,
         inventory_ok=inventory_ok,
+        terminal_list_ok=terminal_list_ok,
+        terminal_titles=terminal_titles,
         terminal_branches=terminal_branches,
         pr_timeline=tl_fn,
         pr_comments=pc_fn,
@@ -317,6 +321,42 @@ class RedesignGuardsTests(unittest.TestCase):
         self.assertIn('redesign_closed=501', bits)
         self.assertTrue(any(c[:3] == ['gh', 'pr', 'close'] for c in acts))
 
+    def test_guard_remote_issue_titled_builder_without_branch_holds(self):
+        worker = {
+            'dispatchId': 'disp_remote_42',
+            'dispatchStatus': 'running',
+            'terminalState': 'active',
+            '_task_title': '#42|fullstack-dev',
+            '_repo': REPO,
+            'projection': {'liveness': {'verdict': 'live'}, 'host': {'id': 'remote-mac'}},
+        }
+        bits, _c, acts, _n, _s = run_reconcile(workers=[worker])
+        self.assertIn('redesign_hold=501:live_worker', bits)
+        self.assertEqual(acts, [])
+
+    def test_guard_live_terminal_title_for_target_issue_holds(self):
+        bits, _c, acts, _n, _s = run_reconcile(terminal_titles=['#42|fullstack-dev'])
+        self.assertIn('redesign_hold=501:live_worker', bits)
+        self.assertEqual(acts, [])
+
+    def test_remote_issue_titled_builder_in_other_repo_does_not_hold(self):
+        worker = {
+            'dispatchId': 'disp_other_42',
+            'dispatchStatus': 'running',
+            'terminalState': 'active',
+            '_task_title': '#42|fullstack-dev',
+            '_repo': OTHER_REPO,
+            'projection': {'liveness': {'verdict': 'live'}, 'host': {'id': 'remote-mac'}},
+        }
+        bits, _c, acts, _n, _s = run_reconcile(workers=[worker])
+        self.assertIn('redesign_closed=501', bits)
+        self.assertTrue(any(c[:3] == ['gh', 'pr', 'close'] for c in acts))
+
+    def test_guard_unreadable_terminal_list_fails_closed(self):
+        bits, _c, acts, _n, _s = run_reconcile(terminal_list_ok=False)
+        self.assertIn('redesign_hold=501:terminals', bits)
+        self.assertEqual(acts, [])
+
     def test_guard_pr_owner_label_holds(self):
         bits, _c, acts, _n, _s = run_reconcile(
             prs=[redesign_pr(labels=('needs-redesign', 'owner'))],
@@ -429,6 +469,131 @@ class RedesignFailurePathsTests(unittest.TestCase):
         self.assertIn('redesign_closed=501', bits2)
         self.assertIn(REPO, changed2)
         self.assertEqual(issue_state.current_states(apply_edits([fw.ISSUE_CLAIM_LABEL, 'P1'], acts2, 42)), ['needs-triage'])
+
+    def test_failed_issue_move_after_close_retries_and_blocks_orphan_requeue(self):
+        state = {}
+        acts1 = []
+
+        def fail_edit(cmd):
+            acts1.append(cmd)
+            return 1 if cmd[:3] == ['gh', 'issue', 'edit'] else 0
+
+        # Pass 1: PR closes, gh issue edit fails -> no premature comment, pending state recorded.
+        bits1, _c1, _a1, _n1, state = run_reconcile(state=state, act=fail_edit)
+        self.assertIn('redesign_closed=501', bits1)
+        self.assertIn('reconcile_fail=42:redesign:needs-triage', bits1)
+        self.assertEqual([c for c in acts1 if c[:3] == ['gh', 'issue', 'comment']], [])
+        self.assertTrue(state.get('reconcile_redesign_pending', {}).get(REPO, {}).get('42'))
+
+        # Passes 2 and 3: PR 501 is now closed (not in open_prs), gh issue edit keeps failing.
+        # Orphan requeue must NOT move issue 42 to ready-for-agent while redesign move is pending.
+        for step in (2, 3):
+            step_acts = []
+            bits_s, _cs, _as, _ns, state = run_reconcile(
+                prs=[],
+                state=state,
+                now=NOW + step * 300,
+                act=lambda c, _a=step_acts: _a.append(c) or (1 if c[:3] == ['gh', 'issue', 'edit'] else 0),
+            )
+            self.assertIn('reconcile_fail=42:redesign:needs-triage', bits_s)
+            self.assertFalse(any('ready-for-agent' in b for b in bits_s), bits_s)
+            self.assertEqual([c for c in step_acts if c[:3] == ['gh', 'issue', 'comment']], [])
+
+        # Pass 4: gh issue edit recovers -> issue 42 moves to needs-triage, comment posts, pending clears.
+        bits4, changed4, acts4, _n4, state = run_reconcile(prs=[], state=state, now=NOW + 1200)
+        self.assertIn('reconcile=42:redesign:needs-triage', bits4)
+        self.assertIn(REPO, changed4)
+        self.assertEqual(issue_state.current_states(apply_edits([fw.ISSUE_CLAIM_LABEL, 'P1'], acts4, 42)), ['needs-triage'])
+        comments4 = [c for c in acts4 if c[:3] == ['gh', 'issue', 'comment'] and c[3] == '42']
+        self.assertEqual(len(comments4), 1, acts4)
+        self.assertIn('moved this issue to `needs-triage`', comments4[0][comments4[0].index('--body') + 1])
+        self.assertIn('https://github.com/%s/pull/501#issuecomment-1001' % REPO, comments4[0][comments4[0].index('--body') + 1])
+        self.assertEqual(state.get('reconcile_redesign_pending'), {})
+
+    def test_failed_issue_comment_after_move_retries_comment_only_on_next_pass(self):
+        state = {}
+        acts1 = []
+
+        def fail_comment(cmd):
+            acts1.append(cmd)
+            return 1 if cmd[:3] == ['gh', 'issue', 'comment'] else 0
+
+        bits1, _c1, _a1, _n1, state = run_reconcile(state=state, act=fail_comment)
+        self.assertIn('redesign_closed=501', bits1)
+        self.assertIn('reconcile=42:redesign:needs-triage', bits1)
+        self.assertIn('redesign_comment_fail=501:42', bits1)
+        pending = state.get('reconcile_redesign_pending', {}).get(REPO, {}).get('42')
+        self.assertEqual(len(pending), 1)
+        self.assertFalse(pending[0]['need_move'])
+        self.assertTrue(pending[0]['need_comment'])
+
+        # Next pass: issue already moved; only the missing comment is retried, no duplicate label edit.
+        bits2, _c2, acts2, _n2, state = run_reconcile(
+            issues=[issue(42, ['needs-triage', 'P1'], BRIEF)],
+            prs=[],
+            state=state,
+            now=NOW + 300,
+        )
+        self.assertEqual([c for c in acts2 if c[:3] == ['gh', 'issue', 'edit']], [])
+        comments2 = [c for c in acts2 if c[:3] == ['gh', 'issue', 'comment'] and c[3] == '42']
+        self.assertEqual(len(comments2), 1, acts2)
+        self.assertIn('moved this issue to `needs-triage`', comments2[0][comments2[0].index('--body') + 1])
+        self.assertEqual(state.get('reconcile_redesign_pending'), {})
+
+    def test_closed_target_issue_comment_does_not_claim_move_to_needs_triage(self):
+        bits, _c, acts, _n, state = run_reconcile(
+            issues=[],
+            prs=[redesign_pr(body='Closes #42\n')],
+            issue_meta=lambda _r, _n: {'number': 42, 'state': 'CLOSED', 'labels': []},
+        )
+        self.assertIn('redesign_closed=501', bits)
+        self.assertEqual([c for c in acts if c[:3] == ['gh', 'issue', 'edit']], [])
+        comments = [c for c in acts if c[:3] == ['gh', 'issue', 'comment'] and c[3] == '42']
+        self.assertEqual(len(comments), 1, acts)
+        body = comments[0][comments[0].index('--body') + 1]
+        self.assertNotIn('moved this issue to `needs-triage`', body)
+        self.assertIn('https://github.com/%s/pull/501#issuecomment-1001' % REPO, body)
+        self.assertEqual(state.get('reconcile_redesign_pending'), {})
+
+    def test_rework_cap_label_failure_does_not_mark_escalated_and_retries(self):
+        state = {'issue_scan_rework_rounds': {REPO: {'10': 2}}}
+        pr_row = {
+            'number': 10,
+            'state': 'OPEN',
+            'isDraft': False,
+            'headRefOid': HEAD_A,
+            'headRefName': 'dev/issue-10',
+            'body': 'Closes #10\n',
+            'labels': [],
+            'comments': [{'body': 'Checks: FAIL head=%s' % HEAD_A}],
+        }
+        cfg = make_config()
+        notices1, bits1 = fw.issue_scan_pass(
+            cfg, state, NOW, [],
+            pr_fetch=lambda _r: [pr_row],
+            gate_check=lambda _c: True,
+            admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0},
+            start_worker=lambda _c: 1,
+            act=lambda _c: 1,
+        )
+        self.assertEqual([n for n in notices1 if isinstance(n, fw.Urgent)], [])
+        self.assertIn('rework_cap_label_fail=10', bits1)
+        self.assertNotIn('rework_cap=10', bits1)
+        self.assertFalse(state.get('issue_scan_rework_escalated', {}).get(REPO, {}).get('10'))
+
+        edits = []
+        notices2, bits2 = fw.issue_scan_pass(
+            cfg, state, NOW + 300, [],
+            pr_fetch=lambda _r: [pr_row],
+            gate_check=lambda _c: True,
+            admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0},
+            start_worker=lambda _c: 1,
+            act=lambda c: edits.append(c) or 0,
+        )
+        self.assertEqual([n for n in notices2 if isinstance(n, fw.Urgent)], [])
+        self.assertIn('rework_cap=10', bits2)
+        self.assertTrue(any(c[:3] == ['gh', 'pr', 'edit'] and 'needs-redesign' in c for c in edits))
+        self.assertTrue(state['issue_scan_rework_escalated'][REPO]['10'])
 
 
 class RedesignThreeStrikesTests(unittest.TestCase):
