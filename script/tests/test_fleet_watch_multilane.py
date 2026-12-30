@@ -307,11 +307,13 @@ class WaveConstantsAndFloorGuarantee(unittest.TestCase):
         s200, b200 = run_case(200.0, qa_issue, claude_pick)
         self.assertEqual(len(s200), 1, b200)
         self.assertIn('issue_start=11', b200)
-        # No --agent (45s, matching above min_active): 178s starts under min_active (178 + 45 + 25 = 248 <= 280).
+        # No --agent at 178s: starts under min_active (178 + 45 + 25 = 248 <= 280) and forbids Antigravity (105s) so it never hits 280s kill (#3279).
         no_agent_issue = {APP_A: [make_issue(12, files=('r2.ts',))]}
         sno, bno = run_case(178.0, no_agent_issue, None)
         self.assertEqual(len(sno), 1, bno)
         self.assertIn('issue_start=12', bno)
+        self.assertIn('--avoid-provider', sno[0])
+        self.assertEqual(sno[0][sno[0].index('--avoid-provider') + 1], 'antigravity')
 
 
 class OverlapAndCapEnforcement(unittest.TestCase):

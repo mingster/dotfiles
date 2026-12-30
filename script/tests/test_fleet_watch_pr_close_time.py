@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -655,6 +656,176 @@ class CleanupFollowupsTests(unittest.TestCase):
         self.assertIn('"target_workers": "auto"', text)
         self.assertIn('"max_workers": "auto"', text)
         self.assertNotIn('"target_workers": 18', text)
+
+    def test_pre_housekeeping_alerts_are_delivered_and_saved_before_slow_housekeeping(self):
+        # Cold-review Blocker 1: even if slow housekeeping hits SIGTERM (280s kill), alerts() notices must already be delivered and saved.
+        with tempfile.TemporaryDirectory() as directory:
+            cfg_path = Path(directory) / 'config.json'
+            state_path = Path(directory) / 'state.json'
+            cfg_path.write_text(json.dumps({
+                'runs': [{'id': 'r', 'terminal': 't', 'waiter_pattern': 'absent-waiter'}],
+                'babysit': {'repos': [REPO]},
+                'issue_scan': {'enabled': True, 'repos': [REPO], 'run': 'r', 'from_terminal': 't'},
+            }))
+            delivered = []
+
+            def rpc(*args):
+                if args[:2] == ('orchestration', 'inbox'):
+                    return {'messages': []}
+                if args[:2] == ('terminal', 'list'):
+                    return {'terminals': []}
+                return {'workers': [], 'terminals': [], 'tasks': [], 'worktrees': []}
+
+            def fake_alerts(config, state, now, messages, workers, alive, leads):
+                state['failed'] = ['disp_failed_1']
+                return [fw.Urgent('failed dispatch disp_failed_1')]
+
+            def fake_deliver(_cfg, _state, new_notices, *_a, **_k):
+                delivered.extend(str(n) for n in new_notices)
+
+            def kill_in_housekeeping(*_a, **_k):
+                raise RuntimeError('simulated 280s SIGTERM in housekeeping')
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch('sys.argv', ['fleet-watch', '--config', str(cfg_path), '--state', str(state_path)]))
+                stack.enter_context(patch.object(fw, 'rpc', side_effect=rpc))
+                stack.enter_context(patch.object(fw.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)))
+                stack.enter_context(patch.object(fw, 'alerts', side_effect=fake_alerts))
+                stack.enter_context(patch.object(fw, 'fetch_prs', return_value=[]))
+                stack.enter_context(patch.object(fw, 'babysit_pass', return_value=([], [], [])))
+                stack.enter_context(patch.object(fw, 'issue_scan_pass', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'tier0_audit_pass', return_value=([], [])))
+                stack.enter_context(patch.object(fw, 'deliver_notices', side_effect=fake_deliver))
+                stack.enter_context(patch.object(fw, 'pr_notices', side_effect=kill_in_housekeeping))
+                stack.enter_context(patch.object(fw, 'github_rate_limit_remaining', return_value=5000))
+                stack.enter_context(patch.object(fw, 'agy_probe_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'claude_health_probe_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'local_network_notices', return_value=[]))
+                stack.enter_context(patch.object(fw, 'claude_model_limit_detect', return_value={'notices': []}))
+                stack.enter_context(patch.object(fw, 'claude_model_limit_restart', return_value={'notices': []}))
+                stack.enter_context(patch.object(fw, 'start_unknown_reaper', return_value=[]))
+                stack.enter_context(patch.object(fw, 'quiet_ready_reaper', return_value=[]))
+                stack.enter_context(patch.object(fw, 'orphan_terminal_sweep', return_value=[]))
+                stack.enter_context(patch.object(fw, 'idle_seat_pass', return_value=([], [])))
+                with self.assertRaises(RuntimeError):
+                    fw.main()
+            self.assertIn('failed dispatch disp_failed_1', delivered)
+            saved = json.loads(state_path.read_text())
+            self.assertEqual(saved.get('failed'), ['disp_failed_1'])
+
+    def test_ship_fleet_pull_after_merge_runs_detached_and_coalesces_under_lock(self):
+        # Cold-review Blocker 2: concurrent post-merge fleet-pull calls return immediately (0s blocking) and
+        # coalesce safely under a mkdir lockfile so peak concurrency is always 1 and the latest PR still runs.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_file = root / 'fleet-pull.log'
+            lock_dir = root / 'fleet-pull.lock'
+            active_dir = root / 'active'
+            active_dir.mkdir()
+            peak_file = root / 'peak.txt'
+            runs_file = root / 'runs.txt'
+            fake_pull = root / 'fake-fleet-pull.sh'
+            fake_pull.write_text(
+                '#!/usr/bin/env bash\n'
+                'set -u\n'
+                'marker="$TEST_ACTIVE/$$"\n'
+                ': > "$marker"\n'
+                'count=$(ls -1 "$TEST_ACTIVE" | wc -l | tr -d " ")\n'
+                'echo "$count" >> "$TEST_PEAK"\n'
+                'echo "run $$" >> "$TEST_RUNS"\n'
+                'sleep 0.35\n'
+                'rm -f "$marker"\n'
+                'echo "ok local ~/dotfiles"\n',
+                encoding='utf-8',
+            )
+            fake_pull.chmod(0o755)
+            harness = root / 'invoke.sh'
+            harness.write_text(
+                '#!/usr/bin/env bash\n'
+                'set -u\n'
+                'ship_dir="$SHIP_DIR"\n'
+                'eval "$(sed -n "/^fleet_pull_after_merge()/,/^}/p" "$SHIP_DIR/ship.sh")"\n'
+                'fleet_pull_after_merge 101 sha101\n'
+                'sleep 0.05\n'
+                'fleet_pull_after_merge 102 sha102\n'
+                'fleet_pull_after_merge 103 sha103\n',
+                encoding='utf-8',
+            )
+            harness.chmod(0o755)
+            env = dict(
+                os.environ,
+                SHIP_DIR=str(SCRIPT_DIR),
+                SHIP_FLEET_PULL=str(fake_pull),
+                SHIP_FLEET_PULL_LOG=str(log_file),
+                SHIP_FLEET_PULL_LOCK=str(lock_dir),
+                SHIP_FLEET_PULL_TIMEOUT='15',
+                TEST_ACTIVE=str(active_dir),
+                TEST_PEAK=str(peak_file),
+                TEST_RUNS=str(runs_file),
+            )
+            t0 = time.monotonic()
+            res = subprocess.run(['bash', str(harness)], capture_output=True, text=True, env=env, check=False)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertLess(elapsed, 0.30, 'fleet_pull_after_merge blocked caller instead of running detached')
+            # Wait up to 4s for detached runs + lock cleanup to finish.
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                if log_file.exists() and 'pr=103 sha=sha103' in log_file.read_text(encoding='utf-8') and not lock_dir.exists():
+                    break
+                time.sleep(0.05)
+            log_text = log_file.read_text(encoding='utf-8') if log_file.exists() else ''
+            self.assertIn('pr=101 sha=sha101 exit=0', log_text)
+            self.assertIn('pr=103 sha=sha103 exit=0', log_text)
+            peaks = [int(x) for x in peak_file.read_text(encoding='utf-8').splitlines() if x.strip()]
+            self.assertTrue(peaks)
+            self.assertEqual(max(peaks), 1, 'concurrent fleet-pull runs overlapped: %s' % peaks)
+            run_count = len([x for x in runs_file.read_text(encoding='utf-8').splitlines() if x.strip()])
+            self.assertLessEqual(run_count, 2, '3 rapid merges should coalesce into at most 2 sequential pulls')
+            self.assertFalse(lock_dir.exists(), 'lock dir was not released')
+
+    def test_late_builder_start_forbids_antigravity_so_it_never_hits_280s_kill(self):
+        # Cold-review Blocker 3: at 178s (under min_active), Antigravity (105s) cannot fit 280s so no-agent builders
+        # forbid Antigravity (--avoid-provider antigravity, or --avoid-family gemini when --avoid-provider grok is set).
+        issues = [_ready_issue(1, files=['src/a.py']), _ready_issue(2, files=['src/b.py'])]
+        with tempfile.TemporaryDirectory() as root, \
+             patch.object(fw, 'run_gh', return_value=0), \
+             patch.object(fw, 'lint_issue_body', return_value=('clean', [])), \
+             patch.object(fw, 'brief_lint_missing', return_value=[]), \
+             patch.object(fw, 'local_repo_selector', return_value='id:loc'):
+            cfg = tier_config(root)
+            cfg['host_caps'] = {'local': 6}
+            cfg['work_order'] = {'min_active': 12, 'target_workers': 18, 'max_workers': 18}
+            late_cmds = []
+            with patch.object(fw.time, 'time', Clock(178.0)):
+                fw.begin_pass_clock(now=T0)
+                _n, bits = fw.issue_scan_pass(
+                    cfg, {'issue_scan_backlog_sweep_at': T0}, T0, [],
+                    list_issues=lambda _r: list(issues), pr_fetch=lambda _r: [], list_claimed=lambda _r: [],
+                    gate_check=lambda _c: True,
+                    admit_fn=lambda *_a: {'admitted': True, 'occupied': 0, 'cap': 6},
+                    start_worker=lambda cmd: (late_cmds.append(cmd), 0)[1], act=lambda _c: 0,
+                )
+            self.assertEqual(len(late_cmds), 2, bits)
+            self.assertIn('--avoid-provider', late_cmds[0])
+            self.assertEqual(late_cmds[0][late_cmds[0].index('--avoid-provider') + 1], 'antigravity')
+            # Second wave slot already avoids grok, so it adds --avoid-family gemini to keep Antigravity off it too.
+            self.assertIn('--avoid-family', late_cmds[1])
+            self.assertEqual(late_cmds[1][late_cmds[1].index('--avoid-family') + 1], 'gemini')
+
+            early_cmds = []
+            with patch.object(fw.time, 'time', Clock(60.0)):
+                fw.begin_pass_clock(now=T0)
+                _n, bits = fw.issue_scan_pass(
+                    cfg, {'issue_scan_backlog_sweep_at': T0}, T0, [],
+                    list_issues=lambda _r: [_ready_issue(3, files=['src/c.py'])], pr_fetch=lambda _r: [], list_claimed=lambda _r: [],
+                    gate_check=lambda _c: True,
+                    admit_fn=lambda *_a: {'admitted': True, 'occupied': 0, 'cap': 6},
+                    start_worker=lambda cmd: (early_cmds.append(cmd), 0)[1], act=lambda _c: 0,
+                )
+            self.assertEqual(len(early_cmds), 1, bits)
+            self.assertNotIn('antigravity', early_cmds[0])
+            self.assertNotIn('--avoid-family', early_cmds[0])
 
 
 if __name__ == '__main__':

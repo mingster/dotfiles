@@ -15577,8 +15577,6 @@ def babysit_pass(
                 log_bits.append('startup_retry=%s' % item['number'])
                 retry_indices.append(len(settled))
             settled.append([item, started_worker])
-        if errors:
-            raise errors[0]
         if retry_indices:
             with coordinator_handle_env(config):
                 retry_results = run_start_wave(
@@ -15587,7 +15585,8 @@ def babysit_pass(
                 )
             for pos, (retried_worker, error) in zip(retry_indices, retry_results):
                 if error is not None:
-                    raise error
+                    errors.append(error)
+                    continue
                 settled[pos][1] = retried_worker
         for item, started_worker in settled:
             repo = item['repo']
@@ -15698,6 +15697,8 @@ def babysit_pass(
                 log_bits.append('review_to_verifier_s=%d' % gap)
             if persist_state:
                 persist_state()
+        if errors:
+            raise errors[0]
 
     def secops_lane(repo, pr_row, root, workers_now):
         """Start a secops-finops verifier beside the qa one when this PR needs that Verdict at its head (#2449).
@@ -18479,9 +18480,12 @@ def _issue_scan_pass(
         for index, (repo, row) in enumerate(queue):
             fix_pr = fix_round_prs.get((repo, row['number']))
             # Conflict-skipping wave packing (#3279): skip a conflicting candidate and keep filling the wave with disjoint issues.
+            # Two fix-rounds for different PRs never mutually deadlock on file overlap, while two issues for the same PR stay serialized.
             if waiting and any(
-                item.kind == 'issue' and not (fix_pr and item.fix_pr)
-                and issue_starts_conflict(repo, row, item.repo, item.row)
+                item.kind == 'issue' and (
+                    (fix_pr and item.fix_pr and fix_pr.get('number') == item.fix_pr.get('number'))
+                    or (not (fix_pr and item.fix_pr) and issue_starts_conflict(repo, row, item.repo, item.row))
+                )
                 for item in waiting
             ):
                 next_queue.append((repo, row))
@@ -18683,6 +18687,13 @@ def _issue_scan_pass(
                     stop_all = True
                     break
                 continue
+            # When a builder command omits --agent and Antigravity (105s) no longer fits this pass, forbid
+            # Antigravity so worker-startup.sh picks only fast providers (<=45s) and never hits the 280s kill (#3279).
+            if '--agent' not in command and not start_fits_pass(START_COST_AGY, floor_wave=floor_wave):
+                if '--avoid-provider' not in command:
+                    command = list(command) + ['--avoid-provider', 'antigravity']
+                elif '--avoid-family' not in command:
+                    command = list(command) + ['--avoid-family', 'gemini']
             waiting.append(IssueStart(repo, row, command, placement, start_agent, cost, fix_pr))
         if waiting:
             flush()
@@ -22097,6 +22108,17 @@ def _main():
 
         babysit_log = list(babysit_log) + run_phase('audit', audit, [])
 
+    # Flush and persist pre-housekeeping alerts before slow housekeeping so a 280s kill never drops them (#3279).
+    early_notices = []
+    early_delivered = False
+    if notices:
+        enqueue_handoffs(state, handoff_queue_path(args.state), now)
+        deliver_notices(config, state, notices, rpc, pass_start)
+        early_notices.extend(notices)
+        notices.clear()
+        early_delivered = True
+        save_state(args.state, state)
+
     # Housekeeping and notice checks run AFTER PR close / issue_scan using remaining pass time (#3279).
     backup_age = backup_age_seconds(config, now)
     cancelled_log = []
@@ -22112,24 +22134,39 @@ def _main():
 
     def notices_housekeeping_phase():
         out = []
-        out += usage_notices(config)
         c_log = []
-        if not gh_read_only:
+        h_log = []
+        w_log = []
+        out += usage_notices(config)
+        if not gh_read_only and not pass_deadline_reached():
             c_extra, c_log = cancelled_checks_pass(config, state, now, fetch=fetch_once)
             out += c_extra
-            out += workflow_notices(config, state, now)
-            out += main_red_notices(config, state, now)
-        out += backup_notices(config, state, now)
-        h_extra, h_log = heavy_gate_notices(config, state, now)
-        w_extra, w_log = wrap_up_notices(config, state, now)
-        out += h_extra + w_extra
-        out += stale_board_notices(config, state, now)
-        out += fleet_pull_after_ship_notices(config, state, now)
-        out += template_pin_notices(config, state, now)
-        out += template_sync_reconcile(config, state, now)
-        out += changelog_fragment_notices(config, state)
-        out += stale_worktree_notices(config, state, now)
-        out += orphan_reaper_notices(config)
+            if not pass_deadline_reached():
+                out += workflow_notices(config, state, now)
+            if not pass_deadline_reached():
+                out += main_red_notices(config, state, now)
+        if not pass_deadline_reached():
+            out += backup_notices(config, state, now)
+        if not pass_deadline_reached():
+            h_extra, h_log = heavy_gate_notices(config, state, now)
+            out += h_extra
+        if not pass_deadline_reached():
+            w_extra, w_log = wrap_up_notices(config, state, now)
+            out += w_extra
+        if not pass_deadline_reached():
+            out += stale_board_notices(config, state, now)
+        if not pass_deadline_reached():
+            out += fleet_pull_after_ship_notices(config, state, now)
+        if not pass_deadline_reached():
+            out += template_pin_notices(config, state, now)
+        if not pass_deadline_reached():
+            out += template_sync_reconcile(config, state, now)
+        if not pass_deadline_reached():
+            out += changelog_fragment_notices(config, state)
+        if not pass_deadline_reached():
+            out += stale_worktree_notices(config, state, now)
+        if not pass_deadline_reached():
+            out += orphan_reaper_notices(config)
         return out, c_log, h_log, w_log
 
     hk_notices, cancelled_log, heavy_log, wrap_log = run_phase(
@@ -22342,9 +22379,11 @@ def _main():
                 except Exception as error:
                     print('fleet-watch: hourly metrics skipped: %s' % (repr(error),), file=sys.stderr)
         enqueue_handoffs(state, handoff_queue_path(args.state), now)
-        deliver_notices(config, state, notices, rpc, pass_start)
-        if notices:
-            print('fleet-watch: ' + '; '.join(str(notice) for notice in notices))
+        if notices or not early_delivered:
+            deliver_notices(config, state, notices, rpc, pass_start)
+        all_printed = early_notices + notices
+        if all_printed:
+            print('fleet-watch: ' + '; '.join(str(notice) for notice in all_printed))
         save_state(args.state, state)
     finally:
         pass_phase(None)
