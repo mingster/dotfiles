@@ -3973,19 +3973,17 @@ in_active_path() {
 }
 browser_keep() { printf 'Kept browser %s (%s)\n' "$1" "$2"; browser_kept=$((browser_kept+1)); }
 sweep_browsers() {
-  local pid ppid age started cmd kind profile cwdir cppid cmdl now_line n_started n_cmd outside
+  local pid ppid age started cmd kind profile cwdir cppid cmdl now_line n_started n_cmd outside gated_active
   [ "$browser_sweep" -eq 1 ] || return 0
   begin_optional
   if ! ps_do list > "$tmp/procs" 2>/dev/null; then echo 'Warning: process list unavailable; closing no browsers.' >&2; return 0; fi
-  # Signs that a browser is in use: a running head-checks, QA or heavy-gate run, and a browser outside temp that
-  # offers a debugging port (a daemon may be attached to it with nothing to show for it in the process table).
-  run_active=$dispatch_run; cdp_outside=''
+  # Signs that a browser is in use: a running head-checks, QA or heavy-gate run, or an active dispatch.
+  # A standing Chrome Dev (9223) or stable Chrome debugging port does not spare orphaned agent-browser daemons.
+  gated_active=''
   while IFS=$'\t' read -r _ _ _ _ cmd; do
-    if is_gated_run "$cmd"; then run_active=1; fi
-    if is_any_browser "$cmd"; then
-      case "$cmd" in *--remote-debugging-port*|*--remote-debugging-pipe*) profile=$(browser_profile "$cmd") && is_temp_path "$profile" || cdp_outside=1 ;; esac
-    fi
+    if is_gated_run "$cmd"; then gated_active=1; fi
   done < "$tmp/procs"
+  run_active=${dispatch_run:-$gated_active}
   while IFS=$'\t' read -r pid ppid age started cmd; do
     [ -n "$pid" ] || continue
     optional_ok || { optional_stop 'browser sweep'; break; }
@@ -4000,7 +3998,10 @@ sweep_browsers() {
     case "$age" in ''|*[!0-9]*) browser_keep "$pid" 'age unknown'; continue ;; esac
     if [ "$age" -lt 7200 ]; then browser_keep "$pid" 'younger than 2 hours'; continue; fi
     # Parent pid 1 proves nothing: a macOS app launched through LaunchServices has it too.
-    if [ -n "$run_active" ]; then browser_keep "$pid" 'a head-checks, QA or gated run is active'; continue; fi
+    # Orphaned agent-browser daemons outside active worktrees are still reaped when unrelated workers are active.
+    if [ "$kind" = 'stale agent-browser daemon' ]; then
+      if [ -n "$gated_active" ]; then browser_keep "$pid" 'a head-checks, QA or gated run is active'; continue; fi
+    elif [ -n "$run_active" ]; then browser_keep "$pid" 'a head-checks, QA or gated run is active'; continue; fi
     if [ "$ppid" != 1 ] && [ "$ppid" != 0 ] && awk -F'\t' -v p="$ppid" '$1 == p { f = 1 } END { exit !f }' "$tmp/procs"; then browser_keep "$pid" 'parent still running'; continue; fi
     if ! cwdir=$(ps_do cwd "$pid" 2>/dev/null) || [ -z "$cwdir" ]; then browser_keep "$pid" 'working directory unreadable'; continue; fi
     if in_active_path "$cwdir" || in_active_path "$profile"; then browser_keep "$pid" 'inside an active dispatch path'; continue; fi
@@ -4008,11 +4009,10 @@ sweep_browsers() {
       outside=''
       while IFS=$'\t' read -r _ cppid _ _ cmdl; do
         [ "$cppid" = "$pid" ] && is_any_browser "$cmdl" || continue
-        profile=$(browser_profile "$cmdl") || continue
+        profile=$(browser_profile "$cmdl") || { outside=1; continue; }
         is_temp_path "$profile" || outside=1
       done < "$tmp/procs"
-      case "$cmd" in *--cdp*) outside=1 ;; esac
-      [ -z "$cdp_outside" ] || outside=1
+      case "$cmd" in *--cdp*) [ -z "$run_active" ] || outside=1 ;; esac
       if [ -n "$outside" ]; then browser_keep "$pid" 'drives a browser outside temp'; continue; fi
     fi
     if [ "$apply" -eq 1 ]; then
@@ -4034,7 +4034,101 @@ sweep_browsers() {
   done < "$tmp/procs"
   printf 'browsers closed=%s kept=%s\n' "$browser_closed" "$browser_kept"
 }
+# Stale old-hash orca-terminal-host processes left after an Orca upgrade (#3275).
+# Only reaps an orca-terminal-host binary from an older hash when a strictly newer
+# terminal-host-<hash> daemon is active, age >= 2h, and it has zero child processes.
+terminal_host_closed=0; terminal_host_kept=0
+terminal_host_keep() { printf 'Kept stale orca-terminal-host %s (%s)\n' "$1" "$2"; terminal_host_kept=$((terminal_host_kept+1)); }
+terminal_host_hash() {
+  local rest=$1 h
+  case "$rest" in /*daemon-host/macos/terminal-host-*) ;; *) return 1 ;; esac
+  rest=${rest#*daemon-host/macos/terminal-host-}
+  h=${rest%%/*}
+  h=${h%%[[:space:]]*}
+  case "$h" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+  printf '%s' "$h"
+}
+is_orca_terminal_host() {
+  local prefix
+  case "$1" in
+    /*/Library/Application\ Support/orca/daemon-host/macos/terminal-host-*/app.noindex/Orca\ Agents.app/Contents/MacOS/orca-terminal-host|\
+    /*/Library/Application\ Support/orca/daemon-host/macos/terminal-host-*/app.noindex/Orca\ Agents.app/Contents/MacOS/orca-terminal-host\ *|\
+    /*/Library/Application\ Support/orca/daemon-host/macos/terminal-host-*/app.noindex/Orca\ Agents.app/Contents/Resources/daemon/bin/orca-terminal-host|\
+    /*/Library/Application\ Support/orca/daemon-host/macos/terminal-host-*/app.noindex/Orca\ Agents.app/Contents/Resources/daemon/bin/orca-terminal-host\ *)
+      prefix=${1%%/Library/Application\ Support/orca/daemon-host/macos/terminal-host-*}
+      case "$prefix" in ''|*' '*|*$'\t'*) return 1 ;; esac
+      return 0 ;;
+  esac
+  return 1
+}
+is_orca_agents_daemon() {
+  local prefix
+  case "$1" in
+    /*/Library/Application\ Support/orca/daemon-host/macos/terminal-host-*/app.noindex/Orca\ Agents.app/Contents/MacOS/Orca\ Agents|\
+    /*/Library/Application\ Support/orca/daemon-host/macos/terminal-host-*/app.noindex/Orca\ Agents.app/Contents/MacOS/Orca\ Agents\ *)
+      prefix=${1%%/Library/Application\ Support/orca/daemon-host/macos/terminal-host-*}
+      case "$prefix" in ''|*' '*|*$'\t'*) return 1 ;; esac
+      return 0 ;;
+  esac
+  return 1
+}
+sweep_terminal_hosts() {
+  local pid ppid age started cmd host_hash newest_hash newest_age newest_is_agent is_agent now_line n_started n_cmd
+  [ "$browser_sweep" -eq 1 ] || return 0
+  begin_optional
+  if [ ! -s "$tmp/procs" ]; then
+    if ! ps_do list > "$tmp/procs" 2>/dev/null; then echo 'Warning: process list unavailable; closing no stale terminal-hosts.' >&2; return 0; fi
+  fi
+  # Prefer an active Orca Agents daemon to identify the current hash; fall back to the youngest orca-terminal-host.
+  newest_hash=''; newest_age=''; newest_is_agent=0
+  while IFS=$'\t' read -r _ _ age _ cmd; do
+    is_agent=0
+    if is_orca_agents_daemon "$cmd"; then is_agent=1
+    elif is_orca_terminal_host "$cmd"; then is_agent=0
+    else continue; fi
+    host_hash=$(terminal_host_hash "$cmd") || continue
+    case "$age" in ''|*[!0-9]*) echo 'Warning: unreadable age on Orca daemon-host process; skipping stale terminal-host sweep.' >&2; return 0 ;; esac
+    if [ "$is_agent" -gt "$newest_is_agent" ] || { [ "$is_agent" -eq "$newest_is_agent" ] && { [ -z "$newest_age" ] || [ "$age" -lt "$newest_age" ]; }; }; then
+      newest_is_agent=$is_agent; newest_age=$age; newest_hash=$host_hash
+    fi
+  done < "$tmp/procs"
+  [ -n "$newest_hash" ] || return 0
+  while IFS=$'\t' read -r pid ppid age started cmd; do
+    [ -n "$pid" ] || continue
+    optional_ok || { optional_stop 'terminal-host sweep'; break; }
+    is_orca_terminal_host "$cmd" || continue
+    host_hash=$(terminal_host_hash "$cmd") || continue
+    [ "$host_hash" != "$newest_hash" ] || continue
+    case "$age" in ''|*[!0-9]*) terminal_host_keep "$pid" 'age unknown'; continue ;; esac
+    if [ "$age" -lt 7200 ]; then terminal_host_keep "$pid" 'younger than 2 hours'; continue; fi
+    if [ "$age" -le "$newest_age" ]; then terminal_host_keep "$pid" 'not older than active hash'; continue; fi
+    if awk -F'\t' -v p="$pid" '$2 == p { f = 1 } END { exit !f }' "$tmp/procs"; then
+      terminal_host_keep "$pid" 'has child processes'; continue
+    fi
+    if [ "$apply" -eq 1 ]; then
+      now_line=$(ps_do show "$pid" 2>/dev/null | head -n 1) || now_line=''
+      IFS=$'\t' read -r _ _ _ n_started n_cmd <<< "$now_line"
+      if [ -z "$now_line" ] || [ "$n_started" != "$started" ] || [ "$n_cmd" != "$cmd" ]; then
+        terminal_host_keep "$pid" 'process changed since listed'; continue
+      fi
+      if ! kill_do "$pid" >/dev/null 2>&1; then terminal_host_keep "$pid" 'stop failed'; continue; fi
+      for _ in {1..25}; do alive_do "$pid" || break; sleep 0.2; done
+      if alive_do "$pid"; then
+        echo "Warning: stale orca-terminal-host pid $pid still alive after kill." >&2
+        fail_item "terminal-host $pid" "stale orca-terminal-host pid $pid still alive after kill"
+        terminal_host_keep "$pid" 'still alive after kill'
+        continue
+      fi
+    fi
+    printf 'Close stale orca-terminal-host %s (hash %s)\n' "$pid" "$host_hash"
+    terminal_host_closed=$((terminal_host_closed+1))
+  done < "$tmp/procs"
+  if [ "$terminal_host_closed" -gt 0 ] || [ "$terminal_host_kept" -gt 0 ]; then
+    printf 'terminal-hosts closed=%s kept=%s\n' "$terminal_host_closed" "$terminal_host_kept"
+  fi
+}
 [ "$host_wide" -eq 0 ] || sweep_browsers
+[ "$host_wide" -eq 0 ] || sweep_terminal_hosts
 # Orphan test and build runners (#1954): the same script fleet-watch runs each pass. Real ps only, never under a test seam.
 if [ "$host_wide" -eq 1 ] && [ "$browser_sweep" -eq 1 ] && [ -z "${WRAP_UP_PS_CMD:-}" ]; then
   reap_args=(); [ "$apply" -eq 1 ] || reap_args=(--dry-run)

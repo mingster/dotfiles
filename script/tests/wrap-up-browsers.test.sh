@@ -208,8 +208,8 @@ for wt in fix-123 build-571b docs-only; do
   export FAKE_ACTIVE_CWD="$tmp/$wt"
   run --apply
   check "a live dispatch in $wt keeps the old browser" has 'Kept browser 490 (a head-checks, QA or gated run is active)'
-  check "a live dispatch in $wt keeps the old daemon" has 'Kept browser 491 (a head-checks, QA or gated run is active)'
-  check "a live dispatch in $wt stops nothing" nokill
+  check "a live dispatch in $wt still closes an orphan daemon outside it" has 'Close browser 491 (stale agent-browser daemon)'
+  check "a live dispatch in $wt only stops the orphan daemon" test "$(cat "$FAKE_KILLS")" = 491
 done
 # Old dispatches that never settled in Orca's records but hold nothing: never started, or the worker exited.
 reset
@@ -306,18 +306,18 @@ proc 513 1 $OLD "/opt/homebrew/lib/node_modules/agent-browser/bin/agent-browser-
 run --apply
 check 'daemon with a browser child outside temp is kept' has 'Kept browser 510 (drives a browser outside temp)'
 check 'the shared browser itself is not a candidate' lacks 'browser 511'
-check 'daemon with no child, while a browser outside temp offers a debugging port, is kept' has 'Kept browser 512 (drives a browser outside temp)'
-check 'daemon started with --cdp is kept' has 'Kept browser 513 (drives a browser outside temp)'
-check 'nothing was stopped' nokill
+check 'daemon with no child, while standing Chrome Dev 9223 runs, is closed' has 'Close browser 512 (stale agent-browser daemon)'
+check 'daemon started with --cdp, with no active run or dispatch, is closed' has 'Close browser 513 (stale agent-browser daemon)'
+check 'stopped: 512 and 513 only' test "$(sort "$FAKE_KILLS" | tr '\n' ' ')" = '512 513 '
 
-# A live daemon has no arguments, and the browser it drives may be stable Chrome with a debugging port.
+# A live daemon has no arguments; a standing stable Chrome with a debugging port does not spare an orphan daemon.
 reset
 proc 540 1 $OLD "/opt/homebrew/lib/node_modules/agent-browser/bin/agent-browser-darwin-arm64"; cwd 540 /Users/someone/work
 proc 541 1 $OLD "$STABLE --user-data-dir=/Users/someone/chrome-profile --remote-debugging-port=9222"; cwd 541 /Users/someone/work
 run --apply
-check 'daemon with no arguments, while stable Chrome outside temp offers a debugging port, is kept' has 'Kept browser 540 (drives a browser outside temp)'
+check 'daemon with no arguments, while stable Chrome outside temp offers a debugging port, is closed' has 'Close browser 540 (stale agent-browser daemon)'
 check 'stable Chrome itself is not a candidate' lacks 'browser 541'
-check 'stable Chrome case stops nothing' nokill
+check 'stable Chrome case stops only the orphan daemon' test "$(cat "$FAKE_KILLS")" = 540
 reset
 proc 550 1 $OLD "/opt/homebrew/lib/node_modules/agent-browser/bin/agent-browser-darwin-arm64"; cwd 550 /Users/someone/work
 proc 551 550 $OLD "$STABLE --user-data-dir=/Users/someone/chrome-profile"; cwd 551 /Users/someone/work

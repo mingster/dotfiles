@@ -1,0 +1,1 @@
+- fix(wrap-up): reap orphaned `agent-browser` daemons (PPID=1, >=2h old, outside active worktrees) even when a standing Chrome Dev CDP port 9223 / stable Chrome debugging port or unrelated worker is active, and reap stale old-hash `orca-terminal-host` binaries with zero children when a newer hash is running (#3275).
