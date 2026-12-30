@@ -90,8 +90,10 @@ protected_path() { # <path>
 # owner_receipt_missing is the first sha with no Owner-approved value that counts, and owner_receipt_reason
 # says why when a cited intent failed. In owner mode a value in the intent form never counts (hooks,
 # settings, rules and intent acceptance keep the owner's own trailer). In intent mode it counts only when
-# the cited intent covers the commit's files (intent_receipt_covers); a failing one refuses the commit.
-load_owner_receipts() { # <owner|intent> <rev-range> <path>...
+# the cited intent covers the commit's files (intent_receipt_covers); in spec mode it counts only when
+# the cited merged PR added the sibling intent.md Accepted on that date (spec_intent_receipt_covers).
+# A failing intent trailer refuses the commit.
+load_owner_receipts() { # <owner|intent|spec> <rev-range> <path>...
   local mode=$1 range=$2 raw record sha values v approved why
   shift 2
   owner_receipt_count=0
@@ -109,11 +111,20 @@ load_owner_receipts() { # <owner|intent> <rev-range> <path>...
       v=$(printf '%s' "$v" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
       [ -n "$v" ] || continue
       if [[ "$v" =~ $intent_trailer_re ]]; then
-        [ "$mode" = intent ] || continue
-        if why=$(intent_receipt_covers "$sha" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "$@"); then
-          approved=true
+        if [ "$mode" = intent ]; then
+          if why=$(intent_receipt_covers "$sha" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "$@"); then
+            approved=true
+          else
+            break
+          fi
+        elif [ "$mode" = spec ]; then
+          if why=$(spec_intent_receipt_covers "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "$@"); then
+            approved=true
+          else
+            break
+          fi
         else
-          break
+          continue
         fi
       else
         approved=true
@@ -158,6 +169,23 @@ intent_receipt_covers() { # <sha> <owner/repo> <pr> <date> <path>...
   done < <(git diff-tree --no-commit-id --name-only -r --root "$sha" -- "$@")
 }
 
+# Passes when the cited PR is merged, includes the sibling intent.md in the same folder
+# (not deleted), and that intent.md says Accepted <date> on the default branch.
+# Otherwise prints the reason and fails.
+spec_intent_receipt_covers() { # <owner/repo> <pr> <date> <spec-path>
+  [ "$#" -eq 4 ] || { echo "spec receipt expects one spec path"; return 1; }
+  local r=$1 n=$2 d=$3 spec_path=$4 pr_json expected_intent intent_text
+  [[ "$spec_path" =~ ^docs/intent/[^/]+/spec\.md$ ]] || { echo "$spec_path is not a docs/intent/<folder>/spec.md"; return 1; }
+  expected_intent="${spec_path%spec.md}intent.md"
+  pr_json=$(gh pr view "$n" --repo "$r" --json state,files 2>/dev/null) || { echo "cannot read $r#$n"; return 1; }
+  [ "$(jq -r '.state // empty' <<<"$pr_json")" = MERGED ] || { echo "$r#$n is not merged"; return 1; }
+  jq -e --arg p "$expected_intent" 'any(.files[]?; .path == $p and (.changeType // "") != "DELETED")' <<<"$pr_json" >/dev/null \
+    || { echo "$r#$n does not add $expected_intent"; return 1; }
+  intent_text=$(cited_repo_file "$r" "$expected_intent") || { echo "cannot read $expected_intent in $r"; return 1; }
+  grep -Eq "^Status:.*Accepted ${d}([^0-9]|$)" <<<"$intent_text" \
+    || { echo "$expected_intent in $r is not Accepted $d"; return 1; }
+}
+
 ensure_commit_in_store() { # <sha>
   local sha=$1
   [ -n "$sha" ] || return 1
@@ -171,9 +199,11 @@ ensure_commit_in_store() { # <sha>
 }
 
 # An intent that the diff marks Accepted passes only when every commit in the PR range that
-# touches that file carries an Owner-approved value with a non-whitespace character.
+# touches that file carries a plain Owner-approved value. A docs/intent/<folder>/spec.md that
+# becomes Accepted also passes with Owner-approved: intent <owner/repo>#<PR> accepted <date>
+# when the cited merged PR added the sibling intent.md Accepted on that date on the default branch.
 intent_acceptance_receipt() {
-  local accepted f ancestor base_sha
+  local accepted f ancestor base_sha mode
   accepted=$(awk '/^\+\+\+ /{intent = ($2 ~ /^b\/docs\/intent\//); path = substr($2, 3)} intent && /^\+Status:.*Accepted/ && !(path in s){s[path]=1; print path}' <<<"$diff")
   [ -n "$accepted" ] || return 0
   local msg="PR accepts an intent under docs/intent/ without an Owner-approved: trailer on every commit that touches it; the owner adds the trailer once they have accepted it"
@@ -182,9 +212,14 @@ intent_acceptance_receipt() {
   ensure_commit_in_store "$base_sha" || die "cannot read base $base_sha for intent acceptance receipt"
   ancestor=$(git merge-base "$base_sha" "$head" 2>/dev/null) || die "cannot find merge base for intent acceptance receipt"
   while IFS= read -r f; do
-    load_owner_receipts owner "$ancestor..$head" "$f" || die "cannot list commits for intent acceptance receipt"
+    if [[ "$f" =~ ^docs/intent/[^/]+/spec\.md$ ]]; then
+      mode=spec
+    else
+      mode=owner
+    fi
+    load_owner_receipts "$mode" "$ancestor..$head" "$f" || die "cannot list commits for intent acceptance receipt"
     [ "$owner_receipt_count" -gt 0 ] || refuse "$msg"
-    [ -z "$owner_receipt_missing" ] || refuse "$msg"
+    [ -z "$owner_receipt_missing" ] || refuse "${msg}${owner_receipt_reason:+ ($owner_receipt_reason)}"
   done <<<"$accepted"
 }
 

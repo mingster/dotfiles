@@ -221,6 +221,64 @@ intent_msg 77 2026-11-27 > "$tmp/msg"
 commit_path docs/intent/example.md
 expect_gh "an intent trailer does not accept an intent" refuse "$(git -C "$repo" rev-parse HEAD)" docs/intent/example.md "$intent_diff" "$intent_needle"
 
+# Spec acceptance via sibling intent trailer (#3336).
+printf '{"state":"MERGED","files":[{"path":"docs/intent/2026-11-27-example/intent.md","changeType":"DELETED"}]}\n' > "$tmp/gh/pr-79.json"
+spec_path="docs/intent/2026-11-27-example/spec.md"
+spec_diff=$(printf '%s\n' "+++ b/$spec_path" '+Status: Proposed 2026-11-27 · Accepted 2026-11-27 (inherits intent)')
+sibling_intent_path="docs/intent/2026-11-27-example/intent.md"
+sibling_intent_diff=$(printf '%s\n' "+++ b/$sibling_intent_path" '+Status: Proposed 2026-11-26 · Accepted 2026-11-27')
+other_spec_path="docs/intent/2026-11-27-other/spec.md"
+other_spec_diff=$(printf '%s\n' "+++ b/$other_spec_path" '+Status: Accepted 2026-11-27 (inherits intent)')
+root_spec_path="docs/intent/spec.md"
+root_spec_diff=$(printf '%s\n' "+++ b/$root_spec_path" '+Status: Accepted 2026-11-27 (inherits intent)')
+
+reset_branch
+intent_msg 77 2026-11-27 > "$tmp/msg"
+commit_path "$spec_path"
+expect_gh "a spec passes with the intent trailer when cited merged PR added Accepted sibling intent" allow "$(git -C "$repo" rev-parse HEAD)" "$spec_path" "$spec_diff"
+
+reset_branch
+printf '%s' "$owner_msg_one" > "$tmp/msg"
+commit_path "$spec_path"
+expect_gh "a spec still passes with a plain Owner-approved trailer" allow "$(git -C "$repo" rev-parse HEAD)" "$spec_path" "$spec_diff"
+
+reset_branch
+intent_msg 77 2026-11-27 > "$tmp/msg"
+commit_path "$sibling_intent_path"
+expect_gh "the intent trailer on intent.md is still refused" refuse "$(git -C "$repo" rev-parse HEAD)" "$sibling_intent_path" "$sibling_intent_diff" "$intent_needle"
+
+reset_branch
+intent_msg 78 2026-11-27 > "$tmp/msg"
+commit_path "$spec_path"
+expect_gh "a spec is refused when the cited PR is open" refuse "$(git -C "$repo" rev-parse HEAD)" "$spec_path" "$spec_diff" "is not merged"
+
+reset_branch
+intent_msg 77 2026-11-28 > "$tmp/msg"
+commit_path "$spec_path"
+expect_gh "a spec is refused when the accepted date differs" refuse "$(git -C "$repo" rev-parse HEAD)" "$spec_path" "$spec_diff" "is not Accepted 2026-11-28"
+
+reset_branch
+intent_msg 77 2026-11-27 > "$tmp/msg"
+commit_path "$other_spec_path"
+expect_gh "a spec is refused when the cited intent is in another folder" refuse "$(git -C "$repo" rev-parse HEAD)" "$other_spec_path" "$other_spec_diff" "does not add docs/intent/2026-11-27-other/intent.md"
+
+reset_branch
+intent_msg 79 2026-11-27 > "$tmp/msg"
+commit_path "$spec_path"
+expect_gh "a spec is refused when the cited PR deleted the sibling intent" refuse "$(git -C "$repo" rev-parse HEAD)" "$spec_path" "$spec_diff" "does not add docs/intent/2026-11-27-example/intent.md"
+
+reset_branch
+printf 'touch spec without trailer\n' > "$tmp/msg"
+commit_path "$spec_path"
+intent_msg 77 2026-11-27 > "$tmp/msg"
+commit_path "$spec_path"
+expect_gh "an earlier spec commit without a trailer still refuses the PR" refuse "$(git -C "$repo" rev-parse HEAD)" "$spec_path" "$spec_diff" "$intent_needle"
+
+reset_branch
+intent_msg 77 2026-11-27 > "$tmp/msg"
+commit_path "$root_spec_path"
+expect_gh "a root docs/intent/spec.md without a folder cannot use the intent trailer" refuse "$(git -C "$repo" rev-parse HEAD)" "$root_spec_path" "$root_spec_diff" "$intent_needle"
+
 # Pre go-live waiver fixture: the gate must reach load_owner_receipts owner. A plain Owner-approved trailer
 # passes under it, so an intent trailer that is refused under the same fixture is refused by owner mode.
 run_gate_waiver() { # <head> <path>
