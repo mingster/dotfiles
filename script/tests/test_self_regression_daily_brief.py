@@ -45,13 +45,26 @@ if args and args[0] == "api":
 repo = args[args.index("--repo") + 1]
 if repo in data.get("fail", []) or repo in data.get("fail " + args[0] + " " + args[args.index("--state") + 1], []):
     sys.exit("HTTP 401: Bad credentials")
-print(json.dumps(data.get(repo, {{}}).get(args[0] + " " + args[args.index("--state") + 1], [])))
+rows = list(data.get(repo, {{}}).get(args[0] + " " + args[args.index("--state") + 1], []))
+if "--label" in args:
+    want = args[args.index("--label") + 1].lower()
+    rows = [
+        r for r in rows
+        if any(
+            (lb.get("name", "") if isinstance(lb, dict) else str(lb)).lower() == want
+            for lb in (r.get("labels") or [])
+        )
+    ]
+print(json.dumps(rows))
 """
 FAKE_ORCA = """#!{python}
 import json, os, sys
 if os.environ.get("FAKE_ORCA_FAIL"):
     sys.exit("run_not_found")
-json.dump(sys.argv[1:], open(os.environ["FAKE_ORCA_CALL"], "w"))
+args = sys.argv[1:]
+if "--type" in args and args[args.index("--type") + 1] == "escalation" and "--dispatch-id" not in args:
+    sys.exit("escalation_requires_dispatch (#2297)")
+json.dump(args, open(os.environ["FAKE_ORCA_CALL"], "w"))
 """
 FAKE_AUDIT = """#!/usr/bin/env bash
 cat "$FAKE_AUDIT_OUT"
@@ -903,7 +916,7 @@ class DailyBriefTest(unittest.TestCase):
         ):
             self.assertIn(f"- `{name}`", cap)
 
-        # 2h bottleneck check sends compact <=15-line Top-3 alert as --type escalation to runs[0].id.
+        # 2h bottleneck check sends compact <=15-line Top-3 alert as --type status with [URGENT self-regression] prefix (#2297).
         state_file = self.home / "alerts-state.json"
         if self.call.exists():
             self.call.unlink()
@@ -912,7 +925,8 @@ class DailyBriefTest(unittest.TestCase):
         self.assertEqual(out1, "mode=bottleneck-check breaches=5 escalated=3 deduped=0 notice=sent")
         call = json.loads(self.call.read_text())
         option = dict(zip(call[2::2], call[3::2]))
-        self.assertEqual((option["--to"], option["--run"], option["--type"]), ("run:run_1", "run_1", "escalation"))
+        self.assertEqual((option["--to"], option["--run"], option["--type"]), ("run:run_1", "run_1", "status"))
+        self.assertTrue(option["--subject"].startswith("[URGENT self-regression]"), option["--subject"])
         body_lines = option["--body"].splitlines()
         self.assertLessEqual(len(body_lines), 15)
         self.assertIn("p0_cycle_time", option["--body"])
@@ -954,7 +968,8 @@ class DailyBriefTest(unittest.TestCase):
         self.assertEqual(out, "mode=bottleneck-check breaches=2 escalated=2 deduped=0 notice=sent")
         call = json.loads(self.call.read_text())
         option = dict(zip(call[2::2], call[3::2]))
-        self.assertEqual(option["--type"], "escalation")
+        self.assertEqual(option["--type"], "status")
+        self.assertTrue(option["--subject"].startswith("[URGENT self-regression]"), option["--subject"])
         self.assertIn("checks_latency", option["--body"])
         self.assertIn("[active past cooldown]", option["--body"])
         self.assertIn("single_test_file_outlier", option["--body"])
@@ -982,6 +997,157 @@ class DailyBriefTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(summary.read_text().strip(), "mode=bottleneck-check breaches=0 escalated=0 deduped=0 notice=clean")
         self.assertIn("team-audit-bottleneck-2h", log.read_text())
+
+    def test_bottleneck_check_detects_merged_p0_via_closed_p0_issue_in_lightweight_mode(self):
+        mins_ago = lambda m: (NOW - dt.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        gh_log = self.home / "gh-closed-p0.log"
+        # Merged PR carries NO P0 label itself; only the closed issue it closed is labeled P0.
+        self.github({
+            "mingster/dotfiles": {
+                "issue closed": [
+                    {
+                        "number": 9001, "title": "P0 checkout outage",
+                        "url": "https://example.test/home/issues/9001",
+                        "createdAt": mins_ago(90), "labels": [{"name": "P0"}],
+                    },
+                    {
+                        "number": 9002, "title": "P2 copy tweak",
+                        "url": "https://example.test/home/issues/9002",
+                        "createdAt": mins_ago(90), "labels": [{"name": "P2"}],
+                    },
+                ],
+                "pr merged": [
+                    {
+                        "number": 9101, "title": "fix(checkout): restore card handler",
+                        "url": "https://example.test/pull/9101",
+                        "createdAt": mins_ago(60), "mergedAt": mins_ago(15),
+                        "labels": [],
+                        "closingIssuesReferences": [{"number": 9001, "url": "https://example.test/home/issues/9001"}],
+                    },
+                    {
+                        "number": 9102, "title": "chore: copy tweak",
+                        "url": "https://example.test/pull/9102",
+                        "createdAt": mins_ago(60), "mergedAt": mins_ago(15),
+                        "labels": [],
+                        "closingIssuesReferences": [{"number": 9002, "url": "https://example.test/home/issues/9002"}],
+                    },
+                ],
+            },
+        })
+        state_file = self.home / "closed-p0-state.json"
+        out = self.bottleneck_check(("--state-file", str(state_file)), FAKE_GH_LOG=str(gh_log))
+        self.assertEqual(out, "mode=bottleneck-check breaches=1 escalated=1 deduped=0 notice=sent")
+        call = json.loads(self.call.read_text())
+        option = dict(zip(call[2::2], call[3::2]))
+        self.assertEqual(option["--type"], "status")
+        self.assertTrue(option["--subject"].startswith("[URGENT self-regression]"), option["--subject"])
+        self.assertIn("p0_cycle_time", option["--body"])
+        self.assertIn("#9101", option["--body"])
+        self.assertNotIn("#9102", option["--body"])
+        gh_calls = gh_log.read_text()
+        self.assertIn("issue list --repo mingster/dotfiles --state closed --label P0", gh_calls)
+
+    def test_bottleneck_check_keeps_all_open_p0_prs_ahead_of_sample_limit(self):
+        mins_ago = lambda m: (NOW - dt.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # 12 older non-P0 PRs (90m..200m) + 11 newer open P0 PRs (35m..45m, > BOTTLENECK_SAMPLE_LIMIT=10):
+        # all 11 open P0 PRs must be kept ahead of the cap and never dropped.
+        open_prs = [
+            {
+                "number": 700 + i, "title": f"feat: older non-p0 {i}",
+                "url": f"https://example.test/pull/{700 + i}",
+                "headRefName": f"dev/{700 + i}", "headRefOid": f"{i:040x}",
+                "mergeable": "MERGEABLE", "createdAt": mins_ago(90 + i * 10), "isDraft": False,
+                "labels": [{"name": "P2"}], "closingIssuesReferences": [],
+            }
+            for i in range(12)
+        ]
+        p0_issues = []
+        for idx in range(11):
+            iss_num = 7990 + idx
+            pr_num = 750 + idx
+            p0_issues.append({
+                "number": iss_num, "title": f"P0 urgent issue {idx}",
+                "url": f"https://example.test/home/issues/{iss_num}",
+                "createdAt": mins_ago(55 + idx), "labels": [{"name": "P0"}],
+                "body": "", "assignees": [],
+            })
+            open_prs.append({
+                "number": pr_num, "title": f"fix(p0): urgent fix {idx}",
+                "url": f"https://example.test/pull/{pr_num}",
+                "headRefName": f"dev/{pr_num}", "headRefOid": f"{pr_num:040x}",
+                "mergeable": "MERGEABLE", "createdAt": mins_ago(35 + idx), "isDraft": False,
+                "labels": [], "closingIssuesReferences": [{"number": iss_num, "url": f"https://example.test/home/issues/{iss_num}"}],
+            })
+        self.github({
+            "mingster/dotfiles": {
+                "issue open": p0_issues,
+                "pr open": open_prs,
+            },
+        })
+        state_file = self.home / "p0-priority-state.json"
+        out = self.bottleneck_check(("--state-file", str(state_file)))
+        self.assertEqual(out, "mode=bottleneck-check breaches=1 escalated=1 deduped=0 notice=sent")
+        call = json.loads(self.call.read_text())
+        option = dict(zip(call[2::2], call[3::2]))
+        self.assertIn("p0_cycle_time: 11 P0 PR(s) exceeded 30m", option["--body"])
+
+    def test_send_notice_coerces_escalation_without_dispatch_to_urgent_status(self):
+        # Calling send_notice with msg_type="escalation" and no dispatch_id coerces to status + prefix (#2297).
+        code = (
+            "import importlib.util, json, os; "
+            f"spec = importlib.util.spec_from_file_location('brief', {str(SCRIPT)!r}); "
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+            "st, msg = mod.send_notice({'runs': [{'id': 'run_1', 'terminal': 'term_1'}]}, 'alert body', "
+            "msg_type='escalation', subject='Top-3 P0 bottlenecks'); "
+            "print(json.dumps({'status': st, 'msg': msg}))"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=self.env, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout.strip())
+        self.assertEqual(res["status"], "sent")
+        call = json.loads(self.call.read_text())
+        option = dict(zip(call[2::2], call[3::2]))
+        self.assertEqual(option["--type"], "status")
+        self.assertEqual(option["--subject"], "[URGENT self-regression] Top-3 P0 bottlenecks")
+        self.assertNotIn("--dispatch-id", option)
+
+    def test_bottleneck_check_reports_degraded_never_clean_on_gh_failure(self):
+        # Total gh failure (401 on every repo) must emit notice=degraded, never notice=clean.
+        self.github({"fail": ["mingster/dotfiles", "example-org/app"]})
+        cmd = [sys.executable, str(SCRIPT), "--bottleneck-check"]
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=self.env, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "mode=bottleneck-check breaches=0 escalated=0 deduped=0 notice=degraded")
+        self.assertIn("degraded:", proc.stderr)
+        self.assertFalse(self.call.exists())
+
+        # Partial gh failure (closed P0 issues query fails) with 0 breaches -> notice=degraded.
+        self.github({"fail issue closed": ["mingster/dotfiles"]})
+        proc2 = subprocess.run(cmd, capture_output=True, text=True, env=self.env, timeout=60)
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        self.assertEqual(proc2.stdout.strip(), "mode=bottleneck-check breaches=0 escalated=0 deduped=0 notice=degraded")
+        self.assertIn("closed P0 issues in mingster/dotfiles were not read", proc2.stderr)
+
+        # Skipped PR comment reads (502 on comments API) with 0 breaches -> notice=degraded.
+        mins_ago = lambda m: (NOW - dt.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.github({
+            "fail_api": ["*"],
+            "mingster/dotfiles": {
+                "pr open": [
+                    {
+                        "number": 880, "title": "open pr with unreadable comments",
+                        "url": "https://example.test/pull/880",
+                        "headRefName": "dev/880", "headRefOid": "a" * 40,
+                        "mergeable": "MERGEABLE", "createdAt": mins_ago(20), "isDraft": False,
+                        "labels": [], "closingIssuesReferences": [],
+                    },
+                ],
+            },
+        })
+        proc3 = subprocess.run(cmd, capture_output=True, text=True, env=self.env, timeout=60)
+        self.assertEqual(proc3.returncode, 0, proc3.stderr)
+        self.assertEqual(proc3.stdout.strip(), "mode=bottleneck-check breaches=0 escalated=0 deduped=0 notice=degraded")
+        self.assertIn("PR comments were not read", proc3.stderr)
 
 
 if __name__ == "__main__":

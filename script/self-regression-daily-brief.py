@@ -36,7 +36,9 @@ BOTTLENECK_WINDOW_HOURS = 2
 BOTTLENECK_COOLDOWN_SECONDS = 2 * 3600
 BOTTLENECK_GH_BUDGET = 12  # seconds for lightweight 2h scan (strictly under 15s Perf target)
 BOTTLENECK_LIST_LIMIT = 50
+BOTTLENECK_CLOSED_P0_LIMIT = 30
 BOTTLENECK_SAMPLE_LIMIT = 10
+URGENT_SUBJECT_PREFIX = "[URGENT self-regression]"
 CALL_TIMEOUT = 20  # seconds per gh or orca call
 GH_BUDGET = 90  # seconds for all gh calls: Orca kills the whole precheck at 600
 LIST_LIMIT = 500
@@ -219,6 +221,7 @@ class GitHub:
     open_prs_awaiting_close: list = field(default_factory=list)
     awaiting_close_checked: int = 0
     awaiting_close_skipped: int = 0
+    closed_comment_skipped: int = 0
     p0_cycle_time_breaches: list = field(default_factory=list)
     allowed_files_test_bounces: list = field(default_factory=list)
     mechanical_redesign_kills: list = field(default_factory=list)
@@ -776,9 +779,15 @@ def read_github(repos, now, config=None, gh_budget=None, window=None, lightweigh
         if lightweight:
             def run_list(args, lim):
                 return gh_list(args, deadline, budget, limit=lim, call_timeout=call_timeout)
-            with ThreadPoolExecutor(max_workers=4) as pool:
+            with ThreadPoolExecutor(max_workers=5) as pool:
                 f_open_iss = pool.submit(
                     run_list, ["issue", "list", "--repo", repo, "--state", "open", "--json", issue_fields], list_limit,
+                )
+                f_closed_p0 = pool.submit(
+                    run_list,
+                    ["issue", "list", "--repo", repo, "--state", "closed", "--label", "P0",
+                     "--json", "number,title,url,createdAt,labels"],
+                    BOTTLENECK_CLOSED_P0_LIMIT,
                 )
                 f_merged = pool.submit(
                     run_list,
@@ -800,7 +809,12 @@ def read_github(repos, now, config=None, gh_budget=None, window=None, lightweigh
                 )
                 opened = f_open_iss.result()
                 merged = f_merged.result()
-                closed = []
+                try:
+                    closed = f_closed_p0.result()
+                    closed_p0_err = None
+                except RuntimeError as exc:
+                    closed = []
+                    closed_p0_err = exc
                 try:
                     prs = f_open_pr.result()
                     prs_err = None
@@ -809,9 +823,11 @@ def read_github(repos, now, config=None, gh_budget=None, window=None, lightweigh
                     prs_err = exc
                 try:
                     closed_prs = f_closed_pr.result()
-                except RuntimeError:
+                    closed_prs_err = None
+                except RuntimeError as exc:
                     closed_prs = []
-            return repo, opened, closed, merged, prs, prs_err, closed_prs
+                    closed_prs_err = exc
+            return repo, opened, closed, closed_p0_err, merged, prs, prs_err, closed_prs, closed_prs_err
 
         opened = gh_list(
             ["issue", "list", "--repo", repo, "--state", "open", "--json", issue_fields],
@@ -843,9 +859,11 @@ def read_github(repos, now, config=None, gh_budget=None, window=None, lightweigh
                  "--json", "number,title,url,createdAt,closedAt,mergedAt,labels,closingIssuesReferences"],
                 deadline, budget, limit=min(list_limit, 50), call_timeout=call_timeout,
             )
-        except RuntimeError:
+            closed_prs_err = None
+        except RuntimeError as exc:
             closed_prs = []
-        return repo, opened, closed, merged, prs, prs_err, closed_prs
+            closed_prs_err = exc
+        return repo, opened, closed, None, merged, prs, prs_err, closed_prs, closed_prs_err
 
     repo_payloads = []
     if lightweight and len(repos) > 1:
@@ -863,8 +881,12 @@ def read_github(repos, now, config=None, gh_budget=None, window=None, lightweigh
             except RuntimeError as exc:
                 result.notes.append(f"gh: {repo} was not read ({exc}).")
 
-    for repo, opened, closed, merged, prs, prs_err, closed_prs in repo_payloads:
+    for repo, opened, closed, closed_p0_err, merged, prs, prs_err, closed_prs, closed_prs_err in repo_payloads:
         result.read += 1
+        if closed_p0_err is not None:
+            result.notes.append(f"gh: closed P0 issues in {repo} were not read ({closed_p0_err}).")
+        if closed_prs_err is not None:
+            result.notes.append(f"gh: closed unmerged PRs in {repo} were not read ({closed_prs_err}).")
         p0_urls = {row["url"] for row in opened + closed if row.get("url") and _is_p0_labels(_label_names(row))}
         p0_nums = {row["number"] for row in opened + closed if isinstance(row.get("number"), int) and _is_p0_labels(_label_names(row))}
         p0_issue_urls_by_repo[repo] = p0_urls
@@ -899,7 +921,8 @@ def read_github(repos, now, config=None, gh_budget=None, window=None, lightweigh
             closed_at = parse_time(row.get("closedAt"))
             if closed_at is not None and closed_at < since:
                 continue
-            closed_unmerged_candidates.append({**row, "repo": repo})
+            is_p0 = _is_p0_pr(row, p0_urls, p0_nums)
+            closed_unmerged_candidates.append({**row, "repo": repo, "_is_p0": is_p0})
 
         result.p0_overlap_starvations.extend(
             _detect_repo_p0_starvation(repo, opened, repo_prs, now, fw=fw, config=config)
@@ -950,22 +973,37 @@ def read_github(repos, now, config=None, gh_budget=None, window=None, lightweigh
     result.unlabeled_issues.sort(key=lambda row: (priority(row) == "no priority", priority(row), row.get("number") or 0))
 
     # Second pass: read PR comments via REST within the remaining GH_BUDGET deadline.
+    # Keep all P0 PRs ahead of any sample_limit cap so P0 PRs are never dropped.
     epoch_min = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
     per_repo_samples = []
     for repo in repos:
         in_win = [row for row in merged_by_repo.get(repo, []) if in_window(row.get("mergedAt"))]
         in_win.sort(key=lambda row: parse_time(row.get("mergedAt")) or epoch_min, reverse=True)
         if in_win:
-            per_repo_samples.append(in_win[:sample_limit])
+            p0_urls = p0_issue_urls_by_repo.get(repo)
+            p0_nums = p0_issue_nums_by_repo.get(repo)
+            p0_merged = [row for row in in_win if _is_p0_pr(row, p0_urls, p0_nums)]
+            non_p0_merged = [row for row in in_win if not _is_p0_pr(row, p0_urls, p0_nums)]
+            per_repo_samples.append(p0_merged + non_p0_merged[:max(0, sample_limit - len(p0_merged))])
     merged_candidates = []
-    for idx in range(sample_limit):
+    max_bucket = max((len(bucket) for bucket in per_repo_samples), default=0)
+    for idx in range(max_bucket):
         for bucket in per_repo_samples:
             if idx < len(bucket):
                 merged_candidates.append(bucket[idx])
-    open_candidates.sort(key=lambda row: -(row["_age_minutes"] if row["_age_minutes"] is not None else -1.0))
+    open_candidates.sort(
+        key=lambda row: (
+            not row.get("_is_p0", False),
+            -(row["_age_minutes"] if row["_age_minutes"] is not None else -1.0),
+        )
+    )
     if lightweight:
-        open_candidates = open_candidates[:sample_limit]
-        closed_unmerged_candidates = closed_unmerged_candidates[:sample_limit]
+        p0_open = [row for row in open_candidates if row.get("_is_p0")]
+        non_p0_open = [row for row in open_candidates if not row.get("_is_p0")]
+        open_candidates = p0_open + non_p0_open[:max(0, sample_limit - len(p0_open))]
+        p0_closed = [row for row in closed_unmerged_candidates if row.get("_is_p0")]
+        non_p0_closed = [row for row in closed_unmerged_candidates if not row.get("_is_p0")]
+        closed_unmerged_candidates = p0_closed + non_p0_closed[:max(0, sample_limit - len(p0_closed))]
 
     def record_p0_comment_findings(row, comments, is_merged=False, is_open=False):
         stats = _analyze_pr_p0_comments(comments)
@@ -1014,6 +1052,8 @@ def read_github(repos, now, config=None, gh_budget=None, window=None, lightweigh
                             result.stage_skipped += 1
                         elif kind == "open":
                             result.awaiting_close_skipped += 1
+                        else:
+                            result.closed_comment_skipped += 1
                         continue
                     if kind == "merged":
                         result.stage_sampled += 1
@@ -1079,22 +1119,31 @@ def read_github(repos, now, config=None, gh_budget=None, window=None, lightweigh
                     result.open_prs_awaiting_close.append({**row, "idle_minutes": idle_minutes})
             record_p0_comment_findings(row, comments, is_open=True)
 
-        for row in closed_unmerged_candidates:
+        for idx, row in enumerate(closed_unmerged_candidates):
             if budget_hit:
+                result.closed_comment_skipped += len(closed_unmerged_candidates) - idx
                 break
             try:
                 comments = gh_api_comments(row["repo"], row["number"], deadline, budget, call_timeout=call_timeout)
             except _BudgetExhausted as exc:
                 comment_error = str(exc)
                 budget_hit = True
+                result.closed_comment_skipped += len(closed_unmerged_candidates) - idx
                 break
             except RuntimeError as exc:
                 comment_error = str(exc)
+                result.closed_comment_skipped += 1
                 continue
             record_p0_comment_findings(row, comments)
 
     result.open_prs_awaiting_close.sort(key=lambda row: -row["idle_minutes"])
-    total_comment_skipped = result.stage_skipped + result.awaiting_close_skipped
+    result.p0_cycle_time_breaches.sort(
+        key=lambda row: (-(row.get("elapsed_minutes") if row.get("elapsed_minutes") is not None else -1.0), row["repo"], row["number"])
+    )
+    result.allowed_files_test_bounces.sort(key=lambda row: (row["repo"], row["number"]))
+    result.mechanical_redesign_kills.sort(key=lambda row: (row["repo"], row["number"]))
+    result.duplicate_head_checks.sort(key=lambda row: (-row["count"], row["repo"], row["number"], row["sha"]))
+    total_comment_skipped = result.stage_skipped + result.awaiting_close_skipped + result.closed_comment_skipped
     if total_comment_skipped:
         result.stage_error = comment_error
         result.notes.append(f"gh: PR comments were not read for {total_comment_skipped} PR(s) ({comment_error}).")
@@ -1379,14 +1428,16 @@ def save_alert_state(path, state, now):
     save(json.dumps({"sent": pruned}, indent=2, sort_keys=True) + "\n", [path])
 
 
-def format_bottleneck_escalation(items, now, window_hours=BOTTLENECK_WINDOW_HOURS):
-    """Compact <=15-line Top-3 Real Bottlenecks escalation body for Elon."""
+def format_bottleneck_escalation(items, now, window_hours=BOTTLENECK_WINDOW_HOURS, degraded_notes=None):
+    """Compact <=15-line Top-3 Real Bottlenecks alert body for Elon."""
     top = items[:3]
     lines = [f"Top-{len(top)} Real Bottlenecks ({window_hours}h scan, {now.astimezone(dt.timezone.utc):%Y-%m-%d %H:%M} UTC):"]
     for idx, (_rank, sev, name, evidence, remedy, _fp) in enumerate(top, 1):
         clean_ev = " ".join(evidence.replace("\n", " ").split())[:150]
         clean_fix = " ".join(remedy.replace("\n", " ").split())[:110]
         lines.append(f"{idx}. [{sev}] {name}: {clean_ev} | Fix: {clean_fix}")
+    if degraded_notes:
+        lines.append(f"Degraded: {len(degraded_notes)} gh read issue(s); first: {degraded_notes[0][:120]}")
     lines.append("Action: triage on this turn and escalate owner-action items now.")
     return "\n".join(lines[:15])
 
@@ -1582,8 +1633,8 @@ def notice(audit, github, repos, notes, path, worker_startup=None):
     return "\n".join([*lines, f"Full brief: {path}"])
 
 
-def send_notice(config, body, msg_type="status", subject="Daily self-regression brief"):
-    """Return (status, sentence). Daily summary uses status; 2h top-3 bottleneck alerts use escalation."""
+def send_notice(config, body, msg_type="status", subject="Daily self-regression brief", dispatch_id=None):
+    """Return (status, sentence). A status message when no dispatch is present, because Orca refuses escalation without a dispatch (#2297)."""
     runs = config.get("runs")
     run = runs[0] if isinstance(runs, list) and runs and isinstance(runs[0], dict) else {}
     run_id = str(run.get("id") or "").strip()
@@ -1591,11 +1642,19 @@ def send_notice(config, body, msg_type="status", subject="Daily self-regression 
         run_id = run_id[len("run:"):]
     if not run_id:
         return "skipped", "not sent, no active coordinator run is configured."
+    effective_type = msg_type
+    effective_subject = subject
+    if effective_type == "escalation" and not dispatch_id:
+        effective_type = "status"
+        if not effective_subject.startswith(URGENT_SUBJECT_PREFIX):
+            effective_subject = f"{URGENT_SUBJECT_PREFIX} {effective_subject}"
     command = shlex.split(os.environ.get("ORCA_CLI_COMMAND") or "orca") + [
         "orchestration", "send", "--to", f"run:{run_id}", "--run", run_id]
     if run.get("terminal"):  # a scheduled job has no Orca terminal of its own
         command += ["--from", str(run["terminal"])]
-    command += ["--type", msg_type, "--subject", subject, "--body", body, "--json"]
+    if dispatch_id:
+        command += ["--dispatch-id", str(dispatch_id)]
+    command += ["--type", effective_type, "--subject", effective_subject, "--body", body, "--json"]
     try:
         proc = subprocess.run(command, capture_output=True, text=True, timeout=CALL_TIMEOUT, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -1652,9 +1711,15 @@ def run_bottleneck_check(args, now):
         window=dt.timedelta(hours=args.window_hours),
         lightweight=True,
     )
+    gh_degraded = (github.read < len(repos)) or bool(github.notes)
+    if gh_degraded:
+        degraded_msgs = github.notes or [f"gh: read {github.read} of {len(repos)} repos."]
+        for note in degraded_msgs:
+            print(f"self-regression-daily-brief: degraded: {note}", file=sys.stderr)
     items = collect_escalation_bottlenecks(audit, github)
     if not items:
-        print("mode=bottleneck-check breaches=0 escalated=0 deduped=0 notice=clean")
+        notice_state = "degraded" if gh_degraded else "clean"
+        print(f"mode=bottleneck-check breaches=0 escalated=0 deduped=0 notice={notice_state}")
         return 0
 
     alert_state = load_alert_state(alert_state_path)
@@ -1670,17 +1735,25 @@ def run_bottleneck_check(args, now):
         fresh.append(item)
 
     if not fresh:
-        print(f"mode=bottleneck-check breaches={len(items)} escalated=0 deduped={deduped} notice=deduped")
+        notice_state = "degraded" if gh_degraded else "deduped"
+        print(f"mode=bottleneck-check breaches={len(items)} escalated=0 deduped={deduped} notice={notice_state}")
         return 0
 
     top = fresh[:3]
-    body = format_bottleneck_escalation(top, now, window_hours=args.window_hours)
-    status, _delivery = send_notice(
+    body = format_bottleneck_escalation(
+        top,
+        now,
+        window_hours=args.window_hours,
+        degraded_notes=github.notes if gh_degraded else None,
+    )
+    status, delivery = send_notice(
         config,
         body,
-        msg_type="escalation",
-        subject="Self-regression Top-3 P0 bottlenecks",
+        msg_type="status",
+        subject=f"{URGENT_SUBJECT_PREFIX} Top-3 P0 bottlenecks",
     )
+    if status == "failed":
+        print(f"self-regression-daily-brief: {delivery}", file=sys.stderr)
     if status == "sent":
         stamp = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         for item in top:
