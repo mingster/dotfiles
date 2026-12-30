@@ -355,6 +355,62 @@ printf '# tickets\n' > "$intent_repo/docs/intent/beta/tickets.md"
 out=$(bash "$here/check-intent-roots.sh" "$intent_repo" 2>&1); rc=$?
 expect_fail "R22a: check-intent-roots fails when tracked tickets.md lacks intent.md" "docs/intent/beta/intent.md" "$rc" "$out"
 
+# Spec parity rule (#3336): folders dated 2026-12-31 or later with Accepted intent.md require
+# spec.md to carry Status: ... Accepted ... or Status: Proposed <date> (open: <question>).
+parity_repo="$work/intent-parity-repo"
+mkdir -p "$parity_repo/docs/intent/2026-12-30-old"
+"$MF_REAL_GIT" -C "$parity_repo" init -q -b main
+printf '# Old intent\n\nStatus: Proposed 2026-12-29 · Accepted 2026-12-30\n' > "$parity_repo/docs/intent/2026-12-30-old/intent.md"
+printf '# Old spec\n\nStatus: Proposed 2026-12-30\n' > "$parity_repo/docs/intent/2026-12-30-old/spec.md"
+"$MF_REAL_GIT" -C "$parity_repo" add docs/intent/2026-12-30-old
+"$MF_REAL_GIT" -C "$parity_repo" commit -qm "older accepted intent with bare proposed spec"
+out=$(bash "$here/check-intent-roots.sh" "$parity_repo" 2>&1); rc=$?
+expect_pass "R22a: check-intent-roots exits 0 for 2026-12-30 folder with Accepted intent and bare Proposed spec" "" "$rc" "$out"
+
+mkdir -p "$parity_repo/docs/intent/2026-12-31-proposed-intent"
+printf '# Unaccepted intent\n\nStatus: Proposed 2026-12-31\n' > "$parity_repo/docs/intent/2026-12-31-proposed-intent/intent.md"
+printf '# Draft spec\n\nStatus: Proposed 2026-12-31\n' > "$parity_repo/docs/intent/2026-12-31-proposed-intent/spec.md"
+"$MF_REAL_GIT" -C "$parity_repo" add docs/intent/2026-12-31-proposed-intent
+"$MF_REAL_GIT" -C "$parity_repo" commit -qm "proposed intent with bare proposed spec"
+out=$(bash "$here/check-intent-roots.sh" "$parity_repo" 2>&1); rc=$?
+expect_pass "R22a: check-intent-roots exits 0 for 2026-12-31 folder when intent is not Accepted" "" "$rc" "$out"
+
+mkdir -p "$parity_repo/docs/intent/2026-12-31-new"
+printf '# New intent\n\nStatus: Proposed 2026-12-30 · Accepted 2026-12-31\n' > "$parity_repo/docs/intent/2026-12-31-new/intent.md"
+printf '# New spec\n\nStatus: Proposed 2026-12-31\n' > "$parity_repo/docs/intent/2026-12-31-new/spec.md"
+"$MF_REAL_GIT" -C "$parity_repo" add docs/intent/2026-12-31-new
+"$MF_REAL_GIT" -C "$parity_repo" commit -qm "2026-12-31 accepted intent with bare proposed spec"
+out=$(bash "$here/check-intent-roots.sh" "$parity_repo" 2>&1); rc=$?
+expect_fail "R22a: check-intent-roots exits 1 for 2026-12-31 folder with Accepted intent and bare Proposed spec" "docs/intent/2026-12-31-new/spec.md" "$rc" "$out"
+
+printf '# New spec\n\nStatus: Proposed 2026-12-31 (open: )\n' > "$parity_repo/docs/intent/2026-12-31-new/spec.md"
+"$MF_REAL_GIT" -C "$parity_repo" commit -qam "empty open question"
+out=$(bash "$here/check-intent-roots.sh" "$parity_repo" 2>&1); rc=$?
+expect_fail "R22a: check-intent-roots rejects empty open question on 2026-12-31 spec" "docs/intent/2026-12-31-new/spec.md" "$rc" "$out"
+
+printf '# New spec\n\nStatus: Proposed 2026-12-31 (open: which billing tier applies?)\n' > "$parity_repo/docs/intent/2026-12-31-new/spec.md"
+"$MF_REAL_GIT" -C "$parity_repo" commit -qam "proposed spec with open question"
+out=$(bash "$here/check-intent-roots.sh" "$parity_repo" 2>&1); rc=$?
+expect_pass "R22a: check-intent-roots passes Proposed spec with an open: question" "" "$rc" "$out"
+
+printf '# New spec\n\nStatus: Proposed 2026-12-31 · Accepted 2026-12-31 (inherits intent)\n' > "$parity_repo/docs/intent/2026-12-31-new/spec.md"
+"$MF_REAL_GIT" -C "$parity_repo" commit -qam "accepted spec inheriting intent"
+out=$(bash "$here/check-intent-roots.sh" "$parity_repo" 2>&1); rc=$?
+expect_pass "R22a: check-intent-roots passes Accepted spec under Accepted intent" "" "$rc" "$out"
+
+mkdir -p "$parity_repo/docs/intent/2027-01-02-future"
+printf '# Future intent\n\nStatus: Accepted 2027-01-02\n' > "$parity_repo/docs/intent/2027-01-02-future/intent.md"
+printf '# Future spec\n\nStatus: Proposed\n' > "$parity_repo/docs/intent/2027-01-02-future/spec.md"
+"$MF_REAL_GIT" -C "$parity_repo" add docs/intent/2027-01-02-future
+"$MF_REAL_GIT" -C "$parity_repo" commit -qm "future folder bare proposed spec"
+out=$(bash "$here/check-intent-roots.sh" "$parity_repo" 2>&1); rc=$?
+expect_fail "R22a: check-intent-roots exits 1 for 2027-01-02 folder with bare Proposed spec" "docs/intent/2027-01-02-future/spec.md" "$rc" "$out"
+
+printf '# Future spec\n\nStatus: Accepted 2027-01-02\n' > "$parity_repo/docs/intent/2027-01-02-future/spec.md"
+"$MF_REAL_GIT" -C "$parity_repo" commit -qam "future folder accepted spec"
+out=$(bash "$here/check-intent-roots.sh" "$parity_repo" 2>&1); rc=$?
+expect_pass "R22a: check-intent-roots exits 0 for 2027-01-02 folder once spec is Accepted" "" "$rc" "$out"
+
 # ==============================================================================
 # R22b: script/check-ux-scar.sh
 # ==============================================================================

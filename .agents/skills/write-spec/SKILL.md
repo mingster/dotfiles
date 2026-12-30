@@ -19,7 +19,7 @@ The spec answers the intent: what exactly will be built in this codebase and why
 ```markdown
 # <Intent title>: spec
 
-Status: Proposed <YYYY-MM-DD>
+Status: Proposed <YYYY-MM-DD> · Accepted <YYYY-MM-DD> (inherits intent)
 Intent: [intent](intent.md)
 
 ## Summary
@@ -59,7 +59,12 @@ Migrations, backfills, flags, environments, anything the deploy needs.
 
 ## After writing
 
-Show the draft, apply corrections, and when the owner accepts it (in an agent team, the spec inherits the intent's one owner approval with `Owner-approved: intent <owner/repo>#<PR> accepted <date>`, and its spec decisions are listed under `Decisions` in the PR; `team.md`, Owner approval at intent) set `Status: Proposed ... · Accepted <date>` in both files' history as appropriate, then commit (`docs: spec <slug>`). Next: break it into issues (`to-tickets`); each ticket copies the Test plan cases and the User-facing copy rows it owns. If the plan changes during Build, record the change in the PR or a new ADR; do not edit the frozen pair.
+Use one of two `Status:` forms when the sibling `intent.md` is Accepted (for folders dated `2026-12-31` or later, `script/check-intent-roots.sh` rejects a bare `Status: Proposed <YYYY-MM-DD>`):
+
+- `Status: Proposed <YYYY-MM-DD> · Accepted <YYYY-MM-DD> (inherits intent)` (or `Status: Accepted <YYYY-MM-DD>`) when no owner question remains. In an agent team, the spec inherits the intent's one owner approval through `Owner-approved: intent <owner/repo>#<PR> accepted <date>` on every commit that touches `spec.md` (citing the merged PR that added the Accepted sibling `intent.md` on that date), and its spec decisions are listed under `Decisions` in the PR (`team.md`, Owner approval at intent).
+- `Status: Proposed <YYYY-MM-DD> (open: <question>)` when an unresolved owner question keeps the spec Proposed.
+
+Show the draft, apply corrections, commit (`docs: spec <slug>`), then break it into issues (`to-tickets`); each ticket copies the Test plan cases and the User-facing copy rows it owns. If the plan changes during Build, record the change in the PR or a new ADR; do not edit the frozen pair.
 
 ## Writing rules
 
