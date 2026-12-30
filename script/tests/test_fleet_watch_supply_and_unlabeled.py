@@ -374,7 +374,7 @@ class HeavyJobAlonePlacement(unittest.TestCase):
         fleet_watch_test_env.guard_gh_writes(self)
         fw.end_pass_clock()
 
-    def _run_placement(self, issues, state, caps=None, occupied=None):
+    def _run_placement(self, issues, state, caps=None, occupied=None, refused_hosts=()):
         cfg = scan_config('/work/app')
         cfg['local_host'] = 'coord'
         cfg['host_caps'] = caps or {'coord': 2, 'host-a': 4, 'host-b': 4}
@@ -390,7 +390,12 @@ class HeavyJobAlonePlacement(unittest.TestCase):
                 pr_fetch=lambda _r: [],
                 list_issues=lambda _r: list(issues),
                 gate_check=lambda _c: True,
-                admit_fn=lambda h, *_a: {'admitted': True, 'occupied': (occupied or {}).get(h, 0), 'cap': cfg['host_caps'].get(h, 2)},
+                admit_fn=lambda h, *_a: {
+                    'admitted': h not in refused_hosts,
+                    'reason': 'load' if h in refused_hosts else '',
+                    'occupied': (occupied or {}).get(h, 0),
+                    'cap': cfg['host_caps'].get(h, 2),
+                },
                 start_worker=lambda cmd: (starts.append(cmd), 0)[1],
                 act=lambda _c: 0,
                 repo_id_lookup=lambda h, _r: f'id-{h}',
@@ -462,6 +467,51 @@ class HeavyJobAlonePlacement(unittest.TestCase):
         starts, bits = self._run_placement([heavy_issue], {'issue_scan_backlog_sweep_at': NOW}, occupied={'local': 1, 'coord': 1})
         self.assertEqual(len(starts), 1, bits)
         self.assertEqual(flag(starts[0], '--on'), 'host-a')
+
+    def test_unplaceable_heavy_issue_defers_alone_and_allows_light_issues_on_coordinator_or_remote(self):
+        heavy_issue = make_issue(1, extra_body='Heavy: yes')
+        light_issue = make_issue(2)
+        # Case 1: coordinator has 1 light worker + 1 free seat; all remote hosts are full -> heavy defers, light starts locally.
+        starts1, bits1 = self._run_placement(
+            [heavy_issue, light_issue],
+            {'issue_scan_backlog_sweep_at': NOW},
+            caps={'coord': 2, 'host-a': 4, 'host-b': 4},
+            occupied={'local': 1, 'coord': 1, 'host-a': 4, 'host-b': 4},
+        )
+        self.assertEqual(len(starts1), 1, bits1)
+        self.assertIn('#2|', flag(starts1[0], '--title'))
+        self.assertNotIn('--on', starts1[0])
+        self.assertIn('issue_deferred=1:heavy_job', bits1)
+
+        # Case 2: coordinator refused for load, host-a runs xcodebuild (free light seats), host-b is full ->
+        # mixed refusals (heavy_job + host_cap) defer heavy alone and light starts on host-a.
+        mixed_state = {
+            'issue_scan_backlog_sweep_at': NOW,
+            'heavy_jobs': {'at': NOW - 30, 'hosts': {
+                'host-a': {'env': 'host-a', 'jobs': [{'worker': 'ctx_h', 'kind': 'xcodebuild', 'minutes': 4}], 'orphans': []},
+            }},
+        }
+        starts2, bits2 = self._run_placement(
+            [heavy_issue, light_issue],
+            mixed_state,
+            caps={'coord': 2, 'host-a': 4, 'host-b': 4},
+            occupied={'host-a': 1, 'host-b': 4},
+            refused_hosts=('local', 'coord'),
+        )
+        self.assertEqual(len(starts2), 1, bits2)
+        self.assertIn('#2|', flag(starts2[0], '--title'))
+        self.assertEqual(flag(starts2[0], '--on'), 'host-a')
+        self.assertIn('issue_deferred=1:heavy_job', bits2)
+
+    def test_heavy_start_in_wave_one_blocks_second_start_on_coordinator_in_wave_two(self):
+        # Two issues sharing src/shared.py force two waves in one pass: wave 1 starts heavy on coordinator,
+        # wave 2 must see pass_heavy_hosts and spill to host-a rather than sharing coordinator.
+        heavy_1 = make_issue(1, ['src/shared.py'], extra_body='Heavy: yes')
+        light_2 = make_issue(2, ['src/shared.py'])
+        starts, bits = self._run_placement([heavy_1, light_2], {'issue_scan_backlog_sweep_at': NOW})
+        self.assertEqual(len(starts), 2, bits)
+        self.assertNotIn('--on', starts[0])
+        self.assertEqual(flag(starts[1], '--on'), 'host-a')
 
     def test_stale_heavy_jobs_report_does_not_block_placement(self):
         cfg = scan_config('/work/app')

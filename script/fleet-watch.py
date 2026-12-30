@@ -10377,7 +10377,7 @@ def _issue_is_heavy(row):
 
 def _host_heavy_job_reason(
     host, config, state, now, workers=(), waiting_items=(),
-    starting_heavy=False, host_occupied=0,
+    starting_heavy=False, host_occupied=0, started_heavy_hosts=(),
 ):
     """Reason string when ``host`` cannot take this start under the heavy-job-alone rule, else None (#2229, #2292, #3280).
 
@@ -10400,6 +10400,9 @@ def _host_heavy_job_reason(
         local_name = (config.get('local_host') or '').strip().lower()
         if local_name:
             aliases.add(local_name)
+
+    if started_heavy_hosts and (aliases & {str(h).lower() for h in started_heavy_hosts}):
+        return 'heavy_job:started'
 
     report = (state or {}).get('heavy_jobs') if isinstance(state, dict) else None
     if isinstance(report, dict):
@@ -10451,7 +10454,7 @@ def _host_heavy_job_reason(
 
 def local_host_block_reason(
     host, config, admission, extra_starts, host_loads=None, local_waiting=0,
-    state=None, now=None, workers=(), waiting_items=(), starting_heavy=False,
+    state=None, now=None, workers=(), waiting_items=(), starting_heavy=False, started_heavy_hosts=(),
 ):
     """None when the local host can take one more start under admission, heavy-job-alone, hardware headroom and host cap (#3239, #3259, #3280)."""
     if isinstance(admission, dict) and not admission.get('admitted', True):
@@ -10461,6 +10464,7 @@ def local_host_block_reason(
     heavy_why = _host_heavy_job_reason(
         host, config, state, now, workers=workers, waiting_items=waiting_items,
         starting_heavy=starting_heavy, host_occupied=base_occupied + pending_local,
+        started_heavy_hosts=started_heavy_hosts,
     )
     if heavy_why:
         return heavy_why
@@ -17348,6 +17352,7 @@ def _issue_scan_pass(
     lookup = repo_id_lookup or default_repo_id_lookup
     # The workers inventory is a snapshot from before this pass, so count this pass's starts per host.
     pass_starts = {}
+    pass_heavy_hosts = set()
     host_key = _host_start_key(host, config)
 
     def local_block_reason(local_waiting=0, waiting_items=(), starting_heavy=False):
@@ -17357,6 +17362,7 @@ def _issue_scan_pass(
         return local_host_block_reason(
             host, config, admission, extra_starts, host_loads=effective_loads, local_waiting=local_waiting,
             state=state, now=now, workers=workers, waiting_items=waiting_items, starting_heavy=starting_heavy,
+            started_heavy_hosts=pass_heavy_hosts,
         )
 
     remote_admit_cache = {}
@@ -17390,7 +17396,7 @@ def _issue_scan_pass(
 
         heavy_why = _host_heavy_job_reason(
             candidate, config, state, now, workers=workers, waiting_items=waiting_items,
-            starting_heavy=starting_heavy,
+            starting_heavy=starting_heavy, started_heavy_hosts=pass_heavy_hosts,
         )
         if heavy_why:
             log_bits.append('issue_scan_refused_%s=%s' % (candidate, heavy_why))
@@ -18351,19 +18357,24 @@ def _issue_scan_pass(
         # Still emit supply/refill/alarm diagnostics when a repo, PR, or claimed list failed (#3280).
         floor_val = backlog_floor(config)
         floor_str = str(floor_val) if floor_val is not None else 'off'
+        degraded_reason = (
+            'list_issues failed for %s' % ', '.join(failed_list_repos)
+            if failed_list_repos and not supply_read_failed_repos
+            else 'supply read failed for %s' % ', '.join(degraded_sources)
+        )
         if ready_numbers:
             partial_supply = sum(supply_by_repo.values())
             log_bits.append('ready_supply_partial=%d' % partial_supply)
             notices.append(
-                'issue_scan supply_degraded: list_issues failed for %s; readable ready_supply=%d floor=%s '
+                'issue_scan supply_degraded: %s; readable ready_supply=%d floor=%s '
                 '(refill and low-supply alarm paused until all repos read)'
-                % (', '.join(degraded_sources), partial_supply, floor_str)
+                % (degraded_reason, partial_supply, floor_str)
             )
         else:
             notices.append(
-                'issue_scan supply_degraded: list_issues failed for %s; ready_supply=unknown floor=%s '
+                'issue_scan supply_degraded: %s; ready_supply=unknown floor=%s '
                 '(refill and low-supply alarm paused)'
-                % (', '.join(degraded_sources), floor_str)
+                % (degraded_reason, floor_str)
             )
 
     if refused and not remote_hosts:
@@ -18593,6 +18604,8 @@ def _issue_scan_pass(
             else:
                 extra_starts += 1
                 count_host_started(host, config)
+            if _issue_is_heavy(row):
+                pass_heavy_hosts.add(_host_start_key(placement[0] if placement else host, config).lower())
             if fix_pr:
                 if fix_head:
                     rework_heads.setdefault(repo, {})[fix_head] = True
@@ -18919,9 +18932,15 @@ def _issue_scan_pass(
                             count_refused('agy_signin')
                         defer_issue(state, now, repo, row['number'], 'agy_signin', deferred, notices, log_bits, persist_state)
                         continue
-                    # A Heavy: yes start blocked only by heavy_job on busy hosts defers only this issue so light starts proceed.
-                    if cand_heavy and cand_refusals and all(tok == 'heavy_job' for tok in cand_refusals):
-                        defer_issue(state, now, repo, row['number'], 'heavy_job', deferred, notices, log_bits, persist_state)
+                    # A Heavy: yes start that cannot be placed defers only this issue so light starts behind it can still
+                    # use the coordinator or a remote host that is running a heavy job with free light capacity (#3280).
+                    if cand_heavy:
+                        why = 'heavy_job' if ('heavy_job' in cand_refusals or not local_is_full(starting_heavy=False)) else (
+                            cand_refusals[0] if cand_refusals else 'host_cap'
+                        )
+                        if not refused and not cand_refusals:
+                            count_refused(why)
+                        defer_issue(state, now, repo, row['number'], why, deferred, notices, log_bits, persist_state)
                         continue
                     if not refused and not cand_refusals:
                         count_refused('host_cap')
