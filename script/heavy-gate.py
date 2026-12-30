@@ -77,6 +77,10 @@ the gate timed out or died first; the kernel drops it when the gate and the suit
 blocks. The pid written in the file only names the holding gate in the wait notice. A gate nested under the holder does
 not take it again: HEAVY_GATE_FULL_SUITE_FD names an inherited fd open on full-suite.lock (it survives a killed gate),
 or HEAVY_GATE_FULL_SUITE_HOLDER is a live pid. A targeted file run never waits on it.
+Bounded bun test parallelism (#3285): when wrapping ``bun test`` or ``bun run test`` (directly or inside
+``sh -c``/``bash -c``), ``heavy-gate.py`` caps or injects ``--parallel=3`` when the host is normal and
+``--parallel=1`` when heavy (1-minute load per core >= 0.7, free memory < 35%, or active heavy-gate
+contention), without raising an explicit lower ``--parallel=1`` or ``--parallel=2`` flag.
 """
 import argparse
 import calendar
@@ -931,13 +935,15 @@ def measure_gate(args, job):
     try:
         if refuse_released(job):
             return RELEASED_STATUS
+        command = cap_bun_test_command(
+            args.command[1:], exclude_token=os.environ.get('HEAVY_GATE_TOKEN') or None, announce=True)
         with children() as processes:
-            proc = spawn(None, processes, args.command[1:], keep_fds=suite_lock_fds(args))
+            proc = spawn(None, processes, command, keep_fds=suite_lock_fds(args))
             try:
                 status = proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                command = shlex.join(args.command[1:]).replace('\n', r'\n').replace('\r', r'\r')
-                print(f'heavy-gate: timed out after {timeout:g}s: {command}',
+                rendered = shlex.join(command).replace('\n', r'\n').replace('\r', r'\r')
+                print(f'heavy-gate: timed out after {timeout:g}s: {rendered}',
                       file=sys.stderr, flush=True)
                 return 124
             print(f'heavy-gate: child exited with status {status}', file=sys.stderr, flush=True)
@@ -1535,17 +1541,23 @@ def script_segments(script):
 BUN_VALUE_OPTIONS = {'--cwd', '--config', '-c', '--env-file'}
 
 
-def skip_options(words):
-    """words after leading bun options such as --cwd web or --silent."""
-    i = 0
+def skip_options_index(words, start=0):
+    """Index of the first word at or after start past leading bun options such as --cwd web or --silent."""
+    i = start
     while i < len(words) and words[i].startswith('-'):
         i += 2 if words[i] in BUN_VALUE_OPTIONS else 1
-    return words[i:]
+    return i
+
+
+def skip_options(words):
+    """words after leading bun options such as --cwd web or --silent."""
+    return words[skip_options_index(words):]
 
 
 ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=.*')
 # Wrappers that run the next word as the command: their options, and the options among them that take a value.
-WRAPPERS = {'env': ENV_VALUE_OPTIONS, 'command': set(), 'exec': set(), 'nohup': set(), 'time': set(), 'nice': {'-n'}}
+WRAPPERS = {'env': ENV_VALUE_OPTIONS, 'command': set(), 'exec': set(), 'nohup': set(), 'time': set(),
+            'nice': {'-n'}, 'timeout': {'-s', '--signal', '-k', '--kill-after'}}
 
 
 # Shell reserved words that may come before the command of a simple command.
@@ -1569,6 +1581,8 @@ def command_word(words):
         i += 1
         while i < len(words) and (words[i].startswith('-') or (name == 'env' and ASSIGNMENT.fullmatch(words[i]))):
             i += 2 if words[i] in WRAPPERS[name] else 1
+        if name == 'timeout' and i < len(words):
+            i += 1  # skip timeout's positional duration argument
     return None
 
 
@@ -1590,6 +1604,572 @@ def bun_full_suite(words):
         else:
             return False
     return True
+
+
+BUN_TEST_PARALLEL_NORMAL = 3
+BUN_TEST_PARALLEL_HEAVY = 1
+BUN_TEST_HEAVY_LOAD_PER_CORE = 0.7
+BUN_TEST_HEAVY_FREE_MEMORY_PCT = 35.0
+
+
+def active_heavy_gate_slots(exclude_token=None):
+    """Count live heavy-gate slot directories under heavy_root(), optionally excluding one gate's token."""
+    root = heavy_root()
+    if not root.is_dir():
+        return 0
+    active = 0
+    for path in root.glob('slot-*'):
+        if not path.is_dir():
+            continue
+        try:
+            if exclude_token and (path / 'token').is_file() and (path / 'token').read_text().strip() == exclude_token:
+                continue
+            pid = int((path / 'pid').read_text().strip())
+        except (OSError, ValueError):
+            continue
+        if alive(pid):
+            active += 1
+    return active
+
+
+def has_heavy_gate_waiters(exclude_token=None):
+    """True when another live job is waiting for heavy-gate slots."""
+    waiting = heavy_root() / 'waiting'
+    if not waiting.is_dir():
+        return False
+    for record in waiting.glob('*'):
+        if record.name.startswith('.') or (exclude_token and record.name == exclude_token):
+            continue
+        try:
+            info = json.loads(record.read_text())
+            if alive(int(info['pid'])):
+                return True
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return False
+
+
+def bun_test_parallel_decision(load_per_core=None, free_memory_pct=None, active_slots=None,
+                               *, exclude_token=None, extra_active_slots=0):
+    """Return (cap, reason) for `bun test` parallelism from live host sensors: 3 normally, 1 when heavy (#3285)."""
+    if extra_active_slots > 0:
+        return BUN_TEST_PARALLEL_HEAVY, 'active heavy-gate contention'
+    if load_per_core is None or free_memory_pct is None:
+        try:
+            load, free = sample()
+            cores = hardware()[0]
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return BUN_TEST_PARALLEL_HEAVY, 'sensor error'
+        if load_per_core is None:
+            load_per_core = load / max(1, cores)
+        if free_memory_pct is None:
+            free_memory_pct = free
+    if active_slots is None:
+        active_slots = active_heavy_gate_slots(exclude_token=exclude_token)
+        if not active_slots and has_heavy_gate_waiters(exclude_token=exclude_token):
+            active_slots = 1
+    if not math.isfinite(load_per_core) or not math.isfinite(free_memory_pct):
+        return BUN_TEST_PARALLEL_HEAVY, 'sensor error'
+    if load_per_core >= BUN_TEST_HEAVY_LOAD_PER_CORE:
+        return BUN_TEST_PARALLEL_HEAVY, f'load/core {load_per_core:.2f} >= {BUN_TEST_HEAVY_LOAD_PER_CORE:g}'
+    if free_memory_pct < BUN_TEST_HEAVY_FREE_MEMORY_PCT:
+        return BUN_TEST_PARALLEL_HEAVY, f'free memory {free_memory_pct:.1f}% < {BUN_TEST_HEAVY_FREE_MEMORY_PCT:g}%'
+    if active_slots > 0:
+        return BUN_TEST_PARALLEL_HEAVY, 'active heavy-gate contention'
+    return BUN_TEST_PARALLEL_NORMAL, 'normal'
+
+
+def bun_test_parallel_cap(load_per_core=None, free_memory_pct=None, active_slots=None, *, exclude_token=None):
+    """Return the safe `bun test` worker cap from live host sensors: 3 normally, 1 when heavy (#3285)."""
+    return bun_test_parallel_decision(load_per_core, free_memory_pct, active_slots, exclude_token=exclude_token)[0]
+
+
+def _env_split_option_index(command):
+    """Index of `-S`/`--split-string` on a leading `env` command when followed by its value, else None."""
+    if not command or os.path.basename(command[0]) != 'env':
+        return None
+    i = 1
+    while i < len(command) and command[i].startswith('-'):
+        option = command[i]
+        if option in ENV_SPLIT_OPTIONS:
+            return i if i + 1 < len(command) else None
+        i += 2 if option in ENV_VALUE_OPTIONS else 1
+    return None
+
+
+def _shell_script_index(command):
+    """Index of the script argument in a `sh -c <script>` command (after optional env and KEY=VAL words), else None."""
+    i = 0
+    if command[:1] and os.path.basename(command[0]) == 'env':
+        i = 1
+        while i < len(command) and command[i].startswith('-'):
+            option = command[i]
+            if option in ENV_SPLIT_OPTIONS:
+                return None
+            i += 2 if option in ENV_VALUE_OPTIONS else 1
+    while i < len(command) and ASSIGNMENT.fullmatch(command[i]):
+        i += 1
+    if i >= len(command) or os.path.basename(command[i]) not in SHELLS:
+        return None
+    j = i + 1
+    while j < len(command):
+        option = command[j]
+        if option.startswith('--'):
+            j += 2 if option in SHELL_VALUE_OPTIONS else 1
+            continue
+        if option[:1] not in ('-', '+'):
+            return None
+        if 'c' in option[1:]:
+            return j + 1 if j + 1 < len(command) else None
+        j += 2 if 'o' in option[1:] else 1
+    return None
+
+
+def _bun_test_arg_start(words):
+    """Index where `bun test` flags begin in a simple command running `bun test` or `bun run test`, else None."""
+    i = command_word(words)
+    if i is None or '=' in words[i] or os.path.basename(words[i]) != 'bun':
+        return None
+    j = skip_options_index(words, i + 1)
+    is_run = False
+    if j < len(words) and words[j] == 'run':
+        is_run = True
+        j = skip_options_index(words, j + 1)
+    if j >= len(words) or words[j] != 'test':
+        return None
+    start = j + 1
+    if is_run and start < len(words) and words[start] == '--':
+        start += 1
+    return start
+
+
+def _plan_bun_test_parallel(words, cap, *, in_shell=False):
+    """Return (insert_index, replacements, saw_parallel) for a bun test command, else None."""
+    start = _bun_test_arg_start(words)
+    if start is None:
+        return None
+    replacements = {}
+    saw_parallel = False
+    skip_value = False
+    for idx in range(start, len(words)):
+        token = words[idx]
+        if skip_value:
+            skip_value = False
+            continue
+        if token == '--':
+            break
+        if token in BUN_TEST_VALUE_FLAGS:
+            skip_value = True
+            continue
+        if token == '--parallel':
+            saw_parallel = True
+            replacements[idx] = f'--parallel={cap}'
+        elif token.startswith('--parallel='):
+            saw_parallel = True
+            raw = token.split('=', 1)[1]
+            if raw.isdigit() and int(raw) >= 1:
+                clamped = min(int(raw), cap)
+                if clamped != int(raw):
+                    replacements[idx] = f'--parallel={clamped}'
+            elif in_shell and ('$' in raw or '`' in raw):
+                replacements[idx] = f'--parallel={cap}'
+    return start, replacements, saw_parallel
+
+
+def _skip_dollar_paren(script, i):
+    """Advance past $(...) or $((...)) starting at i (heredoc- and comment-aware). Returns end index or None."""
+    n = len(script)
+    if script.startswith('$((', i):
+        depth, i = 2, i + 3
+        while i < n and depth > 0:
+            if script[i] == '(':
+                depth += 1
+            elif script[i] == ')':
+                depth -= 1
+            i += 1
+        return i if depth == 0 else None
+    depth, quote, pending_heredocs, word_start, i = 1, None, [], True, i + 2
+    while i < n and depth > 0:
+        c = script[i]
+        if quote == "'":
+            if c == "'":
+                quote = None
+            word_start = False
+        elif quote == "$'":
+            if c == '\\':
+                i += 2
+                continue
+            if c == "'":
+                quote = None
+            word_start = False
+        elif quote == '"':
+            if c == '\\':
+                i += 2
+                continue
+            if c == '"':
+                quote = None
+            elif script.startswith('$(', i):
+                end = _skip_dollar_paren(script, i)
+                if end is None:
+                    return None
+                i = end
+                continue
+            word_start = False
+        elif c == '\\':
+            i += 2
+            word_start = False
+            continue
+        elif c == '\n':
+            i += 1
+            while pending_heredocs and i < n:
+                strip_tabs, delimiter = pending_heredocs[0]
+                nl = script.find('\n', i)
+                line = script[i:] if nl < 0 else script[i:nl]
+                i = n if nl < 0 else nl + 1
+                if (line.lstrip('\t') if strip_tabs else line) == delimiter:
+                    pending_heredocs.pop(0)
+            word_start = True
+            continue
+        elif c == '#' and word_start:
+            nl = script.find('\n', i)
+            i = n if nl < 0 else nl
+            continue
+        elif script.startswith('$(', i):
+            end = _skip_dollar_paren(script, i)
+            if end is None:
+                return None
+            i = end
+            word_start = False
+            continue
+        elif script.startswith('<<<', i):
+            i += 3
+            word_start = True
+            continue
+        elif script.startswith('<<', i):
+            i += 2
+            strip_tabs = script.startswith('-', i)
+            i += int(strip_tabs)
+            while i < n and script[i] in ' \t':
+                i += 1
+            parsed = _read_shell_word(script, i)
+            if parsed is None:
+                return None
+            delim, i = parsed
+            if delim:
+                pending_heredocs.append((strip_tabs, delim))
+            word_start = True
+            continue
+        elif script.startswith("$'", i):
+            quote = "$'"
+            i += 2
+            word_start = False
+            continue
+        elif c in '\'"':
+            quote = c
+            word_start = False
+        elif c == '(':
+            depth += 1
+            word_start = True
+        elif c == ')':
+            depth -= 1
+            word_start = True
+        else:
+            word_start = c in ' \t\r;&|'
+        i += 1
+    return i if depth == 0 and quote is None else None
+
+
+def _read_shell_word(script, i, substitutions=None):
+    """Read one shell word starting at i. Returns (unquoted_text, end_index) or None on unclosed quote."""
+    n = len(script)
+    buf = []
+    while i < n and script[i] not in ' \t\r\n;&|()<>':
+        c = script[i]
+        if c == '\\':
+            if i + 1 < n and script[i + 1] == '\n':
+                i += 2
+                continue
+            if i + 1 < n:
+                buf.append(script[i + 1])
+                i += 2
+                continue
+            return None
+        if script.startswith("$'", i):
+            i += 2
+            while i < n and script[i] != "'":
+                if script[i] == '\\' and i + 1 < n:
+                    buf.append(script[i + 1])
+                    i += 2
+                else:
+                    buf.append(script[i])
+                    i += 1
+            if i >= n:
+                return None
+            i += 1
+            continue
+        if c == "'":
+            i += 1
+            while i < n and script[i] != "'":
+                buf.append(script[i])
+                i += 1
+            if i >= n:
+                return None
+            i += 1
+            continue
+        if c == '"':
+            i += 1
+            while i < n and script[i] != '"':
+                if script[i] == '\\' and i + 1 < n:
+                    buf.append(script[i + 1])
+                    i += 2
+                elif script.startswith('$(', i):
+                    is_arith = script.startswith('$((', i)
+                    end = _skip_dollar_paren(script, i)
+                    if end is None:
+                        return None
+                    if substitutions is not None and not is_arith:
+                        substitutions.append((i + 2, end - 1))
+                    buf.append(script[i:end])
+                    i = end
+                else:
+                    buf.append(script[i])
+                    i += 1
+            if i >= n:
+                return None
+            i += 1
+            continue
+        if script.startswith('$(', i):
+            is_arith = script.startswith('$((', i)
+            end = _skip_dollar_paren(script, i)
+            if end is None:
+                return None
+            if substitutions is not None and not is_arith:
+                substitutions.append((i + 2, end - 1))
+            buf.append(script[i:end])
+            i = end
+            continue
+        if c == '`':
+            start_tick = i
+            i += 1
+            while i < n and script[i] != '`':
+                if script[i] == '\\' and i + 1 < n:
+                    i += 2
+                else:
+                    i += 1
+            if i >= n:
+                return None
+            i += 1
+            if substitutions is not None:
+                substitutions.append((start_tick + 1, i - 1))
+            buf.append(script[start_tick:i])
+            continue
+        buf.append(c)
+        i += 1
+    return ''.join(buf), i
+
+
+def _shell_segments_with_spans(script):
+    """Return (segments, substitutions) for script, or None when unparseable.
+
+    segments is a list of simple commands, each a list of (word, start, end); substitutions is a list of
+    (inner_start, inner_end) spans for `$(...)` and backtick command substitutions."""
+    n, i = len(script), 0
+    segments, segment, substitutions, pending_heredocs, skip_target = [], [], [], [], False
+    while i < n:
+        c = script[i]
+        if c in ' \t\r':
+            i += 1
+            continue
+        if script[i:i + 2] == '\\\n':
+            i += 2
+            continue
+        if c == '\n':
+            if segment:
+                segments.append(segment)
+                segment = []
+            skip_target = False
+            i += 1
+            while pending_heredocs and i < n:
+                strip_tabs, delimiter = pending_heredocs[0]
+                nl = script.find('\n', i)
+                line = script[i:] if nl < 0 else script[i:nl]
+                i = n if nl < 0 else nl + 1
+                if (line.lstrip('\t') if strip_tabs else line) == delimiter:
+                    pending_heredocs.pop(0)
+            continue
+        if c == '#':
+            nl = script.find('\n', i)
+            i = n if nl < 0 else nl
+            continue
+        if not segment and script.startswith('((', i):
+            depth, i = 2, i + 2
+            while i < n and depth > 0:
+                if script[i] == '(':
+                    depth += 1
+                elif script[i] == ')':
+                    depth -= 1
+                i += 1
+            if depth != 0:
+                return None
+            continue
+        if script.startswith('&>>', i) or script.startswith('&>', i):
+            i += 3 if script.startswith('&>>', i) else 2
+            if i < n and script[i] not in ' \t\r\n;&|()<>':
+                parsed = _read_shell_word(script, i, substitutions)
+                if parsed is None:
+                    return None
+                _, i = parsed
+            else:
+                skip_target = True
+            continue
+        if c in ';&|()':
+            if segment:
+                segments.append(segment)
+                segment = []
+            skip_target = False
+            i += 2 if script[i:i + 2] in ('&&', '||', ';;', '|&') else 1
+            continue
+        if c in '<>':
+            if script.startswith('<<<', i):
+                i += 3
+                skip_target = True
+            elif script.startswith('<<', i):
+                i += 2
+                strip_tabs = script.startswith('-', i)
+                i += int(strip_tabs)
+                while i < n and script[i] in ' \t':
+                    i += 1
+                parsed = _read_shell_word(script, i)
+                if parsed is None:
+                    return None
+                delim, i = parsed
+                if delim:
+                    pending_heredocs.append((strip_tabs, delim))
+            else:
+                i += 2 if script[i:i + 2] in ('>>', '>&', '<&', '<>', '>|') else 1
+                if i < n and script[i] not in ' \t\r\n;&|()<>':
+                    parsed = _read_shell_word(script, i, substitutions)
+                    if parsed is None:
+                        return None
+                    _, i = parsed
+                else:
+                    skip_target = True
+            continue
+        start = i
+        parsed = _read_shell_word(script, i, substitutions)
+        if parsed is None:
+            return None
+        word, end = parsed
+        i = end
+        if not word and not script[start:end].replace('\\\n', ''):
+            continue
+        # A bare numeric fd immediately preceding < or > belongs to the redirection, not the command.
+        if not skip_target and script[start:end].isdigit() and i < n and script[i] in '<>':
+            continue
+        if skip_target:
+            skip_target = False
+            continue
+        segment.append((word, start, end))
+    if segment:
+        segments.append(segment)
+    return segments, substitutions
+
+
+def _collect_shell_bun_targets(script, offset=0):
+    """Return (targets, unparseable) where each target is (seg_with_global_offsets,). Recurses into `$(...)`/backticks."""
+    parsed = _shell_segments_with_spans(script)
+    if parsed is None:
+        return [], True
+    segments, substitutions = parsed
+    targets = []
+    unparseable = False
+    for seg in segments:
+        if _bun_test_arg_start([w for w, _, _ in seg]) is not None:
+            targets.append([(w, s + offset, e + offset) for w, s, e in seg])
+    for sub_start, sub_end in substitutions:
+        sub_targets, sub_bad = _collect_shell_bun_targets(script[sub_start:sub_end], offset + sub_start)
+        targets.extend(sub_targets)
+        unparseable = unparseable or sub_bad
+    return targets, unparseable
+
+
+def cap_bun_test_command(command, cap=None, *, exclude_token=None, extra_active_slots=0, announce=False):
+    """Return command with `--parallel` clamped or injected for `bun test` / `bun run test`, else unchanged (#3285)."""
+    words = list(command)
+    env_split_idx = _env_split_option_index(words)
+    if env_split_idx is not None:
+        try:
+            split_words = shlex.split(words[env_split_idx + 1])
+        except ValueError:
+            return words
+        trailing = words[env_split_idx + 2:]
+        combined = split_words + trailing
+        rewritten = cap_bun_test_command(
+            combined, cap=cap, exclude_token=exclude_token, extra_active_slots=extra_active_slots, announce=announce)
+        if rewritten == combined:
+            return words
+        head_len = len(rewritten) - len(trailing)
+        return [*words[:env_split_idx + 1], shlex.join(rewritten[:head_len]), *rewritten[head_len:]]
+
+    def resolve_cap():
+        if cap is not None:
+            return cap, None
+        return bun_test_parallel_decision(exclude_token=exclude_token, extra_active_slots=extra_active_slots)
+
+    def maybe_announce(chosen, reason):
+        if announce and reason is not None:
+            print(f'heavy-gate: bun test --parallel={chosen} ({reason})', file=sys.stderr, flush=True)
+
+    script_idx = _shell_script_index(words)
+    if script_idx is None:
+        if _bun_test_arg_start(words) is None:
+            return words
+        chosen, reason = resolve_cap()
+        plan = _plan_bun_test_parallel(words, chosen)
+        if plan is None:
+            return words
+        insert_index, replacements, saw_parallel = plan
+        changed = bool(replacements) or not saw_parallel
+        for idx, value in replacements.items():
+            words[idx] = value
+        if not saw_parallel:
+            words.insert(insert_index, f'--parallel={chosen}')
+        if changed:
+            maybe_announce(chosen, reason)
+        return words
+    script = words[script_idx]
+    targets, unparseable = _collect_shell_bun_targets(script)
+    if unparseable and re.search(r'\bbun\b', script) and re.search(r'\btest\b', script):
+        print('heavy-gate: warning: could not parse shell script to cap bun test parallelism',
+              file=sys.stderr, flush=True)
+    if not targets:
+        return words
+    chosen, reason = resolve_cap()
+    edits = []
+    for seg in targets:
+        plan = _plan_bun_test_parallel([w for w, _, _ in seg], chosen, in_shell=True)
+        if plan is None:
+            continue
+        insert_index, replacements, saw_parallel = plan
+        for idx, value in replacements.items():
+            _, s, e = seg[idx]
+            edits.append((s, e, value))
+        if not saw_parallel:
+            anchor_end = seg[insert_index - 1][2]
+            edits.append((anchor_end, anchor_end, f' --parallel={chosen}'))
+    if not edits:
+        return words
+    # Drop nested edits inside a wider replacement span (e.g. a substitution inside a replaced --parallel= flag).
+    kept = []
+    for s, e, replacement in sorted(edits, key=lambda item: (item[0], -(item[1] - item[0]))):
+        if kept and s >= kept[-1][0] and e <= kept[-1][1] and kept[-1][0] < kept[-1][1]:
+            continue
+        kept.append((s, e, replacement))
+    for s, e, replacement in sorted(kept, reverse=True):
+        script = script[:s] + replacement + script[e:]
+    words[script_idx] = script
+    maybe_announce(chosen, reason)
+    return words
 
 
 def take_suite_lock_if_needed(args, job, cap):
@@ -1771,20 +2351,23 @@ def run_gate(args, job):
             return status
         if refuse_released(job):
             return RELEASED_STATUS
+        own_token = (os.environ.get('HEAVY_GATE_TOKEN') or None) if nested else slots.token
+        command = cap_bun_test_command(
+            args.command[1:], exclude_token=own_token, extra_active_slots=len(slots.stuck), announce=True)
         with children(slots, nested=nested) as processes:
             env = dict(os.environ)
             if not nested:
                 env['HEAVY_GATE_TOKEN'] = slots.token
             if nested:
-                proc = subprocess.Popen(args.command[1:], env=env, pass_fds=suite_lock_fds(args))
+                proc = subprocess.Popen(command, env=env, pass_fds=suite_lock_fds(args))
                 processes.append(proc)
             else:
-                proc = spawn(slots, processes, args.command[1:], keep_fds=suite_lock_fds(args), env=env)
+                proc = spawn(slots, processes, command, keep_fds=suite_lock_fds(args), env=env)
             try:
                 status = proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                command = shlex.join(args.command[1:]).replace('\n', r'\n').replace('\r', r'\r')
-                print(f'heavy-gate: timed out after {timeout:g}s: {command}',
+                rendered = shlex.join(command).replace('\n', r'\n').replace('\r', r'\r')
+                print(f'heavy-gate: timed out after {timeout:g}s: {rendered}',
                       file=sys.stderr, flush=True)
                 return 124
             print(f'heavy-gate: child exited with status {status}', file=sys.stderr, flush=True)
