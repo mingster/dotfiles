@@ -917,6 +917,45 @@ class DotfilesFirstExemptionCompleteness(unittest.TestCase):
         self.assertIn('#2', res_mixed.stderr)
         self.assertNotIn('#1', res_mixed.stderr)
 
+    def test_due_fix_round_still_blocks_other_repo_and_clears_stale_exemption(self):
+        head_sha = 'b' * 40
+        fix_ready_one = [{
+            'number': 1, 'labels': [{'name': 'ready-for-agent'}], 'title': 'dot1',
+            'body': '## Fix round\n- Fix review finding\n\n## Acceptance\n- x', 'comments': [],
+        }]
+        due_pr = {
+            'number': 101, 'state': 'OPEN', 'isDraft': False,
+            'headRefName': 'issue-1', 'headRefOid': head_sha,
+            'body': 'Closes #1\n', 'labels': [],
+            'statusCheckRollup': [{'name': 'Review', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}],
+            'comments': [{'body': 'Review: FAIL\nHead: %s\nClass: mechanical\n' % head_sha}],
+        }
+        # Due fix round (no worker, not held, not seen, not capped) must STILL enforce dotfiles-first.
+        refused_due = self._run_refuse_before_dotfiles(fix_ready_one, open_prs=[due_pr], state_data=None)
+        self.assertNotEqual(refused_due.returncode, 0, 'due fix round must still block non-dotfiles start')
+        self.assertIn('dotfiles issue #1 is ready and not started', refused_due.stderr)
+
+        # Held fix round (needs-elon) is skipped and must NOT block non-dotfiles start.
+        held_pr = dict(due_pr, labels=[{'name': 'needs-elon'}])
+        allowed_held = self._run_refuse_before_dotfiles(fix_ready_one, open_prs=[held_pr], state_data=None)
+        self.assertEqual(allowed_held.returncode, 0, allowed_held.stderr)
+
+        # Stale dotfiles_deferred exemption clears as soon as the issue becomes runnable again (before start_worker runs).
+        cfg = fleet_config(repos=(DOTFILES, REPO), local_host='coord', host_caps={'coord': 2, 'host-a': 4})
+        st = {'issue_scan_backlog_sweep_at': NOW, 'dotfiles_deferred': {'1': NOW - 60}}
+        persisted = []
+        seen_during_start = []
+        run_wave(
+            {DOTFILES: [make_issue(1, 'docs/a.md', extra_body='## Fix round\n- Fix review finding')], REPO: []},
+            config=cfg, state=st, now=NOW, elapsed=20.0, start_seconds=20.0,
+            pr_fetch=lambda r: [due_pr] if r == DOTFILES else [],
+            reply=lambda _cmd: (seen_during_start.append(dict(st.get('dotfiles_deferred') or {})), 0)[1],
+            persist_state=lambda: persisted.append(dict(st.get('dotfiles_deferred') or {})),
+        )
+        self.assertEqual(seen_during_start, [{}])
+        self.assertNotIn('1', st.get('dotfiles_deferred') or {})
+        self.assertTrue(any('1' not in snap for snap in persisted), persisted)
+
     def test_negative_path_runnable_dotfiles_issue_still_blocks_other_repo(self):
         ready_one = [{'number': 1, 'labels': [{'name': 'ready-for-agent'}], 'title': 'dot1', 'body': '## Acceptance\n- x', 'comments': []}]
         refused = self._run_refuse_before_dotfiles(ready_one, open_prs=[], state_data=None)

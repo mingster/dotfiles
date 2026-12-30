@@ -18300,6 +18300,10 @@ def _issue_scan_pass(
                 restart_started(repo, row['number'], 'ready')
             if fix_round_pr is not None:
                 fix_round_prs[(repo, row['number'])] = fix_round_pr
+            if _is_dotfiles_repo(repo) and str(row['number']) in (state.get('dotfiles_deferred') or {}):
+                state['dotfiles_deferred'].pop(str(row['number']), None)
+                if persist_state:
+                    persist_state()
             candidates.append((repo, row))
         listed_numbers = ready_numbers[repo] = {r['number'] for r in issues}
         restarted_orphans = set()
