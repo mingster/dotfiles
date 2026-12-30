@@ -737,3 +737,500 @@ r3275 --apply
 [ ! -s "$FAKE_KILLS" ] || { echo 'FAIL killed sole terminal-host hash'; cat "$FAKE_KILLS"; exit 1; }
 ! grep -Fq 'orca-terminal-host' "$tmp/output" || { echo 'FAIL sole terminal-host became a candidate'; cat "$tmp/output"; exit 1; }
 echo 'ok #3275 sole terminal-host hash spared when no newer hash is active'
+
+# #3288: daily pruning of allowlisted agent/browser/regression/gradle disk-eaters and 7-day agent-team scratch TTL.
+d3288="$tmp/d3288"
+mkdir -p "$d3288/bin" "$d3288/home" "$d3288/state" "$d3288/outside"
+cat > "$d3288/bin/orca" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  'status --json') echo '{"ok":true,"result":{"runtime":{"state":"starting"}}}' ;;
+  *) echo '{"ok":true,"result":{}}' ;;
+esac
+FAKE
+cat > "$d3288/bin/lsof" <<'FAKE'
+#!/usr/bin/env bash
+[ -z "${FAKE_LSOF_FAIL:-}" ] || exit 1
+printf 'p1\nn/\n'
+if [ -n "${FAKE_LSOF_OPEN:-}" ]; then
+  while IFS= read -r p; do
+    [ -z "$p" ] || printf 'p99\nn%s\n' "$p"
+  done <<< "$FAKE_LSOF_OPEN"
+fi
+FAKE
+chmod +x "$d3288/bin/orca" "$d3288/bin/lsof"
+
+ago3288() {
+  local at stamp flag=()
+  at=$(($(date +%s) - $1 * 86400))
+  stamp=$(date -r "$at" +%Y%m%d%H%M.%S 2>/dev/null || date -d "@$at" +%Y%m%d%H%M.%S)
+  [ ! -L "$2" ] || flag=(-h)
+  touch "${flag[@]+"${flag[@]}"}" -t "$stamp" "$2"
+}
+
+h3288=$(cd "$d3288/home" && pwd -P)
+out3288=$(cd "$d3288/outside" && pwd -P)
+
+setup3288() {
+  chmod -R u+rwx "$h3288" 2>/dev/null || true
+  rm -rf "${h3288:?}"/* "${h3288:?}"/.[!.]* "$d3288/state/"* "$out3288/"*
+  echo keep-target > "$out3288/target.txt"
+
+  # 1. ~/.gemini/antigravity-cli and antigravity-browser-profile
+  mkdir -p \
+    "$h3288/.gemini/antigravity-cli/conversations" \
+    "$h3288/.gemini/antigravity-cli/brain/old-brain" \
+    "$h3288/.gemini/antigravity-cli/brain/mixed-brain/sub" \
+    "$h3288/.gemini/antigravity-cli/brain/new-brain" \
+    "$h3288/.gemini/antigravity-cli/log" \
+    "$h3288/.gemini/antigravity-cli/bin" \
+    "$h3288/.gemini/antigravity-cli/skills/my-skill" \
+    "$h3288/.gemini/antigravity-cli/builtin" \
+    "$h3288/.gemini/antigravity-cli/mcp" \
+    "$h3288/.gemini/antigravity-browser-profile/GrShaderCache" \
+    "$h3288/.gemini/antigravity-browser-profile/ShaderCache" \
+    "$h3288/.gemini/antigravity-browser-profile/Default/Cache" \
+    "$h3288/.gemini/antigravity-browser-profile/Default/Code Cache" \
+    "$h3288/.gemini/antigravity-browser-profile/Default/GPUCache" \
+    "$h3288/.gemini/antigravity-browser-profile/Default/Service Worker/CacheStorage" \
+    "$h3288/.gemini/antigravity-browser-profile/Default/Local Storage"
+
+  echo old > "$h3288/.gemini/antigravity-cli/conversations/old-conv.db"
+  echo open > "$h3288/.gemini/antigravity-cli/conversations/open-conv.db"
+  echo wal > "$h3288/.gemini/antigravity-cli/conversations/wal-conv.db"
+  echo wal > "$h3288/.gemini/antigravity-cli/conversations/wal-conv.db-wal"
+  echo new > "$h3288/.gemini/antigravity-cli/conversations/new-conv.db"
+  echo old > "$h3288/.gemini/antigravity-cli/brain/old-brain/notes.md"
+  echo old > "$h3288/.gemini/antigravity-cli/brain/mixed-brain/old.md"
+  echo new > "$h3288/.gemini/antigravity-cli/brain/mixed-brain/sub/recent.md"
+  echo new > "$h3288/.gemini/antigravity-cli/brain/new-brain/notes.md"
+  echo old > "$h3288/.gemini/antigravity-cli/log/old.log"
+  echo new > "$h3288/.gemini/antigravity-cli/log/new.log"
+  ln -s "$out3288/target.txt" "$h3288/.gemini/antigravity-cli/log/link.log"
+  echo db > "$h3288/.gemini/antigravity-cli/conversation_summaries.db"
+  echo bin > "$h3288/.gemini/antigravity-cli/bin/agy"
+  echo sk > "$h3288/.gemini/antigravity-cli/skills/my-skill/SKILL.md"
+  echo bi > "$h3288/.gemini/antigravity-cli/builtin/core.md"
+  echo mc > "$h3288/.gemini/antigravity-cli/mcp/server.json"
+  echo cfg > "$h3288/.gemini/antigravity-cli/settings.json"
+  echo c > "$h3288/.gemini/antigravity-browser-profile/GrShaderCache/s1"
+  echo c > "$h3288/.gemini/antigravity-browser-profile/ShaderCache/s2"
+  echo c > "$h3288/.gemini/antigravity-browser-profile/Default/Cache/d0"
+  echo c > "$h3288/.gemini/antigravity-browser-profile/Default/Code Cache/js0"
+  echo c > "$h3288/.gemini/antigravity-browser-profile/Default/GPUCache/g0"
+  echo c > "$h3288/.gemini/antigravity-browser-profile/Default/Service Worker/CacheStorage/sw0"
+  echo ck > "$h3288/.gemini/antigravity-browser-profile/Default/Cookies"
+  echo pr > "$h3288/.gemini/antigravity-browser-profile/Default/Preferences"
+  echo ls > "$h3288/.gemini/antigravity-browser-profile/Default/Local Storage/db"
+
+  for f in \
+    "$h3288/.gemini/antigravity-cli/conversations/old-conv.db" \
+    "$h3288/.gemini/antigravity-cli/conversations/open-conv.db" \
+    "$h3288/.gemini/antigravity-cli/conversations/wal-conv.db" \
+    "$h3288/.gemini/antigravity-cli/brain/old-brain/notes.md" \
+    "$h3288/.gemini/antigravity-cli/brain/old-brain" \
+    "$h3288/.gemini/antigravity-cli/brain/mixed-brain/old.md" \
+    "$h3288/.gemini/antigravity-cli/brain/mixed-brain" \
+    "$h3288/.gemini/antigravity-cli/log/old.log" \
+    "$h3288/.gemini/antigravity-cli/log/link.log" \
+    "$h3288/.gemini/antigravity-cli/conversation_summaries.db" \
+    "$h3288/.gemini/antigravity-cli/bin/agy" \
+    "$h3288/.gemini/antigravity-cli/skills/my-skill/SKILL.md" \
+    "$h3288/.gemini/antigravity-cli/builtin/core.md" \
+    "$h3288/.gemini/antigravity-cli/mcp/server.json" \
+    "$h3288/.gemini/antigravity-cli/settings.json"; do
+    ago3288 10 "$f"
+  done
+  ago3288 2 "$h3288/.gemini/antigravity-cli/conversations/new-conv.db"
+  ago3288 2 "$h3288/.gemini/antigravity-cli/conversations/wal-conv.db-wal"
+  ago3288 2 "$h3288/.gemini/antigravity-cli/brain/mixed-brain/sub/recent.md"
+  ago3288 2 "$h3288/.gemini/antigravity-cli/brain/new-brain/notes.md"
+  ago3288 2 "$h3288/.gemini/antigravity-cli/brain/new-brain"
+  ago3288 2 "$h3288/.gemini/antigravity-cli/log/new.log"
+
+  # 2. ~/.claude/
+  mkdir -p \
+    "$h3288/.claude/projects/worker-proj/old-sess/subagents" \
+    "$h3288/.claude/projects/worker-proj/memory" \
+    "$h3288/.claude/file-history/old-fh" \
+    "$h3288/.claude/file-history/new-fh" \
+    "$h3288/.claude/debug" \
+    "$h3288/.claude/state" \
+    "$h3288/.claude/skills" \
+    "$h3288/.claude/agents"
+
+  echo old > "$h3288/.claude/projects/worker-proj/old-sess.jsonl"
+  echo sub > "$h3288/.claude/projects/worker-proj/old-sess/subagents/a.jsonl"
+  echo open > "$h3288/.claude/projects/worker-proj/open-sess.jsonl"
+  echo new > "$h3288/.claude/projects/worker-proj/recent-sess.jsonl"
+  echo mem > "$h3288/.claude/projects/worker-proj/memory/MEMORY.md"
+  echo memj > "$h3288/.claude/projects/worker-proj/memory.jsonl"
+  echo fh > "$h3288/.claude/file-history/old-fh/v1"
+  echo fh > "$h3288/.claude/file-history/new-fh/v1"
+  echo dbg > "$h3288/.claude/debug/old-debug.txt"
+  echo dbg > "$h3288/.claude/debug/new-debug.txt"
+  echo st > "$h3288/.claude/state/keep.json"
+  echo sk > "$h3288/.claude/skills/keep.md"
+  echo ag > "$h3288/.claude/agents/keep.md"
+  echo cf > "$h3288/.claude/settings.json"
+
+  for f in \
+    "$h3288/.claude/projects/worker-proj/old-sess/subagents/a.jsonl" \
+    "$h3288/.claude/projects/worker-proj/old-sess/subagents" \
+    "$h3288/.claude/projects/worker-proj/old-sess" \
+    "$h3288/.claude/projects/worker-proj/old-sess.jsonl" \
+    "$h3288/.claude/projects/worker-proj/open-sess.jsonl" \
+    "$h3288/.claude/projects/worker-proj/memory/MEMORY.md" \
+    "$h3288/.claude/projects/worker-proj/memory" \
+    "$h3288/.claude/projects/worker-proj/memory.jsonl" \
+    "$h3288/.claude/file-history/old-fh/v1" \
+    "$h3288/.claude/file-history/old-fh" \
+    "$h3288/.claude/debug/old-debug.txt" \
+    "$h3288/.claude/state/keep.json" \
+    "$h3288/.claude/skills/keep.md" \
+    "$h3288/.claude/agents/keep.md" \
+    "$h3288/.claude/settings.json"; do
+    ago3288 20 "$f"
+  done
+  ago3288 10 "$h3288/.claude/projects/worker-proj/recent-sess.jsonl"
+  ago3288 10 "$h3288/.claude/file-history/new-fh/v1"
+  ago3288 10 "$h3288/.claude/file-history/new-fh"
+  ago3288 10 "$h3288/.claude/debug/new-debug.txt"
+
+  # 3. ~/.grok/
+  mkdir -p \
+    "$h3288/.grok/bin" \
+    "$h3288/.grok/sessions/old-workspace/s1" \
+    "$h3288/.grok/sessions/mixed-workspace/old-s" \
+    "$h3288/.grok/sessions/mixed-workspace/new-s" \
+    "$h3288/.grok/downloads" \
+    "$h3288/.grok/agent-host-daemon/logs" \
+    "$h3288/.grok/agent-host-daemon/tmp/old-tmp" \
+    "$h3288/.grok/agent-host-daemon/sessions/old-sess"
+
+  echo s > "$h3288/.grok/sessions/old-workspace/s1/data"
+  echo s > "$h3288/.grok/sessions/mixed-workspace/old-s/data"
+  echo s > "$h3288/.grok/sessions/mixed-workspace/new-s/data"
+  echo dl > "$h3288/.grok/downloads/grok-old.bin"
+  echo dl > "$h3288/.grok/downloads/grok-live.bin"
+  echo dl > "$h3288/.grok/downloads/grok-new.bin"
+  ln -s "../downloads/grok-live.bin" "$h3288/.grok/bin/grok"
+  echo log > "$h3288/.grok/agent-host-daemon/old-daemon.log"
+  echo log > "$h3288/.grok/agent-host-daemon/open-daemon.log"
+  echo log > "$h3288/.grok/agent-host-daemon/new-daemon.log"
+  echo log > "$h3288/.grok/agent-host-daemon/logs/old-sub.log"
+  echo tmp > "$h3288/.grok/agent-host-daemon/tmp/old-tmp/a"
+  echo db > "$h3288/.grok/agent-host-daemon/sessions/old-sess/state.db"
+  echo au > "$h3288/.grok/agent-host-daemon/auth.json"
+  echo cf > "$h3288/.grok/agent-host-daemon/config.toml"
+  echo au > "$h3288/.grok/auth.json"
+  echo cf > "$h3288/.grok/config.toml"
+
+  for f in \
+    "$h3288/.grok/sessions/old-workspace/s1/data" \
+    "$h3288/.grok/sessions/old-workspace/s1" \
+    "$h3288/.grok/sessions/old-workspace" \
+    "$h3288/.grok/sessions/mixed-workspace/old-s/data" \
+    "$h3288/.grok/sessions/mixed-workspace/old-s" \
+    "$h3288/.grok/downloads/grok-old.bin" \
+    "$h3288/.grok/downloads/grok-live.bin" \
+    "$h3288/.grok/agent-host-daemon/old-daemon.log" \
+    "$h3288/.grok/agent-host-daemon/open-daemon.log" \
+    "$h3288/.grok/agent-host-daemon/logs/old-sub.log" \
+    "$h3288/.grok/agent-host-daemon/tmp/old-tmp/a" \
+    "$h3288/.grok/agent-host-daemon/tmp/old-tmp" \
+    "$h3288/.grok/agent-host-daemon/sessions/old-sess/state.db" \
+    "$h3288/.grok/agent-host-daemon/sessions/old-sess" \
+    "$h3288/.grok/agent-host-daemon/auth.json" \
+    "$h3288/.grok/agent-host-daemon/config.toml" \
+    "$h3288/.grok/auth.json" \
+    "$h3288/.grok/config.toml"; do
+    ago3288 10 "$f"
+  done
+  ago3288 2 "$h3288/.grok/sessions/mixed-workspace/new-s/data"
+  ago3288 2 "$h3288/.grok/sessions/mixed-workspace/new-s"
+  ago3288 2 "$h3288/.grok/downloads/grok-new.bin"
+  ago3288 2 "$h3288/.grok/agent-host-daemon/new-daemon.log"
+
+  # 4. ~/.cursor/chrome-dev-agent-profile
+  mkdir -p \
+    "$h3288/.cursor/chrome-dev-agent-profile/Default/Cache" \
+    "$h3288/.cursor/chrome-dev-agent-profile/Default/Code Cache" \
+    "$h3288/.cursor/chrome-dev-agent-profile/Default/GPUCache" \
+    "$h3288/.cursor/chrome-dev-agent-profile/Default/Service Worker/CacheStorage" \
+    "$h3288/.cursor/chrome-dev-agent-profile/Default/Extensions/ext1" \
+    "$h3288/.cursor/chrome-dev-agent-profile/GrShaderCache"
+  echo c > "$h3288/.cursor/chrome-dev-agent-profile/Default/Cache/c1"
+  echo c > "$h3288/.cursor/chrome-dev-agent-profile/Default/Code Cache/c2"
+  echo c > "$h3288/.cursor/chrome-dev-agent-profile/Default/GPUCache/c3"
+  echo c > "$h3288/.cursor/chrome-dev-agent-profile/Default/Service Worker/CacheStorage/c4"
+  echo c > "$h3288/.cursor/chrome-dev-agent-profile/GrShaderCache/c5"
+  echo ck > "$h3288/.cursor/chrome-dev-agent-profile/Default/Cookies"
+  echo pr > "$h3288/.cursor/chrome-dev-agent-profile/Default/Preferences"
+  echo ex > "$h3288/.cursor/chrome-dev-agent-profile/Default/Extensions/ext1/manifest.json"
+  ln -s "$out3288/target.txt" "$h3288/.cursor/chrome-dev-agent-profile/ShaderCache"
+
+  # 5. ~/.local/share/*-regression/
+  mkdir -p \
+    "$h3288/.local/share/sample-regression/reports/old-run" \
+    "$h3288/.local/share/sample-regression/reports/new-run" \
+    "$h3288/.local/share/sample-regression/logs/open-run" \
+    "$h3288/.local/share/sample-regression/traces/old-trace" \
+    "$h3288/.local/share/sample-regression/checkout" \
+    "$h3288/.local/share/other-tool"
+  echo r > "$h3288/.local/share/sample-regression/reports/old-run/r.json"
+  echo r > "$h3288/.local/share/sample-regression/reports/new-run/r.json"
+  echo l > "$h3288/.local/share/sample-regression/logs/open-run/l.log"
+  echo t > "$h3288/.local/share/sample-regression/traces/old-trace/t.zip"
+  echo g > "$h3288/.local/share/sample-regression/checkout/README.md"
+  echo d > "$h3288/.local/share/sample-regression/durations.json"
+  echo c > "$h3288/.local/share/sample-regression/runtime.conf"
+  echo o > "$h3288/.local/share/other-tool/keep.txt"
+  for f in \
+    "$h3288/.local/share/sample-regression/reports/old-run/r.json" \
+    "$h3288/.local/share/sample-regression/reports/old-run" \
+    "$h3288/.local/share/sample-regression/logs/open-run/l.log" \
+    "$h3288/.local/share/sample-regression/logs/open-run" \
+    "$h3288/.local/share/sample-regression/traces/old-trace/t.zip" \
+    "$h3288/.local/share/sample-regression/traces/old-trace" \
+    "$h3288/.local/share/sample-regression/checkout/README.md" \
+    "$h3288/.local/share/sample-regression/durations.json" \
+    "$h3288/.local/share/sample-regression/runtime.conf" \
+    "$h3288/.local/share/other-tool/keep.txt"; do
+    ago3288 10 "$f"
+  done
+  ago3288 2 "$h3288/.local/share/sample-regression/reports/new-run/r.json"
+  ago3288 2 "$h3288/.local/share/sample-regression/reports/new-run"
+
+  # 6. ~/.gradle/
+  mkdir -p \
+    "$h3288/.gradle/daemon/9.9.2" \
+    "$h3288/.gradle/caches/build-cache-1" \
+    "$h3288/.gradle/caches/8.10.2/transforms/stale-t" \
+    "$h3288/.gradle/caches/9.9.2/transforms/old-t" \
+    "$h3288/.gradle/caches/9.9.2/transforms/new-t" \
+    "$h3288/.gradle/caches/modules-2" \
+    "$h3288/.gradle/jdks/jdk-21" \
+    "$h3288/.gradle/wrapper/dists"
+  echo log > "$h3288/.gradle/daemon/9.9.2/daemon-1.out.log"
+  echo log > "$h3288/.gradle/daemon/9.9.2/daemon-new.out.log"
+  echo reg > "$h3288/.gradle/daemon/9.9.2/registry.bin"
+  : > "$h3288/.gradle/daemon/9.9.2/registry.bin.lock"
+  echo bc > "$h3288/.gradle/caches/build-cache-1/old-entry"
+  echo bc > "$h3288/.gradle/caches/build-cache-1/new-entry"
+  : > "$h3288/.gradle/caches/build-cache-1/build-cache-1.lock"
+  echo gc > "$h3288/.gradle/caches/build-cache-1/gc.properties"
+  echo st > "$h3288/.gradle/caches/8.10.2/transforms/stale-t/x"
+  echo ot > "$h3288/.gradle/caches/9.9.2/transforms/old-t/x"
+  echo nt > "$h3288/.gradle/caches/9.9.2/transforms/new-t/x"
+  echo m2 > "$h3288/.gradle/caches/modules-2/dep.jar"
+  echo jk > "$h3288/.gradle/jdks/jdk-21/release"
+  echo wr > "$h3288/.gradle/wrapper/dists/gradle.zip"
+  for f in \
+    "$h3288/.gradle/daemon/9.9.2/daemon-1.out.log" \
+    "$h3288/.gradle/daemon/9.9.2/registry.bin" \
+    "$h3288/.gradle/daemon/9.9.2/registry.bin.lock"; do
+    ago3288 10 "$f"
+  done
+  ago3288 2 "$h3288/.gradle/daemon/9.9.2/daemon-new.out.log"
+  for f in \
+    "$h3288/.gradle/caches/build-cache-1/old-entry" \
+    "$h3288/.gradle/caches/build-cache-1/build-cache-1.lock" \
+    "$h3288/.gradle/caches/build-cache-1/gc.properties" \
+    "$h3288/.gradle/caches/8.10.2/transforms/stale-t/x" \
+    "$h3288/.gradle/caches/8.10.2/transforms/stale-t" \
+    "$h3288/.gradle/caches/8.10.2/transforms" \
+    "$h3288/.gradle/caches/8.10.2" \
+    "$h3288/.gradle/caches/9.9.2/transforms/old-t/x" \
+    "$h3288/.gradle/caches/9.9.2/transforms/old-t" \
+    "$h3288/.gradle/caches/modules-2/dep.jar" \
+    "$h3288/.gradle/jdks/jdk-21/release" \
+    "$h3288/.gradle/wrapper/dists/gradle.zip"; do
+    ago3288 20 "$f"
+  done
+  ago3288 5 "$h3288/.gradle/caches/build-cache-1/new-entry"
+  ago3288 5 "$h3288/.gradle/caches/9.9.2/transforms/new-t/x"
+  ago3288 5 "$h3288/.gradle/caches/9.9.2/transforms/new-t"
+
+  # 7. ~/.cache/agent-team/ default 7-day TTL
+  mkdir -p "$h3288/.cache/agent-team/tmp"
+  echo eig > "$h3288/.cache/agent-team/tmp/eight-days.txt"
+  echo fiv > "$h3288/.cache/agent-team/tmp/five-days.txt"
+  ago3288 8 "$h3288/.cache/agent-team/tmp/eight-days.txt"
+  ago3288 5 "$h3288/.cache/agent-team/tmp/five-days.txt"
+}
+
+run3288() {
+  rm -f "$d3288/state/"* "$d3288/round.log" "$d3288/round-detail.log"
+  HOME="$h3288" PATH="$d3288/bin:$PATH" \
+    WRAP_UP_ORCA_APP_BIN="$d3288/bin" WRAP_UP_EXTRA_BIN='' \
+    WRAP_UP_STATE_DIR="$d3288/state" WRAP_UP_DAILY_LOG="$d3288/round.log" \
+    WRAP_UP_LSOF="$d3288/bin/lsof" \
+    AGENT_STATE_DIR="$d3288/no-agent-state" \
+    WRAP_UP_LOW_DISK_GB=0 \
+    WRAP_UP_SCHEDULED_LOAD_CMD='echo 0.1' WRAP_UP_SCHEDULED_CORES_CMD='echo 4' \
+    bash "$here/wrap-up.sh" --daily "$@" > "$d3288/out" 2>&1 || true
+}
+
+# 3288-a: dry-run previews deletions and leaves every file intact.
+setup3288
+FAKE_LSOF_OPEN="$h3288/.gemini/antigravity-cli/conversations/open-conv.db" run3288 --dry-run
+grep -Fq "scratch: would remove $h3288/.gemini/antigravity-cli/conversations/old-conv.db" "$d3288/out" || { echo 'FAIL dry-run missed gemini conv'; cat "$d3288/out"; exit 1; }
+grep -Fq "scratch: would remove $h3288/.gemini/antigravity-browser-profile/Default/Cache" "$d3288/out" || { echo 'FAIL dry-run missed gemini browser cache'; cat "$d3288/out"; exit 1; }
+grep -Fq "scratch: would remove $h3288/.claude/projects/worker-proj/old-sess.jsonl" "$d3288/out" || { echo 'FAIL dry-run missed claude transcript'; cat "$d3288/out"; exit 1; }
+grep -Fq "scratch: would remove $h3288/.grok/downloads/grok-old.bin" "$d3288/out" || { echo 'FAIL dry-run missed grok download'; cat "$d3288/out"; exit 1; }
+grep -Fq "scratch: would remove $h3288/.cursor/chrome-dev-agent-profile/Default/Cache" "$d3288/out" || { echo 'FAIL dry-run missed cursor cache'; cat "$d3288/out"; exit 1; }
+grep -Fq "scratch: would remove $h3288/.local/share/sample-regression/reports/old-run" "$d3288/out" || { echo 'FAIL dry-run missed regression report'; cat "$d3288/out"; exit 1; }
+grep -Fq "scratch: would remove $h3288/.gradle/daemon/9.9.2/daemon-1.out.log" "$d3288/out" || { echo 'FAIL dry-run missed gradle daemon log'; cat "$d3288/out"; exit 1; }
+grep -Fq "scratch: would remove $h3288/.cache/agent-team/tmp/eight-days.txt" "$d3288/out" || { echo 'FAIL dry-run missed 8-day agent-team scratch'; cat "$d3288/out"; exit 1; }
+test -f "$h3288/.gemini/antigravity-cli/conversations/old-conv.db" \
+  && test -d "$h3288/.gemini/antigravity-browser-profile/Default/Cache" \
+  && test -f "$h3288/.claude/projects/worker-proj/old-sess.jsonl" \
+  && test -f "$h3288/.grok/downloads/grok-old.bin" \
+  && test -d "$h3288/.cursor/chrome-dev-agent-profile/Default/Cache" \
+  && test -d "$h3288/.local/share/sample-regression/reports/old-run" \
+  && test -f "$h3288/.gradle/daemon/9.9.2/daemon-1.out.log" \
+  && test -f "$h3288/.cache/agent-team/tmp/eight-days.txt" \
+  || { echo 'FAIL dry-run deleted files'; exit 1; }
+echo 'ok #3288 dry-run previews all 7 disk-eater areas without deleting files'
+
+# 3288-b: failing lsof fails closed and leaves every expired entry intact.
+FAKE_LSOF_FAIL=1 run3288 --apply
+test -f "$h3288/.gemini/antigravity-cli/conversations/old-conv.db" \
+  && test -d "$h3288/.gemini/antigravity-browser-profile/Default/Cache" \
+  && test -f "$h3288/.claude/projects/worker-proj/old-sess.jsonl" \
+  && test -f "$h3288/.grok/downloads/grok-old.bin" \
+  && test -d "$h3288/.cursor/chrome-dev-agent-profile/Default/Cache" \
+  && test -d "$h3288/.local/share/sample-regression/reports/old-run" \
+  && test -f "$h3288/.gradle/daemon/9.9.2/daemon-1.out.log" \
+  || { echo 'FAIL failing lsof deleted expired entries'; cat "$d3288/round-detail.log"; exit 1; }
+echo 'ok #3288 failing lsof fails closed for all allowlisted disk-eater pruners'
+
+# 3288-c: apply prunes expired items while keeping recent, in-use, symlinked, and protected items.
+open_list="$h3288/.gemini/antigravity-cli/conversations/open-conv.db
+$h3288/.claude/projects/worker-proj/open-sess.jsonl
+$h3288/.grok/agent-host-daemon/open-daemon.log
+$h3288/.local/share/sample-regression/logs/open-run/l.log"
+FAKE_LSOF_OPEN="$open_list" run3288 --apply
+
+# Verify expired entries were pruned across all 7 areas.
+for gone_p in \
+  "$h3288/.gemini/antigravity-cli/conversations/old-conv.db" \
+  "$h3288/.gemini/antigravity-cli/brain/old-brain" \
+  "$h3288/.gemini/antigravity-cli/log/old.log" \
+  "$h3288/.gemini/antigravity-browser-profile/GrShaderCache" \
+  "$h3288/.gemini/antigravity-browser-profile/ShaderCache" \
+  "$h3288/.gemini/antigravity-browser-profile/Default/Cache" \
+  "$h3288/.gemini/antigravity-browser-profile/Default/Code Cache" \
+  "$h3288/.gemini/antigravity-browser-profile/Default/GPUCache" \
+  "$h3288/.gemini/antigravity-browser-profile/Default/Service Worker/CacheStorage" \
+  "$h3288/.claude/projects/worker-proj/old-sess.jsonl" \
+  "$h3288/.claude/projects/worker-proj/old-sess" \
+  "$h3288/.claude/file-history/old-fh" \
+  "$h3288/.claude/debug/old-debug.txt" \
+  "$h3288/.grok/sessions/old-workspace" \
+  "$h3288/.grok/sessions/mixed-workspace/old-s" \
+  "$h3288/.grok/downloads/grok-old.bin" \
+  "$h3288/.grok/agent-host-daemon/old-daemon.log" \
+  "$h3288/.grok/agent-host-daemon/logs/old-sub.log" \
+  "$h3288/.grok/agent-host-daemon/tmp/old-tmp" \
+  "$h3288/.cursor/chrome-dev-agent-profile/Default/Cache" \
+  "$h3288/.cursor/chrome-dev-agent-profile/Default/Code Cache" \
+  "$h3288/.cursor/chrome-dev-agent-profile/Default/GPUCache" \
+  "$h3288/.cursor/chrome-dev-agent-profile/Default/Service Worker/CacheStorage" \
+  "$h3288/.cursor/chrome-dev-agent-profile/GrShaderCache" \
+  "$h3288/.local/share/sample-regression/reports/old-run" \
+  "$h3288/.local/share/sample-regression/traces/old-trace" \
+  "$h3288/.gradle/daemon/9.9.2/daemon-1.out.log" \
+  "$h3288/.gradle/caches/build-cache-1/old-entry" \
+  "$h3288/.gradle/caches/8.10.2" \
+  "$h3288/.gradle/caches/9.9.2/transforms/old-t" \
+  "$h3288/.cache/agent-team/tmp/eight-days.txt"; do
+  test ! -e "$gone_p" || { echo "FAIL expected pruned: $gone_p"; cat "$d3288/round-detail.log"; exit 1; }
+done
+
+# Verify recent, in-use, symlinked, and protected files all survived.
+for kept_p in \
+  "$h3288/.gemini/antigravity-cli/conversations/open-conv.db" \
+  "$h3288/.gemini/antigravity-cli/conversations/wal-conv.db" \
+  "$h3288/.gemini/antigravity-cli/conversations/wal-conv.db-wal" \
+  "$h3288/.gemini/antigravity-cli/conversations/new-conv.db" \
+  "$h3288/.gemini/antigravity-cli/brain/mixed-brain/sub/recent.md" \
+  "$h3288/.gemini/antigravity-cli/brain/new-brain/notes.md" \
+  "$h3288/.gemini/antigravity-cli/log/new.log" \
+  "$h3288/.gemini/antigravity-cli/log/link.log" \
+  "$h3288/.gemini/antigravity-cli/conversation_summaries.db" \
+  "$h3288/.gemini/antigravity-cli/bin/agy" \
+  "$h3288/.gemini/antigravity-cli/skills/my-skill/SKILL.md" \
+  "$h3288/.gemini/antigravity-cli/builtin/core.md" \
+  "$h3288/.gemini/antigravity-cli/mcp/server.json" \
+  "$h3288/.gemini/antigravity-cli/settings.json" \
+  "$h3288/.gemini/antigravity-browser-profile/Default/Cookies" \
+  "$h3288/.gemini/antigravity-browser-profile/Default/Preferences" \
+  "$h3288/.gemini/antigravity-browser-profile/Default/Local Storage/db" \
+  "$h3288/.claude/projects/worker-proj/open-sess.jsonl" \
+  "$h3288/.claude/projects/worker-proj/recent-sess.jsonl" \
+  "$h3288/.claude/projects/worker-proj/memory/MEMORY.md" \
+  "$h3288/.claude/file-history/new-fh/v1" \
+  "$h3288/.claude/debug/new-debug.txt" \
+  "$h3288/.claude/state/keep.json" \
+  "$h3288/.claude/skills/keep.md" \
+  "$h3288/.claude/agents/keep.md" \
+  "$h3288/.claude/settings.json" \
+  "$h3288/.grok/sessions/mixed-workspace/new-s/data" \
+  "$h3288/.grok/downloads/grok-live.bin" \
+  "$h3288/.grok/downloads/grok-new.bin" \
+  "$h3288/.grok/agent-host-daemon/open-daemon.log" \
+  "$h3288/.grok/agent-host-daemon/new-daemon.log" \
+  "$h3288/.grok/agent-host-daemon/sessions/old-sess/state.db" \
+  "$h3288/.grok/agent-host-daemon/auth.json" \
+  "$h3288/.grok/agent-host-daemon/config.toml" \
+  "$h3288/.grok/auth.json" \
+  "$h3288/.grok/config.toml" \
+  "$h3288/.cursor/chrome-dev-agent-profile/Default/Cookies" \
+  "$h3288/.cursor/chrome-dev-agent-profile/Default/Preferences" \
+  "$h3288/.cursor/chrome-dev-agent-profile/Default/Extensions/ext1/manifest.json" \
+  "$h3288/.cursor/chrome-dev-agent-profile/ShaderCache" \
+  "$h3288/.local/share/sample-regression/reports/new-run/r.json" \
+  "$h3288/.local/share/sample-regression/logs/open-run/l.log" \
+  "$h3288/.local/share/sample-regression/checkout/README.md" \
+  "$h3288/.local/share/sample-regression/durations.json" \
+  "$h3288/.local/share/sample-regression/runtime.conf" \
+  "$h3288/.local/share/other-tool/keep.txt" \
+  "$h3288/.gradle/daemon/9.9.2/daemon-new.out.log" \
+  "$h3288/.gradle/daemon/9.9.2/registry.bin" \
+  "$h3288/.gradle/daemon/9.9.2/registry.bin.lock" \
+  "$h3288/.gradle/caches/build-cache-1/new-entry" \
+  "$h3288/.gradle/caches/build-cache-1/build-cache-1.lock" \
+  "$h3288/.gradle/caches/build-cache-1/gc.properties" \
+  "$h3288/.gradle/caches/9.9.2/transforms/new-t/x" \
+  "$h3288/.gradle/caches/modules-2/dep.jar" \
+  "$h3288/.gradle/jdks/jdk-21/release" \
+  "$h3288/.gradle/wrapper/dists/gradle.zip" \
+  "$h3288/.cache/agent-team/tmp/five-days.txt" \
+  "$out3288/target.txt"; do
+  test -e "$kept_p" || test -L "$kept_p" || { echo "FAIL expected kept: $kept_p"; cat "$d3288/round-detail.log"; exit 1; }
+done
+echo 'ok #3288 apply prunes expired entries across all 7 areas and preserves recent, in-use, symlink, and protected paths'
+
+# 3288-d: active browser profile (lsof open or live SingletonLock) and active gradle (lsof lock) skip pruning completely.
+setup3288
+ln -s "testhost-$$" "$h3288/.cursor/chrome-dev-agent-profile/SingletonLock"
+FAKE_LSOF_OPEN="$h3288/.gemini/antigravity-browser-profile/Default/Cookies
+$h3288/.gradle/caches/build-cache-1/build-cache-1.lock" \
+  WRAP_UP_DAILY_SCRATCH_DAYS=14 run3288 --apply
+test -d "$h3288/.gemini/antigravity-browser-profile/Default/Cache" || { echo 'FAIL in-use gemini browser cache pruned'; exit 1; }
+test -d "$h3288/.cursor/chrome-dev-agent-profile/Default/Cache" || { echo 'FAIL SingletonLock cursor browser cache pruned'; exit 1; }
+test -f "$h3288/.gradle/daemon/9.9.2/daemon-1.out.log" || { echo 'FAIL in-use gradle daemon log pruned'; exit 1; }
+test -f "$h3288/.gradle/caches/build-cache-1/old-entry" || { echo 'FAIL in-use gradle build-cache pruned'; exit 1; }
+test -f "$h3288/.cache/agent-team/tmp/eight-days.txt" || { echo 'FAIL WRAP_UP_DAILY_SCRATCH_DAYS=14 override did not keep 8-day file'; exit 1; }
+echo 'ok #3288 active browser profiles, busy gradle, and custom scratch TTL override all protect caches'
+
+# 3288-e: unreadable ~/.grok/bin fails closed and preserves all ~/.grok/downloads entries.
+setup3288
+chmod 000 "$h3288/.grok/bin"
+run3288 --apply
+chmod 755 "$h3288/.grok/bin"
+test -f "$h3288/.grok/downloads/grok-old.bin" && test -f "$h3288/.grok/downloads/grok-live.bin" \
+  || { echo 'FAIL unreadable ~/.grok/bin did not fail closed for downloads'; cat "$d3288/round-detail.log"; exit 1; }
+echo 'ok #3288 unreadable ~/.grok/bin fails closed and skips pruning ~/.grok/downloads'
