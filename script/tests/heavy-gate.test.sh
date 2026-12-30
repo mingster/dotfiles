@@ -2269,12 +2269,182 @@ class CalibrationMathTests(unittest.TestCase):
             module.choose_slots(self.readings(memory=(90, 90, 90)))
 
 
+class BunTestParallelCapTests(unittest.TestCase):
+    """#3285: cap `bun test` / `bun run test` parallelism to 3 normally and 1 when the host is heavy."""
+    setUp = GateTests.setUp
+    stop = GateTests.stop
+    config = GateTests.config
+    set_reading = GateTests.set_reading
+    run_gate = GateTests.run_gate
+    job = GateTests.job
+    release = GateTests.release
+    wait_for = GateTests.wait_for
+    events = GateTests.events
+    started = GateTests.started
+    finish = GateTests.finish
+
+    def fake_bun(self):
+        bindir = self.root / 'bin'
+        bindir.mkdir(exist_ok=True)
+        seen = self.root / 'bun-argv.json'
+        seen.unlink(missing_ok=True)
+        fake = bindir / 'bun'
+        fake.write_text(f'''#!{sys.executable}
+import json, pathlib, sys
+pathlib.Path({str(seen)!r}).write_text(json.dumps(sys.argv[1:]))
+''')
+        fake.chmod(0o755)
+        return bindir, seen
+
+    def run_bun_gate(self, command, *, measure=False):
+        bindir, seen = self.fake_bun()
+        env = dict(self.env, PATH=f'{bindir}:{os.environ["PATH"]}')
+        admission = ['--measure'] if measure else ['--weight', '1']
+        proc = subprocess.Popen(['bash', str(scripts / 'heavy-gate.sh'), *admission, '--', *command],
+                                env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.processes.append(proc)
+        self.finish(proc)
+        return json.loads(seen.read_text())
+
+    def test_parallel_cap_from_sensors(self):
+        self.assertEqual(module.bun_test_parallel_cap(0.0, 90.0, 0), 3)
+        self.assertEqual(module.bun_test_parallel_cap(0.69, 35.0, 0), 3)
+        self.assertEqual(module.bun_test_parallel_cap(0.7, 90.0, 0), 1)
+        self.assertEqual(module.bun_test_parallel_cap(1.2, 90.0, 0), 1)
+        self.assertEqual(module.bun_test_parallel_cap(0.1, 34.9, 0), 1)
+        self.assertEqual(module.bun_test_parallel_cap(0.1, 20.0, 0), 1)
+        self.assertEqual(module.bun_test_parallel_cap(0.1, 90.0, 1), 1)
+        self.assertEqual(module.bun_test_parallel_cap(float('nan'), 90.0, 0), 1)
+        self.assertEqual(module.bun_test_parallel_cap(0.1, float('inf'), 0), 1)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(module.bun_test_parallel_cap(), 3)
+            self.set_reading('8.4 90')
+            self.assertEqual(module.bun_test_parallel_cap(), 1)
+            self.set_reading('0 34')
+            self.assertEqual(module.bun_test_parallel_cap(), 1)
+            self.set_reading('0 90')
+            slot = self.root / '.cache/heavy-gate/slot-1'
+            slot.mkdir(parents=True)
+            (slot / 'pid').write_text(str(os.getpid()))
+            (slot / 'token').write_text('other-token')
+            self.assertEqual(module.bun_test_parallel_cap(), 1)
+            self.assertEqual(module.bun_test_parallel_cap(exclude_token='other-token'), 3)
+            dead = subprocess.Popen(['true'])
+            dead.wait()
+            (slot / 'pid').write_text(str(dead.pid))
+            self.assertEqual(module.bun_test_parallel_cap(), 3)
+            waiting = self.root / '.cache/heavy-gate/waiting'
+            waiting.mkdir(parents=True)
+            (waiting / 'waiter-1').write_text(json.dumps({'pid': os.getpid(), 'weight': 1, 'since': time.time()}))
+            self.assertEqual(module.bun_test_parallel_cap(), 1)
+            self.assertEqual(module.bun_test_parallel_cap(exclude_token='waiter-1'), 3)
+            (waiting / 'waiter-1').write_text(json.dumps({'pid': dead.pid, 'weight': 1, 'since': time.time()}))
+            self.assertEqual(module.bun_test_parallel_cap(), 3)
+            with mock.patch.object(module, 'sample', side_effect=OSError('sensor failed')):
+                self.assertEqual(module.bun_test_parallel_cap(), 1)
+
+    def test_cap_bun_test_command_injects_clamps_and_preserves_lower(self):
+        cases = [
+            (['bun', 'test'], 3, ['bun', 'test', '--parallel=3']),
+            (['bun', 'test'], 1, ['bun', 'test', '--parallel=1']),
+            (['/opt/homebrew/bin/bun', 'test', 'src/a.test.ts'], 3,
+             ['/opt/homebrew/bin/bun', 'test', '--parallel=3', 'src/a.test.ts']),
+            (['bun', 'test', '--', 'src/a.test.ts'], 3, ['bun', 'test', '--parallel=3', '--', 'src/a.test.ts']),
+            (['bun', '--cwd', 'web', 'test'], 3, ['bun', '--cwd', 'web', 'test', '--parallel=3']),
+            (['env', 'CI=1', 'bun', 'test', '--parallel'], 3, ['env', 'CI=1', 'bun', 'test', '--parallel=3']),
+            (['bun', 'test', '--parallel'], 1, ['bun', 'test', '--parallel=1']),
+            (['bun', 'test', '--parallel=8'], 3, ['bun', 'test', '--parallel=3']),
+            (['bun', 'test', '--parallel=8'], 1, ['bun', 'test', '--parallel=1']),
+            (['bun', 'test', '--parallel=2'], 3, ['bun', 'test', '--parallel=2']),
+            (['bun', 'test', '--parallel=1'], 3, ['bun', 'test', '--parallel=1']),
+            (['bun', 'test', '--parallel=2'], 1, ['bun', 'test', '--parallel=1']),
+            (['bun', 'test', '--parallel=8', '--parallel=2'], 3, ['bun', 'test', '--parallel=3', '--parallel=2']),
+            (['bun', 'test', '-t', '--parallel'], 3, ['bun', 'test', '--parallel=3', '-t', '--parallel']),
+            (['bun', 'run', 'test'], 3, ['bun', 'run', 'test', '--parallel=3']),
+            (['bun', 'run', 'test'], 1, ['bun', 'run', 'test', '--parallel=1']),
+            (['bun', 'run', '--cwd', 'web', 'test'], 3, ['bun', 'run', '--cwd', 'web', 'test', '--parallel=3']),
+            (['bun', 'run', 'test', '--', '-t', 'checkout'], 3,
+             ['bun', 'run', 'test', '--', '--parallel=3', '-t', 'checkout']),
+            (['bun', 'run', 'test', '--', '--parallel=8'], 3, ['bun', 'run', 'test', '--', '--parallel=3']),
+            (['bun', 'run', 'test', '--', '--parallel=2'], 3, ['bun', 'run', 'test', '--', '--parallel=2']),
+            (['bun', 'run', 'test', '--', '--parallel=2'], 1, ['bun', 'run', 'test', '--', '--parallel=1']),
+            (['bash', '-c', 'cd web && bun run test 2>&1 | tail -20'], 3,
+             ['bash', '-c', 'cd web && bun run test --parallel=3 2>&1 | tail -20']),
+            (['bash', '-c', 'bun test --parallel=8'], 1, ['bash', '-c', 'bun test --parallel=1']),
+            (['bash', '-c', 'bun test --parallel=2'], 3, ['bash', '-c', 'bun test --parallel=2']),
+            (['bash', '-c', 'bun test --parallel=2'], 1, ['bash', '-c', 'bun test --parallel=1']),
+            (['bash', '-c', 'bun test &>/tmp/out --parallel=8'], 3,
+             ['bash', '-c', 'bun test &>/tmp/out --parallel=3']),
+            (['bash', '-c', "cat <<'EOF'\nbun test\nEOF\nbun run test"], 3,
+             ['bash', '-c', "cat <<'EOF'\nbun test\nEOF\nbun run test --parallel=3"]),
+        ]
+        for argv, cap, expected in cases:
+            with self.subTest(argv=argv, cap=cap):
+                self.assertEqual(module.cap_bun_test_command(argv, cap=cap), expected)
+
+    def test_non_test_bun_commands_pass_through_unchanged(self):
+        untouched = [
+            ['bun', 'run', 'build'],
+            ['bun', 'run', 'lint'],
+            ['bun', 'run', 'test:e2e'],
+            ['bun', 'install', '--frozen-lockfile'],
+            ['bun', 'x', 'playwright', 'test'],
+            ['bunx', 'playwright', 'test'],
+            ['bun', 'src/index.ts'],
+            ['bun', '--version'],
+            ['bun', '--', 'test'],
+            ['echo', 'bun', 'test'],
+            ['bash', '-c', 'bun run build && echo bun test'],
+            ['bash', '-c', '# bun test\necho done'],
+            ['bash', '-c', "cat <<'EOF'\nbun test\nEOF"],
+        ]
+        with mock.patch.object(module, 'sample', side_effect=AssertionError('sensor sampled for non-test command')):
+            for argv in untouched:
+                with self.subTest(argv=argv):
+                    self.assertEqual(module.cap_bun_test_command(argv), argv)
+
+    def test_gate_wraps_bun_test_for_idle_heavy_and_negative_paths(self):
+        self.config(2)
+        self.assertEqual(self.run_bun_gate(['bun', 'test']), ['test', '--parallel=3'])
+        self.assertEqual(self.run_bun_gate(['bun', 'run', 'test']), ['run', 'test', '--parallel=3'])
+        self.assertEqual(self.run_bun_gate(['bun', 'test', '--parallel=2']), ['test', '--parallel=2'])
+        self.assertEqual(self.run_bun_gate(['bun', 'test', '--parallel=8']), ['test', '--parallel=3'])
+        self.assertEqual(self.run_bun_gate(['bun', 'test', '--parallel']), ['test', '--parallel=3'])
+        self.assertEqual(self.run_bun_gate(['bash', '-c', 'bun test --parallel']), ['test', '--parallel=3'])
+        self.assertEqual(self.run_bun_gate(['bun', 'run', 'build']), ['run', 'build'])
+        self.assertEqual(self.run_bun_gate(['bun', 'run', 'test:e2e']), ['run', 'test:e2e'])
+
+        # Heavy by high load per core (9 / 12 = 0.75 >= 0.7, still under load_max=12).
+        self.set_reading('9 90')
+        self.assertEqual(self.run_bun_gate(['bun', 'test']), ['test', '--parallel=1'])
+        self.assertEqual(self.run_bun_gate(['bun', 'test', '--parallel=2']), ['test', '--parallel=1'])
+        self.assertEqual(self.run_bun_gate(['bash', '-c', 'bun run test']), ['run', 'test', '--parallel=1'])
+
+        # Heavy by low free memory (30% < 35%, still above 20% admission floor).
+        self.set_reading('0 30')
+        self.assertEqual(self.run_bun_gate(['bun', 'test', '--parallel=6']), ['test', '--parallel=1'])
+        self.assertEqual(self.run_bun_gate(['bun', 'run', 'build']), ['run', 'build'])
+
+        # Heavy by active heavy-gate slot contention (another job holds slot 1).
+        self.set_reading('0 90')
+        holder = self.job('holder', hold=True)
+        self.wait_for(lambda: self.started('holder'))
+        try:
+            self.assertEqual(self.run_bun_gate(['bun', 'test']), ['test', '--parallel=1'])
+            self.assertEqual(self.run_bun_gate(['bun', 'test'], measure=True), ['test', '--parallel=1'])
+        finally:
+            self.release('holder')
+            self.finish(holder)
+        self.assertEqual(self.run_bun_gate(['bun', 'test'], measure=True), ['test', '--parallel=3'])
+
+
 suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(GateTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(LightOnlyHostTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(SimulatorSlotTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(ReleaseTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(FullSuiteLockTests),
-                           unittest.defaultTestLoader.loadTestsFromTestCase(CalibrationMathTests)])
+                           unittest.defaultTestLoader.loadTestsFromTestCase(CalibrationMathTests),
+                           unittest.defaultTestLoader.loadTestsFromTestCase(BunTestParallelCapTests)])
 if os.environ.get('HEAVY_GATE_TEST_FILTER'):
     names = os.environ['HEAVY_GATE_TEST_FILTER'].split(',')
     suite = unittest.TestSuite(test for group in suite for test in group

@@ -1,0 +1,1 @@
+* `heavy-gate.py` now caps `bun test` and `bun run test` parallelism to `--parallel=3` under normal host load and `--parallel=1` when the host is heavy (load per core >= 0.7, free memory < 35%, or active heavy-gate contention), without raising an explicit lower `--parallel` flag and leaving non-test `bun` commands unchanged (#3285).
