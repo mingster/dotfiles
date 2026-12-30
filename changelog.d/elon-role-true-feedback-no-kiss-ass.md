@@ -1,0 +1,1 @@
+- Hard-wire the "give true feedback, never kiss ass" peer-honesty rule into Elon's canonical role (`templates/agent-team/.claude/agents/elon.md`) and skill (`templates/agent-team/.agents/skills/elon/SKILL.md`) (refs #3345).
