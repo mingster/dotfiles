@@ -259,10 +259,10 @@ class WaveConstantsAndFloorGuarantee(unittest.TestCase):
         self.assertGreaterEqual(running['peak'], 2)
 
     def test_floor_wave_uses_real_start_cost(self):
-        # Blocker 6: floor wave allows elapsed + cost + START_TAIL <= PASS_KILL_LIMIT (280s) using real cost;
-        # a command with no --agent counts as START_COST_AGY (105s) because worker-startup.sh may still pick Antigravity.
+        # #3184, #3279: floor wave allows elapsed + cost + START_TAIL <= PASS_KILL_LIMIT (280s) using start_cost
+        # so under min_active NEVER has a tighter cutoff than above min_active (no 150s vs 180s inversion).
         self.assertEqual(fw.PASS_KILL_LIMIT, 280.0)
-        self.assertEqual(fw.floor_wave_start_cost(['bash', 'worker-startup.sh']), fw.START_COST_AGY)
+        self.assertEqual(fw.floor_wave_start_cost(['bash', 'worker-startup.sh']), fw.START_COST_OTHER)
         self.assertEqual(fw.floor_wave_start_cost(['bash', 'worker-startup.sh', '--agent', 'claude']), fw.START_COST_OTHER)
         self.assertEqual(fw.floor_wave_start_cost(['bash', 'worker-startup.sh', '--agent', 'antigravity']), fw.START_COST_AGY)
 
@@ -307,11 +307,11 @@ class WaveConstantsAndFloorGuarantee(unittest.TestCase):
         s200, b200 = run_case(200.0, qa_issue, claude_pick)
         self.assertEqual(len(s200), 1, b200)
         self.assertIn('issue_start=11', b200)
-        # No --agent (defaults to 105s in floor branch): 178s is held.
+        # No --agent (45s, matching above min_active): 178s starts under min_active (178 + 45 + 25 = 248 <= 280).
         no_agent_issue = {APP_A: [make_issue(12, files=('r2.ts',))]}
         sno, bno = run_case(178.0, no_agent_issue, None)
-        self.assertEqual(sno, [])
-        self.assertIn('issue_start_budget=12', bno)
+        self.assertEqual(len(sno), 1, bno)
+        self.assertIn('issue_start=12', bno)
 
 
 class OverlapAndCapEnforcement(unittest.TestCase):
@@ -1188,8 +1188,8 @@ class IssueLabelGateOverlap(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn('#55', r.stderr)
-        self.assertIn('blocked', r.stderr)
-        self.assertIn('Blocked by: #55', r.stderr)
+        self.assertNotIn('Blocked by:', r.stderr)
+        self.assertIn("do not use 'blocked' for file overlap alone", r.stderr)
 
     def test_refuses_overlap_with_ready_for_agent_issue_and_names_blocker(self):
         body = '## Allowed files\n- src/queue.ts\n'
@@ -1201,8 +1201,8 @@ class IssueLabelGateOverlap(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn('#66', r.stderr)
-        self.assertIn('blocked', r.stderr)
-        self.assertIn('Blocked by: #66', r.stderr)
+        self.assertNotIn('Blocked by:', r.stderr)
+        self.assertIn("do not use 'blocked' for file overlap alone", r.stderr)
 
     def test_fails_closed_when_ready_list_fails(self):
         body = '## Allowed files\n- src/unique.ts\n'

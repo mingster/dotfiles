@@ -1,0 +1,661 @@
+"""Unit tests for #3279: PR close-time tune-up, phase priority, parallel rework/verifier waves,
+non-inverted floor-wave sizing (150-180s window), conflict-skipping wave packing, fix-round overlap
+exemption, 10m rework/ship pending self-heal, babysit traps, and #3273 follow-ups."""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+TESTS_DIR = Path(__file__).resolve().parent
+SCRIPT_DIR = TESTS_DIR.parent
+sys.path.insert(0, str(TESTS_DIR))
+import fleet_watch_test_env  # noqa: E402, F401
+
+spec = importlib.util.spec_from_file_location('fleet_watch_pr_close_time', SCRIPT_DIR / 'fleet-watch.py')
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+
+from test_fleet_watch_1730 import BIG_CODE, TEST_FILES, pr as tier_pr, scan_config as tier_config  # noqa: E402
+from test_fleet_watch_pass_deadline import Clock, T0  # noqa: E402
+
+REPO = 'o/r'
+HEAD = 'a' * 40
+NOW = 1_700_000_000.0
+
+
+def _ready_issue(number, files=None, labels=None, body_extra=''):
+    paths = files or ['src/item_%d.py' % number]
+    allowed = '\n'.join('- %s' % p for p in paths)
+    lbls = labels or ['ready-for-agent', 'P1']
+    return {
+        'number': number,
+        'title': 'feat: item %d' % number,
+        'body': '## Acceptance\n- [ ] ok\n\n## Allowed files\n%s\n%s' % (allowed, body_extra),
+        'comments': [],
+        'labels': [{'name': n} for n in lbls],
+        'createdAt': '2026-01-01T00:00:00Z',
+        'updatedAt': '2026-01-01T00:00:00Z',
+    }
+
+
+def _failing_checks_pr(number, head=HEAD, comments=None, rollup=None, files=None):
+    pr_files = list(files if files is not None else BIG_CODE)
+    first_path = pr_files[0]['path'] if pr_files and isinstance(pr_files[0], dict) else 'src/app.py'
+    return {
+        'number': number,
+        'state': 'OPEN',
+        'isDraft': False,
+        'headRefOid': head,
+        'headRefName': 'dev/pr-%d' % number,
+        'mergeable': 'MERGEABLE',
+        'mergeStateStatus': 'CLEAN',
+        'body': 'Closes #%d\nBuilder: agent=claude model=sonnet\n## Self-check\nexit 0\n' % number,
+        'files': pr_files,
+        'labels': [],
+        'comments': list(comments if comments is not None else [
+            {'body': 'Checks: FAIL head=%s\n%s failed' % (head, first_path), 'createdAt': '2026-12-30T10:00:00Z'},
+        ]),
+        'statusCheckRollup': list(rollup if rollup is not None else []),
+    }
+
+
+class PhasePriorityReorderTests(unittest.TestCase):
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+        fw.begin_pass_counts()
+
+    def tearDown(self):
+        fw.end_pass_clock()
+
+    def test_babysit_and_issue_scan_execute_before_finished_worktree_sweep_and_housekeeping(self):
+        order = []
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg_path = home / 'config.json'
+            state_path = home / 'state.json'
+            cfg_path.write_text(json.dumps({
+                'runs': [{'id': 'run_1', 'terminal': 'term_1', 'waiter_pattern': 'w1'}],
+                'pr_watch': {'repos': [REPO]},
+                'issue_scan': {'enabled': True, 'repos': [REPO], 'repo_roots': {REPO: str(home)}},
+                'host_caps': {'local': 4},
+            }))
+
+            def fake_rpc(*args):
+                if args[:2] == ('orchestration', 'inbox'):
+                    return {'messages': []}
+                if args[:2] == ('orchestration', 'worker-list'):
+                    return {'workers': [], 'page': {'hasMore': False}}
+                if args[:2] == ('terminal', 'list'):
+                    return {'terminals': []}
+                return {}
+
+            with contextlib.ExitStack() as stack:
+                for cm in (
+                    fleet_watch_test_env.redirect_main_log_under(str(home)),
+                    patch.dict(os.environ, {
+                        'SHIP_FLEET_PULL_LOG': str(home / 'fleet-pull.log'),
+                        'TEMPLATE_SYNC_STATE': str(home / 'template-sync.json'),
+                    }),
+                    patch('sys.argv', ['fleet-watch', '--config', str(cfg_path), '--state', str(state_path)]),
+                    patch.object(fw, 'bind_pass_config', return_value='ok'),
+                    patch.object(fw, 'coordinator_stage', return_value=([], False)),
+                    patch.object(fw, 'rpc', side_effect=fake_rpc),
+                    patch.object(fw, 'github_rate_limit_remaining', return_value=4500),
+                    patch.object(fw, 'fetch_prs', return_value=[]),
+                    patch.object(fw, 'fetch_open_prs', return_value=[]),
+                    patch.object(fw, 'babysit_pass', side_effect=lambda *a, **k: (order.append('babysit'), ([], [], []))[1]),
+                    patch.object(fw, 'issue_scan_pass', side_effect=lambda *a, **k: (order.append('issue_scan'), ([], []))[1]),
+                    patch.object(fw, 'pr_notices', side_effect=lambda *a, **k: (order.append('pr_notices'), [])[1]),
+                    patch.object(fw, 'parked_unread_pass', side_effect=lambda *a, **k: (order.append('parked_unread'), [])[1]),
+                    patch.object(fw, 'finished_worktree_sweep', side_effect=lambda *a, **k: (order.append('worktree_sweep'), [])[1]),
+                    patch.object(fw, 'stale_worktree_notices', side_effect=lambda *a, **k: (order.append('stale_worktree_notices'), [])[1]),
+                    patch.object(fw, 'heavy_jobs_pass', side_effect=lambda *a, **k: order.append('heavy_jobs')),
+                    patch.object(fw, 'usage_notices', return_value=[]),
+                    patch.object(fw, 'cancelled_checks_pass', return_value=([], [])),
+                    patch.object(fw, 'workflow_notices', return_value=[]),
+                    patch.object(fw, 'main_red_notices', return_value=[]),
+                    patch.object(fw, 'stale_board_notices', return_value=[]),
+                    patch.object(fw, 'template_pin_notices', return_value=[]),
+                    patch.object(fw, 'template_sync_reconcile', return_value=[]),
+                    patch.object(fw, 'orphan_reaper_notices', return_value=[]),
+                    patch.object(fw, 'mailbox_alert_pass', return_value=[]),
+                    patch.object(fw, 'tier0_audit_pass', return_value=([], [])),
+                    patch.object(fw, 'deliver_notices'),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    stack.enter_context(cm)
+                rc = fw.main()
+
+        self.assertEqual(rc, 0)
+        for critical in ('babysit', 'issue_scan'):
+            self.assertIn(critical, order)
+        for housekeeping in ('pr_notices', 'stale_worktree_notices', 'parked_unread', 'worktree_sweep', 'heavy_jobs'):
+            self.assertIn(housekeeping, order)
+            self.assertLess(order.index('babysit'), order.index(housekeeping), order)
+            self.assertLess(order.index('issue_scan'), order.index(housekeeping), order)
+
+
+class ShipCapParallelWavesAndFloorTests(unittest.TestCase):
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+        fw.begin_pass_counts()
+
+    def tearDown(self):
+        fw.end_pass_clock()
+
+    def test_ship_and_babysit_caps_are_at_least_eight(self):
+        self.assertGreaterEqual(fw.SHIP_PER_PASS, 8)
+        self.assertGreaterEqual(fw.BABYSIT_PASS_CAP, 8)
+        clock = Clock(5.0)
+        shipped = []
+
+        def start(cmd):
+            shipped.append(int(cmd[cmd.index('--pr') + 1]))
+            clock.now += 2.0
+            return 0
+
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        prs = [tier_pr(n, TEST_FILES) for n in range(1, 10)]
+        with patch.object(fw.time, 'time', clock):
+            fw.begin_pass_clock(now=T0)
+            _n, bits = fw.issue_scan_pass(
+                tier_config('/tmp/app'), state, NOW, [], list_issues=lambda _r: [],
+                pr_fetch=lambda _r: list(prs),
+                gate_check=lambda _c: True, admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0},
+                start_worker=start,
+            )
+        self.assertEqual(len(shipped), 8, bits)
+        self.assertIn('ship_budget=9', bits)
+
+    def test_rework_runs_in_parallel_wave_and_is_exempt_from_start_finish_by(self):
+        barrier = threading.Barrier(2, timeout=5.0)
+        started_prs = []
+
+        def parallel_start(cmd):
+            barrier.wait()
+            started_prs.append(cmd)
+            return fw.BabysitStartResult(0, '', 'ctx_rw_%d' % len(started_prs))
+
+        prs = [_failing_checks_pr(10, head='1' * 40), _failing_checks_pr(11, head='2' * 40)]
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        # 150s in: past START_FINISH_BY (140s), but within PASS_HARD_END (250s).
+        with tempfile.TemporaryDirectory() as root, patch.object(fw.time, 'time', Clock(150.0)):
+            fw.begin_pass_clock(now=T0)
+            cfg = tier_config(root)
+            cfg['host_caps'] = {'local': 4}
+            cfg['work_order'] = None
+            _n, bits = fw.issue_scan_pass(
+                cfg, state, NOW, [], list_issues=lambda _r: [],
+                pr_fetch=lambda _r: prs,
+                gate_check=lambda _c: True,
+                admit_fn=lambda *_a: {'admitted': True, 'occupied': 0, 'cap': 4},
+                start_worker=parallel_start, act=lambda _c: 0,
+            )
+        self.assertEqual(len(started_prs), 2, bits)
+        self.assertEqual(len([b for b in bits if b.startswith('rework_start=')]), 2, bits)
+
+    def test_babysit_verifiers_run_in_parallel_wave(self):
+        # First verifier probes the coordinator fence (#1199); remaining verifiers run concurrently in one parallel wave (#3279).
+        barrier = threading.Barrier(2, timeout=5.0)
+        started = []
+        lock = threading.Lock()
+
+        def parallel_start(cmd):
+            with lock:
+                idx = len(started)
+                started.append(cmd)
+            if idx >= 1:
+                barrier.wait()
+            return fw.BabysitStartResult(0, '', 'ctx_v_%d' % (idx + 1), 'term_v')
+
+        prs = [tier_pr(20, BIG_CODE), tier_pr(21, BIG_CODE), tier_pr(22, BIG_CODE)]
+        with tempfile.TemporaryDirectory() as root, patch.object(fw.time, 'time', Clock(10.0)):
+            fw.begin_pass_clock(now=T0)
+            cfg = tier_config(root)
+            cfg['babysit'].pop('per_pass_cap', None)  # uses raised default BABYSIT_PASS_CAP = 8
+            _n, lines, bits = fw.babysit_pass(
+                cfg, {}, [], pr_fetch=lambda _r: prs, start_worker=parallel_start,
+                pick=lambda _role, **_kw: {'selected': {'provider': 'cursor', 'model': 'm', 'eligible': True}},
+                owner_check=lambda _pr, **_kw: None, release_worker=lambda *_a, **_k: None,
+                notify_worker=lambda *_a: None, now=NOW, term_times={},
+            )
+        self.assertEqual(len(started), 3, (lines, bits))
+
+    def test_floor_wave_150_to_180s_window_is_never_tighter_than_above_min_active(self):
+        # P1 #1 audit fix: at 155s..175s, 0 live (under min_active) MUST start builders just as (or more
+        # leniently than) 12 live (above min_active), never inverting into started=0.
+        issues = [_ready_issue(n) for n in range(1, 10)]
+        twelve_live = [
+            {'dispatchId': 'd%d' % i, 'dispatchStatus': 'ready', 'terminalState': 'active',
+             '_task_title': '#%d|fullstack-dev' % (900 + i),
+             'projection': {'liveness': {'verdict': 'live'}, 'host': {'id': 'host-a'}}}
+            for i in range(12)
+        ]
+        for label, elapsed, live_workers in (
+            ('under_floor_155s', 155.0, []),
+            ('under_floor_175s', 175.0, []),
+            ('above_floor_155s', 155.0, twelve_live),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as root:
+                fw.begin_pass_counts()
+                clock = Clock(elapsed)
+                starts = []
+
+                def start(cmd):
+                    starts.append(cmd)
+                    clock.now += 1.0
+                    return 0
+
+                cfg = tier_config(root)
+                cfg['host_caps'] = {'local': 1, 'host-a': 18}
+                cfg['work_order'] = {'min_active': 12, 'target_workers': 18, 'max_workers': 18}
+                with patch.object(fw.time, 'time', clock), \
+                     patch.object(fw, 'run_gh', return_value=0), \
+                     patch.object(fw, 'lint_issue_body', return_value=('clean', [])), \
+                     patch.object(fw, 'brief_lint_missing', return_value=[]), \
+                     patch.object(fw, '_host_maps_repo', return_value=True), \
+                     patch.dict(os.environ, {'FLEET_WATCH_TEST_LOAD_PER_CORE': '0.1', 'FLEET_WATCH_TEST_FREE_GB': '64'}):
+                    fw.begin_pass_clock(now=T0)
+                    _n, bits = fw.issue_scan_pass(
+                        cfg, {'issue_scan_backlog_sweep_at': T0}, T0, live_workers,
+                        list_issues=lambda _r: list(issues), pr_fetch=lambda _r: [], list_claimed=lambda _r: [],
+                        gate_check=lambda _c: True,
+                        admit_fn=lambda h, _c, _w: (
+                            {'admitted': False, 'occupied': 1, 'cap': 1, 'reason': 'host_cap'}
+                            if h == 'local' else {'admitted': True, 'occupied': len(live_workers), 'cap': 18}
+                        ),
+                        repo_id_lookup=lambda _h, _r: 'rem-1',
+                        start_worker=start, act=lambda _c: 0,
+                    )
+                self.assertGreaterEqual(len(starts), 1, (label, bits))
+
+    def test_pr_close_reserves_builder_wave_window_under_min_active(self):
+        # After 1st PR-close wave under min_active, a 2nd wave that would eat into the builder wave window is held.
+        cfg = {'work_order': {'min_active': 12, 'target_workers': 18, 'max_workers': 18}}
+        with patch.object(fw.time, 'time', Clock(150.0)):
+            fw.begin_pass_clock(now=T0)
+            # First wave (waves_done=0) of 45s fits: 150 + 45 + 25 = 220 <= 250.
+            self.assertTrue(fw.pr_close_start_fits(45.0, cfg, [], waves_done=0))
+            # Second wave (waves_done=1) under min_active must leave 45s for a builder wave:
+            # 150 + 45 + 45 + 25 = 265 > 250 -> held!
+            self.assertFalse(fw.pr_close_start_fits(45.0, cfg, [], waves_done=1))
+
+    def test_conflict_skipping_wave_packing_fills_disjoint_issues_in_one_wave(self):
+        # P1 #4 audit fix: issue #2 conflicts with #1 on src/a.py, while #3..#7 are disjoint.
+        # Wave 1 must skip #2 and pack all 6 disjoint issues [1, 3, 4, 5, 6, 7] into ONE parallel wave!
+        issues = [
+            _ready_issue(1, files=['src/a.py']),
+            _ready_issue(2, files=['src/a.py']),
+            _ready_issue(3, files=['src/b.py']),
+            _ready_issue(4, files=['src/c.py']),
+            _ready_issue(5, files=['src/d.py']),
+            _ready_issue(6, files=['src/e.py']),
+            _ready_issue(7, files=['src/f.py']),
+        ]
+        wave_sizes = []
+        orig_wave = fw.run_start_wave
+
+        def spy_wave(fn, cmds):
+            wave_sizes.append(len(cmds))
+            return orig_wave(fn, cmds)
+
+        with tempfile.TemporaryDirectory() as root, \
+             patch.object(fw, 'run_gh', return_value=0), \
+             patch.object(fw, 'lint_issue_body', return_value=('clean', [])), \
+             patch.object(fw, 'brief_lint_missing', return_value=[]), \
+             patch.object(fw, 'local_repo_selector', return_value='id:loc'), \
+             patch.object(fw, 'run_start_wave', side_effect=spy_wave):
+            cfg = tier_config(root)
+            cfg['host_caps'] = {'local': 10}
+            cfg['work_order'] = {'min_active': 12, 'target_workers': 18, 'max_workers': 18}
+            _n, bits = fw.issue_scan_pass(
+                cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, [],
+                list_issues=lambda _r: list(issues), pr_fetch=lambda _r: [], list_claimed=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=lambda *_a: {'admitted': True, 'occupied': 0, 'cap': 10},
+                start_worker=lambda _cmd: 0, act=lambda _c: 0,
+            )
+        self.assertEqual(wave_sizes[0], 6, (wave_sizes, bits))
+        started = [int(b.split('=')[1]) for b in bits if b.startswith('issue_start=')]
+        self.assertEqual(started[:6], [1, 3, 4, 5, 6, 7], bits)
+        # Skipped conflicting #2 runs only in a subsequent wave (never overlapping #1 in wave 1).
+        self.assertEqual(wave_sizes, [6, 1], (wave_sizes, bits))
+        self.assertEqual(started, [1, 3, 4, 5, 6, 7, 2], bits)
+
+    def test_fix_rounds_do_not_deadlock_each_other_on_file_overlap(self):
+        # P1 #7 audit fix: two failing PRs touching src/shared.py must NOT mutually block each other's fix-rounds.
+        head1, head2 = '1' * 40, '2' * 40
+        pr1 = {
+            'number': 51, 'state': 'OPEN', 'isDraft': False, 'headRefOid': head1, 'headRefName': 'dev/issue-101',
+            'body': 'Closes #101\n', 'files': [{'path': 'src/shared.py'}], 'labels': [],
+            'comments': [{'body': 'Review: FAIL head=%s\nfix it' % head1, 'createdAt': '2026-12-30T10:00:00Z'}],
+        }
+        pr2 = {
+            'number': 52, 'state': 'OPEN', 'isDraft': False, 'headRefOid': head2, 'headRefName': 'dev/issue-102',
+            'body': 'Closes #102\n', 'files': [{'path': 'src/shared.py'}], 'labels': [],
+            'comments': [{'body': 'Review: FAIL head=%s\nfix it' % head2, 'createdAt': '2026-12-30T10:00:00Z'}],
+        }
+        i1 = _ready_issue(101, files=['src/shared.py'], body_extra='\n## Fix round\n- Fix review finding.\n')
+        i2 = _ready_issue(102, files=['src/shared.py'], body_extra='\n## Fix round\n- Fix review finding.\n')
+        starts = []
+        with tempfile.TemporaryDirectory() as root, \
+             patch.object(fw, 'run_gh', return_value=0), \
+             patch.object(fw, 'lint_issue_body', return_value=('clean', [])), \
+             patch.object(fw, 'brief_lint_missing', return_value=[]), \
+             patch.object(fw, 'local_repo_selector', return_value='id:loc'):
+            cfg = tier_config(root)
+            cfg['host_caps'] = {'local': 4}
+            cfg['work_order'] = None
+            _n, bits = fw.issue_scan_pass(
+                cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, [],
+                list_issues=lambda _r: [i1, i2], pr_fetch=lambda _r: [pr1, pr2], list_claimed=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=lambda *_a: {'admitted': True, 'occupied': 0, 'cap': 4},
+                start_worker=lambda cmd: (starts.append(cmd), 0)[1], act=lambda _c: 0,
+            )
+        self.assertEqual(len(starts), 2, bits)
+        self.assertIn('issue_start=101', bits)
+        self.assertIn('issue_start=102', bits)
+
+        # Negative path: a fix-round STILL yields to a healthy non-failing PR touching the same file.
+        healthy_pr = {
+            'number': 53, 'state': 'OPEN', 'isDraft': False, 'headRefOid': '3' * 40, 'headRefName': 'dev/issue-103',
+            'body': 'Closes #103\n', 'files': [{'path': 'src/shared.py'}], 'labels': [], 'comments': [],
+        }
+        self.assertEqual(fw.cross_pass_overlap_blocker(REPO, i1, [], [pr1, healthy_pr], {}, is_fix_round=True), 53)
+
+    def test_rework_and_ship_pending_marks_self_heal_after_10m_ttl(self):
+        # P1 #8 audit fix: stale rework_pending and ship_pending flags (>10m, no live worker) self-heal.
+        rw_pr = _failing_checks_pr(61, head='6' * 40)
+        sh_pr = tier_pr(62, TEST_FILES)
+        sh_head = sh_pr['headRefOid']
+        sh_gate = fw.ship_gate_fingerprint(sh_pr)
+
+        # Young pending marks (5m old) MUST NOT be cleared.
+        young_state = {
+            'issue_scan_backlog_sweep_at': NOW,
+            'issue_scan_rework_pending': {REPO: {'6' * 40: True}},
+            'issue_scan_rework_pending_at': {REPO: {'6' * 40: NOW - 300}},
+            'issue_scan_ship': {REPO: {sh_head: sh_gate}},
+            'issue_scan_ship_pending': {REPO: {sh_head: NOW - 300}},
+        }
+        starts = []
+        with tempfile.TemporaryDirectory() as root:
+            cfg = tier_config(root)
+            cfg['work_order'] = None
+            _n, bits = fw.issue_scan_pass(
+                cfg, young_state, NOW, [], list_issues=lambda _r: [], pr_fetch=lambda _r: [rw_pr, sh_pr],
+                gate_check=lambda _c: True, admit_fn=lambda *_a: {'admitted': True, 'occupied': 0, 'cap': 4},
+                start_worker=lambda cmd: (starts.append(cmd), 0)[1], act=lambda _c: 0,
+            )
+            self.assertEqual(starts, [], bits)
+            self.assertNotIn('rework_pending_cleared=61', bits)
+            self.assertNotIn('ship_pending_cleared=62', bits)
+
+            # Live fix worker prevents clearing even past 10 minutes.
+            live_fix = {'dispatchId': 'ctx_fix', 'role': 'fullstack-dev', 'state': 'running', 'prNumber': 61}
+            stale_live = {
+                'issue_scan_backlog_sweep_at': NOW,
+                'issue_scan_rework_pending': {REPO: {'6' * 40: True}},
+                'issue_scan_rework_pending_at': {REPO: {'6' * 40: NOW - 700}},
+            }
+            _n, bits = fw.issue_scan_pass(
+                cfg, stale_live, NOW, [live_fix], list_issues=lambda _r: [], pr_fetch=lambda _r: [rw_pr],
+                gate_check=lambda _c: True, admit_fn=lambda *_a: {'admitted': True, 'occupied': 0, 'cap': 4},
+                start_worker=lambda cmd: (starts.append(cmd), 0)[1], act=lambda _c: 0,
+            )
+            self.assertEqual(starts, [], bits)
+            self.assertNotIn('rework_pending_cleared=61', bits)
+
+            # Past 10 minutes with no live fix worker: BOTH rework_pending and ship_pending self-heal and start!
+            stale_state = {
+                'issue_scan_backlog_sweep_at': NOW,
+                'issue_scan_rework_pending': {REPO: {'6' * 40: True}},
+                'issue_scan_rework_pending_at': {REPO: {'6' * 40: NOW - 601}},
+                'issue_scan_ship': {REPO: {sh_head: sh_gate}},
+                'issue_scan_ship_pending': {REPO: {sh_head: NOW - 601}},
+            }
+            _n, bits = fw.issue_scan_pass(
+                cfg, stale_state, NOW, [], list_issues=lambda _r: [], pr_fetch=lambda _r: [rw_pr, sh_pr],
+                gate_check=lambda _c: True, admit_fn=lambda *_a: {'admitted': True, 'occupied': 0, 'cap': 4},
+                start_worker=lambda cmd: (starts.append(cmd), 0)[1], act=lambda _c: 0,
+            )
+            self.assertIn('rework_pending_cleared=61', bits)
+            self.assertIn('ship_pending_cleared=62', bits)
+            self.assertEqual(len(starts), 2, bits)
+
+
+class BabysitPrCloseTrapsTests(unittest.TestCase):
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+        fw.begin_pass_counts()
+
+    def tearDown(self):
+        fw.end_pass_clock()
+
+    def test_stale_checks_fail_comment_superseded_by_newer_github_success(self):
+        first_path = BIG_CODE[0]['path']
+        pr = _failing_checks_pr(
+            18467,
+            head=HEAD,
+            comments=[
+                {'body': 'Checks: FAIL head=%s\n%s old failure' % (HEAD, first_path), 'createdAt': '2026-12-30T10:00:00Z'},
+                {'body': 'Review: PASS head=%s model=opus' % HEAD, 'createdAt': '2026-12-30T10:16:00Z'},
+            ],
+            rollup=[
+                {'name': 'Checks', 'status': 'COMPLETED', 'conclusion': 'SUCCESS',
+                 'completedAt': '2026-12-30T10:15:00Z', 'headSha': HEAD},
+            ],
+        )
+        self.assertFalse(fw.checks_fail_at_head(pr))
+        self.assertEqual(fw.head_checks_status(pr), 'SUCCESS')
+        self.assertNotEqual(fw.classify_open_pr(pr), 'needs_fix')
+
+        starts = []
+        with tempfile.TemporaryDirectory() as root:
+            cfg = tier_config(root)
+            _n, lines, _bits = fw.babysit_pass(
+                cfg, {}, [], pr_fetch=lambda _r: [pr],
+                start_worker=lambda cmd: (starts.append(cmd), fw.BabysitStartResult(0, '', 'ctx_qa', 'term_qa'))[1],
+                pick=lambda _role, **_kw: {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}},
+                owner_check=lambda _pr, **_kw: None, release_worker=lambda *_a, **_k: None,
+                notify_worker=lambda *_a: None, now=NOW, term_times={},
+            )
+        self.assertEqual(len(starts), 1, lines)
+        self.assertFalse(any('needs-fix' in line for line in lines), lines)
+
+    def test_negative_path_genuinely_failing_check_or_missing_cold_review_is_not_shipped_or_verified(self):
+        first_path = BIG_CODE[0]['path']
+        # 1. Older SUCCESS (09:50) BEFORE Checks: FAIL (10:00) must NOT supersede the FAIL.
+        older_success = _failing_checks_pr(
+            18467,
+            head=HEAD,
+            comments=[
+                {'body': 'Checks: FAIL head=%s\n%s real failure' % (HEAD, first_path), 'createdAt': '2026-12-30T10:00:00Z'},
+                {'body': 'Review: PASS head=%s model=opus' % HEAD, 'createdAt': '2026-12-30T10:05:00Z'},
+            ],
+            rollup=[
+                {'name': 'Checks', 'status': 'COMPLETED', 'conclusion': 'SUCCESS',
+                 'completedAt': '2026-12-30T09:50:00Z', 'headSha': HEAD},
+            ],
+        )
+        self.assertTrue(fw.checks_fail_at_head(older_success))
+        self.assertEqual(fw.classify_open_pr(older_success), 'needs_fix')
+
+        # 2. A genuinely failing head check (no newer SUCCESS) stays needs_fix.
+        still_red = _failing_checks_pr(
+            18468,
+            head=HEAD,
+            comments=[
+                {'body': 'Checks: FAIL head=%s\n%s real failure' % (HEAD, first_path), 'createdAt': '2026-12-30T10:00:00Z'},
+                {'body': 'Review: PASS head=%s model=opus' % HEAD, 'createdAt': '2026-12-30T10:05:00Z'},
+            ],
+            rollup=[
+                {'name': 'Checks', 'status': 'COMPLETED', 'conclusion': 'FAILURE',
+                 'completedAt': '2026-12-30T10:15:00Z', 'headSha': HEAD},
+            ],
+        )
+        self.assertTrue(fw.checks_fail_at_head(still_red))
+        self.assertEqual(fw.classify_open_pr(still_red), 'needs_fix')
+
+        # 3. Missing cold Review PASS (model=none) must NOT classify as ready to ship.
+        no_cold_review = tier_pr(18469, TEST_FILES)
+        no_cold_review['comments'] = [
+            {'body': 'Checks: PASS head=%s' % no_cold_review['headRefOid'], 'createdAt': '2026-12-30T10:00:00Z'},
+            {'body': 'Review: PASS head=%s model=none' % no_cold_review['headRefOid'], 'createdAt': '2026-12-30T10:01:00Z'},
+        ]
+        self.assertNotEqual(fw.classify_open_pr(no_cold_review), 'ready')
+
+    def test_dual_verdict_secops_pass_still_launches_qa_sdet_and_does_not_double_verify(self):
+        money_pr = tier_pr(18484, [{'path': 'src/payments/charge.py', 'additions': 200, 'deletions': 5}])
+        head = money_pr['headRefOid']
+        money_pr['comments'].append({
+            'body': 'Verdict: PASS head=%s verifier=ctx_sec author=ctx_b agent=antigravity model=gemini-4-neon-high role=secops-finops' % head,
+            'createdAt': '2026-12-30T10:10:00Z',
+        })
+        state = {
+            'babysit': {REPO: {'18484': {'head': head, 'action': 'verifier'}}},
+            'own_dispatches': {
+                'ctx_sec': {'kind': 'secops', 'repo': REPO, 'pr': 18484, 'head': head},
+            },
+        }
+        secops_worker = {'dispatchId': 'ctx_sec', 'dispatchStatus': 'completed', 'workerState': 'succeeded'}
+        starts = []
+        with tempfile.TemporaryDirectory() as root, patch.object(fw, 'pr_base_ref', return_value='main'):
+            cfg = tier_config(root)
+            _n, lines, bits = fw.babysit_pass(
+                cfg, state, [secops_worker], pr_fetch=lambda _r: [money_pr],
+                start_worker=lambda cmd: (starts.append(cmd), fw.BabysitStartResult(0, '', 'ctx_qa1', 'term_qa1'))[1],
+                pick=lambda _role, **_kw: {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}},
+                owner_check=lambda _pr, **_kw: None, release_worker=lambda *_a, **_k: None,
+                notify_worker=lambda *_a: None, now=NOW, term_times={},
+            )
+            self.assertEqual(len(starts), 1, (lines, bits))
+            self.assertIn('#18484|qa-sdet', starts[0])
+            self.assertIn('dual_verdict_needs_qa=18484', bits)
+
+            # Negative path: once qa-sdet IS live, a second pass must NOT double-verify.
+            live_qa = {'dispatchId': 'ctx_qa1', 'dispatchStatus': 'running', 'terminalState': 'active', 'title': '#18484|qa-sdet'}
+            _n2, lines2, _bits2 = fw.babysit_pass(
+                cfg, state, [secops_worker, live_qa], pr_fetch=lambda _r: [money_pr],
+                start_worker=lambda cmd: (starts.append(cmd), fw.BabysitStartResult(0, '', 'ctx_qa2', 'term_qa2'))[1],
+                pick=lambda _role, **_kw: {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}},
+                owner_check=lambda _pr, **_kw: None, release_worker=lambda *_a, **_k: None,
+                notify_worker=lambda *_a: None, now=NOW + 300, term_times={},
+            )
+            self.assertEqual(len(starts), 1, lines2)
+
+    def test_parked_verifier_auto_unparks_after_cooldown_once_settled_but_never_while_running(self):
+        pr = tier_pr(18441, BIG_CODE)
+        head = pr['headRefOid']
+        park_key = fw.park_id('verifier', REPO, 18441, head)
+        state = {
+            'parked': {
+                park_key: {
+                    'reason': 'operation_unknown on ctx_13ac689cc02c',
+                    'config_mtime': 1,
+                    'repo': REPO,
+                    'pr': 18441,
+                    'head': head,
+                    'dispatch_id': 'ctx_13ac689cc02c',
+                },
+            },
+        }
+        running_worker = {
+            'dispatchId': 'ctx_13ac689cc02c',
+            'dispatchStatus': 'running',
+            'terminalState': 'active',
+            'projection': {'liveness': {'verdict': 'live'}},
+        }
+        settled_worker = {
+            'dispatchId': 'ctx_13ac689cc02c',
+            'dispatchStatus': 'failed',
+            'workerState': 'failed',
+            'terminalState': 'released',
+        }
+        starts = []
+        with tempfile.TemporaryDirectory() as root:
+            cfg = tier_config(root)
+            cfg['config_mtime'] = 1
+
+            def run_once(workers):
+                return fw.babysit_pass(
+                    cfg, state, workers, pr_fetch=lambda _r: [pr],
+                    start_worker=lambda cmd: (starts.append(cmd), fw.BabysitStartResult(0, '', 'ctx_fresh', 'term_fresh'))[1],
+                    pick=lambda _role, **_kw: {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}},
+                    owner_check=lambda _pr, **_kw: None, release_worker=lambda *_a, **_k: None,
+                    notify_worker=lambda *_a: None, now=NOW, term_times={},
+                )
+
+            # Negative path: while dispatch is still running, never unpark (even across multiple passes).
+            for _ in range(2):
+                _n, lines, _bits = run_once([running_worker])
+                self.assertEqual(starts, [], lines)
+                self.assertTrue(any('action=skip parked' in line for line in lines), lines)
+
+            # Cooldown pass 1 once settled: stays parked and advances cooldown_passes to 1.
+            _n, lines, _bits = run_once([settled_worker])
+            self.assertEqual(starts, [], lines)
+            self.assertTrue(any('action=skip parked' in line for line in lines), lines)
+            self.assertEqual(state['parked'][park_key]['cooldown_passes'], 1)
+
+            # Pass 2 after cooldown: auto-unparks and starts a fresh verifier.
+            _n, lines, bits = run_once([settled_worker])
+            self.assertEqual(len(starts), 1, (lines, bits))
+            self.assertIn('verifier_unparked=18441', bits)
+            self.assertNotIn(park_key, state.get('parked', {}))
+
+
+class CleanupFollowupsTests(unittest.TestCase):
+    def test_issue_label_gate_overlap_refusal_removes_blocked_by_guidance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            body = '## Allowed files\n- src/shared.py\n'
+            (root / 'issue.json').write_text(json.dumps({'body': body, 'labels': [{'name': 'P1'}]}))
+            (root / 'inflight.json').write_text(json.dumps([
+                {'number': 55, 'body': body, 'labels': [{'name': 'status:進行中'}]},
+            ]))
+            (root / 'ready.json').write_text('[]')
+            (root / 'prs.json').write_text('[]')
+            gh = bin_dir / 'gh'
+            gh.write_text(
+                '#!/usr/bin/env bash\n'
+                'case "$1 $2" in\n'
+                '  "issue view") if printf "%s" "$*" | grep -q "\\-q \\.body"; then jq -r .body "$FAKE/issue.json"; else cat "$FAKE/issue.json"; fi ;;\n'
+                '  "issue list") if printf "%s" "$*" | grep -q "ready-for-agent"; then cat "$FAKE/ready.json"; else cat "$FAKE/inflight.json"; fi ;;\n'
+                '  "pr list") cat "$FAKE/prs.json" ;;\n'
+                '  *) exit 0 ;;\n'
+                'esac\n',
+                encoding='utf-8',
+            )
+            gh.chmod(0o755)
+            env = dict(os.environ, FAKE=str(root), FLEET_WATCH_CONFIG=str(root / 'missing.json'),
+                       PATH='%s%s%s' % (bin_dir, os.pathsep, os.environ['PATH']))
+            res = subprocess.run(
+                ['bash', str(SCRIPT_DIR / 'issue-label-gate.sh'), '--repo', 'acme/app', '--issue', '100', '--add-label', 'ready-for-agent'],
+                capture_output=True, text=True, env=env, check=False,
+            )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn('#55', res.stderr)
+        self.assertNotIn('Blocked by', res.stderr)
+
+    def test_take_over_coordinator_default_work_order_uses_auto_workers(self):
+        text = (SCRIPT_DIR / 'take-over-coordinator.sh').read_text(encoding='utf-8')
+        self.assertIn('"target_workers": "auto"', text)
+        self.assertIn('"max_workers": "auto"', text)
+        self.assertNotIn('"target_workers": 18', text)
+
+
+if __name__ == '__main__':
+    unittest.main()

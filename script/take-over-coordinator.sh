@@ -523,7 +523,7 @@ watch = section(cfg, "pr_watch")
 slugs = list(dict.fromkeys((scan.get("repos") or []) + (watch.get("repos") or []) + list(conf_repos)))
 watch.setdefault("repos", slugs)
 scan.setdefault("repos", slugs)
-cfg.setdefault("work_order", {"min_active": 12, "target_workers": 18, "max_workers": 18})
+cfg.setdefault("work_order", {"min_active": 12, "target_workers": "auto", "max_workers": "auto"})
 section(cfg, "backup")["stamp"] = os.path.join(env["TK_STATE"], ".sync-ok")
 
 # Local checkouts, as real paths (Orca and git worktrees report those).

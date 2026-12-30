@@ -17,6 +17,7 @@ import argparse
 import datetime as dt
 import importlib.util
 import json
+import math
 import os
 import pathlib
 import re
@@ -98,6 +99,8 @@ class GitHub:
     ready: int = 0  # open ready-for-agent issues in the repos read
     conflicts: list = field(default_factory=list)  # open PRs GitHub marks CONFLICTING
     conflicts_read: int = 0
+    open_prs_over_60m: list = field(default_factory=list)  # open non-draft PRs older than 60 minutes
+    pr_close_minutes: list = field(default_factory=list)  # close time in minutes for PRs merged in the 24h window
 
 
 def parse_audit(text, exit_code):
@@ -193,7 +196,7 @@ def read_github(repos, now):
             closed = gh_list(["issue", "list", "--repo", repo, "--state", "closed", "--search", f"closed:>={stamp}",
                               "--json", issue_fields], deadline)
             merged = gh_list(["pr", "list", "--repo", repo, "--state", "merged", "--search", f"merged:>={stamp}",
-                              "--json", "number,title,url,mergedAt,closingIssuesReferences"], deadline)
+                              "--json", "number,title,url,createdAt,mergedAt,closingIssuesReferences"], deadline)
         except RuntimeError as exc:
             result.notes.append(f"gh: {repo} was not read ({exc}).")
             continue
@@ -201,12 +204,21 @@ def read_github(repos, now):
         result.ready += sum(1 for row in opened if READY_LABEL in {label.get("name") for label in row.get("labels") or []})
         try:
             prs = gh_list(["pr", "list", "--repo", repo, "--state", "open", "--json",
-                           "number,title,url,headRefName,mergeable"], deadline)
+                           "number,title,url,headRefName,mergeable,createdAt,isDraft"], deadline)
         except RuntimeError as exc:
             result.notes.append(f"gh: open PRs in {repo} were not read for conflicts ({exc}).")
         else:
             result.conflicts_read += 1
             result.conflicts += [{**row, "repo": repo} for row in prs if row.get("mergeable") == "CONFLICTING"]
+            for row in prs:
+                if row.get("isDraft"):
+                    continue
+                created = parse_time(row.get("createdAt"))
+                if created is None:
+                    continue
+                age_minutes = (now - created).total_seconds() / 60.0
+                if age_minutes > 60.0:
+                    result.open_prs_over_60m.append({**row, "repo": repo, "age_minutes": age_minutes})
         if LIST_LIMIT in (len(opened), len(closed), len(merged)):
             result.notes.append(f"gh: {repo} hit the {LIST_LIMIT} row limit, so its counts may be low.")
         for row in opened + closed:
@@ -218,6 +230,15 @@ def read_github(repos, now):
     def in_window(value):
         moment = parse_time(value)
         return moment is not None and moment >= since
+
+    for row in pulls:
+        if not in_window(row.get("mergedAt")):
+            continue
+        created = parse_time(row.get("createdAt"))
+        merged_at = parse_time(row.get("mergedAt"))
+        if created is not None and merged_at is not None and merged_at >= created:
+            result.pr_close_minutes.append((merged_at - created).total_seconds() / 60.0)
+    result.open_prs_over_60m.sort(key=lambda row: -row["age_minutes"])
 
     result.filed = [row for row in issues.values()
                     if FILED_TITLE_RE.match(row["title"]) and in_window(row.get("createdAt"))]
@@ -278,6 +299,41 @@ def bottlenecks(audit, github, repos):
     return found
 
 
+def percentile(values, pct):
+    """Nearest-rank / linear percentile on a non-empty list of numbers."""
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    if pct == 50:
+        mid = len(ordered) // 2
+        if len(ordered) % 2 == 1:
+            return ordered[mid]
+        return (ordered[mid - 1] + ordered[mid]) / 2.0
+    rank = max(0, min(len(ordered) - 1, math.ceil((pct / 100.0) * len(ordered)) - 1))
+    return ordered[rank]
+
+
+def pr_close_time_lines(github):
+    out = []
+    if github.read == 0:
+        out.append("PR time-to-close (24h): unknown, gh could not be read.")
+    elif not github.pr_close_minutes:
+        out.append("PR time-to-close (24h): no merged PRs with timestamps in the last 24 hours.")
+    else:
+        median_m = round(percentile(github.pr_close_minutes, 50))
+        p90_m = round(percentile(github.pr_close_minutes, 90))
+        out.append(f"PR time-to-close (24h): median {median_m}m, P90 {p90_m}m (n={len(github.pr_close_minutes)}).")
+    if github.conflicts_read == 0:
+        out.append("Open PRs > 60m: unknown, open PRs could not be read.")
+    elif not github.open_prs_over_60m:
+        out.append("Open PRs > 60m: 0.")
+    else:
+        out.append(f"Open PRs > 60m: {len(github.open_prs_over_60m)}.")
+        for row in github.open_prs_over_60m[:TOP_BACKLOG]:
+            out.append(f"- {link(row)} ({int(row['age_minutes'])}m open)")
+    return out
+
+
 def capacity_lines(audit, github, repos):
     out = [f"Target: {CAPACITY_TARGET} Full capacity needs {READY_LABEL} at {READY_FLOOR} or more.", ""]
     if github.read == 0:
@@ -293,6 +349,7 @@ def capacity_lines(audit, github, repos):
                        f"until every repo is read ({github.read} of {len(repos)} read).")
     if github.conflicts_read == 0:
         out.append("Conflicting PRs: unknown, open PRs could not be read.")
+    out += pr_close_time_lines(github)
     found = bottlenecks(audit, github, repos)
     out += ["", f"Bottlenecks: {len(found)}", ""]
     out += bullets([f"`{name}` {evidence}. Fix: {remedy}." for name, evidence, remedy in found],

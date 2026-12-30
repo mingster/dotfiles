@@ -1688,6 +1688,8 @@ def newest_checks_comment(comments, head):
 
 def failing(pr):
     """The newest Checks receipt at this head decides, unless a status check failed after it; otherwise any failed status check."""
+    if _rollup_supersedes_checks_fail(pr):
+        return False
     head = pr.get('headRefOid') or ''
     return rs.status_rollup_failure_at_head(pr, head)
 
@@ -8454,13 +8456,59 @@ def issue_scan_sorted_eligible(issues):
     return sorted(rows, key=issue_scan_sort_key)
 
 
+_ROLLUP_BAD_CONCLUSIONS = frozenset(('FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'CANCELLED'))
+
+
+def _rollup_supersedes_checks_fail(pr):
+    """True when a stale Checks: FAIL comment at head is superseded by newer GitHub Checks/head-checks SUCCESS (#3279).
+
+    Fails closed (False) when the FAIL comment has no timestamp, any non-review check in statusCheckRollup is red or
+    cancelled, any relevant head check is not COMPLETED+SUCCESS, or no relevant SUCCESS check completed after the FAIL.
+    """
+    head = (pr.get('headRefOid') or '').strip()
+    if not head:
+        return False
+    comment = newest_checks_comment(pr.get('comments'), head)
+    if not comment or not _receipt_first_line(comment.get('body')).startswith('Checks: FAIL'):
+        return False
+    fail_at = _iso_epoch(comment.get('createdAt'))
+    if fail_at is None:
+        return False
+    rollup = [c for c in (pr.get('statusCheckRollup') or []) if isinstance(c, dict)]
+    if not rollup:
+        return False
+    relevant = []
+    for check in rollup:
+        check_head = (check.get('headSha') or '').strip()
+        if check_head and check_head != head:
+            continue
+        ctx = (check.get('context') or check.get('name') or '').lower()
+        conclusion = _check_conclusion(check)
+        if ctx != 'review' and conclusion in _ROLLUP_BAD_CONCLUSIONS:
+            return False
+        if _is_head_check(check):
+            relevant.append(check)
+    if not relevant:
+        return False
+    has_newer_success = False
+    for check in relevant:
+        conclusion = _check_conclusion(check)
+        status = _check_status(check)
+        if conclusion != 'SUCCESS' or status not in ('', 'COMPLETED'):
+            return False
+        completed_at = _iso_epoch(check.get('completedAt'))
+        if completed_at is not None and completed_at > fail_at:
+            has_newer_success = True
+    return has_newer_success
+
+
 def checks_pass_at_head(pr):
     head = pr.get('headRefOid') or ''
     kind = newest_checks_kind(pr.get('comments'), head)
     if kind == 'PASS':
         return True
     if kind == 'FAIL':
-        return False
+        return _rollup_supersedes_checks_fail(pr)
     rollup = [
         check for check in (pr.get('statusCheckRollup') or [])
         if isinstance(check, dict)
@@ -8475,7 +8523,7 @@ def checks_pass_at_head(pr):
 
 
 def checks_fail_at_head(pr):
-    return newest_checks_kind(pr.get('comments'), pr.get('headRefOid') or '') == 'FAIL'
+    return newest_checks_kind(pr.get('comments'), pr.get('headRefOid') or '') == 'FAIL' and not _rollup_supersedes_checks_fail(pr)
 
 
 def checks_receipt_at_head(pr):
@@ -9558,8 +9606,12 @@ def _paths_overlap_ignoring_shared(mine, theirs, config=None):
     return False
 
 
-def cross_pass_overlap_blocker(repo, row, claimed_issues=None, pr_rows=None, config=None):
-    """Return blocking issue/PR number if ``row``'s Allowed files overlap an active issue or open PR in ``repo``."""
+def cross_pass_overlap_blocker(repo, row, claimed_issues=None, pr_rows=None, config=None, is_fix_round=False):
+    """Return blocking issue/PR number if ``row``'s Allowed files overlap an active issue or open PR in ``repo``.
+
+    When ``is_fix_round`` is True, other failing PRs needing rework/fix-rounds are skipped so two failing PRs
+    touching overlapping files never deadlock each other (#3279).
+    """
     mine = issue_scan_allowed_paths(row)
     if not mine:
         return None
@@ -9584,6 +9636,8 @@ def cross_pass_overlap_blocker(repo, row, claimed_issues=None, pr_rows=None, con
         if own_pat and own_pat.search(str(pr_row.get('body') or '')):
             continue
         if own_num is not None and open_pr_for_issue([pr_row], own_num):
+            continue
+        if is_fix_round and (pr_has_unanswered_fail_at_head(pr_row) or rework_needed_at_head(pr_row)):
             continue
         files = pr_file_paths(pr_row)
         if files and _paths_overlap_ignoring_shared(mine, files, config):
@@ -11463,7 +11517,7 @@ _BUILDER_LINE_RE = re.compile(
 # "Builder: claude/sonnet (host)", the form some builders write instead (#1201).
 _BUILDER_SLASH_RE = re.compile(r'^Builder:\s*([A-Za-z0-9._-]+)/([A-Za-z0-9._:-]+)(?:\s.*)?$')
 _AGENT_ALIASES = {'agy': 'antigravity'}
-BABYSIT_PASS_CAP = 2
+BABYSIT_PASS_CAP = 8  # parallel verifier waves can drain up to 8 verifiers per pass (#3279)
 
 
 def _is_head_check(check):
@@ -11488,6 +11542,8 @@ def head_checks_status(pr):
     head = pr.get('headRefOid') or ''
     kind = newest_checks_kind(pr.get('comments'), head)
     if kind == 'FAIL':
+        if _rollup_supersedes_checks_fail(pr):
+            return 'SUCCESS'
         return 'FAILURE'
     if kind == 'PASS':
         return 'SUCCESS'
@@ -12256,12 +12312,19 @@ def start_cost(command):
 
 
 def floor_wave_start_cost(command):
-    """Cost for a floor-wave start: a command with no --agent may still pick Antigravity in worker-startup.sh (#3184)."""
-    if isinstance(command, (list, tuple)) and '--agent' in command:
-        index = command.index('--agent') + 1
-        if index < len(command):
-            return agent_start_cost(command[index])
-    return START_COST_AGY
+    """Cost for a floor-wave start: never stricter than start_cost(command) so under min_active never inverts (#3279)."""
+    return start_cost(command)
+
+
+def pr_close_start_fits(cost, config, workers, host_loads=None, waves_done=0):
+    """True when a PR-close start fits PASS_HARD_END and, after the first wave under min_active, leaves room for a builder wave (#3279)."""
+    if not start_fits_pass(cost):
+        return False
+    if waves_done >= 1 and _PASS_BEGAN is not None:
+        order = work_order_settings(config, host_loads=host_loads, workers=workers)
+        if order is not None and active_worker_count(workers) < order[0]:
+            return time.time() - _PASS_BEGAN + cost + START_COST_OTHER + START_TAIL <= PASS_HARD_END
+    return True
 
 
 PASS_HARD_END = 250.0  # the pass stops new work here, ahead of the automation's 280 s precheck timeout (#1838)
@@ -12326,7 +12389,21 @@ def start_allowed(cost):
     return time.time() - _PASS_BEGAN + cost <= START_FINISH_BY
 
 
-SHIP_PER_PASS = 3  # ship starts one pass makes; a ready PR past it is held for the next pass (#2524)
+def wave_size_cap(base_cost, floor_wave=False, max_wave=ISSUE_START_WAVE):
+    """Dynamic wave size cap that fits ``base_cost`` into the remaining pass budget instead of dropping a wave to 0 (#3279)."""
+    if _PASS_BEGAN is None:
+        return max_wave
+    elapsed = time.time() - _PASS_BEGAN
+    limit = PASS_KILL_LIMIT if floor_wave else PASS_HARD_END
+    headroom = limit - elapsed - START_TAIL - base_cost
+    if headroom < 0:
+        return 0
+    if headroom >= 10.0:
+        return max_wave
+    return min(max_wave, max(1, int(headroom // 2.0) + 1))
+
+
+SHIP_PER_PASS = 8  # ship starts one pass makes; a ready PR past it is held for the next pass (#2524, #3279)
 BUDGET_SKIP_ALERT = 3  # the same PR held for budget on this many passes in a row prints a `fill gap:` line (#2108)
 
 
@@ -12483,7 +12560,13 @@ def babysit_mark(state, repo, number, head, action):
 
 
 STARTUP_FAIL_DETAILS = ('agent_readiness', 'dispatch_input', 'process_exited')
-STARTUP_FAIL_RE = re.compile(r'terminal_exited|agent_not_in_foreground|agent_readiness|dispatch_input')
+STARTUP_FAIL_RE = re.compile(r'terminal_exited|agent_not_in_foreground|agent_readiness|dispatch_input|operation_unknown')
+_TRANSIENT_VERIFIER_PARK_RE = re.compile(
+    r'operation_unknown|consumer_fenced|timed out|terminal_exited|agent_readiness|dispatch_input'
+    r'|verifier (?:ended|failed at startup) twice',
+    re.I,
+)
+_DISPATCH_ID_IN_TEXT_RE = re.compile(r'\b(ctx_[A-Za-z0-9_-]+)\b')
 
 
 def startup_failure_text(text):
@@ -12569,9 +12652,11 @@ def _verifier_row_dead(worker):
 
 
 def _verifier_dispatch_active(state, by_id, repo, number, head):
-    """True when another recorded verifier dispatch for this PR head is still live or queued in the worker list."""
+    """True when another recorded qa verifier dispatch for this PR head is still live or queued in the worker list."""
     for did, row in (state.get('own_dispatches') or {}).items():
         if not isinstance(row, dict) or row.get('startup_handled') or row.get('parked'):
+            continue
+        if row.get('kind') == 'secops':
             continue
         if (row.get('repo'), row.get('pr'), row.get('head')) != (repo, number, head):
             continue
@@ -12579,6 +12664,16 @@ def _verifier_dispatch_active(state, by_id, repo, number, head):
             return True
         worker = by_id.get(did)
         if worker is not None and not _verifier_row_dead(worker) and worker_settled_kind(worker) != 'succeeded':
+            return True
+    return False
+
+
+def _has_qa_verifier_dispatch(state, repo, number, head):
+    """True when own_dispatches records a non-secops verifier dispatch for this PR head (#3279)."""
+    for row in (state.get('own_dispatches') or {}).values():
+        if not isinstance(row, dict) or row.get('kind') == 'secops':
+            continue
+        if (row.get('repo'), row.get('pr'), row.get('head')) == (repo, number, head):
             return True
     return False
 
@@ -12595,6 +12690,8 @@ def dead_verifier(state, workers, repo, number, head):
         return '', None
     for did, row in (state.get('own_dispatches') or {}).items():
         if not isinstance(row, dict) or row.get('startup_handled') or row.get('restarted') or row.get('parked'):
+            continue
+        if row.get('kind') == 'secops':
             continue
         if _dispatch_is_pending(state.get('stall_pending_start') or {}, did):
             continue
@@ -12764,6 +12861,14 @@ def live_verifier_worker(pr, workers, state=None, repo=None):
         if not isinstance(worker, dict) or not worker_row_is_live(worker):
             continue
         rec = own.get(worker.get('dispatchId')) if isinstance(own, dict) else None
+        if isinstance(rec, dict) and rec.get('kind') == 'secops':
+            continue
+        proj_role = ((worker.get('projection') or {}).get('role') or worker.get('role') or '').lower()
+        if proj_role == SECOPS_ROLE or any(
+            re.match(r'^#\d+\|secops-finops\b', str(worker.get(k) or '').strip())
+            for k in _VERIFIER_TITLE_KEYS
+        ):
+            continue
         if (isinstance(rec, dict) and rec.get('kind') == 'verifier' and number is not None
                 and rec.get('pr') == number and (repo is None or rec.get('repo') == repo)
                 and (not head_oid or not rec.get('head') or rec.get('head') == head_oid)):
@@ -13921,6 +14026,62 @@ def park_is_active(state, key, config):
     if current is not None and saved is not None and saved != current:
         parked.pop(key, None)
         return False
+    return True
+
+
+def maybe_unpark_settled_verifier(state, park_key, repo, number, head, workers, config):
+    """Auto-unpark a parked verifier after one cooldown pass once its failed dispatch is dead/settled (#3279).
+
+    Never unparks while a verifier dispatch for this PR head is still running, or for permanent non-dispatch errors
+    that have no transient Orca restart signature and no dead/settled dispatch.
+    """
+    parked = state.get('parked')
+    if not isinstance(parked, dict):
+        return False
+    entry = parked.get(park_key)
+    if not isinstance(entry, dict):
+        return False
+    by_id = {w.get('dispatchId'): w for w in workers or [] if isinstance(w, dict) and w.get('dispatchId')}
+    pr_stub = {'number': number, 'headRefOid': head}
+    if live_verifier_for_pr(pr_stub, workers, state, repo):
+        return False
+    dids = []
+    if entry.get('dispatch_id'):
+        dids.append(str(entry['dispatch_id']))
+    for found in _DISPATCH_ID_IN_TEXT_RE.findall(str(entry.get('reason') or '')):
+        if found not in dids:
+            dids.append(found)
+    for did, row in (state.get('own_dispatches') or {}).items():
+        if isinstance(row, dict) and row.get('kind') != 'secops' and (row.get('repo'), row.get('pr'), row.get('head')) == (repo, number, head):
+            if did not in dids:
+                dids.append(did)
+    has_settled_dispatch = False
+    for did in dids:
+        worker = by_id.get(did)
+        if worker is not None:
+            if not _verifier_row_dead(worker) and worker_settled_kind(worker) is None:
+                return False
+            has_settled_dispatch = True
+        elif by_id or entry.get('dispatch_id') == did or did in str(entry.get('reason') or ''):
+            has_settled_dispatch = True
+    transient_reason = bool(_TRANSIENT_VERIFIER_PARK_RE.search(str(entry.get('reason') or '')))
+    if not has_settled_dispatch and not transient_reason:
+        return False
+    auto_key = '%s#%s@%s' % (repo, number, head)
+    auto_book = state.setdefault('verifier_auto_unparked', {})
+    if int(auto_book.get(auto_key, 0)) >= 1:
+        return False
+    cooldown = int(entry.get('cooldown_passes') or 0)
+    if cooldown < 1:
+        entry['cooldown_passes'] = cooldown + 1
+        return False
+    parked.pop(park_key, None)
+    if isinstance(state.get('startup_retried'), dict):
+        state['startup_retried'].pop(park_key, None)
+    rec = babysit_record(state, repo, number)
+    if rec.get('head') == head and rec.get('action') == 'verifier':
+        state.get('babysit', {}).get(repo, {}).pop(str(number), None)
+    auto_book[auto_key] = int(auto_book.get(auto_key, 0)) + 1
     return True
 
 
@@ -15352,10 +15513,196 @@ def babysit_pass(
                     picks[key] = pick(role)
         return picks[key]
 
+    verifier_wave = []
+    verifier_waves_done = 0
+    queued_steps = 0
+    queued_count = 0
+
+    def flush_verifier_wave():
+        nonlocal started, verifier_waves_done, queued_steps, queued_count
+        if not verifier_wave:
+            return
+        batch, verifier_wave[:] = list(verifier_wave), []
+        queued_steps = 0
+        queued_count = 0
+        ready = []
+        max_cost = 0.0
+        for item in batch:
+            item_cost = agent_start_cost(item['agent'])
+            check_cost = item_cost if not ready else max(max_cost, item_cost) + START_COST_SHARED * len(ready)
+            if pr_close_start_fits(check_cost, config, workers, host_loads=pass_host_loads(), waves_done=verifier_waves_done):
+                ready.append(item)
+                max_cost = max(max_cost, item_cost)
+            elif item['kind'] == 'secops':
+                lines.append(_babysit_line(item['repo'], item['number'], item['head'], 'skip', 'secops-deadline'))
+            else:
+                lines.append(_babysit_line(item['repo'], item['number'], item['head'], 'skip', 'deadline'))
+                log_bits.append('start_deadline=%s' % item['number'])
+                held = budget_skip(state, 'verifier', item['repo'], item['number'], item['head'])
+                if held >= BUDGET_SKIP_ALERT:
+                    notices.append(budget_gap_line('verifier', item['repo'], item['number'], held))
+                if persist_state:
+                    persist_state()
+        if not ready:
+            return
+        verifier_waves_done += 1
+        wave_start = lambda command: start_worker(command)
+        probe_fence = False
+        if verifier_waves_done == 1 and len(ready) > 1:
+            first_cost = agent_start_cost(ready[0]['agent'])
+            rest_cost = max(agent_start_cost(item['agent']) for item in ready[1:]) + START_COST_SHARED * max(0, len(ready) - 2)
+            probe_fence = start_fits_pass(first_cost + rest_cost)
+        with coordinator_handle_env(config):
+            if probe_fence:
+                # Probe the first verifier start before fanning out when both fit, so a fenced coordinator skips the rest (#1199, #3279).
+                first_res = run_start_wave(wave_start, [ready[0]['command']])
+                rest_res = run_start_wave(wave_start, [item['command'] for item in ready[1:]])
+                results = first_res + rest_res
+            else:
+                results = run_start_wave(wave_start, [item['command'] for item in ready])
+        retry_indices = []
+        settled = []
+        errors = []
+        for idx, (item, (started_worker, error)) in enumerate(zip(ready, results)):
+            if error is not None:
+                errors.append(error)
+                continue
+            code, reason = start_result_parts(started_worker)
+            grok_verifier = (
+                item['kind'] == 'verifier' and item['agent'] == 'grok'
+                and 'consumer_fenced' not in (reason or '')
+            )
+            if (item['kind'] != 'secops' and code != 0 and code not in BABYSIT_DEFERRED_EXITS and not grok_verifier
+                    and startup_failure_text(reason) and startup_retry_taken(state, item['park_key'])):
+                log_bits.append('startup_retry=%s' % item['number'])
+                retry_indices.append(len(settled))
+            settled.append([item, started_worker])
+        if errors:
+            raise errors[0]
+        if retry_indices:
+            with coordinator_handle_env(config):
+                retry_results = run_start_wave(
+                    lambda command: start_worker(command),
+                    [settled[i][0]['command'] for i in retry_indices],
+                )
+            for pos, (retried_worker, error) in zip(retry_indices, retry_results):
+                if error is not None:
+                    raise error
+                settled[pos][1] = retried_worker
+        for item, started_worker in settled:
+            repo = item['repo']
+            pr_row = item['pr_row']
+            number = item['number']
+            head = item['head']
+            agent = item['agent']
+            model = item['model']
+            builder = item['builder']
+            detail = item['detail']
+            park_key = item['park_key']
+            code, reason = start_result_parts(started_worker)
+            if item['kind'] == 'secops':
+                if code != 0:
+                    suffix = ':' + reason if reason else ''
+                    if code in BABYSIT_DEFERRED_EXITS:
+                        lines.append(_babysit_line(repo, number, head, 'skip', 'secops-start-deferred'))
+                        log_bits.append('secops_deferred=%s%s' % (number, suffix))
+                        continue
+                    lines.append(_babysit_line(repo, number, head, 'skip', 'secops-start-failed'))
+                    log_bits.append('secops_start_fail=%s%s' % (number, suffix))
+                    if park_failure(
+                        state, park_key, reason, config, repo=repo, pr=number, head=head,
+                        dispatch_id=dispatch_id_from_start(started_worker),
+                    ):
+                        notices.append(park_notice('secops', '%s#%s' % (repo, number), reason))
+                    if persist_state:
+                        persist_state()
+                    continue
+                remember_started_dispatch(state, started_worker, 'secops', repo)
+                own = _own_row(state, dispatch_id_from_start(started_worker))
+                if own is not None:
+                    own.update(repo=repo, pr=number, head=head, agent=agent, model=model)
+                    if builder and len(builder) == 2 and builder[0] and builder[1]:
+                        own['builder_agent'] = builder[0]
+                        own['builder_model'] = builder[1]
+                    avoid_fam = _avoid_family(builder)
+                    if avoid_fam:
+                        own['avoid_family'] = avoid_fam
+                state.setdefault('secops_started', {})[item['mark_key']] = {'head': head, 'at': now}
+                started += 1
+                count_worker_started()
+                count_host_started('', config)
+                lines.append(_babysit_line(repo, number, head, 'secops', detail))
+                log_bits.append('secops=%s' % number)
+                if persist_state:
+                    persist_state()
+                continue
+            action = item['action']
+            step = item['step']
+            remote_host = item['remote_host']
+            headroom = item['headroom']
+            command = item['command']
+            grok_verifier = item['kind'] == 'verifier' and agent == 'grok' and 'consumer_fenced' not in (reason or '')
+            if code != 0:
+                suffix = ':' + reason if reason else ''
+                if grok_verifier:
+                    grok_fallback(state, repo, number, None if code in BABYSIT_DEFERRED_EXITS else reason or 'start failed',
+                                  file_issue)
+                    lines.append(_babysit_line(repo, number, head, 'skip', 'grok-fallback'))
+                    log_bits.append('grok_fallback=%s%s' % (number, suffix))
+                    if persist_state:
+                        persist_state()
+                    continue
+                if code in BABYSIT_DEFERRED_EXITS:
+                    lines.append(_babysit_line(repo, number, head, 'skip', 'start-deferred'))
+                    log_bits.append('start_deferred=%s%s' % (number, suffix))
+                    continue
+                lines.append(_babysit_line(repo, number, head, 'skip', 'start-failed'))
+                log_bits.append('start_fail=%s%s' % (number, suffix))
+                if standing_cfg['enabled'] and action == 'verifier':
+                    trial_event('start_fail', 'fresh', now=now, repo=repo, pr=number, head=head, reason=reason)
+                if park_failure(
+                    state, park_key, reason, config, repo=repo, pr=number, head=head,
+                    dispatch_id=dispatch_id_from_start(started_worker),
+                ):
+                    notices.append(handoff_notice(state, now, 'verifier', repo, number, reason, command, head))
+                if persist_state:
+                    persist_state()
+                continue
+            babysit_mark(state, repo, number, head, action)
+            if action == 'verifier':
+                remember_started_dispatch(state, started_worker, 'verifier', repo)
+                own = _own_row(state, dispatch_id_from_start(started_worker))
+                if own is not None:
+                    own.update(repo=repo, pr=number, head=head, agent=agent, model=model)
+                    if builder and len(builder) == 2 and builder[0] and builder[1]:
+                        own['builder_agent'] = builder[0]
+                        own['builder_model'] = builder[1]
+                    avoid_fam = _avoid_family(builder)
+                    if avoid_fam:
+                        own['avoid_family'] = avoid_fam
+                _verifier_head_bucket(state, repo)[str(number)] = head
+                if standing_cfg['enabled']:
+                    did = dispatch_id_from_start(started_worker)
+                    state.setdefault('fresh_verifiers', {})[did or '%s#%s@%s' % (repo, number, head)] = {
+                        'repo': repo, 'pr': number, 'head': head, 'started_at': now, 'headroom': headroom,
+                    }
+                    trial_event('start', 'fresh', now=now, dispatch_id=did, repo=repo, pr=number, head=head,
+                                headroom_pct='' if headroom is None else headroom)
+            started += step
+            count_worker_started()
+            count_host_started(remote_host or '', config)
+            gap = review_to_verifier_s(pr_row, head, now) if action == 'verifier' else None
+            lines.append(_babysit_line(repo, number, head, action, detail if gap is None else '%s review_to_verifier_s=%d' % (detail, gap)))
+            log_bits.append('%s=%s' % (action, number))
+            if gap is not None:
+                log_bits.append('review_to_verifier_s=%d' % gap)
+            if persist_state:
+                persist_state()
+
     def secops_lane(repo, pr_row, root, workers_now):
         """Start a secops-finops verifier beside the qa one when this PR needs that Verdict at its head (#2449).
         It shares the pass start counter with the qa lane, so both together stay within babysit.per_pass_cap."""
-        nonlocal started
+        nonlocal started, queued_steps, queued_count
         number, head = pr_row.get('number'), pr_row.get('headRefOid') or ''
         if not run_id or not from_terminal or not root:
             return
@@ -15393,7 +15740,7 @@ def babysit_pass(
         detail = 'agent=%s model=%s %s' % (agent, model, reason)
         if tag:
             detail = '%s %s' % (detail, tag)
-        if started >= cap:
+        if started + queued_steps >= cap:
             lines.append(_babysit_line(repo, number, head, 'skip', 'cap'))
             log_bits.append('cap')
             count_refused('host_cap')
@@ -15403,7 +15750,7 @@ def babysit_pass(
             started += 1
             return
         # Starts made earlier in this pass are not in the worker snapshot, so count them against the host cap.
-        if at_max_workers(config, workers_now, slack=1 - started):
+        if at_max_workers(config, workers_now, slack=1 - (started + queued_count)):
             lines.append(_babysit_line(repo, number, head, 'skip', 'secops-max-workers'))
             return
         if sibling_fetch is not None:
@@ -15420,46 +15767,25 @@ def babysit_pass(
         if live_state != 'OPEN':
             lines.append(_babysit_line(repo, number, head, 'skip', 'not-open' if live_state else 'state-unknown'))
             return
-        if not start_fits_pass(agent_start_cost(agent)):
+        item_cost = agent_start_cost(agent)
+        if verifier_wave:
+            wave_cost = max([agent_start_cost(x['agent']) for x in verifier_wave] + [item_cost]) + START_COST_SHARED * len(verifier_wave)
+            if len(verifier_wave) >= ISSUE_START_WAVE or not start_fits_pass(wave_cost):
+                flush_verifier_wave()
+        if not start_fits_pass(item_cost):
             lines.append(_babysit_line(repo, number, head, 'skip', 'secops-deadline'))
             return
         command = build_babysit_command(config, repo, pr_row, 'secops', agent, model, builder, tag)
         if command is None:
             lines.append(_babysit_line(repo, number, head, 'skip', 'no-root'))
             return
-        result = start_worker(command)
-        code, why = start_result_parts(result)
-        if code != 0:
-            suffix = ':' + why if why else ''
-            if code in BABYSIT_DEFERRED_EXITS:
-                lines.append(_babysit_line(repo, number, head, 'skip', 'secops-start-deferred'))
-                log_bits.append('secops_deferred=%s%s' % (number, suffix))
-                return
-            lines.append(_babysit_line(repo, number, head, 'skip', 'secops-start-failed'))
-            log_bits.append('secops_start_fail=%s%s' % (number, suffix))
-            if park_failure(state, park_key, why, config, repo=repo, pr=number, head=head):
-                notices.append(park_notice('secops', '%s#%s' % (repo, number), why))
-            if persist_state:
-                persist_state()
-            return
-        remember_started_dispatch(state, result, 'secops', repo)
-        own = _own_row(state, dispatch_id_from_start(result))
-        if own is not None:
-            own.update(repo=repo, pr=number, head=head, agent=agent, model=model)
-            if builder and len(builder) == 2 and builder[0] and builder[1]:
-                own['builder_agent'] = builder[0]
-                own['builder_model'] = builder[1]
-            avoid_fam = _avoid_family(builder)
-            if avoid_fam:
-                own['avoid_family'] = avoid_fam
-        state.setdefault('secops_started', {})[mark_key] = {'head': head, 'at': now}
-        started += 1
-        count_worker_started()
-        count_host_started('', config)
-        lines.append(_babysit_line(repo, number, head, 'secops', detail))
-        log_bits.append('secops=%s' % number)
-        if persist_state:
-            persist_state()
+        verifier_wave.append({
+            'kind': 'secops', 'repo': repo, 'pr_row': pr_row, 'number': number, 'head': head,
+            'agent': agent, 'model': model, 'builder': builder, 'detail': detail,
+            'park_key': park_key, 'mark_key': mark_key, 'command': command,
+        })
+        queued_steps += 1
+        queued_count += 1
 
     # A closed PR gets per PR work only when a live verifier names it, so a pass does not walk every closed PR (#1841).
     verifier_numbers, verifier_branches = live_verifier_claims(workers)
@@ -15558,47 +15884,71 @@ def babysit_pass(
                 notices.append(stale_role)
                 if persist_state:
                     persist_state()
+        qa_verdict_done = verdict_posted_for_head(pr_row)
+        secops_verdict_done = secops_verdict_at_head(pr_row)
         # Verify entry: green Checks and Review PASS at head. The secops verifier runs beside qa-sdet, never instead (#2449).
         # It sits before the per head record below, which skips a head whose qa verifier already started.
         if (head_checks_status(pr_row) == 'SUCCESS' and review_passed_at_head(pr_row)
-                and not secops_verdict_at_head(pr_row)
+                and not secops_verdict_done
                 and not rework_needed_at_head(pr_row, None, repo, repo_root=repo_root)):
             secops_lane(repo, pr_row, root, workers)
         record = babysit_record(state, repo, number)
         reported = record.get('head') == head and record.get('action') == 'report'
         if record.get('head') == head and record.get('action') and not reported:
-            failed_did, failed_row = '', None
-            if (record.get('action') == 'verifier' and not dry_run and not verdict_posted_for_head(pr_row)
-                    and not live_verifier_for_pr(pr_row, workers, state, repo)):
-                failed_did, failed_row = dead_verifier(state, workers, repo, number, head)
-            if failed_did:
-                # The verifier died with no Verdict: release it, then start one fresh verifier. A second
-                # death parks the PR (#1221, #1932).
-                _own_row(state, failed_did)['startup_handled'] = True
-                if failed_row is not None:
-                    release_worker(row_for_dispatch(workers, failed_did))
-                park_key = park_id('verifier', repo, number, head)
-                # A dispatch that is itself a stall restart already was the one retry.
-                if _own_row(state, failed_did).get('agent') == 'grok':
-                    # The fresh verifier takes the next family and does not use up the one retry (ADR 0003).
-                    grok_fallback(state, repo, number, 'verifier ended with no Verdict', file_issue)
-                    state['babysit'][repo].pop(str(number), None)
-                    log_bits.append('grok_fallback=%s' % number)
-                elif not _own_row(state, failed_did).get('retry_of') and startup_retry_taken(state, park_key):
-                    state['babysit'][repo].pop(str(number), None)
-                    log_bits.append('verifier_startup_retry=%s' % number)
-                else:
-                    reason = ('verifier failed at startup twice' if worker_startup_failed(failed_row)
-                              else 'verifier ended twice with no Verdict')
-                    lines.append(_babysit_line(repo, number, head, 'skip', 'start-failed'))
-                    if park_failure(state, park_key, reason, config, repo=repo, pr=number, head=head):
-                        notices.append(park_notice('verifier', '%s#%s' % (repo, number), reason, None))
+            if record.get('action') == 'secops':
+                # Track qa-sdet and secops-finops separately: a secops record never blocks qa-sdet (#3279).
+                if not dry_run:
+                    state.get('babysit', {}).get(repo, {}).pop(str(number), None)
+                log_bits.append('dual_verdict_needs_qa=%s' % number)
+            else:
+                failed_did, failed_row = '', None
+                if (record.get('action') == 'verifier' and not dry_run and not qa_verdict_done
+                        and not live_verifier_for_pr(pr_row, workers, state, repo)):
+                    failed_did, failed_row = dead_verifier(state, workers, repo, number, head)
+                if failed_did:
+                    # The verifier died with no Verdict: release it, then start one fresh verifier. A second
+                    # death parks the PR (#1221, #1932).
+                    _own_row(state, failed_did)['startup_handled'] = True
+                    if failed_row is not None:
+                        release_worker(row_for_dispatch(workers, failed_did))
+                    park_key = park_id('verifier', repo, number, head)
+                    # A dispatch that is itself a stall restart already was the one retry.
+                    if _own_row(state, failed_did).get('agent') == 'grok':
+                        # The fresh verifier takes the next family and does not use up the one retry (ADR 0003).
+                        grok_fallback(state, repo, number, 'verifier ended with no Verdict', file_issue)
+                        state['babysit'][repo].pop(str(number), None)
+                        log_bits.append('grok_fallback=%s' % number)
+                    elif not _own_row(state, failed_did).get('retry_of') and startup_retry_taken(state, park_key):
+                        state['babysit'][repo].pop(str(number), None)
+                        log_bits.append('verifier_startup_retry=%s' % number)
+                    else:
+                        reason = ('verifier failed at startup twice' if worker_startup_failed(failed_row)
+                                  else 'verifier ended twice with no Verdict')
+                        lines.append(_babysit_line(repo, number, head, 'skip', 'start-failed'))
+                        if park_failure(
+                            state, park_key, reason, config, repo=repo, pr=number, head=head,
+                            dispatch_id=failed_did,
+                        ):
+                            notices.append(park_notice('verifier', '%s#%s' % (repo, number), reason, None))
+                        if persist_state:
+                            persist_state()
+                        continue
+                elif (record.get('action') == 'verifier' and not dry_run and secops_verdict_done
+                      and not qa_verdict_done and not live_verifier_for_pr(pr_row, workers, state, repo)
+                      and not _has_qa_verifier_dispatch(state, repo, number, head)):
+                    # Dual-verdict PR where secops-finops posted PASS but no qa-sdet dispatch ever ran (#3279).
+                    state.get('babysit', {}).get(repo, {}).pop(str(number), None)
+                    log_bits.append('dual_verdict_needs_qa=%s' % number)
+                elif (record.get('action') == 'verifier' and not dry_run and not qa_verdict_done
+                      and park_is_active(state, park_id('verifier', repo, number, head), config)
+                      and maybe_unpark_settled_verifier(
+                          state, park_id('verifier', repo, number, head), repo, number, head, workers, config)):
+                    log_bits.append('verifier_unparked=%s' % number)
                     if persist_state:
                         persist_state()
+                else:
+                    lines.append(_babysit_line(repo, number, head, 'skip', 'already'))
                     continue
-            else:
-                lines.append(_babysit_line(repo, number, head, 'skip', 'already'))
-                continue
         try:
             owner = owner_check(pr_row, repo_root=repo_root)
         except TypeError:
@@ -15695,11 +16045,18 @@ def babysit_pass(
             continue
         park_key = park_id('verifier', repo, number, head)
         if park_is_active(state, park_key, config):
-            lines.append(_babysit_line(repo, number, head, 'skip', 'parked'))
-            continue
+            if not dry_run and maybe_unpark_settled_verifier(state, park_key, repo, number, head, workers, config):
+                log_bits.append('verifier_unparked=%s' % number)
+                if persist_state:
+                    persist_state()
+            else:
+                if not dry_run and persist_state:
+                    persist_state()
+                lines.append(_babysit_line(repo, number, head, 'skip', 'parked'))
+                continue
         # A tier 1 verifier is outside the per pass cap (#1730).
         step = 0 if kind == 'verifier' and pr_tier(pr_row) == 1 else 1
-        if started >= cap and step:
+        if started + queued_steps >= cap and step:
             lines.append(_babysit_line(repo, number, head, 'skip', 'cap'))
             log_bits.append('cap')
             count_refused('host_cap')
@@ -15776,6 +16133,7 @@ def babysit_pass(
         headroom = _pick_headroom(picked)
         if kind == 'verifier' and standing_cfg['enabled'] and agent == 'antigravity' \
                 and not remote_host and (repo, number) not in standing_failed:
+            flush_verifier_wave()
             routed = standing_route(
                 config, state, workers, repo, pr_row, builder, tag, open_prs, standing_io, start_worker,
                 release_worker, now, term_times, log_bits, headroom,
@@ -15793,7 +16151,9 @@ def babysit_pass(
                     persist_state()
                 continue
         # A verifier for a Review PASS head may take one seat over work_order.max_workers, so merges are not blocked (#1957).
-        if kind == 'verifier' and at_max_workers(config, workers, slack=1 if review_passed_at_head(pr_row) else 0, host_loads=pass_host_loads()):
+        if kind == 'verifier' and at_max_workers(
+            config, workers, slack=(1 if review_passed_at_head(pr_row) else 0) - queued_count, host_loads=pass_host_loads(),
+        ):
             lines.append(_babysit_line(repo, number, head, 'skip', 'max-workers'))
             log_bits.append('max_workers=%s' % number)
             count_refused(MAX_WORKERS_REASON)
@@ -15802,72 +16162,31 @@ def babysit_pass(
         if command is None:
             lines.append(_babysit_line(repo, number, head, 'skip', 'no-root'))
             continue
-        # No start_allowed hold here: a verifier starts on Review PASS within the usage gate and host caps (owner 2026-11-25, #1838).
-        # start_fits_pass above still holds a start that would end past PASS_HARD_END (#1820).
-        started_worker = start_worker(command)
-        code, reason = start_result_parts(started_worker)
-        # An Orca fence on fleet-watch's own terminal (#1170) is not a provider fault: it parks and hands off as before.
-        grok_verifier = kind == 'verifier' and agent == 'grok' and 'consumer_fenced' not in (reason or '')
-        if (code != 0 and code not in BABYSIT_DEFERRED_EXITS and not grok_verifier
-                and startup_failure_text(reason) and startup_retry_taken(state, park_key)):
-            log_bits.append('startup_retry=%s' % number)
-            started_worker = start_worker(command)
-            code, reason = start_result_parts(started_worker)
-        if code != 0:
-            suffix = ':' + reason if reason else ''
-            if grok_verifier:
-                # No park: the next pass starts this PR on the next family. A deferred start files no issue.
-                grok_fallback(state, repo, number, None if code in BABYSIT_DEFERRED_EXITS else reason or 'start failed',
-                              file_issue)
-                lines.append(_babysit_line(repo, number, head, 'skip', 'grok-fallback'))
-                log_bits.append('grok_fallback=%s%s' % (number, suffix))
-                if persist_state:
-                    persist_state()
-                continue
-            if code in BABYSIT_DEFERRED_EXITS:
-                # The usage gate or host placement said wait. That is not a failed start, so the next pass retries.
-                lines.append(_babysit_line(repo, number, head, 'skip', 'start-deferred'))
-                log_bits.append('start_deferred=%s%s' % (number, suffix))
-                continue
-            lines.append(_babysit_line(repo, number, head, 'skip', 'start-failed'))
-            log_bits.append('start_fail=%s%s' % (number, suffix))
-            if standing_cfg['enabled'] and action == 'verifier':
-                trial_event('start_fail', 'fresh', now=now, repo=repo, pr=number, head=head, reason=reason)
-            if park_failure(state, park_key, reason, config, repo=repo, pr=number, head=head):
-                notices.append(handoff_notice(state, now, 'verifier', repo, number, reason, command, head))
-            continue
-        # The cached pick was read before this start, so the rest of the pass counts the Grok slot as taken.
+        item_cost = agent_start_cost(agent)
+        if verifier_wave:
+            wave_cost = max([agent_start_cost(x['agent']) for x in verifier_wave] + [item_cost]) + START_COST_SHARED * len(verifier_wave)
+            if len(verifier_wave) >= ISSUE_START_WAVE or not start_fits_pass(wave_cost):
+                flush_verifier_wave()
+                if not start_fits_pass(item_cost):
+                    lines.append(_babysit_line(repo, number, head, 'skip', 'deadline'))
+                    log_bits.append('start_deadline=%s' % number)
+                    held = budget_skip(state, 'verifier', repo, number, head)
+                    if held >= BUDGET_SKIP_ALERT:
+                        notices.append(budget_gap_line('verifier', repo, number, held))
+                    if persist_state:
+                        persist_state()
+                    continue
+        # Reserve the Grok slot immediately so a sibling PR in the same wave cannot also pick Grok.
         grok_taken = grok_taken or (kind == 'verifier' and agent == 'grok')
-        babysit_mark(state, repo, number, head, action)
-        if action == 'verifier':
-            remember_started_dispatch(state, started_worker, 'verifier', repo)
-            own = _own_row(state, dispatch_id_from_start(started_worker))
-            if own is not None:
-                own.update(repo=repo, pr=number, head=head, agent=agent, model=model)
-                if builder and len(builder) == 2 and builder[0] and builder[1]:
-                    own['builder_agent'] = builder[0]
-                    own['builder_model'] = builder[1]
-                avoid_fam = _avoid_family(builder)
-                if avoid_fam:
-                    own['avoid_family'] = avoid_fam
-            _verifier_head_bucket(state, repo)[str(number)] = head
-            if standing_cfg['enabled']:
-                did = dispatch_id_from_start(started_worker)
-                state.setdefault('fresh_verifiers', {})[did or '%s#%s@%s' % (repo, number, head)] = {
-                    'repo': repo, 'pr': number, 'head': head, 'started_at': now, 'headroom': headroom,
-                }
-                trial_event('start', 'fresh', now=now, dispatch_id=did, repo=repo, pr=number, head=head,
-                            headroom_pct='' if headroom is None else headroom)
-        started += step
-        count_worker_started()
-        count_host_started(remote_host or '', config)
-        gap = review_to_verifier_s(pr_row, head, now) if action == 'verifier' else None
-        lines.append(_babysit_line(repo, number, head, action, detail if gap is None else '%s review_to_verifier_s=%d' % (detail, gap)))
-        log_bits.append('%s=%s' % (action, number))
-        if gap is not None:
-            log_bits.append('review_to_verifier_s=%d' % gap)
-        if persist_state:
-            persist_state()
+        verifier_wave.append({
+            'kind': kind, 'action': action, 'repo': repo, 'pr_row': pr_row, 'number': number, 'head': head,
+            'agent': agent, 'model': model, 'builder': builder, 'detail': detail,
+            'park_key': park_key, 'step': step, 'remote_host': remote_host,
+            'headroom': headroom, 'command': command,
+        })
+        queued_steps += step
+        queued_count += 1
+    flush_verifier_wave()
     return notices, lines, log_bits
 
 
@@ -16923,14 +17242,138 @@ def _issue_scan_pass(
     needs_elon = (config.get('worker_stall') or {}).get('needs_elon_label', 'needs-elon')
     needs_redesign = (config.get('worker_stall') or {}).get('needs_redesign_label', 'needs-redesign')
     ship_heads = state.setdefault('issue_scan_ship', {})
+    ship_pending_map = state.setdefault('issue_scan_ship_pending', {})
     rework_heads = state.setdefault('issue_scan_rework', {})
     rework_pending = state.setdefault('issue_scan_rework_pending', {})
+    rework_pending_at_map = state.setdefault('issue_scan_rework_pending_at', {})
     rework_rounds = state.setdefault('issue_scan_rework_rounds', {})
     rework_escalated = state.setdefault('issue_scan_rework_escalated', {})
     if workflow_watch_prior is None:
         workflow_watch_prior = state.get('workflow_watch') or {}
 
     listed = {}
+    rework_wave = []
+    rework_waves_done = 0
+
+    def _rework_waiting_items():
+        return [IssueStart(item['repo'], None, item['command'], item['placement'], None, item['cost'], None, 'rework')
+                for item in rework_wave]
+
+    def flush_rework_wave():
+        nonlocal extra_starts, rework_waves_done
+        if not rework_wave:
+            return
+        batch, rework_wave[:] = list(rework_wave), []
+        ready = []
+        max_cost = 0.0
+        for item in batch:
+            item_cost = start_cost(item['command'])
+            check_cost = item_cost if not ready else max(max_cost, item_cost) + START_COST_SHARED * len(ready)
+            if pr_close_start_fits(check_cost, config, workers, host_loads=effective_loads, waves_done=rework_waves_done):
+                ready.append(item)
+                max_cost = max(max_cost, item_cost)
+            else:
+                log_bits.append('rework_budget=%d' % item['pr_num'])
+        if not ready:
+            return
+        rework_waves_done += 1
+        for item in ready:
+            item['pending'][item['head']] = True
+            item['pending_at'][item['head']] = now
+        if persist_state:
+            persist_state()
+        tried_by_pr = {}
+        active_batch = ready
+        while active_batch:
+            with coordinator_handle_env(config):
+                results = run_start_wave(lambda cmd: start_worker(cmd), [item['command'] for item in active_batch])
+            retry_batch = []
+            errors = []
+            for idx, (item, (started_worker, error)) in enumerate(zip(active_batch, results)):
+                if error is not None:
+                    item['pending'].pop(item['head'], None)
+                    item['pending_at'].pop(item['head'], None)
+                    errors.append(error)
+                    continue
+                code, reason = start_result_parts(started_worker)
+                pr_num = item['pr_num']
+                repo = item['repo']
+                head = item['head']
+                pr_row = item['pr_row']
+                root = item['root']
+                seen = item['seen']
+                pending = item['pending']
+                pending_at_repo = item['pending_at']
+                rounds = item['rounds']
+                pr_key = item['pr_key']
+                park_key = item['park_key']
+                rework_placement = item['placement']
+                command = item['command']
+                if code != 0 and pr_branch_checked_out_refusal(reason) and spill_hosts:
+                    tried = tried_by_pr.setdefault((repo, pr_num), set())
+                    tried.add(rework_placement[0] if rework_placement else host)
+                    next_waiting = [
+                        IssueStart(x['repo'], None, x['command'], x['placement'], None, x['cost'], None, 'rework')
+                        for x in active_batch[idx + 1:] + retry_batch
+                    ]
+                    next_placement, *_ = place_on_remote(repo, waiting_items=next_waiting, exclude_hosts=tried)
+                    if next_placement is not None:
+                        next_cmd = _command_for_remote_pr_host(command, repo, next_placement[0])
+                        if '--pr' not in next_cmd:
+                            if '--base-branch' in next_cmd:
+                                bi = next_cmd.index('--base-branch')
+                                del next_cmd[bi:bi + 2]
+                            next_cmd += ['--pr', str(pr_num)]
+                        if start_fits_pass(start_cost(next_cmd)):
+                            retry_batch.append(dict(item, command=next_cmd, placement=next_placement))
+                            continue
+                if code in BABYSIT_DEFERRED_EXITS or (code != 0 and (
+                        refusal_token(reason) == 'usage_gate' or start_gate_refusal(reason)
+                        or transient_overlap_refusal(reason))):
+                    pending.pop(head, None)
+                    pending_at_repo.pop(head, None)
+                    if persist_state:
+                        persist_state()
+                    suffix = ':%s' % reason if reason else ''
+                    log_bits.append('rework_deferred=%d%s' % (pr_num, suffix))
+                    continue
+                if code == 0:
+                    remember_started_dispatch(state, started_worker, 'rework', repo)
+                    seen[head] = True
+                    pending.pop(head, None)
+                    pending_at_repo.pop(head, None)
+                    conflict_only = (
+                        pr_has_conflict(pr_row, repo_root=root)
+                        and not pr_has_unresolved_threads(pr_row)
+                        and not review_failed_at_head(pr_row)
+                        and not pr_red_check_in_diff(pr_row, workflow_watch_prior, repo)
+                    )
+                    if not conflict_only:
+                        rounds[pr_key] = rounds.get(pr_key, 0) + 1
+                    if rework_placement:
+                        pass_starts[rework_placement[0]] = pass_starts.get(rework_placement[0], 0) + 1
+                        count_host_started(rework_placement[0], config)
+                    else:
+                        extra_starts += 1
+                        count_host_started(host, config)
+                    notices.append('rework %s #%d %s' % (repo, pr_num, head[:8]))
+                    log_bits.append('rework_start=%s' % head[:8])
+                    count_worker_started()
+                    if persist_state:
+                        persist_state()
+                else:
+                    pending.pop(head, None)
+                    pending_at_repo.pop(head, None)
+                    if park_failure(state, park_key, reason, config, repo=repo, pr=pr_num, head=head):
+                        notices.append(handoff_notice(state, now, 'rework', repo, pr_num, reason, command, head))
+                    if persist_state:
+                        persist_state()
+                    suffix = ':%s' % reason if reason else ''
+                    log_bits.append('rework_fail=%d%s' % (pr_num, suffix))
+            if errors:
+                raise errors[0]
+            active_batch = retry_batch
+
     for repo in pr_repos:
         if deadline_hit(log_bits, 'issue_scan_deadline'):
             break
@@ -16942,9 +17385,11 @@ def _issue_scan_pass(
             state, repo, prs, workers, config, notify_worker, notices, persist_state)
         root = _issue_scan_repo_root(config, repo)
         shipped = ship_heads.setdefault(repo, {})
+        ship_pending = ship_pending_map.setdefault(repo, {})
         ship_retries = state.setdefault('issue_scan_ship_retry', {}).setdefault(repo, {})
         seen = rework_heads.setdefault(repo, {})
         pending = rework_pending.setdefault(repo, {})
+        pending_at_repo = rework_pending_at_map.setdefault(repo, {})
         rounds = rework_rounds.setdefault(repo, {})
         escalated = rework_escalated.setdefault(repo, {})
         fail_noted = state.setdefault('issue_scan_fail_noted', {}).setdefault(repo, {})
@@ -17026,6 +17471,13 @@ def _issue_scan_pass(
                     shipped[head] = gate  # recorded before #2346: adopt it, so a deploy does not re-ship every head
                     if persist_state:
                         persist_state()
+                # Self-heal a ship mark left in flight by a killed pass after ISSUE_PENDING_STALE_SECONDS (#3279).
+                if head in ship_pending and now - float(ship_pending[head]) >= ISSUE_PENDING_STALE_SECONDS:
+                    ship_pending.pop(head, None)
+                    shipped.pop(head, None)
+                    log_bits.append('ship_pending_cleared=%d' % pr_num)
+                    if persist_state:
+                        persist_state()
                 if shipped.get(head) == gate and not ship_retry_due(ship_retries, pr_num, head, now):
                     continue
                 # The verifier ships right after its PASS (#1679). This fallback waits 15 minutes for it.
@@ -17053,9 +17505,13 @@ def _issue_scan_pass(
                 budget_skip_clear(state, 'ship', repo, pr_num)
                 ships_this_pass += 1
                 shipped[head] = gate
+                ship_pending[head] = now
                 if persist_state:
                     persist_state()
-                code, reason = start_result_parts(start_worker(command))
+                try:
+                    code, reason = start_result_parts(start_worker(command))
+                finally:
+                    ship_pending.pop(head, None)
                 retry = ship_retries.get(str(pr_num)) or {}
                 tries = (retry.get('tries', 0) if retry.get('head') == head else 0) + 1
                 if ship_failure_transient(code, reason):
@@ -17183,7 +17639,20 @@ def _issue_scan_pass(
                 if not mailed:
                     log_bits.append('rework_fail_digest=%d' % pr_num)
                 continue
-            if seen.get(head) or pending.get(head):
+            # Self-heal a rework pending mark left by a killed pass after 10 minutes with no live fix worker (#3279).
+            if pending.get(head):
+                rw_since = float(pending_at_repo.setdefault(head, now))
+                if now - rw_since >= ISSUE_PENDING_STALE_SECONDS and not pr_has_live_fix_worker(workers, pr_row):
+                    pending.pop(head, None)
+                    pending_at_repo.pop(head, None)
+                    log_bits.append('rework_pending_cleared=%d' % pr_num)
+                    if persist_state:
+                        persist_state()
+                else:
+                    if persist_state:
+                        persist_state()
+                    continue
+            if seen.get(head):
                 continue
             pr_key = str(pr_num)
             if escalated.get(pr_key):
@@ -17235,15 +17704,18 @@ def _issue_scan_pass(
             if has_live_fix:
                 log_bits.append('rework_live=%d' % pr_num)
                 continue
-            if at_max_workers(config, workers, host_loads=effective_loads):
+            if at_max_workers(config, workers, slack=-len(rework_wave), host_loads=effective_loads):
                 log_bits.append('rework_max_workers=%d' % pr_num)
                 count_refused(MAX_WORKERS_REASON)
                 continue
             rework_placement = None
-            local_why = local_block_reason()
+            rework_local_waiting = sum(1 for item in rework_wave if not item['placement'])
+            local_why = local_block_reason(rework_local_waiting)
             if local_why is not None:
                 if spill_hosts:
-                    rework_placement, _rw_unmapped, _rw_agy, rw_refusals = place_on_remote(repo)
+                    rework_placement, _rw_unmapped, _rw_agy, rw_refusals = place_on_remote(
+                        repo, waiting_items=_rework_waiting_items(),
+                    )
                     if rework_placement is None:
                         count_local_refusal_once()
                         for tok in rw_refusals:
@@ -17269,74 +17741,23 @@ def _issue_scan_pass(
             if live_start_title(command, workers):
                 log_bits.append('rework_live=%d' % pr_num)
                 continue
-            if not start_allowed(start_cost(command)):
+            rework_cost = start_cost(command)
+            if rework_wave:
+                wave_cost = max([item['cost'] for item in rework_wave] + [rework_cost]) + START_COST_SHARED * len(rework_wave)
+                if len(rework_wave) >= ISSUE_START_WAVE or not start_fits_pass(wave_cost):
+                    flush_rework_wave()
+            # Exempt PR rework from START_FINISH_BY; gate only against PASS_HARD_END via start_fits_pass (#3279).
+            if not start_fits_pass(rework_cost):
                 log_bits.append('rework_budget=%d' % pr_num)
                 continue
-            pending[head] = True
-            if persist_state:
-                persist_state()
-            tried_rework_hosts = set()
-            while True:
-                started_worker = start_worker(command)
-                code, reason = start_result_parts(started_worker)
-                if code != 0 and pr_branch_checked_out_refusal(reason) and spill_hosts:
-                    tried_rework_hosts.add(rework_placement[0] if rework_placement else host)
-                    next_placement, *_ = place_on_remote(repo, exclude_hosts=tried_rework_hosts)
-                    if next_placement is None:
-                        break
-                    next_cmd = _command_for_remote_pr_host(command, repo, next_placement[0])
-                    if '--pr' not in next_cmd:
-                        if '--base-branch' in next_cmd:
-                            idx = next_cmd.index('--base-branch')
-                            del next_cmd[idx:idx + 2]
-                        next_cmd += ['--pr', str(pr_num)]
-                    if not start_allowed(start_cost(next_cmd)):
-                        break
-                    rework_placement = next_placement
-                    command = next_cmd
-                    continue
-                break
-            if code in BABYSIT_DEFERRED_EXITS or (code != 0 and (
-                    refusal_token(reason) == 'usage_gate' or start_gate_refusal(reason)
-                    or transient_overlap_refusal(reason))):
-                pending.pop(head, None)
-                if persist_state:
-                    persist_state()
-                suffix = ':%s' % reason if reason else ''
-                log_bits.append('rework_deferred=%d%s' % (pr_num, suffix))
-                continue
-            if code == 0:
-                remember_started_dispatch(state, started_worker, 'rework', repo)
-                seen[head] = True
-                pending.pop(head, None)
-                conflict_only = (
-                    pr_has_conflict(pr_row, repo_root=root)
-                    and not pr_has_unresolved_threads(pr_row)
-                    and not review_failed_at_head(pr_row)
-                    and not pr_red_check_in_diff(pr_row, workflow_watch_prior, repo)
-                )
-                if not conflict_only:
-                    rounds[pr_key] = rounds.get(pr_key, 0) + 1
-                if rework_placement:
-                    pass_starts[rework_placement[0]] = pass_starts.get(rework_placement[0], 0) + 1
-                    count_host_started(rework_placement[0], config)
-                else:
-                    extra_starts += 1
-                    count_host_started(host, config)
-                notices.append('rework %s #%d %s' % (repo, pr_num, head[:8]))
-                log_bits.append('rework_start=%s' % head[:8])
-                count_worker_started()
-                if persist_state:
-                    persist_state()
-            else:
-                pending.pop(head, None)
-                if park_failure(state, park_key, reason, config, repo=repo, pr=pr_num, head=head):
-                    notices.append(handoff_notice(state, now, 'rework', repo, pr_num, reason, command, head))
-                if persist_state:
-                    persist_state()
-                suffix = ':%s' % reason if reason else ''
-                log_bits.append('rework_fail=%d%s' % (pr_num, suffix))
+            rework_wave.append({
+                'repo': repo, 'pr_row': pr_row, 'pr_num': pr_num, 'head': head, 'root': root,
+                'seen': seen, 'pending': pending, 'pending_at': pending_at_repo, 'rounds': rounds, 'pr_key': pr_key,
+                'park_key': park_key, 'placement': rework_placement, 'command': command,
+                'cost': rework_cost,
+            })
 
+    flush_rework_wave()
     prune_closed_maps(state, listed, {})
 
     if explicit_off:
@@ -17556,11 +17977,14 @@ def _issue_scan_pass(
                 park_why = (state.get('parked', {}).get(park_key) or {}).get('reason')
                 note_issue_skip(state, now, repo, row['number'], 'parked %s' % park_why if park_why else 'parked')
                 continue
-            if overlap_hold(state, repo, row, listed[repo]):
+            if fix_round_pr is None and overlap_hold(state, repo, row, listed[repo]):
                 # check-issue-overlap refused this brief against these PRs: no start time until either changes (#2062).
                 defer_issue(state, now, repo, row['number'], 'overlap_held', deferred, notices, log_bits, persist_state)
                 continue
-            overlap_blocker = cross_pass_overlap_blocker(repo, row, claimed_by_repo.get(repo, []), listed.get(repo), config)
+            overlap_blocker = cross_pass_overlap_blocker(
+                repo, row, claimed_by_repo.get(repo, []), listed.get(repo), config,
+                is_fix_round=fix_round_pr is not None,
+            )
             if overlap_blocker is not None:
                 log_bits.append('issue_start_overlap=%d' % overlap_blocker)
                 note_issue_skip(state, now, repo, row['number'], 'overlap #%d' % overlap_blocker)
@@ -17800,18 +18224,24 @@ def _issue_scan_pass(
         """True when the waiting starts have to finish before this issue is looked at."""
         labelled = issue_scan_route(row)
         picks_here = labelled is not None and not is_builder_scan_role(labelled[0])
-        wave_cap = ISSUE_START_WAVE - 1 if refill_can_join_wave() else ISSUE_START_WAVE
+        floor_wave = under_floor_first_wave()
+        static_cap = ISSUE_START_WAVE - 1 if refill_can_join_wave() else ISSUE_START_WAVE
+        waiting_base = max(
+            (floor_wave_start_cost(item.command) if floor_wave else start_cost(item.command))
+            for item in waiting
+        )
+        dyn_cap = wave_size_cap(waiting_base, floor_wave=floor_wave, max_wave=static_cap)
+        wave_cap = max(1, dyn_cap) if dyn_cap else 1
         issue_waiting = sum(1 for item in waiting if item.kind == 'issue')
         return (len(waiting) >= wave_cap or attempts + issue_waiting >= per_pass
                 or at_max_workers(config, workers, slack=-len(waiting), host_loads=effective_loads) or at_target()
-                # Flush waiting starts immediately if no additional start can fit alongside them (#3272).
-                or (not under_floor_first_wave()
-                    and not start_fits_pass(START_COST_OTHER + START_COST_SHARED, floor_wave=False))
+                # Flush waiting starts immediately if no additional start can fit alongside them (#3272, #3279).
+                or (not floor_wave
+                    and not start_fits_pass(waiting_base + START_COST_SHARED, floor_wave=False))
                 # With no remote hosts, flush a full local wave first so a failed start frees its seat in this pass.
                 or (not spill_hosts and local_is_full() and any(not item.placement for item in waiting))
                 # This pick reads the live Grok workers, which a waiting start may still add to.
-                or (picks_here and any(start_may_take_grok(item.command) for item in waiting))
-                or any(item.kind == 'issue' and issue_starts_conflict(repo, row, item.repo, item.row) for item in waiting))
+                or (picks_here and any(start_may_take_grok(item.command) for item in waiting)))
 
     def settle(item, started_worker):
         # Record what one start did. Runs on the main thread, one start at a time.
@@ -17956,15 +18386,17 @@ def _issue_scan_pass(
                 break
         ready = []
         for item in wave:
-            # Preparing the later starts of the wave took time, so check again.
+            # Preparing the later starts of the wave took time, so check again. Cap dynamically so >=1 fits (#3279).
             if item.kind == 'refill':
-                check_cost = agent_start_cost(item.start_agent) if floor_wave else item.cost
+                base_cost = agent_start_cost(item.start_agent)
+                check_cost = base_cost if (floor_wave or not ready) else (base_cost + START_COST_SHARED)
                 if start_fits_pass(check_cost, floor_wave=floor_wave):
                     ready.append(item)
                 else:
                     log_bits.append('backlog_sweep_budget=%s' % item.repo)
             else:
-                check_cost = floor_wave_start_cost(item.command) if floor_wave else item.cost
+                base_cost = floor_wave_start_cost(item.command) if floor_wave else start_cost(item.command)
+                check_cost = base_cost if (floor_wave or not ready) else (base_cost + START_COST_SHARED)
                 if start_fits_pass(check_cost, floor_wave=floor_wave):
                     ready.append(item)
                 else:
@@ -18039,189 +18471,224 @@ def _issue_scan_pass(
                 raise errors[0]
             batch = retry_batch
 
-    for index, (repo, row) in enumerate(candidates):
-        if waiting and must_run_first(repo, row):
-            flush()
-        if deadline_hit(log_bits, 'issue_scan_deadline'):
-            # Ready issues were fetched and this one was not started: proof for under_floor_notice that work existed.
-            # The pre-fetch deadline and issue_scan_gate= prove nothing, so they stay out of that check.
-            log_bits.append('issue_scan_deadline_ready')
-            note_scan_stop(state, now, 'deadline')
-            break
-        placement = None
-
-        def defer_rest(reason, first=index):
-            for rest_repo, rest_row in candidates[first:]:
-                defer_issue(state, now, rest_repo, rest_row['number'], reason, deferred, notices, log_bits, persist_state)
-
-        if at_max_workers(config, workers, host_loads=effective_loads):
-            count_refused(MAX_WORKERS_REASON)
-            defer_rest(MAX_WORKERS_REASON)
-            break
-        if at_target():
-            defer_rest('target_workers')
-            break
-        if attempts >= per_pass:
-            for rest_repo, rest_row in candidates[index:]:
-                hold_for_budget(rest_repo, rest_row)
-            break
-        # Check pass time budget BEFORE shelling out to pick_fn, place_on_remote, or brief-lint (#3272).
-        floor_wave = under_floor_first_wave()
-        if not start_fits_pass(START_COST_OTHER, floor_wave=floor_wave):
-            for rest_repo, rest_row in candidates[index:]:
-                hold_for_budget(rest_repo, rest_row)
-            break
-        # The local cap is full when local admission passed but this pass's starts and the occupied seats reach it (#2012).
-        local_full = local_is_full()
-        if local_full and not spill_hosts:
-            count_refused('host_cap')
-            defer_rest('host_cap')
-            break
-        # Builders leave provider picking to worker-startup.sh after placement (#2374).
-        # Non-builder role labels (pm, qa, ops, secops, growth, support) keep their current pick path.
-        route = None
-        labelled = issue_scan_route(row)
-        if labelled is not None and (str(labelled[0]).startswith('bot:') or labelled[1] == 'sales-marketing'):
-            handoff_to_bot(repo, row)
-            continue
-        is_builder_issue = labelled is None or is_builder_scan_role(labelled[0])
-        refused_providers = issue_provider_refused_get(state, repo, row['number'], row.get('updatedAt') or '')
-        if not is_builder_issue:
-            picker = pick_fn or pick_role
-            avoid_prov = 'grok' if 'grok' in refused_providers else None
-
-            def _call_pick(role_name, tier_name=None, avoid_provider=None):
-                kwargs = {'tier': tier_name}
-                if avoid_provider:
-                    kwargs['avoid_provider'] = avoid_provider
-                try:
-                    return picker(role_name, **kwargs)
-                except TypeError:
-                    return picker(role_name, tier=tier_name)
-
-            if labelled[1] == 'qa-sdet' and (row.get('title') or '').startswith(TIER0_AUDIT_PREFIX):
-                chosen = tier0_audit_pick(row, picker)
-            elif labelled[1] == 'release-manager' and dotfiles_code_paths(repo, issue_scan_allowed_paths(row)):
-                # A role:ops unit that changes dotfiles code takes the code build chain, not the role's Sonnet (#2703).
-                chosen = choose_pick(
-                    picker('fullstack-dev', tier=labelled[2], sensitive=True,
-                           **({'avoid_provider': avoid_prov} if avoid_prov else {})),
-                    avoid_providers=refused_providers,
-                )
-            else:
-                chosen = choose_pick(
-                    _call_pick(labelled[1], tier_name=labelled[2], avoid_provider=avoid_prov),
-                    avoid_providers=refused_providers,
-                )
-            if not chosen:
-                log_bits.append('issue_route_blocked=%d:%s' % (row['number'], labelled[1]))
-                note_issue_skip(state, now, repo, row['number'], 'no_route %s' % labelled[1])
+    queue = list(candidates)
+    stop_all = False
+    while queue and not stop_all:
+        next_queue = []
+        prev_attempts = attempts
+        for index, (repo, row) in enumerate(queue):
+            fix_pr = fix_round_prs.get((repo, row['number']))
+            # Conflict-skipping wave packing (#3279): skip a conflicting candidate and keep filling the wave with disjoint issues.
+            if waiting and any(
+                item.kind == 'issue' and not (fix_pr and item.fix_pr)
+                and issue_starts_conflict(repo, row, item.repo, item.row)
+                for item in waiting
+            ):
+                next_queue.append((repo, row))
                 continue
-            route = (labelled[0], chosen[0], chosen[1], chosen[2])
-        start_agent = route[1] if route else None
-        if route:
-            planned_agent = route[1]
-        else:
-            planned_role = labelled[0] if labelled and is_builder_scan_role(labelled[0]) else (scan.get('role') or 'builder')
-            planned_agent = None if is_builder_scan_role(planned_role) else (scan.get('agent') or 'claude')
-        if floor_wave:
-            pre_cost = agent_start_cost(planned_agent) if planned_agent else START_COST_AGY
-        else:
-            pre_cost = (agent_start_cost(planned_agent) if planned_agent else START_COST_OTHER) + (START_COST_SHARED if waiting else 0.0)
-        if not start_fits_pass(pre_cost, floor_wave=floor_wave):
-            hold_for_budget(repo, row)
-            continue
-        if remote_hosts or local_full:
-            placement, unmapped, agy_out, cand_refusals = place_on_remote(
-                repo, start_agent=start_agent, waiting_items=waiting,
-            )
-            if not placement:
-                count_local_refusal_once()
-                for tok in cand_refusals:
-                    count_refused(tok)
-                # A repo no free host maps defers only this issue: the rest of the queue still starts (#1778).
-                # When every host was refused or full, nothing else fits either.
-                if unmapped:
-                    if not refused and not cand_refusals:
-                        count_refused('placement')
-                    defer_issue(state, now, repo, row['number'], 'placement', deferred, notices, log_bits, persist_state)
-                    continue
-                # Hosts signed out of agy refuse only antigravity starts: a later issue on another agent may still start.
-                if agy_out:
-                    if not refused and not cand_refusals:
-                        count_refused('agy_signin')
-                    defer_issue(state, now, repo, row['number'], 'agy_signin', deferred, notices, log_bits, persist_state)
-                    continue
-                if not refused and not cand_refusals:
-                    count_refused('host_cap')
-                defer_rest('host_cap')
+            if waiting and must_run_first(repo, row):
+                flush()
+            if deadline_hit(log_bits, 'issue_scan_deadline'):
+                # Ready issues were fetched and this one was not started: proof for under_floor_notice that work existed.
+                # The pre-fetch deadline and issue_scan_gate= prove nothing, so they stay out of that check.
+                log_bits.append('issue_scan_deadline_ready')
+                note_scan_stop(state, now, 'deadline')
+                stop_all = True
                 break
-        builder_avoid_prov = None
-        if is_builder_issue:
-            builder_avoid_prov = 'grok' if 'grok' in refused_providers else None
-        fix_pr = fix_round_prs.get((repo, row['number']))
-        try:
-            command = build_issue_start_command(
-                config, repo, row, placement, route,
-                **({'avoid_provider': builder_avoid_prov} if builder_avoid_prov else {}),
-                **({'pr_number': fix_pr['number']} if fix_pr else {}),
-            )
-        except _missing_kickoff_error() as error:
-            log_bits.append('issue_start_kickoff_missing=%d' % row['number'])
-            note_issue_skip(state, now, repo, row['number'], 'missing_kickoff: %s' % one_line_reason(str(error)))
-            defer_issue(state, now, repo, row['number'], 'missing_kickoff', deferred, notices, log_bits, persist_state)
-            continue
-        if command and any(start_may_take_grok(item.command) for item in waiting) and start_may_take_grok(command):
-            command += ['--avoid-provider', 'grok']  # two overlapping picks could both take the last Grok slot
-        if command is None:
-            log_bits.append('issue_scan_skip')
-            note_issue_skip(state, now, repo, row['number'], 'no_checkout')
-            continue
-        if live_start_title(command, workers, terminal_titles=terminal_titles):
-            log_bits.append('issue_live=%d' % row['number'])
-            note_issue_skip(state, now, repo, row['number'], 'live_title')
-            continue
-        spec_path = command[command.index('--spec') + 1]
-        missing = brief_lint_missing(spec_path)
-        if missing:
-            # No second lint and no comment here: the ready-time outcome of this pass decides (#2310).
-            outcome = body_lint.get((repo, row['number']))
-            if outcome is not None and outcome.verdict == 'fail':
-                reason_text = 'brief_lint: missing %s' % ' and '.join(missing)
-                relabeled = relabel_for_lint(outcome, act, repo, row['number'])
-                log_bits.append(('issue_needs_triage=%d' if relabeled else 'issue_lint_relabel_fail=%d') % row['number'])
-                note_issue_skip(state, now, repo, row['number'], reason_text)
-                if relabeled:
-                    notices.append('brief-lint demoted %s #%d to needs-triage: %s' % (repo, row['number'], reason_text))
-            else:
-                # The body is clean, so the failing brief came from an Acceptance comment: that comment needs the fix.
-                defer_issue(state, now, repo, row['number'], 'brief_lint: start brief missing %s' % ' and '.join(missing),
-                            deferred, notices, log_bits, persist_state)
-            continue
-        if attempts or waiting:
-            seen_gate = len(USAGE_GATE_REFUSALS)
-            if not gate_check(config):
-                fresh = USAGE_GATE_REFUSALS[seen_gate:]
-                gate_reason = one_line_reason(fresh[-1].get('reason') if fresh else 'unknown')
-                count_refused('usage_gate')
-                log_bits.append('issue_scan_gate=%s' % gate_reason)
-                for rest_repo, rest_row in candidates[index:]:
-                    note_issue_skip(state, now, rest_repo, rest_row['number'], 'usage_gate: %s' % gate_reason)
+            placement = None
+
+            def defer_rest(reason, first=index):
+                for rest_repo, rest_row in queue[first:] + next_queue:
+                    defer_issue(state, now, rest_repo, rest_row['number'], reason, deferred, notices, log_bits, persist_state)
+
+            if at_max_workers(config, workers, host_loads=effective_loads):
+                count_refused(MAX_WORKERS_REASON)
+                defer_rest(MAX_WORKERS_REASON)
+                stop_all = True
                 break
-        # PASS_HARD_END, not START_FINISH_BY: the notice, PR and scan steps before this use about 110 s, so no start
-        # fit 140 s and the fleet filled at 0 or 1 per pass (#2009). Supply made the same change (#1889).
-        floor_wave = under_floor_first_wave()
-        cost = floor_wave_start_cost(command) if floor_wave else start_cost(command) + (START_COST_SHARED if waiting else 0.0)
-        if not start_fits_pass(cost, floor_wave=floor_wave):
-            hold_for_budget(repo, row)
-            if not start_fits_pass(START_COST_OTHER, floor_wave=floor_wave):
-                for rest_repo, rest_row in candidates[index + 1:]:
+            if at_target():
+                defer_rest('target_workers')
+                stop_all = True
+                break
+            if attempts >= per_pass:
+                for rest_repo, rest_row in queue[index:] + next_queue:
                     hold_for_budget(rest_repo, rest_row)
+                stop_all = True
                 break
-            continue
-        waiting.append(IssueStart(repo, row, command, placement, start_agent, cost, fix_pr))
-    if waiting:
-        flush()
+            # Check pass time budget BEFORE shelling out to pick_fn, place_on_remote, or brief-lint (#3272).
+            floor_wave = under_floor_first_wave()
+            if not start_fits_pass(START_COST_OTHER, floor_wave=floor_wave):
+                for rest_repo, rest_row in queue[index:] + next_queue:
+                    hold_for_budget(rest_repo, rest_row)
+                stop_all = True
+                break
+            # The local cap is full when local admission passed but this pass's starts and the occupied seats reach it (#2012).
+            local_full = local_is_full()
+            if local_full and not spill_hosts:
+                count_refused('host_cap')
+                defer_rest('host_cap')
+                stop_all = True
+                break
+            # Builders leave provider picking to worker-startup.sh after placement (#2374).
+            # Non-builder role labels (pm, qa, ops, secops, growth, support) keep their current pick path.
+            route = None
+            labelled = issue_scan_route(row)
+            if labelled is not None and (str(labelled[0]).startswith('bot:') or labelled[1] == 'sales-marketing'):
+                handoff_to_bot(repo, row)
+                continue
+            is_builder_issue = labelled is None or is_builder_scan_role(labelled[0])
+            refused_providers = issue_provider_refused_get(state, repo, row['number'], row.get('updatedAt') or '')
+            if not is_builder_issue:
+                picker = pick_fn or pick_role
+                avoid_prov = 'grok' if 'grok' in refused_providers else None
+
+                def _call_pick(role_name, tier_name=None, avoid_provider=None):
+                    kwargs = {'tier': tier_name}
+                    if avoid_provider:
+                        kwargs['avoid_provider'] = avoid_provider
+                    try:
+                        return picker(role_name, **kwargs)
+                    except TypeError:
+                        return picker(role_name, tier=tier_name)
+
+                if labelled[1] == 'qa-sdet' and (row.get('title') or '').startswith(TIER0_AUDIT_PREFIX):
+                    chosen = tier0_audit_pick(row, picker)
+                elif labelled[1] == 'release-manager' and dotfiles_code_paths(repo, issue_scan_allowed_paths(row)):
+                    # A role:ops unit that changes dotfiles code takes the code build chain, not the role's Sonnet (#2703).
+                    chosen = choose_pick(
+                        picker('fullstack-dev', tier=labelled[2], sensitive=True,
+                               **({'avoid_provider': avoid_prov} if avoid_prov else {})),
+                        avoid_providers=refused_providers,
+                    )
+                else:
+                    chosen = choose_pick(
+                        _call_pick(labelled[1], tier_name=labelled[2], avoid_provider=avoid_prov),
+                        avoid_providers=refused_providers,
+                    )
+                if not chosen:
+                    log_bits.append('issue_route_blocked=%d:%s' % (row['number'], labelled[1]))
+                    note_issue_skip(state, now, repo, row['number'], 'no_route %s' % labelled[1])
+                    continue
+                route = (labelled[0], chosen[0], chosen[1], chosen[2])
+            start_agent = route[1] if route else None
+            if route:
+                planned_agent = route[1]
+            else:
+                planned_role = labelled[0] if labelled and is_builder_scan_role(labelled[0]) else (scan.get('role') or 'builder')
+                planned_agent = None if is_builder_scan_role(planned_role) else (scan.get('agent') or 'claude')
+            # Under min_active never uses a higher base cost than above min_active (#3279).
+            base_pre_cost = agent_start_cost(planned_agent) if planned_agent else START_COST_OTHER
+            if floor_wave:
+                pre_cost = base_pre_cost
+            else:
+                pre_cost = base_pre_cost + (START_COST_SHARED if waiting else 0.0)
+            if not start_fits_pass(pre_cost, floor_wave=floor_wave):
+                if waiting:
+                    # Launch already-prepared starts immediately instead of letting remaining candidates decay their clock (#3279).
+                    flush()
+                    floor_wave = under_floor_first_wave()
+                    if not start_fits_pass(base_pre_cost, floor_wave=floor_wave):
+                        hold_for_budget(repo, row)
+                        continue
+                else:
+                    hold_for_budget(repo, row)
+                    continue
+            if remote_hosts or local_full:
+                placement, unmapped, agy_out, cand_refusals = place_on_remote(
+                    repo, start_agent=start_agent, waiting_items=waiting,
+                )
+                if not placement:
+                    count_local_refusal_once()
+                    for tok in cand_refusals:
+                        count_refused(tok)
+                    # A repo no free host maps defers only this issue: the rest of the queue still starts (#1778).
+                    # When every host was refused or full, nothing else fits either.
+                    if unmapped:
+                        if not refused and not cand_refusals:
+                            count_refused('placement')
+                        defer_issue(state, now, repo, row['number'], 'placement', deferred, notices, log_bits, persist_state)
+                        continue
+                    # Hosts signed out of agy refuse only antigravity starts: a later issue on another agent may still start.
+                    if agy_out:
+                        if not refused and not cand_refusals:
+                            count_refused('agy_signin')
+                        defer_issue(state, now, repo, row['number'], 'agy_signin', deferred, notices, log_bits, persist_state)
+                        continue
+                    if not refused and not cand_refusals:
+                        count_refused('host_cap')
+                    defer_rest('host_cap')
+                    stop_all = True
+                    break
+            builder_avoid_prov = None
+            if is_builder_issue:
+                builder_avoid_prov = 'grok' if 'grok' in refused_providers else None
+            try:
+                command = build_issue_start_command(
+                    config, repo, row, placement, route,
+                    **({'avoid_provider': builder_avoid_prov} if builder_avoid_prov else {}),
+                    **({'pr_number': fix_pr['number']} if fix_pr else {}),
+                )
+            except _missing_kickoff_error() as error:
+                log_bits.append('issue_start_kickoff_missing=%d' % row['number'])
+                note_issue_skip(state, now, repo, row['number'], 'missing_kickoff: %s' % one_line_reason(str(error)))
+                defer_issue(state, now, repo, row['number'], 'missing_kickoff', deferred, notices, log_bits, persist_state)
+                continue
+            if command and any(start_may_take_grok(item.command) for item in waiting) and start_may_take_grok(command):
+                command += ['--avoid-provider', 'grok']  # two overlapping picks could both take the last Grok slot
+            if command is None:
+                log_bits.append('issue_scan_skip')
+                note_issue_skip(state, now, repo, row['number'], 'no_checkout')
+                continue
+            if live_start_title(command, workers, terminal_titles=terminal_titles):
+                log_bits.append('issue_live=%d' % row['number'])
+                note_issue_skip(state, now, repo, row['number'], 'live_title')
+                continue
+            spec_path = command[command.index('--spec') + 1]
+            missing = brief_lint_missing(spec_path)
+            if missing:
+                # No second lint and no comment here: the ready-time outcome of this pass decides (#2310).
+                outcome = body_lint.get((repo, row['number']))
+                if outcome is not None and outcome.verdict == 'fail':
+                    reason_text = 'brief_lint: missing %s' % ' and '.join(missing)
+                    relabeled = relabel_for_lint(outcome, act, repo, row['number'])
+                    log_bits.append(('issue_needs_triage=%d' if relabeled else 'issue_lint_relabel_fail=%d') % row['number'])
+                    note_issue_skip(state, now, repo, row['number'], reason_text)
+                    if relabeled:
+                        notices.append('brief-lint demoted %s #%d to needs-triage: %s' % (repo, row['number'], reason_text))
+                else:
+                    # The body is clean, so the failing brief came from an Acceptance comment: that comment needs the fix.
+                    defer_issue(state, now, repo, row['number'], 'brief_lint: start brief missing %s' % ' and '.join(missing),
+                                deferred, notices, log_bits, persist_state)
+                continue
+            if attempts or waiting:
+                seen_gate = len(USAGE_GATE_REFUSALS)
+                if not gate_check(config):
+                    fresh = USAGE_GATE_REFUSALS[seen_gate:]
+                    gate_reason = one_line_reason(fresh[-1].get('reason') if fresh else 'unknown')
+                    count_refused('usage_gate')
+                    log_bits.append('issue_scan_gate=%s' % gate_reason)
+                    for rest_repo, rest_row in queue[index:] + next_queue:
+                        note_issue_skip(state, now, rest_repo, rest_row['number'], 'usage_gate: %s' % gate_reason)
+                    stop_all = True
+                    break
+            # PASS_HARD_END, not START_FINISH_BY: the notice, PR and scan steps before this use about 110 s, so no start
+            # fit 140 s and the fleet filled at 0 or 1 per pass (#2009). Supply made the same change (#1889).
+            floor_wave = under_floor_first_wave()
+            cost = floor_wave_start_cost(command) if floor_wave else start_cost(command) + (START_COST_SHARED if waiting else 0.0)
+            if not start_fits_pass(cost, floor_wave=floor_wave):
+                hold_for_budget(repo, row)
+                if not start_fits_pass(START_COST_OTHER, floor_wave=floor_wave):
+                    for rest_repo, rest_row in queue[index + 1:] + next_queue:
+                        hold_for_budget(rest_repo, rest_row)
+                    stop_all = True
+                    break
+                continue
+            waiting.append(IssueStart(repo, row, command, placement, start_agent, cost, fix_pr))
+        if waiting:
+            flush()
+        if not next_queue or attempts == prev_attempts:
+            break
+        queue = next_queue
     if not refill_started_in_wave and not any(bit.startswith(('issue_scan_gate=', 'backlog_sweep_gate')) for bit in log_bits):
         try_refill()
     return notices, log_bits
@@ -21505,32 +21972,6 @@ def _main():
         except Exception as error:
             print('fleet-watch: auto-release skipped: %s' % (repr(error),), file=sys.stderr)
 
-    pass_phase('pr_notices')
-    if not gh_read_only:
-        notices += pr_notices(config, state, now, fetch=fetch_once)
-    pass_phase('notices')
-    notices += usage_notices(config)
-    workflow_watch_prior = copy.deepcopy(state.get('workflow_watch') or {})
-    cancelled_log = []
-    if not gh_read_only:
-        cancelled_extra, cancelled_log = cancelled_checks_pass(config, state, now, fetch=fetch_once)
-        notices += cancelled_extra
-        notices += workflow_notices(config, state, now)
-        notices += main_red_notices(config, state, now)
-    backup_age = backup_age_seconds(config, now)
-    notices += backup_notices(config, state, now)
-    heavy_extra, heavy_log = heavy_gate_notices(config, state, now)
-    wrap_extra, wrap_log = wrap_up_notices(config, state, now)
-    notices += heavy_extra + wrap_extra
-    notices += stale_board_notices(config, state, now)
-    notices += fleet_pull_after_ship_notices(config, state, now)
-    notices += template_pin_notices(config, state, now)
-    notices += template_sync_reconcile(config, state, now)
-    notices += changelog_fragment_notices(config, state)
-    notices += stale_worktree_notices(config, state, now)
-    notices += orphan_reaper_notices(config)
-    mailbox_log = run_phase('mailbox_alert', lambda: mailbox_alert_pass(config), [])
-
     def persist_scan_state():
         save_state(args.state, state)
 
@@ -21591,10 +22032,17 @@ def _main():
             print('fleet-watch: claude model limit restart skipped: %s' % (repr(error),), file=sys.stderr)
             return []
 
-    if inventory_ok:
-        notices += run_phase('claude_limit_restart', claude_limit_restart_phase, [])
     idle_extra, idle_log = run_phase('idle_seat', idle_seat, ([], []))
     notices += idle_extra
+    if inventory_ok:
+        notices += run_phase('claude_limit_restart', claude_limit_restart_phase, [])
+        # Reap dead/stuck startups and orphan terminals before starting new workers so freed seats are immediately usable.
+        notices += run_phase('reap', lambda: start_unknown_reaper(config, state, now, workers, rpc, _release_row), [])
+        notices += run_phase('quiet_ready', lambda: quiet_ready_reaper(config, state, now, workers, rpc, _release_row, messages=inv['messages'], holds_ok=holds_ok), [], catch=True)
+        swept = run_phase('sweep', lambda: orphan_terminal_sweep(config, now, rpc, sweep_hosts(config), workers), [])
+        if swept:
+            print('fleet-watch: closed %d orphan terminal(s): %s' % (len(swept), ' '.join(swept)))
+
     open_prs_cache = {}
 
     def fetch_open_once(repo):
@@ -21604,28 +22052,8 @@ def _main():
             open_prs_cache[repo] = fetch_open_prs(repo)
         return open_prs_cache[repo]
 
-    if inventory_ok:
-        # Without the pass rows every worker looks gone: no reap, no sweep, and the reaper book is kept.
-        notices += run_phase('reap', lambda: start_unknown_reaper(config, state, now, workers, rpc, _release_row), [])
-        notices += run_phase('quiet_ready', lambda: quiet_ready_reaper(config, state, now, workers, rpc, _release_row, messages=inv['messages'], holds_ok=holds_ok), [], catch=True)
-        notices += run_phase('parked_unread', lambda: parked_unread_pass(config, state, now, workers, rpc), [], catch=True)
-        swept = run_phase('sweep', lambda: orphan_terminal_sweep(config, now, rpc, sweep_hosts(config), workers), [])
-        if swept:
-            print('fleet-watch: closed %d orphan terminal(s): %s' % (len(swept), ' '.join(swept)))
-        if not gh_read_only:
-            removed_wts = run_phase(
-                'worktree_sweep',
-                lambda: finished_worktree_sweep(
-                    config, state, now, rpc, sweep_hosts(config), workers,
-                    pr_fetch=fetch_once, open_pr_fetch=fetch_open_once,
-                ),
-                [],
-                catch=True,
-            )
-            if removed_wts:
-                print('fleet-watch: removed %d finished worktree(s): %s' % (
-                    len(removed_wts), ' '.join('%s:%s' % (e or 'local', p) for e, p in removed_wts)))
-
+    # PR close pipeline (babysit verifiers + issue_scan ship/rework/builders) runs BEFORE slow housekeeping (#3279).
+    workflow_watch_prior = copy.deepcopy(state.get('workflow_watch') or {})
     pass_phase('babysit')
     if gh_read_only:
         babysit_notices, babysit_lines, babysit_log = [], [], ['github_budget_read_only=1']
@@ -21643,18 +22071,6 @@ def _main():
             print(line)
         notices += babysit_notices
 
-        def audit():
-            try:
-                audit_lines, audit_log = tier0_audit_pass(config, state, now, persist_state=persist_scan_state)
-                for line in audit_lines:
-                    print(line)
-                return audit_log
-            except Exception as error:
-                print('fleet-watch: tier 0 audit skipped: %s' % (repr(error),), file=sys.stderr)
-                return []
-
-        # From here each phase is skipped once the pass is PASS_HARD_END old; deliver and save always run (#1838).
-        babysit_log = list(babysit_log) + run_phase('audit', audit, [])
         scan_extra, scan_log = run_phase('issue_scan', lambda: issue_scan_pass(
             config, state, now, workers,
             pr_fetch=fetch_once,
@@ -21668,6 +22084,74 @@ def _main():
             read_full=read_full_inbox_bodies,
         ), ([], []))
         notices += scan_extra
+
+        def audit():
+            try:
+                audit_lines, audit_log = tier0_audit_pass(config, state, now, persist_state=persist_scan_state)
+                for line in audit_lines:
+                    print(line)
+                return audit_log
+            except Exception as error:
+                print('fleet-watch: tier 0 audit skipped: %s' % (repr(error),), file=sys.stderr)
+                return []
+
+        babysit_log = list(babysit_log) + run_phase('audit', audit, [])
+
+    # Housekeeping and notice checks run AFTER PR close / issue_scan using remaining pass time (#3279).
+    backup_age = backup_age_seconds(config, now)
+    cancelled_log = []
+    heavy_log = []
+    wrap_log = []
+    mailbox_log = []
+    if not gh_read_only:
+        notices += run_phase(
+            'pr_notices',
+            lambda: pr_notices(config, state, now, fetch=fetch_once),
+            [],
+        )
+
+    def notices_housekeeping_phase():
+        out = []
+        out += usage_notices(config)
+        c_log = []
+        if not gh_read_only:
+            c_extra, c_log = cancelled_checks_pass(config, state, now, fetch=fetch_once)
+            out += c_extra
+            out += workflow_notices(config, state, now)
+            out += main_red_notices(config, state, now)
+        out += backup_notices(config, state, now)
+        h_extra, h_log = heavy_gate_notices(config, state, now)
+        w_extra, w_log = wrap_up_notices(config, state, now)
+        out += h_extra + w_extra
+        out += stale_board_notices(config, state, now)
+        out += fleet_pull_after_ship_notices(config, state, now)
+        out += template_pin_notices(config, state, now)
+        out += template_sync_reconcile(config, state, now)
+        out += changelog_fragment_notices(config, state)
+        out += stale_worktree_notices(config, state, now)
+        out += orphan_reaper_notices(config)
+        return out, c_log, h_log, w_log
+
+    hk_notices, cancelled_log, heavy_log, wrap_log = run_phase(
+        'notices', notices_housekeeping_phase, ([], [], [], []),
+    )
+    notices += hk_notices
+    mailbox_log = run_phase('mailbox_alert', lambda: mailbox_alert_pass(config), [])
+    if inventory_ok:
+        notices += run_phase('parked_unread', lambda: parked_unread_pass(config, state, now, workers, rpc), [], catch=True)
+        if not gh_read_only:
+            removed_wts = run_phase(
+                'worktree_sweep',
+                lambda: finished_worktree_sweep(
+                    config, state, now, rpc, sweep_hosts(config), workers,
+                    pr_fetch=fetch_once, open_pr_fetch=fetch_open_once,
+                ),
+                [],
+                catch=True,
+            )
+            if removed_wts:
+                print('fleet-watch: removed %d finished worktree(s): %s' % (
+                    len(removed_wts), ' '.join('%s:%s' % (e or 'local', p) for e, p in removed_wts)))
     if inventory_ok and not gh_read_only:
         def tracking_epics():
             try:

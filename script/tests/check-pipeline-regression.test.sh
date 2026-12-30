@@ -21,13 +21,14 @@ if ! out=$(bash "$runner" --help 2>&1); then
 fi
 grep -qF "check-pipeline-regression.sh" <<<"$out" || bad "--help missing script name"
 
-# 2. Clean repo passes all 8 invariants.
+# 2. Clean repo passes all 11 invariants.
 if ! out=$(bash "$runner" --root "$repo" 2>&1); then
   bad "clean repo failed: $out"
 else
   grep -qF "pipeline-regression: PASS" <<<"$out" || bad "missing PASS summary: $out"
   for inv in pr-body-gate checks-pass-triggers-review cross-family-strong-review fleet-watch-wake-and-unpark backlog-supply-floor \
-    issue-scan-no-budget-death-spiral backlog-sweep-pending-self-heal auto-scale-and-starvation-alarm; do
+    issue-scan-no-budget-death-spiral backlog-sweep-pending-self-heal auto-scale-and-starvation-alarm \
+    pr-close-priority-and-caps agy-wave-fit-and-babysit-traps daily-brief-pr-close-metrics; do
     grep -qF "PASS: $inv" <<<"$out" || bad "missing PASS line for $inv: $out"
   done
 fi
@@ -44,6 +45,8 @@ make_copy() {
   cp "$repo/script/usage-gate.config.json" "$dst/script/"
   cp "$repo/script/fleet-watch.py" "$dst/script/"
   cp "$repo/script/check-backlog-floor.sh" "$dst/script/"
+  cp "$repo/script/self-regression-daily-brief.py" "$dst/script/"
+  cp "$repo/script/check-pipeline-sla.py" "$dst/script/" 2>/dev/null || true
   cp "$repo/script/pr-tier.py" "$dst/script/" 2>/dev/null || true
   if [ -d "$repo/script/lib" ]; then
     cp -R "$repo/script/lib/." "$dst/script/lib/"
@@ -181,6 +184,20 @@ expect_break auto-is-static fleet-watch.py "    return total if seen_data else N
   auto-scale-and-starvation-alarm & pids+=($!)
 expect_break floor-back-to-12 check-backlog-floor.sh "raw_floor >= 0 else 15" "raw_floor >= 0 else 12" \
   backlog-supply-floor & pids+=($!)
+expect_break ship-cap-back-to-3 fleet-watch.py "SHIP_PER_PASS = 8" "SHIP_PER_PASS = 3" \
+  pr-close-priority-and-caps & pids+=($!)
+expect_break babysit-cap-back-to-2 fleet-watch.py "BABYSIT_PASS_CAP = 8" "BABYSIT_PASS_CAP = 2" \
+  pr-close-priority-and-caps & pids+=($!)
+expect_break floor-wave-inverted fleet-watch.py "    return start_cost(command)" "    return START_COST_AGY" \
+  agy-wave-fit-and-babysit-traps & pids+=($!)
+expect_break stale-checks-not-cleared fleet-watch.py "return has_newer_success" "return False" \
+  agy-wave-fit-and-babysit-traps & pids+=($!)
+expect_break dual-verdict-blocked fleet-watch.py "log_bits.append('dual_verdict_needs_qa=%s' % number)" "continue" \
+  agy-wave-fit-and-babysit-traps & pids+=($!)
+expect_break parked-never-unparks fleet-watch.py "parked.pop(park_key, None)" "return False" \
+  agy-wave-fit-and-babysit-traps & pids+=($!)
+expect_break brief-missing-close-metrics self-regression-daily-brief.py "out += pr_close_time_lines(github)" "pass" \
+  daily-brief-pr-close-metrics & pids+=($!)
 for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
 
 [ "$fail" -eq 0 ] && echo "check-pipeline-regression.test: PASS"
