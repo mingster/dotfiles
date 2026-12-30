@@ -110,6 +110,15 @@ class ReadsStayInScratch(MuggleCase):
         self.assertEqual(self.hook("Skill", {"skill": "orca-emulator"}), "")
         self.assertDenied(self.hook("Skill", {"skill": "code-review"}))
 
+    def test_muggle_skills_allow_unslop_and_deny_unlisted_names(self):
+        for skill in ("agent-browser", "orca-emulator", "orca-emulator-android", "unslop"):
+            with self.subTest(allowed=skill):
+                self.assertEqual(self.hook("Skill", {"skill": skill}), "")
+        expected_list = "A muggle loads only these skills: agent-browser, orca-emulator, orca-emulator-android, unslop."
+        for skill in ("code-review", "unslop-extra", "my-unslop", "orca-cli", ""):
+            with self.subTest(denied=skill):
+                self.assertDenied(self.hook("Skill", {"skill": skill}), expected_list)
+
     def test_a_missing_path_is_denied(self):
         self.assertDenied(self.hook("Read", {}))
 
@@ -218,7 +227,8 @@ class CodeFetchingProgramsAreDenied(MuggleCase):
                         "xcrun simctl launch booted com.example.app", "adb shell cat /sdcard/x",
                         "adb push notes.md /sdcard/x", f"adb pull /sdcard/x.png {REPO}/x.png",
                         "adb pull /data/app/base.apk x.apk",
-                        f"orca orchestration send --body-file {SOURCE}", "orca skills get orca-cli"):
+                        f"orca orchestration send --body-file {SOURCE}", "orca skills get orca-cli",
+                        "orca skills get unslop-extra"):
             with self.subTest(command=command):
                 self.assertDenied(self.bash(command))
 

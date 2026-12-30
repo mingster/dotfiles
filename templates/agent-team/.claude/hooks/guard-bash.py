@@ -6835,7 +6835,7 @@ WORKER_STAMP_LINE = re.compile(r"(?m)^Worker role: ([a-z0-9-]+)\r?$")
 MUGGLE_PATH_KEYS = {"Read": "file_path", "Glob": "path", "Grep": "path", "Write": "file_path", "Edit": "file_path",
                     "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
 MUGGLE_PLAIN_TOOLS = {"TodoWrite", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "ToolSearch"}
-MUGGLE_SKILLS = {"orca-emulator", "orca-emulator-android", "agent-browser"}
+MUGGLE_SKILLS = {"orca-emulator", "orca-emulator-android", "agent-browser", "unslop"}
 MUGGLE_CODE_FETCHERS = ("gh", "git", "curl", "ssh")
 MUGGLE_FILE_COMMANDS = {"ls", "mkdir", "pwd", "sleep", "date"}
 MUGGLE_ORCA = {
