@@ -744,7 +744,7 @@ run_ship --repo example/repo --pr "$so_pr"; so_expect "second Notes: header note
 gh pr comment "$so_pr" --repo example/repo --body "tracked in #3351" >/dev/null
 run_ship --repo example/repo --pr "$so_pr"; so_expect "second Notes: header case merges once all 3 notes are addressed" merged
 
-# All five plain unindented section-end labels (case-insensitive) end a ## Notes section after a blank line.
+# Remaining four plain unindented section-end labels (Unchecked paths is covered in shape 1).
 for end_label in "Checked on this host:" "evidence (local run):" "Command run:" "LIVE CHECK (390x844):"; do
   so_case "Body"
   gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
@@ -777,6 +777,42 @@ gh pr comment "$so_pr" --repo example/repo --body "verified safe: timeout defaul
 run_ship --repo example/repo --pr "$so_pr"; so_expect "two Note lines refuse when only 1 is addressed" refused 'PASS+NOTES has 2 note(s), only 1 addressed'
 gh pr comment "$so_pr" --repo example/repo --body "verified safe: log prefix checked" >/dev/null
 run_ship --repo example/repo --pr "$so_pr"; so_expect "two Note lines merge after both are addressed" merged
+
+# Mixed shape 1 + shape 2: a Note (...): line after an evidence block following ## Notes is still counted (not dropped).
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+## Notes
+- Confirm retry limit
+
+Unchecked paths from the Checks comment:
+- script/alpha.sh
+
+Note (minor): cleanup is skipped on early exit" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "mixed ## Notes + Unchecked paths + trailing Note (...): counts 2 notes" refused 'PASS+NOTES has 2 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: retry limit bounded to 3" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "mixed ## Notes + trailing Note refuses when trailing Note is unanswered" refused 'PASS+NOTES has 2 note(s), only 1 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: cleanup runs via trap" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "mixed ## Notes + trailing Note merges once both are addressed" merged
+
+# Bare Note: followed by bullets alongside another Note (...): line counts all bullets plus the second Note.
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Checked locally:
+- unit suite green
+
+Note:
+- confirm first edge
+- confirm second edge
+
+Note (minor): confirm third edge" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: with 2 bullets + Note (...): counts 3 notes" refused 'PASS+NOTES has 3 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: first edge checked
+verified safe: second edge checked" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: bullets + Note (...): refuses 2 of 3" refused 'PASS+NOTES has 3 note(s), only 2 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: third edge checked" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: bullets + Note (...): merges after 3 answers" merged
 
 rm -rf "$so_dir"
 echo "passed $pass, failed $fail"

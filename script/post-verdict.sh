@@ -160,7 +160,7 @@ if [ "$result" = PASS+NOTES ]; then
     fi
     saw_blank=false
   done <<<"$notes"
-  [ "$has_pass_note" = true ] || die $'PASS+NOTES needs --notes with:\n## Notes\n- <note>'
+  [ "$has_pass_note" = true ] || die $'PASS+NOTES needs a "## Notes" line followed by at least one top-level "- " bullet in --notes:\n## Notes\n- <note>'
 fi
 
 body="Verdict: $result head=$head verifier=$verifier author=$author"
