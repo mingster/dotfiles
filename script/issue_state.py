@@ -190,11 +190,15 @@ def old_holds_on(labels: Iterable[str]) -> list[str]:
     return [hold for hold in OLD_HOLD_LABELS if hold in present]
 
 
-def heal_target(labels: Iterable[str]) -> str | None:
+def heal_target(labels: Iterable[str], *, in_progress_live: bool = True) -> str | None:
     present = set(labels)
     for state in HEAL_PRECEDENCE:
+        if state == "status:進行中" and not in_progress_live:
+            continue
         if state in present:
             return state
+    if "status:進行中" in present:
+        return "status:進行中"
     return None
 
 
@@ -202,6 +206,8 @@ def check_transition(
     current_labels: Iterable[str],
     to_state: str,
     actor: str,
+    *,
+    in_progress_live: bool = True,
 ) -> tuple[bool, str]:
     if to_state not in VALID_TARGETS:
         raise IssueStateUsageError(f"unknown target state: {to_state!r}")
@@ -260,7 +266,7 @@ def check_transition(
     if to_state in states:
         if actor in ("pm", "owner"):
             return True, "allowed (heal duplicate states)"
-        winner = heal_target(labels)
+        winner = heal_target(labels, in_progress_live=in_progress_live)
         if to_state == winner:
             return True, "allowed (cron heal)"
         return (
@@ -489,6 +495,7 @@ def move_issue(
     add_labels: Iterable[str] = (),
     remove_labels: Iterable[str] = (),
     current_labels: Iterable[str] | None = None,
+    in_progress_live: bool = True,
     run: Callable[..., Any] = subprocess.run,
     read_issue_fn: Callable[[str, int], dict[str, Any]] | None = None,
 ) -> MoveResult:
@@ -512,7 +519,7 @@ def move_issue(
     else:
         labels = [lbl.strip() for lbl in current_labels if lbl and lbl.strip()]
 
-    allowed, note = check_transition(labels, to_state, actor)
+    allowed, note = check_transition(labels, to_state, actor, in_progress_live=in_progress_live)
     if not allowed:
         return MoveResult(
             exit_code=1,
@@ -684,6 +691,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional pre-fetched comma-separated labels for batch sweeps (skips extra issue read)",
     )
+    move_p.add_argument(
+        "--in-progress-stale",
+        action="store_true",
+        help="Treat status:進行中 as having no live worker or open PR when healing duplicate states",
+    )
 
     check_p = sub.add_parser("check", help="Check that open issues carry exactly one state label.")
     check_p.add_argument("--repo", required=True, help="GitHub repository (OWNER/REPO)")
@@ -715,6 +727,7 @@ def main(argv: list[str] | None = None, *, run: Callable[..., Any] = subprocess.
                 add_labels=_split_csv_args(args.add_label),
                 remove_labels=_split_csv_args(args.remove_label),
                 current_labels=cur,
+                in_progress_live=not args.in_progress_stale,
                 run=run,
             )
             if result.exit_code != 0:
