@@ -2,7 +2,7 @@
 
 Read this before changing how a host installs or cleans node, bun, npm or Playwright: `script/lib/node-modules-store.sh`,
 the install step of `script/worktree-setup.sh`, `script/worker-startup.sh`, `script/remote-heavy.sh`,
-`script/prune-node-versions.sh`, `script/weekly-cache-clean.sh`, `script/prune-merged-branches.sh`,
+`script/prune-node-versions.sh`, `script/prune-xcode-daily.sh`, `script/weekly-cache-clean.sh`, `script/prune-merged-branches.sh`,
 `script/install-agent-clis.sh`, `script/fleet-toolchain-check.sh` or `script/lib/orca-daemon.sh`, or before
 cleaning a host's store. Read "LAN access on macOS" before changing `script/check-local-network.sh` or
 `script/setup-db-tunnel.sh`, or when a worker gets `no route to host` for a LAN address. For full machine setup (never sleep settings, macOS GUI permissions, sign-ins, and `script/check-fleet-host.sh`), see [Fleet host setup guide](fleet-host-setup.md).
@@ -298,6 +298,15 @@ Safe by design:
 - No asdf on PATH, or no pin found in any project: the step prints `skipped` and wrap-up does not fail.
 - Only asdf versions are touched. A system or brew node is never removed.
 - `--dry-run` lists what would go. `--keep-set` prints the kept versions, for the toolchain report.
+
+## Daily Xcode and simulator prune
+
+The daily wrap-up (`script/wrap-up.sh --daily`) calls `script/prune-xcode-daily.sh` on macOS hosts when `xcrun simctl` is available (#3302). It is a no-op on Linux or when `xcodebuild`, `simctl`, or `xctest` is running.
+
+- **DerivedData**: removes subdirectories under `XCODE_DERIVED_DATA_DIR` (default `~/Library/Developer/Xcode/DerivedData`, skipping symlinks) with no modified files in the last `XCODE_DERIVED_DATA_IDLE_HOURS` hours (default 24). If total size still exceeds `XCODE_DERIVED_DATA_CAP_GB` GB (default 10), it prunes oldest subdirectories quiet for at least 2 hours until under cap.
+- **Bloated Shutdown simulators**: runs `xcrun simctl delete unavailable`, then erases any `Shutdown` simulator whose folder under `CORE_SIM_DEVICES_DIR` (default `~/Library/Developer/CoreSimulator/Devices`) exceeds `SIM_DEVICE_CAP_GB` GB (default 5), regardless of `lastBootedAt`. `Booted` devices and symlinks are never touched.
+- **Superseded Simulator runtimes**: groups `Ready` runtimes from `xcrun simctl runtime list -j` by platform, keeps the newest version (numeric version sort, no `sort -V`) and any runtime used by a `Booted` device, and deletes older `Ready` runtimes via `xcrun simctl runtime delete <identifier>`. Sole runtimes, non-deletable runtimes, and malformed JSON leave runtimes untouched.
+- `--dry-run` prints planned actions without deleting or erasing anything.
 
 ## The shared node_modules store
 
