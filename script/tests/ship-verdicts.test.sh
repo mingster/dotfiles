@@ -814,6 +814,126 @@ run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: bullets + Note
 gh pr comment "$so_pr" --repo example/repo --body "verified safe: third edge checked" >/dev/null
 run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: bullets + Note (...): merges after 3 answers" merged
 
+# #3353: a bare Note: line followed by a blank line and text is still counted when another note exists.
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+## Notes
+- Confirm retry limit
+
+Unchecked paths from the Checks comment:
+- script/alpha.sh
+
+Note:
+
+Cleanup is skipped on early exit
+when the trap is overwritten." >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: + blank line + paragraph alongside ## Notes counts 2 notes" refused 'PASS+NOTES has 2 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: retry limit bounded to 3" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: + blank line + paragraph refuses 1 of 2" refused 'PASS+NOTES has 2 note(s), only 1 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: cleanup runs via trap" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: + blank line + paragraph merges after 2 answers" merged
+
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+## Notes
+- Confirm retry limit
+
+Unchecked paths from the Checks comment:
+- script/alpha.sh
+
+Note:
+
+- cleanup is skipped on early exit" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: + blank line + bullet alongside ## Notes counts 2 notes" refused 'PASS+NOTES has 2 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: retry limit bounded to 3" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: + blank line + bullet refuses 1 of 2" refused 'PASS+NOTES has 2 note(s), only 1 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: cleanup runs via trap" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: + blank line + bullet merges after 2 answers" merged
+
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Checked locally:
+- unit suite green
+
+Note (minor): confirm timeout default
+
+Note:
+
+Confirm log prefix on error." >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: + blank line + paragraph alongside Note (...): counts 2 notes" refused 'PASS+NOTES has 2 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: timeout default checked" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: + blank line alongside Note (...): refuses 1 of 2" refused 'PASS+NOTES has 2 note(s), only 1 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: log prefix checked" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: + blank line alongside Note (...): merges after 2 answers" merged
+
+# Negative path: a bare Note: heading with no following text before EOF or the next section heading adds 0 notes.
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+## Notes
+- Confirm retry limit
+
+Unchecked paths from the Checks comment:
+- script/alpha.sh
+
+Note:
+
+" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: before EOF adds no false positive (counts 1)" refused 'PASS+NOTES has 1 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: retry limit bounded to 3" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: before EOF merges after 1 answer" merged
+
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+## Notes
+- Confirm retry limit
+
+Unchecked paths from the Checks comment:
+- script/alpha.sh
+
+Note:
+
+## Evidence
+- ran local checks" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: before ## Evidence heading adds no false positive (counts 1)" refused 'PASS+NOTES has 1 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: retry limit bounded to 3" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: before ## Evidence heading merges after 1 answer" merged
+
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Checked locally:
+- unit suite green
+
+Note:
+
+Notes:
+- Confirm retry limit" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: before Notes: header adds no false positive (counts 1)" refused 'PASS+NOTES has 1 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: retry limit bounded to 3" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: before Notes: header merges after 1 answer" merged
+
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+## Notes
+- Confirm retry limit
+
+Unchecked paths from the Checks comment:
+- script/alpha.sh
+
+Note:
+
+Checked locally:
+- ran local checks" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: before Checked locally: label adds no false positive (counts 1)" refused 'PASS+NOTES has 1 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: retry limit bounded to 3" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: before Checked locally: label merges after 1 answer" merged
+
 rm -rf "$so_dir"
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]
