@@ -45,7 +45,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 try:
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 except ImportError:  # pragma: no cover
@@ -82,9 +84,47 @@ def _sibling(name, filename):
     if spec is None or spec.loader is None:
         raise ImportError('%s missing beside fleet-watch.py' % filename)
     module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(name, module)
     spec.loader.exec_module(module)
     _SIBLINGS[name] = module
     return module
+
+
+def _issue_state():
+    return _sibling('issue_state', 'issue_state.py')
+
+
+def move_issue_state(
+    repo, number, to_state, reason, *, act=None, current_labels=None,
+    add_labels=(), remove_labels=(), in_progress_live=True,
+):
+    """Route every issue state label write in fleet-watch.py through issue_state.py with actor 'cron' (#3338)."""
+    mod = _issue_state()
+    runner = act or run_gh
+
+    def _run_via_act(cmd, **_kw):
+        rc = runner(list(cmd))
+        return subprocess.CompletedProcess(cmd, int(rc), '', '')
+
+    read_fn = None if current_labels is not None else (lambda r, n: mod.read_issue(r, n))
+    try:
+        res = mod.move_issue(
+            repo,
+            int(number),
+            to_state,
+            'cron',
+            reason,
+            apply=True,
+            add_labels=add_labels,
+            remove_labels=remove_labels,
+            current_labels=current_labels,
+            in_progress_live=in_progress_live,
+            run=_run_via_act,
+            read_issue_fn=read_fn,
+        )
+    except (mod.IssueStateUsageError, mod.IssueReadError, ValueError, TypeError):
+        return False
+    return res.exit_code == 0
 
 
 def _with_preamble(text, role, repo=None):
@@ -5086,8 +5126,10 @@ def _start_unknown_relabel(w, act):
     repo = w.get('_repo') or ''
     if not number or worker_pr_number(w):
         return ''
-    if repo and (act or run_gh)(['gh', 'issue', 'edit', str(number), '--repo', repo, '--add-label',
-                                 'ready-for-agent', '--remove-label', ISSUE_CLAIM_LABEL]) == 0:
+    if repo and move_issue_state(
+        repo, number, 'ready-for-agent', 'start_unknown reaper released worker',
+        act=act, current_labels=(ISSUE_CLAIM_LABEL,),
+    ):
         return '; %s#%d back to ready-for-agent' % (repo, number)
     return '; put issue #%d back to ready-for-agent by hand (%s)' % (
         number, 'gh edit failed' if repo else 'repo unknown here')
@@ -7248,9 +7290,10 @@ def worker_stall_pass(config, state, now, workers, term_times, rpc_call, act=Non
                 return None
             if open_pr_for_issue(rows, number):
                 return None
-        edit = act or run_gh
-        if edit(['gh', 'issue', 'edit', str(number), '--repo', repo,
-                 '--add-label', 'ready-for-agent', '--remove-label', ISSUE_CLAIM_LABEL]) != 0:
+        if not move_issue_state(
+            repo, number, 'ready-for-agent', 'stalled worker stopped and released',
+            act=act, current_labels=(ISSUE_CLAIM_LABEL,),
+        ):
             log_bits.append('stall_issue_label_failed=%d' % number)
             return None
         return number
@@ -8079,14 +8122,21 @@ def issue_scan_blocked(issue):
 
 # `Blocked by #n` or `Blocked by owner/repo#n` on its own line (bullets allowed), or under a `## Blocked by` heading (#1788).
 # `Blocked by red gate #n` is the red-gate hold, handled elsewhere.
-_BLOCKED_BY_LINE_RE = re.compile(r'^\s*(?:[-*]\s+)?blocked by\b:?(?!\s+red gate\b)(.*)$', re.I)
+# `Blocked by deploy: owner/repo@sha` and `Blocked until: YYYY-MM-DD` are typed blocker lines (#3338).
+_BLOCKED_BY_LINE_RE = re.compile(r'^\s*(?:[-*]\s+)?blocked by\b:?(?!\s+(?:red gate|deploy)\b)(.*)$', re.I)
+_BLOCKED_UNTIL_LINE_RE = re.compile(r'^\s*(?:[-*]\s+)?blocked until\b:?(.*)$', re.I)
+_BLOCKED_BY_DEPLOY_LINE_RE = re.compile(r'^\s*(?:[-*]\s+)?blocked by deploy\b:?(.*)$', re.I)
 _BLOCKED_BY_HEADING_RE = re.compile(r'^#{1,6}\s*blocked by\b:?(.*)$', re.I)
 _ANY_HEADING_RE = re.compile(r'^#{1,6}\s')
 _ISSUE_REF_RE = re.compile(r'(?:([\w.-]+/[\w.-]+))?#(\d+)\b')
+_BLOCKED_UNTIL_DATE_RE = re.compile(r'^\s*(\d{4}-\d{2}-\d{2})(?:\b.*)?$')
+_DEPLOY_REF_RE = re.compile(r'([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([0-9a-fA-F]{7,40})\b')
+_BLOCKED_BY_DEPLOY_SPEC_RE = re.compile(r'^\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([0-9a-fA-F]{7,40})(?:\b.*)?$')
 
 
 def _blocked_by_texts(issue):
-    """The text of each `Blocked by` line, heading and section item in the body, blank ones left out."""
+    """The text of each `Blocked by` line, heading and section item in the body, blank ones left out.
+    Skips `Blocked by deploy:` and `Blocked until:` lines so issue_blocker_refs never reads them (#3338)."""
     in_section = False
     for line in (issue.get('body') or '').splitlines():
         if _ANY_HEADING_RE.match(line.strip()):
@@ -8096,6 +8146,8 @@ def _blocked_by_texts(issue):
                 continue
             text = heading.group(1)
         else:
+            if _BLOCKED_BY_DEPLOY_LINE_RE.match(line) or _BLOCKED_UNTIL_LINE_RE.match(line):
+                continue
             line_match = _BLOCKED_BY_LINE_RE.match(line)
             if line_match:
                 text = line_match.group(1)
@@ -8111,14 +8163,116 @@ def _blocked_by_texts(issue):
 _HUMAN_GATE_RE = re.compile(
     r"\b(?:owner|elon|approv(?:al|als|e|ed|es|ing)|sign(?:ed|s|ing)?[- ]?off|written (?:answer|reply|confirmation|consent)|in writing|by hand)\b", re.I)
 
+TypedBlockers = collections.namedtuple(
+    'TypedBlockers', 'issue_refs until_dates deploys untyped_lines human_gate',
+)
+
+
+def _find_human_gate(text):
+    cleaned = _DEPLOY_REF_RE.sub(' ', _ISSUE_REF_RE.sub(' ', text or ''))
+    match = _HUMAN_GATE_RE.search(cleaned)
+    return match.group(0).lower() if match else None
+
+
+def parse_typed_blockers(issue, repo):
+    """Parse typed blocker lines (`Blocked by: #N`, `Blocked until: YYYY-MM-DD`,
+    `Blocked by deploy: <owner/repo>@<sha>`) plus untyped lines and human-gate words (#3338)."""
+    issue_refs = []
+    until_dates = []
+    deploys = []
+    untyped_lines = []
+    human_gate = None
+    self_num = int((issue or {}).get('number') or 0)
+    in_section = False
+    for line in ((issue or {}).get('body') or '').splitlines():
+        stripped = line.strip()
+        if _ANY_HEADING_RE.match(stripped):
+            heading = _BLOCKED_BY_HEADING_RE.match(stripped)
+            in_section = heading is not None
+            if not heading or not heading.group(1).strip():
+                continue
+            text = heading.group(1).strip()
+            if human_gate is None:
+                human_gate = _find_human_gate(text)
+            refs_here = []
+            for match in _ISSUE_REF_RE.finditer(text):
+                ref = (match.group(1) or repo, int(match.group(2)))
+                if ref != (repo, self_num):
+                    refs_here.append(ref)
+                    if ref not in issue_refs:
+                        issue_refs.append(ref)
+            if not refs_here:
+                untyped_lines.append(text)
+            continue
+
+        deploy_m = _BLOCKED_BY_DEPLOY_LINE_RE.match(line)
+        if deploy_m:
+            text = deploy_m.group(1).strip()
+            if not text:
+                untyped_lines.append(stripped)
+                continue
+            if human_gate is None:
+                human_gate = _find_human_gate(text)
+            spec_m = _BLOCKED_BY_DEPLOY_SPEC_RE.match(text)
+            if spec_m:
+                d_repo, d_sha = spec_m.group(1), spec_m.group(2).lower()
+                owner_part, name_part = d_repo.split('/', 1)
+                if owner_part not in ('.', '..') and name_part not in ('.', '..'):
+                    pair = (d_repo, d_sha)
+                    if pair not in deploys:
+                        deploys.append(pair)
+                    continue
+            untyped_lines.append(text)
+            continue
+
+        until_m = _BLOCKED_UNTIL_LINE_RE.match(line)
+        if until_m:
+            text = until_m.group(1).strip()
+            if not text:
+                untyped_lines.append(stripped)
+                continue
+            if human_gate is None:
+                human_gate = _find_human_gate(text)
+            date_m = _BLOCKED_UNTIL_DATE_RE.match(text)
+            if date_m:
+                try:
+                    parsed_date = datetime.date.fromisoformat(date_m.group(1))
+                except ValueError:
+                    parsed_date = None
+                if parsed_date is not None:
+                    if parsed_date not in until_dates:
+                        until_dates.append(parsed_date)
+                    continue
+            untyped_lines.append(text)
+            continue
+
+        by_m = _BLOCKED_BY_LINE_RE.match(line)
+        if by_m:
+            text = by_m.group(1).strip()
+        elif in_section and stripped:
+            text = stripped
+        else:
+            continue
+        if not text:
+            untyped_lines.append(stripped)
+            continue
+        if human_gate is None:
+            human_gate = _find_human_gate(text)
+        refs_here = []
+        for match in _ISSUE_REF_RE.finditer(text):
+            ref = (match.group(1) or repo, int(match.group(2)))
+            if ref != (repo, self_num):
+                refs_here.append(ref)
+                if ref not in issue_refs:
+                    issue_refs.append(ref)
+        if not refs_here:
+            untyped_lines.append(text)
+    return TypedBlockers(issue_refs, until_dates, deploys, untyped_lines, human_gate)
+
 
 def issue_human_gate(issue):
-    """The first word on a blocker line that asks for a person, or None. The owner/repo part of a ref is not read."""
-    for text in _blocked_by_texts(issue):
-        match = _HUMAN_GATE_RE.search(_ISSUE_REF_RE.sub(' ', text))
-        if match:
-            return match.group(0).lower()
-    return None
+    """The first word on a blocker line that asks for a person, or None. Repo/owner refs are not read."""
+    return parse_typed_blockers(issue, '').human_gate
 
 
 def issue_blocker_refs(issue, repo):
@@ -8288,6 +8442,7 @@ def _fetch_all_open(kind, repo, fields, run):
         try:
             client = _gh_rest_client()
             if kind == 'issue':
+                owner, name = gh_rest.validate_repo(repo)
                 raw = client.list_issues(repo, state='open', limit=1000)
                 if len(raw) >= 1000:
                     return None
@@ -8296,6 +8451,7 @@ def _fetch_all_open(kind, repo, fields, run):
                         'number': row.get('number'),
                         'body': str(row.get('body') or ''),
                         'labels': _rest_labels(row.get('labels')),
+                        'blockedBy': _rest_blocked_by(client, repo, owner, name, row),
                     }
                     for row in raw if isinstance(row, dict)
                 ]
@@ -8381,7 +8537,7 @@ def unlabeled_issues_notices(config, state, now, list_open=None, log_bits=None):
 
 
 def fetch_open_issue_rows(repo, run=subprocess.run):
-    return _fetch_all_open('issue', repo, 'number,body,labels', run)
+    return _fetch_all_open('issue', repo, 'number,body,labels,blockedBy', run)
 
 
 def fetch_tracking_prs(repo, run=subprocess.run):
@@ -10218,8 +10374,10 @@ def relabel_for_lint(outcome, act, repo, number):
     """The one lint relabel (#2310): needs-triage only for a body that fails lint with its comment on the issue."""
     if outcome is None or outcome.verdict != 'fail' or outcome.hold:
         return False
-    return act(['gh', 'issue', 'edit', str(number), '--repo', repo,
-                '--add-label', 'needs-triage', '--remove-label', 'ready-for-agent']) == 0
+    return move_issue_state(
+        repo, number, 'needs-triage', 'brief-lint failed on start brief',
+        act=act, current_labels=('ready-for-agent',),
+    )
 
 
 def _repo_id_in_list(result, repo):
@@ -17531,82 +17689,6 @@ def pr_unowned_notice(state, now, repo, pr_row, workers):
         repo, pr_row['number'], int((now - updated) // 60)))
 
 
-STALE_IN_PROGRESS_SECONDS = 30 * 60  # non-tracking status:進行中 with no live worker and no open PR (#3272)
-STALE_IN_PROGRESS_REPEAT_SECONDS = 30 * 60
-
-
-def stale_in_progress_notices(
-    state, now, repo, claimed_issues, workers, live_term_issues, pending_numbers, pr_list_fn, restarted_numbers, log_bits,
-):
-    """Digest lines for non-tracking status:進行中 issues idle >30m with no live worker and no open PR (#3272)."""
-    book = state.setdefault('issue_scan_stale_in_progress', {}).setdefault(repo, {})
-    seen = book.setdefault('seen', {})
-    last_active = book.setdefault('last_active', {})
-    notified = book.setdefault('notified', {})
-    current_keys = set()
-    notices = []
-    pending_set = set(pending_numbers or ())
-    restarted_set = set(restarted_numbers or ())
-    prs_loaded = False
-    prs = None
-
-    for claimed in claimed_issues or ():
-        if not isinstance(claimed, dict):
-            continue
-        number = claimed.get('number')
-        if not isinstance(number, int) or isinstance(number, bool):
-            continue
-        key = str(number)
-        if number in restarted_set:
-            continue
-        if 'tracking' in _issue_label_names(claimed):
-            continue
-        current_keys.add(key)
-        is_live = (
-            issue_has_live_dispatch(workers, number)
-            or number in (live_term_issues or ())
-            or number in pending_set
-        )
-        if is_live:
-            last_active[key] = now
-            seen.pop(key, None)
-            notified.pop(key, None)
-            continue
-        updated = _iso_epoch(claimed.get('updatedAt'))
-        active_at = last_active.get(key)
-        if updated is not None:
-            idle_since = max(updated, float(active_at)) if active_at is not None else updated
-        elif active_at is not None:
-            idle_since = float(active_at)
-        else:
-            idle_since = float(seen.setdefault(key, now))
-        age = now - idle_since
-        if age < STALE_IN_PROGRESS_SECONDS:
-            continue
-        if not prs_loaded:
-            prs = pr_list_fn()
-            prs_loaded = True
-        if prs is None:
-            continue
-        if open_pr_for_issue(prs, number) is not None:
-            seen.pop(key, None)
-            notified.pop(key, None)
-            continue
-        log_bits.append('issue_stale_in_progress=%d' % number)
-        prev = notified.get(key)
-        if prev is None or now - float(prev) >= STALE_IN_PROGRESS_REPEAT_SECONDS:
-            notified[key] = now
-            notices.append(
-                'stale %s %s #%d: no live worker and no open PR for %d minutes'
-                % (ISSUE_CLAIM_LABEL, repo, number, int(age // 60))
-            )
-
-    for store in (seen, last_active, notified):
-        for old_key in [k for k in store if k not in current_keys]:
-            store.pop(old_key, None)
-    return notices
-
-
 HANDOFF_ESCALATE_SECONDS = 15 * 60  # an open handoff with no matching worker this long goes to elon as an escalation (#2242)
 HANDOFF_REPEAT_SECONDS = 30 * 60  # and again every 30 minutes until its worker starts or its PR closes
 
@@ -18161,85 +18243,562 @@ def issue_scan_pass(config, state, now, workers, *args, **kwargs):
     return notices, log_bits
 
 
-def unblock_refusal(row, repo, issue_state, blocker_states):
-    """Why a `blocked` issue keeps its label, or None when every blocker its body names is closed (#2610)."""
-    labels = _issue_label_names(row)
-    held = sorted(labels & ((ISSUE_HOLD_LABELS - {'blocked'}) | {ISSUE_CLAIM_LABEL}))
-    if held:
-        return 'label %s' % ' '.join(held)
-    if not issue_blocker_refs(row, repo):
-        return 'no blocker number'
-    if not all(_ISSUE_REF_RE.search(text) for text in _blocked_by_texts(row)):
-        return 'blocker line without a number'
-    if issue_scan_blocked(row):
-        return 'GitHub blocked-by link open'
-    open_refs, unknown = issue_open_blockers(row, repo, issue_state, blocker_states)
-    if open_refs:
-        return 'open %s' % ' '.join(_blocker_label(ref, repo) for ref in open_refs)
-    if unknown:
-        return 'unreadable %s' % ' '.join(_blocker_label(ref, repo) for ref in unknown)
-    gate = issue_human_gate(row)
-    if gate:
-        return 'blocker line needs a person: %s' % gate
-    verdict, parts = lint_issue_body(row.get('body') or '', labels=(labels - {'blocked'}) | {'ready-for-agent'})
-    if verdict != 'clean':
-        return ('lint %s %s' % (verdict, '; '.join(parts))).strip()
+RECONCILE_MAX_MOVES_PER_REPO = 10  # cap label moves per repo per pass (#3338)
+_DEPLOY_SHA_RE = re.compile(r'^[0-9a-fA-F]{7,40}$')
+_DEPLOY_SHA_KEYS = (
+    'sha', 'commit', 'commit_sha', 'commitSha', 'git_sha', 'gitSha', 'build_sha', 'buildSha', 'revision', 'version',
+)
+_DEPLOY_SHA_KV_RE = re.compile(r'^(?:sha|commit|commit_sha|git_sha|build_sha|revision|version)\s*[:=]\s*([0-9a-fA-F]{7,40})$', re.I)
+_RECONCILE_WT_ISSUE_RE = re.compile(r'(?:^|[/._-])issue-([0-9]+)(?:$|[^0-9])', re.I)
+
+BlockedDecision = collections.namedtuple('BlockedDecision', 'action reason comment')
+
+
+def _taipei_tz():
+    if ZoneInfo is not None:
+        try:
+            return ZoneInfo('Asia/Taipei')
+        except ZoneInfoNotFoundError:
+            pass
+    return datetime.timezone(datetime.timedelta(hours=8))
+
+
+def _taipei_today(now):
+    return datetime.datetime.fromtimestamp(float(now), tz=_taipei_tz()).date()
+
+
+def _extract_deploy_sha_from_json(payload):
+    if isinstance(payload, str):
+        s = payload.strip()
+        return s.lower() if _DEPLOY_SHA_RE.match(s) else None
+    if not isinstance(payload, dict):
+        return None
+    for key in _DEPLOY_SHA_KEYS:
+        val = payload.get(key)
+        if isinstance(val, str) and _DEPLOY_SHA_RE.match(val.strip()):
+            return val.strip().lower()
+    for nested_key in ('build', 'git', 'deploy', 'meta'):
+        nested = payload.get(nested_key)
+        if isinstance(nested, dict):
+            found = _extract_deploy_sha_from_json(nested)
+            if found:
+                return found
     return None
 
 
-# Refusals only an edit of the issue can clear. A lint tool error is not one: the body may be fine.
-_UNBLOCK_BODY_REFUSALS = ('no blocker number', 'blocker line without a number', 'lint fail')
-
-
-def unblock_refusal_notice(book, repo, row, refusal):
-    """One line for a refusal the unblock step can never clear by itself, once per issue body, else None (#2943).
-
-    book maps an issue number to the hash of the body already reported."""
-    if not refusal.startswith(_UNBLOCK_BODY_REFUSALS):
+def fetch_deploy_build_sha(url, urlopen=None):
+    """Fetch the live build commit SHA from a configured deploy build URL, or None on any failure (#3338)."""
+    if not isinstance(url, str) or not url.strip().startswith(('http://', 'https://')):
         return None
-    key = str(row['number'])
-    body_hash = hashlib.sha256((row.get('body') or '').encode('utf-8')).hexdigest()
-    if book.get(key) == body_hash:
+    opener = urlopen or urllib.request.urlopen
+    req = urllib.request.Request(url.strip(), headers={'User-Agent': 'fleet-watch/reconcile'})
+    try:
+        with opener(req, timeout=5) as resp:
+            status = getattr(resp, 'status', 200)
+            if isinstance(status, int) and status >= 400:
+                return None
+            raw = resp.read(65536)
+    except urllib.error.HTTPError as exc:
+        with contextlib.suppress(Exception):
+            exc.close()
         return None
-    book[key] = body_hash
-    return 'unblock refused %s #%s: %s. It stays blocked until the issue is fixed' % (repo, key, skip_reason_text(refusal))
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, TimeoutError):
+        return None
+    text = raw.decode('utf-8', errors='replace').strip() if isinstance(raw, (bytes, bytearray)) else str(raw or '').strip()
+    if not text:
+        return None
+    if text.startswith(('{', '"')):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return None
+        return _extract_deploy_sha_from_json(data)
+    if _DEPLOY_SHA_RE.match(text):
+        return text.lower()
+    for line in text.splitlines():
+        line = line.strip()
+        if _DEPLOY_SHA_RE.match(line):
+            return line.lower()
+        kv = _DEPLOY_SHA_KV_RE.match(line)
+        if kv:
+            return kv.group(1).lower()
+    return None
 
 
-def unblock_issues(repos, list_blocked, issue_state, blocker_states, act, log_bits, state=None, notices=None):
-    """Swap `blocked` for `ready-for-agent` on each issue whose named blockers are all closed (#2610).
+def _deploy_build_url(config, deploy_repo):
+    urls = (config or {}).get('deploy_build_urls')
+    if not isinstance(urls, dict):
+        return None
+    if deploy_repo in urls:
+        raw = urls[deploy_repo]
+    else:
+        target = str(deploy_repo or '').lower()
+        raw = next((v for k, v in urls.items() if str(k or '').lower() == target), None)
+    if isinstance(raw, str) and raw.strip().startswith(('http://', 'https://')):
+        return raw.strip()
+    return None
 
-    A refusal only an issue edit can clear goes to notices, once per body (#2943)."""
-    books = {} if state is None else state.setdefault('issue_unblock_refused', {})
-    notices = [] if notices is None else notices
-    for repo in repos:
-        if deadline_hit(log_bits, 'issue_scan_deadline'):
-            return
-        rows = list_blocked(repo)
-        if rows is None:
-            log_bits.append('issue_unblock_list_failed=%s' % repo)
+
+def _repo_root_for(config, repo):
+    scan_roots = ((config or {}).get('issue_scan') or {}).get('repo_roots')
+    top_roots = (config or {}).get('repo_roots')
+    for mapping in (scan_roots, top_roots):
+        if not isinstance(mapping, dict):
             continue
-        listed = {str(row['number']) for row in rows}
-        book = books[repo] = {key: seen for key, seen in (books.get(repo) or {}).items() if key in listed}
+        if repo in mapping and isinstance(mapping[repo], str) and mapping[repo]:
+            return mapping[repo]
+        target = str(repo or '').lower()
+        for key, val in mapping.items():
+            if str(key or '').lower() == target and isinstance(val, str) and val:
+                return val
+    return None
+
+
+def deploy_sha_is_ancestor(deploy_repo, target_sha, live_sha, config, run=None):
+    """True when live_sha equals target_sha or has target_sha as an ancestor (#3338)."""
+    if not isinstance(target_sha, str) or not isinstance(live_sha, str):
+        return False
+    target = target_sha.strip().lower()
+    live = live_sha.strip().lower()
+    if not _DEPLOY_SHA_RE.match(target) or not _DEPLOY_SHA_RE.match(live):
+        return False
+    if live == target or live.startswith(target) or target.startswith(live):
+        return True
+    runner = run or subprocess.run
+    root = _repo_root_for(config, deploy_repo)
+    if root and os.path.isdir(root):
+        try:
+            proc = runner(
+                ['git', '-C', root, 'merge-base', '--is-ancestor', target, live],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            if proc.returncode == 0:
+                return True
+            if proc.returncode == 1:
+                return False
+        except (subprocess.SubprocessError, OSError):
+            pass
+    if _use_gh_rest(run):
+        try:
+            owner, name = gh_rest.validate_repo(deploy_repo)
+            data = _gh_rest_client().get_json('/repos/%s/%s/compare/%s...%s' % (owner, name, target, live))
+            status = str((data or {}).get('status') or '').lower() if isinstance(data, dict) else ''
+            return status in ('identical', 'ahead')
+        except (_GH_REST_ERRORS, ValueError, TypeError, OSError):
+            return False
+    try:
+        proc = runner(
+            ['gh', 'api', 'repos/%s/compare/%s...%s' % (deploy_repo, target, live), '--jq', '.status'],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return False
+    if proc.returncode != 0:
+        return False
+    return (proc.stdout or '').strip().lower() in ('identical', 'ahead')
+
+
+def evaluate_blocked_issue(
+    row, repo, now, config, issue_state, blocker_states, deploy_shas, *,
+    lint_fn=None, fetch_deploy_sha=None, is_ancestor=None,
+):
+    """Decide whether a single-state `blocked` issue stays blocked, unblocks to `ready-for-agent`,
+    or moves to `needs-triage` with a reason comment (#3338)."""
+    labels = _issue_label_names(row)
+    parsed = parse_typed_blockers(row, repo)
+    if parsed.human_gate:
+        return BlockedDecision(
+            'needs-triage',
+            'blocker line asks for a person: %s' % parsed.human_gate,
+            'fleet-watch: moved from `blocked` to `needs-triage` because a blocker line asks for a person (%s).' % parsed.human_gate,
+        )
+    if not (parsed.issue_refs or parsed.until_dates or parsed.deploys):
+        reason = 'blocker line is not a typed blocker' if parsed.untyped_lines else 'no typed blocker line'
+        return BlockedDecision(
+            'needs-triage',
+            reason,
+            'fleet-watch: moved from `blocked` to `needs-triage` because the body has no typed blocker line '
+            '(`Blocked by: #N`, `Blocked until: YYYY-MM-DD`, or `Blocked by deploy: <owner/repo>@<sha>`).',
+        )
+    if issue_scan_blocked(row):
+        return BlockedDecision('keep', 'GitHub blocked-by link open', '')
+
+    open_refs, unknown_refs = [], []
+    for ref in parsed.issue_refs:
+        if ref not in blocker_states:
+            blocker_states[ref] = issue_state(*ref)
+        st = blocker_states[ref]
+        if st is None:
+            unknown_refs.append(ref)
+        elif st == 'OPEN':
+            open_refs.append(ref)
+    if open_refs:
+        return BlockedDecision('keep', 'open %s' % ' '.join(_blocker_label(r, repo) for r in open_refs), '')
+    if unknown_refs:
+        return BlockedDecision('keep', 'unreadable %s' % ' '.join(_blocker_label(r, repo) for r in unknown_refs), '')
+
+    today = _taipei_today(now)
+    for target_date in parsed.until_dates:
+        if today < target_date:
+            return BlockedDecision('keep', 'until %s' % target_date.isoformat(), '')
+
+    fetch_sha = fetch_deploy_sha or fetch_deploy_build_sha
+    ancestor_fn = is_ancestor or deploy_sha_is_ancestor
+    for deploy_repo, target_sha in parsed.deploys:
+        url = _deploy_build_url(config, deploy_repo)
+        if not url:
+            return BlockedDecision('keep', 'no deploy URL for %s' % deploy_repo, '')
+        if url not in deploy_shas:
+            deploy_shas[url] = fetch_sha(url)
+        live_sha = deploy_shas[url]
+        if not live_sha:
+            return BlockedDecision('keep', 'unreachable deploy URL for %s' % deploy_repo, '')
+        if not ancestor_fn(deploy_repo, target_sha, live_sha, config):
+            return BlockedDecision('keep', 'deploy %s@%s not live' % (deploy_repo, target_sha), '')
+
+    if parsed.untyped_lines:
+        return BlockedDecision(
+            'needs-triage',
+            'untyped blocker line',
+            'fleet-watch: moved from `blocked` to `needs-triage` because a blocker line is not a typed blocker '
+            '(`Blocked by: #N`, `Blocked until: YYYY-MM-DD`, or `Blocked by deploy: <owner/repo>@<sha>`).',
+        )
+
+    lint = lint_fn or lint_issue_body
+    verdict, parts = lint(row.get('body') or '', labels=(labels - {'blocked'}) | {'ready-for-agent'})
+    if verdict == 'tool_error':
+        return BlockedDecision('keep', 'lint tool_error', '')
+    if verdict != 'clean':
+        detail = '; '.join(parts) if parts else 'brief-lint failed'
+        return BlockedDecision(
+            'needs-triage',
+            'lint fail %s' % detail,
+            'fleet-watch: all typed blockers are satisfied, but brief-lint failed (%s), '
+            'so moved from `blocked` to `needs-triage`.' % detail,
+        )
+
+    satisfied = (
+        [_blocker_label(r, repo) for r in parsed.issue_refs]
+        + ['until %s' % d.isoformat() for d in parsed.until_dates]
+        + ['deploy %s@%s' % (dr, ds) for dr, ds in parsed.deploys]
+    )
+    return BlockedDecision(
+        'ready-for-agent',
+        'all typed blockers satisfied',
+        'fleet-watch: all typed blockers are satisfied (%s), so `blocked` is off and `ready-for-agent` is on.' % ', '.join(satisfied),
+    )
+
+
+def _local_issue_worktrees(repo_root, run=subprocess.run):
+    """List non-main local git worktrees for repo_root as [(path, branch)]."""
+    if not repo_root or not os.path.isdir(repo_root):
+        return []
+    try:
+        proc = run(
+            ['git', '-C', repo_root, 'worktree', 'list', '--porcelain'],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return []
+    if proc.returncode != 0:
+        return []
+    main_real = os.path.realpath(repo_root)
+    results = []
+    cur_path = ''
+    cur_branch = ''
+    for line in (proc.stdout or '').splitlines() + ['']:
+        if not line.strip():
+            if cur_path:
+                short_branch = cur_branch.removeprefix('refs/heads/')
+                if os.path.realpath(cur_path) != main_real and short_branch not in ('main', 'master'):
+                    results.append((cur_path, short_branch))
+            cur_path = ''
+            cur_branch = ''
+        elif line.startswith('worktree '):
+            cur_path = line.split(' ', 1)[1].strip()
+        elif line.startswith('branch '):
+            cur_branch = line.split(' ', 1)[1].strip()
+    return results
+
+
+def reconcile_issue_has_unpushed_work(repo, number, repo_workers, config, worktrees=None):
+    """True when any non-live worker or local worktree for issue `number` holds unpushed commits or dirty files (#3338)."""
+    for w in repo_workers or ():
+        if not isinstance(w, dict):
+            continue
+        if not (_live_row_names_issue(w, number) or _worker_issue_number(w) == number):
+            continue
+        if _unpushed_resource(w):
+            return True
+        if worker_execution_host_id(w) != 'local':
+            if not worker_terminal_released(w) and (
+                _resource_holds_seat(w.get('resource'))
+                or _resource_holds_seat((w.get('projection') or {}).get('resource'))
+            ):
+                return True
+            continue
+        path = safe_workspace_path(worker_checkout_path(w))
+        if path and os.path.exists(path):
+            if not os.path.isdir(path):
+                return True
+            if worktree_has_unpushed_commits(path) or worktree_disposition(path) != 'clean':
+                return True
+    for wt_path, wt_branch in worktrees or ():
+        matched = False
+        for text in (wt_branch, wt_path.rstrip('/')):
+            s = str(text or '')
+            m = _BRANCH_ISSUE_RE.search(s) or _RECONCILE_WT_ISSUE_RE.search(s)
+            if m and int(m.group(1)) == number:
+                matched = True
+                break
+        if matched and os.path.exists(wt_path):
+            if not os.path.isdir(wt_path):
+                return True
+            if worktree_has_unpushed_commits(wt_path) or worktree_disposition(wt_path) != 'clean':
+                return True
+    return False
+
+
+def _reconcile_issue_live(repo_workers, number, live_term_issues, pending_numbers):
+    return (
+        issue_has_live_dispatch(repo_workers, number)
+        or number in (live_term_issues or ())
+        or number in (pending_numbers or ())
+    )
+
+
+def _clear_started_record(state, repo, number):
+    started = (state.get('issue_scan_started') or {}).get(repo)
+    if isinstance(started, list) and number in started:
+        started.remove(number)
+    started_at = (state.get('issue_scan_started_at') or {}).get(repo)
+    if isinstance(started_at, dict):
+        started_at.pop(str(number), None)
+
+
+def reconcile_pass(
+    config, state, now, workers, *,
+    list_open=None, list_prs=None, issue_state=None, act=None,
+    inventory_ok=True, terminal_titles=None, deadline=None,
+    lint_fn=None, has_unpushed_work=None, fetch_deploy_sha=None, is_ancestor=None,
+):
+    """Early-recovery issue state reconciliation (#3338):
+    1. Heal open issues with 0 or 2+ state labels (skipping old holds).
+    2. Requeue orphaned status:進行中 issues after 2 consecutive good inventories with no live worker,
+       no open PR, and no unpushed work (1st return -> ready-for-agent, 2nd on same body -> needs-triage).
+    3. Evaluate typed blocker lines (`Blocked by: #N`, `Blocked until: YYYY-MM-DD`,
+       `Blocked by deploy: <owner/repo>@<sha>`) and move unresolvable `blocked` issues to `needs-triage`.
+
+    Any unreadable worker inventory, issue list, or PR list causes no label change for that repo.
+    Capped at RECONCILE_MAX_MOVES_PER_REPO (10) moves per repo per pass.
+    """
+    log_bits = []
+    changed_repos = set()
+    if not inventory_ok or workers is None:
+        log_bits.append('reconcile_skipped=inventory')
+        return log_bits, changed_repos
+    scan = (config or {}).get('issue_scan') or {}
+    if scan.get('enabled') is False:
+        return log_bits, changed_repos
+    repos = list(scan.get('repos') or [])
+    if not repos:
+        return log_bits, changed_repos
+
+    mod = _issue_state()
+    old_holds = set(mod.OLD_HOLD_LABELS)
+    open_fetcher = fetch_open_issue_rows if list_open is None else list_open
+    pr_fetcher = fetch_open_prs if list_prs is None else list_prs
+    ref_state_fn = fetch_ref_state if issue_state is None else issue_state
+    runner = act or run_gh
+    blocker_states = {}
+    deploy_shas = {}
+    live_term_issues = live_terminal_issue_numbers(workers, terminal_titles)
+    pending_by_repo = state.get('issue_scan_pending') or {}
+    absent_root = state.setdefault('reconcile_orphan_absent', {})
+    returns_root = state.setdefault('reconcile_orphan_returns', {})
+
+    ordered_repos = _order_early_recovery(repos, lambda r: r, _early_recovery_cursor(state, 'reconcile'))
+    last_repo = None
+    deadline_expired = False
+
+    for repo in ordered_repos:
+        if _early_recovery_expired(deadline):
+            _set_early_recovery_cursor(state, 'reconcile', repo, last_repo)
+            if 'early_recovery_deadline=reconcile' not in log_bits:
+                log_bits.append('early_recovery_deadline=reconcile')
+            deadline_expired = True
+            break
+        last_repo = repo
+
+        open_issues = open_fetcher(repo)
+        if not isinstance(open_issues, list):
+            log_bits.append('reconcile_skip=%s:issue_list' % repo)
+            continue
+        open_prs = pr_fetcher(repo)
+        if not isinstance(open_prs, list):
+            log_bits.append('reconcile_skip=%s:pr_list' % repo)
+            continue
+
+        repo_workers = [
+            w for w in workers
+            if isinstance(w, dict) and (w.get('_repo') or repo_for_worker(w, config) or repo).lower() == repo.lower()
+        ]
+        pending_numbers = set(pending_by_repo.get(repo) or ())
+        absent = absent_root.setdefault(repo, {})
+        returns = returns_root.setdefault(repo, {})
+        worktrees_cache = None
+
+        def _check_unpushed(num, _r=repo, _rw=repo_workers):
+            nonlocal worktrees_cache
+            if has_unpushed_work is not None:
+                return bool(has_unpushed_work(_r, num, _rw, config))
+            if worktrees_cache is None:
+                worktrees_cache = _local_issue_worktrees(_repo_root_for(config, _r))
+            return reconcile_issue_has_unpushed_work(_r, num, _rw, config, worktrees=worktrees_cache)
+
+        rows = [
+            r for r in open_issues
+            if isinstance(r, dict) and isinstance(r.get('number'), int)
+            and not isinstance(r.get('number'), bool) and 'pull_request' not in r
+        ]
+        rows.sort(key=lambda r: int(r['number']))
+
+        moves = 0
+        visited_all = True
+        open_all_keys = {str(r['number']) for r in rows}
+        open_in_progress_keys = set()
+
         for row in rows:
-            if deadline_hit(log_bits, 'issue_scan_deadline'):
-                return
-            number = row['number']
-            refusal = unblock_refusal(row, repo, issue_state, blocker_states)
-            if refusal:
-                log_bits.append('issue_unblock_skip=%d:%s' % (number, skip_reason_text(refusal)))
-                notice = unblock_refusal_notice(book, repo, row, refusal)
-                if notice:
-                    notices.append(notice)
+            if _early_recovery_expired(deadline):
+                _set_early_recovery_cursor(state, 'reconcile', repo, last_repo)
+                if 'early_recovery_deadline=reconcile' not in log_bits:
+                    log_bits.append('early_recovery_deadline=reconcile')
+                visited_all = False
+                deadline_expired = True
+                break
+            if moves >= RECONCILE_MAX_MOVES_PER_REPO:
+                log_bits.append('reconcile_cap=%s:%d' % (repo, RECONCILE_MAX_MOVES_PER_REPO))
+                visited_all = False
+                break
+
+            number = int(row['number'])
+            key = str(number)
+            labels = _issue_label_names(row)
+            if labels & old_holds:
                 continue
-            if act(['gh', 'issue', 'edit', str(number), '--repo', repo,
-                    '--remove-label', 'blocked', '--add-label', 'ready-for-agent']) != 0:
-                log_bits.append('issue_unblock_fail=%d' % number)
+
+            states = mod.current_states(labels)
+
+            # 1. Heal missing or conflicting state labels.
+            if len(states) == 0:
+                extra_add = () if (labels & {'P0', 'P1', 'P2', 'P3'}) else ('P2',)
+                if move_issue_state(
+                    repo, number, 'needs-triage', 'reconcile: open issue had no state label',
+                    act=runner, current_labels=sorted(labels), add_labels=extra_add,
+                ):
+                    moves += 1
+                    changed_repos.add(repo)
+                    log_bits.append('reconcile=%d:none:needs-triage' % number)
+                else:
+                    log_bits.append('reconcile_fail=%d:none:needs-triage' % number)
                 continue
-            log_bits.append('issue_unblocked=%d' % number)
-            names = ', '.join(_blocker_label(ref, repo) for ref in issue_blocker_refs(row, repo))
-            text = 'fleet-watch: every named blocker is closed (%s), so `blocked` is off and `ready-for-agent` is on.' % names
-            if act(['gh', 'issue', 'comment', str(number), '--repo', repo, '--body', text]) != 0:
-                log_bits.append('issue_unblock_comment_fail=%d' % number)
+
+            if len(states) >= 2:
+                has_live = _reconcile_issue_live(repo_workers, number, live_term_issues, pending_numbers)
+                has_pr = open_pr_for_issue(open_prs, number) is not None
+                in_progress_live = has_live or has_pr
+                winner = mod.heal_target(labels, in_progress_live=in_progress_live)
+                from_label = '+'.join(states)
+                if winner and move_issue_state(
+                    repo, number, winner, 'reconcile: heal duplicate state labels',
+                    act=runner, current_labels=sorted(labels), in_progress_live=in_progress_live,
+                ):
+                    moves += 1
+                    changed_repos.add(repo)
+                    log_bits.append('reconcile=%d:%s:%s' % (number, from_label, winner))
+                else:
+                    log_bits.append('reconcile_fail=%d:%s:%s' % (number, from_label, winner or 'unknown'))
+                continue
+
+            only_state = states[0]
+
+            # 2. Requeue orphaned status:進行中 issues after two consecutive good inventories.
+            if only_state == ISSUE_CLAIM_LABEL:
+                open_in_progress_keys.add(key)
+                has_live = _reconcile_issue_live(repo_workers, number, live_term_issues, pending_numbers)
+                has_pr = open_pr_for_issue(open_prs, number) is not None
+                if has_live or has_pr:
+                    absent.pop(key, None)
+                    continue
+                if _check_unpushed(number):
+                    absent.pop(key, None)
+                    log_bits.append('reconcile_skip=%d:unpushed' % number)
+                    continue
+                count = int(absent.get(key) or 0) + 1
+                if count < 2:
+                    absent[key] = count
+                    continue
+                body_hash = hashlib.sha256((row.get('body') or '').encode('utf-8')).hexdigest()
+                rec = returns.get(key)
+                prev_returns = int(rec.get('count') or 0) if isinstance(rec, dict) and rec.get('hash') == body_hash else 0
+                target = 'ready-for-agent' if prev_returns == 0 else 'needs-triage'
+                reason = (
+                    'reconcile: orphaned status:進行中 (second return on same body)'
+                    if prev_returns >= 1 else 'reconcile: orphaned status:進行中 requeued'
+                )
+                if move_issue_state(repo, number, target, reason, act=runner, current_labels=sorted(labels)):
+                    moves += 1
+                    changed_repos.add(repo)
+                    returns[key] = {'hash': body_hash, 'count': prev_returns + 1}
+                    absent.pop(key, None)
+                    _clear_started_record(state, repo, number)
+                    log_bits.append('reconcile=%d:%s:%s' % (number, ISSUE_CLAIM_LABEL, target))
+                    if target == 'needs-triage':
+                        note = (
+                            'fleet-watch: orphaned `%s` returned a second time on the same issue body '
+                            'with no live worker, open PR, or unpushed work; moved to `needs-triage`.' % ISSUE_CLAIM_LABEL
+                        )
+                        if runner(['gh', 'issue', 'comment', str(number), '--repo', repo, '--body', note]) != 0:
+                            log_bits.append('reconcile_comment_fail=%d' % number)
+                else:
+                    absent[key] = count
+                    log_bits.append('reconcile_fail=%d:%s:%s' % (number, ISSUE_CLAIM_LABEL, target))
+                continue
+
+            # 3. Evaluate typed blockers on single-state `blocked` issues.
+            if only_state == 'blocked':
+                decision = evaluate_blocked_issue(
+                    row, repo, now, config, ref_state_fn, blocker_states, deploy_shas,
+                    lint_fn=lint_fn, fetch_deploy_sha=fetch_deploy_sha, is_ancestor=is_ancestor,
+                )
+                if decision.action == 'keep':
+                    log_bits.append('reconcile_skip=%d:%s' % (number, skip_reason_text(decision.reason)))
+                    continue
+                if move_issue_state(
+                    repo, number, decision.action, 'reconcile: %s' % decision.reason,
+                    act=runner, current_labels=sorted(labels),
+                ):
+                    moves += 1
+                    changed_repos.add(repo)
+                    log_bits.append('reconcile=%d:blocked:%s' % (number, decision.action))
+                    if decision.comment:
+                        if runner(['gh', 'issue', 'comment', str(number), '--repo', repo, '--body', decision.comment]) != 0:
+                            log_bits.append('reconcile_comment_fail=%d' % number)
+                else:
+                    log_bits.append('reconcile_fail=%d:blocked:%s' % (number, decision.action))
+
+        if visited_all:
+            for old_key in [k for k in absent if k not in open_in_progress_keys]:
+                absent.pop(old_key, None)
+            for old_key in [k for k in returns if k not in open_all_keys]:
+                returns.pop(old_key, None)
+
+        if deadline_expired:
+            break
+
+    if not deadline_expired:
+        _clear_early_recovery_cursor(state, 'reconcile')
+    return log_bits, changed_repos
 
 
 IssueStart = collections.namedtuple(
@@ -19036,9 +19595,6 @@ def _issue_scan_pass(
     if list_claimed is None:
         # A caller that injects the ready list (tests) gets no claimed list unless it injects one too.
         list_claimed = fetch_claimed_issues if list_issues is None else (lambda _repo: [])
-    if list_blocked is None:
-        # Same rule for the blocked list (#2610).
-        list_blocked = fetch_blocked_issues if list_issues is None else (lambda _repo: [])
     if fetch_issue is None:
         # Same rule for the lint sweep: an injected ready list gets a sweep whose fetch fails (#2310).
         fetch_issue = fetch_lint_issue if list_issues is None else (lambda _repo, _number: None)
@@ -19050,10 +19606,6 @@ def _issue_scan_pass(
         # A Blocked by ref may be a PR, which `gh issue view` refuses (#2027).
         issue_state = fetch_ref_state
     blocker_states = {}
-    pre_unblock_len = len(log_bits)
-    unblock_issues(repos, list_blocked, issue_state, blocker_states, act, log_bits, state, notices)
-    if any(bit.startswith('issue_unblocked=') for bit in log_bits[pre_unblock_len:]):
-        ready_issues_cache.clear()
 
     started = state.setdefault('issue_scan_started', {})
     issue_pending = state.setdefault('issue_scan_pending', {})
@@ -19296,28 +19848,12 @@ def _issue_scan_pass(
                     continue
                 # The claim took ready-for-agent off, so put it back: the next pass lists and starts the issue (#1811).
                 # A failed edit keeps the issue in started, so a later pass tries again.
-                if act(['gh', 'issue', 'edit', str(number), '--repo', repo,
-                        '--add-label', 'ready-for-agent', '--remove-label', ISSUE_CLAIM_LABEL]) == 0:
+                if move_issue_state(
+                    repo, number, 'ready-for-agent', 'orphaned started issue requeued',
+                    act=act, current_labels=_issue_label_names(claimed) or (ISSUE_CLAIM_LABEL,),
+                ):
                     restart_started(repo, number, 'orphaned')
                     restarted_orphans.add(number)
-        if claimed_by_repo[repo] or (state.get('issue_scan_stale_in_progress') or {}).get(repo):
-            def _repo_prs(r=repo):
-                if r not in listed:
-                    listed[r] = pr_fetch(r)
-                return listed[r]
-
-            repo_workers = [
-                w for w in workers or ()
-                if isinstance(w, dict) and (w.get('_repo') or repo_for_worker(w, config) or repo).lower() == repo.lower()
-            ]
-            stale_notices = stale_in_progress_notices(
-                state, now, repo, claimed_by_repo[repo], repo_workers, live_term_issues,
-                issue_pending.get(repo, []), _repo_prs, restarted_orphans, log_bits,
-            )
-            if stale_notices:
-                notices.extend(stale_notices)
-                if persist_state:
-                    persist_state()
 
     # Lint sweep (#2310): a queued body fix whose issue was not linted at ready time this pass (relabeled, held or claimed)
     # is fetched once, so a body fixed or closed outside ready-for-agent still leaves the queue.
@@ -19640,7 +20176,10 @@ def _issue_scan_pass(
                 repo_started.append(row['number'])
             started_in_pass[repo].append(row)
             started_at.setdefault(repo, {})[str(row['number'])] = now
-            act(['gh', 'issue', 'edit', str(row['number']), '--repo', repo, '--remove-label', 'ready-for-agent'])
+            move_issue_state(
+                repo, row['number'], ISSUE_CLAIM_LABEL, 'started worker holds claim',
+                act=act, current_labels=sorted(_issue_label_names(row) | {ISSUE_CLAIM_LABEL}),
+            )
             notices.append('issue %s #%d' % (repo, row['number']))
             log_bits.append('issue_start=%d' % row['number'])
             count_worker_started()
@@ -19651,10 +20190,10 @@ def _issue_scan_pass(
             park_key = park_id('issue', repo, row['number'], updated)
             if park_failure(state, park_key, reason, config, repo=repo, issue=row['number']):
                 notices.append(handoff_notice(state, now, 'issue', repo, row['number'], reason, command))
-            act([
-                'gh', 'issue', 'edit', str(row['number']), '--repo', repo,
-                '--add-label', 'needs-triage', '--remove-label', 'ready-for-agent',
-            ])
+            move_issue_state(
+                repo, row['number'], 'needs-triage', 'worker start failed',
+                act=act, current_labels=_issue_label_names(row) or ('ready-for-agent',),
+            )
             if persist_state:
                 persist_state()
             log_bits.append('issue_start_fail=%d%s' % (row['number'], suffix))
@@ -23460,10 +23999,30 @@ def _main():
     def handoff_closed_issues(repo):
         return {r.get('number') for r in fetch_closed_issue_rows(repo) or [] if isinstance(r, dict)}
 
-    # Early recovery (open_handoffs + stall) runs right after sweep under a shared 30 s budget so slow starts never starve it (#3332).
+    # Early recovery (reconcile + open_handoffs + stall) runs right after sweep under a shared 30 s budget (#3332, #3338).
     early_recovery_deadline = time.time() + EARLY_RECOVERY_SECONDS
+    reconcile_log = []
     handoff_log = []
     if inventory_ok and not gh_read_only:
+        def reconcile_phase():
+            try:
+                bits, changed_repos = reconcile_pass(
+                    config, state, now, workers,
+                    list_open=fetch_open_issues_once,
+                    list_prs=fetch_open_once,
+                    inventory_ok=inventory_ok,
+                    terminal_titles=term_titles,
+                    deadline=early_recovery_deadline,
+                )
+                for changed_repo in changed_repos:
+                    open_issues_cache.pop(changed_repo, None)
+                return bits
+            except Exception as error:
+                print('fleet-watch: reconcile skipped: %s' % (repr(error),), file=sys.stderr)
+                return []
+
+        reconcile_log = run_phase('reconcile', reconcile_phase, [])
+
         def open_handoffs():
             try:
                 return open_handoff_pass(
@@ -23718,6 +24277,8 @@ def _main():
     if wrap_log:
         parts.extend(wrap_log)
     parts.extend(mailbox_log)
+    if reconcile_log:
+        parts.append('reconcile ' + ','.join(reconcile_log))
     if handoff_log:
         parts.append('open_handoffs ' + ','.join(handoff_log))
     if stall_log:
