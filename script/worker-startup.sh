@@ -71,9 +71,23 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/lib/node-modules-store.sh"
 orca=${ORCA_CLI_COMMAND:-orca}
 python3=${PYTHON:-python3}
+gh_rest_cli=${GH_REST_CLI:-$here/lib/gh-rest.sh}
 agent_state_dir=${AGENT_STATE_DIR:-$HOME/agent-state}
 state_dir=${WORKER_STARTUP_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/worker-startup}
 mkdir -p "$state_dir"
+
+gh_rest() {
+  if [ -x "$gh_rest_cli" ]; then
+    "$gh_rest_cli" "$@"
+  else
+    bash "$gh_rest_cli" "$@"
+  fi
+}
+
+cwd_repo_slug() {
+  git config --get remote.origin.url 2>/dev/null \
+    | sed -nE 's#^(git@[^:/]+:|[A-Za-z+]+://[^/]+/)([^/]+/[^/]+)$#\2#p' | sed -E 's#\.git$##' || true
+}
 
 resolve_fleet_pull_config() {
   if [ -n "${FLEET_PULL_CONFIG:-}" ]; then
@@ -1218,30 +1232,36 @@ PY
 
 # R12(2) (#3181): before starting a manual verifier (qa-sdet --pr <n>), refuse unless the PR head already has a passing cold Review: PASS.
 refuse_unreviewed_verifier_pr() { # <pr> <repo_slug> <allow_unreviewed_reason>
-  local pr=$1 slug=$2 allow=${3:-} json status head_oid
+  local pr=$1 slug=$2 allow=${3:-} pr_json comments_json status head_oid
   if [ -n "$allow" ]; then
     echo "worker-startup: --allow-unreviewed: starting qa-sdet on PR #$pr without Review: PASS ($allow)" >&2
     return 0
   fi
-  command -v gh >/dev/null 2>&1 || die "--pr verifier gate needs gh to read Review: PASS on PR #$pr"
-  json=$(gh pr view "$pr" --repo "$slug" --json headRefOid,comments 2>/dev/null) || {
+  if ! pr_json=$(gh_rest get-pull --repo "$slug" --number "$pr" 2>/dev/null) \
+    || ! comments_json=$(gh_rest list-comments --repo "$slug" --number "$pr" 2>/dev/null); then
     echo "worker-startup: refused: cannot read PR #$pr comments in $slug to confirm Review: PASS; pass --allow-unreviewed REASON for walk/repro" >&2
     exit 2
-  }
-  status=$("$python3" - 3<<<"$json" <<'PY'
-import json, os, re, sys
+  fi
+  status=$("$python3" - 3<<<"$pr_json" 4<<<"$comments_json" <<'PY'
+import json, os, re
 try:
     with os.fdopen(3) as handle:
-        doc = json.load(handle)
+        pr_doc = json.load(handle)
+    with os.fdopen(4) as handle:
+        comments_doc = json.load(handle)
 except Exception:
     print("ERROR\t")
     raise SystemExit(0)
-head = (doc.get("headRefOid") or "").strip().lower()
+if not isinstance(pr_doc, dict) or not isinstance(comments_doc, list):
+    print("ERROR\t")
+    raise SystemExit(0)
+head_obj = pr_doc.get("head")
+head = ((head_obj.get("sha") if isinstance(head_obj, dict) else None) or pr_doc.get("headRefOid") or "").strip().lower()
 if not head:
     print("NOHEAD\t")
     raise SystemExit(0)
 latest = None
-for c in doc.get("comments") or []:
+for c in comments_doc:
     body = (c.get("body") or "").strip() if isinstance(c, dict) else ""
     first = body.splitlines()[0].strip() if body else ""
     m = re.match(r"^Review:\s+(PASS|FAIL)\b(.*)$", first)
@@ -2583,27 +2603,29 @@ build_brief_spec() { # <orig_spec> <run> <title> <agent> <model> [repo_dir]
 }
 
 # A builder brief for a backlog line ("#<issue> L<n>" in the title or the brief's first heading) is refused
-# when a merged PR title already carries that line. Skipped when gh is missing or the lookup fails.
+# when a merged PR title already carries that line. Skipped when the lookup fails.
 refuse_merged_backlog_line() { # <spec_file> <title>
-  local spec_file=$1 title=$2 role kind key repo merged
+  local spec_file=$1 title=$2 role kind key repo raw merged
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
   [ "$role" = qa-sdet ] && return 0 # a verifier start never edits the issue labels (#1271)
   kind=$(role_class "$role") || return 0
   [ "$kind" = builder ] || return 0
-  command -v gh >/dev/null 2>&1 || return 0
   key=$({ printf '%s\n' "$title"; grep -m1 '^# ' "$spec_file"; } | grep -oE '#[0-9]+ L[0-9]+' | head -1 || true)
   [ -n "$key" ] || return 0
   repo=$(grep -m1 -oE '^Refs [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#' "$spec_file" | sed -e 's/^Refs //' -e 's/#$//' || true)
-  merged=$(gh pr list ${repo:+-R "$repo"} --state merged --search "${key#\#} in:title" --json number,title \
-    --jq "[.[] | select(.title | test(\"$key\\\\b\"))][0].number // empty" 2>/dev/null || true)
+  [ -n "$repo" ] || repo=$(cwd_repo_slug)
+  [ -n "$repo" ] || return 0
+  raw=$(gh_rest search-issues --query "is:pr is:merged repo:$repo ${key#\#} in:title" --limit 30 2>/dev/null || true)
+  [ -n "$raw" ] || return 0
+  merged=$(jq -r --arg key "$key" '[.[] | select((.title // "") | test($key + "\\b"))][0].number // empty' <<<"$raw" 2>/dev/null || true)
   [ -z "$merged" ] || die "refused: $key already merged in PR #$merged; check the backlog before building it again"
 }
 
 # A builder brief whose issue (started_issue_ref) a merged PR already closed with Closes, Fixes or Resolves is refused (#1158, #1811).
-# A Refs link does not count: a spec PR refs its issue without delivering it. A failed gh call lets the start go on.
+# A Refs link does not count: a spec PR refs its issue without delivering it. A failed REST call lets the start go on.
 refuse_delivered_issue() { # <spec_file> <title> <allow_reason> [<repo_sel> <worktree>]
-  local spec_file=$1 title=$2 allow=$3 start_repo=${4:-} start_wt=${5:-} role kind ref repo num prs btype
+  local spec_file=$1 title=$2 allow=$3 start_repo=${4:-} start_wt=${5:-} role kind ref repo num raw prs btype
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
   [ "$role" = qa-sdet ] && return 0 # a verifier start never edits the issue labels (#1271)
@@ -2615,7 +2637,6 @@ refuse_delivered_issue() { # <spec_file> <title> <allow_reason> [<repo_sel> <wor
   [ -n "$ref" ] || return 0
   num=${ref##*#}
   repo=${ref%%#*}
-  command -v gh >/dev/null 2>&1 || return 0
   # A brief that names no repo (`Refs #n`) belongs to the --repo target, not to the folder this script runs in, whose
   # merged PRs may close the same number in another repo (#2260). Unresolved: skip the check.
   [ -n "$repo" ] || repo=$(start_repo_slug "$start_repo" "$start_wt")
@@ -2623,11 +2644,11 @@ refuse_delivered_issue() { # <spec_file> <title> <allow_reason> [<repo_sel> <wor
     echo "worker-startup: delivered-issue check skipped: repo of $ref unknown" >&2
     return 0
   fi
-  prs=$(gh pr list ${repo:+-R "$repo"} --state merged --search "$num in:body" --limit 30 --json number,body \
-    --jq "[.[] | select(.body // \"\" | test(\"(?i)\\\\b(close[sd]?|fix(e[sd])?|resolve[sd]?):?\\\\s+([A-Za-z0-9_./-]+)?#$num\\\\b\")) | .number] | map(\"#\" + tostring) | join(\", \")" 2>/dev/null) || {
+  if ! raw=$(gh_rest search-issues --query "is:pr is:merged repo:$repo $num in:body" --limit 30 2>/dev/null) \
+    || ! prs=$(jq -r --arg num "$num" '[.[] | select((.body // "") | test("(?i)\\b(close[sd]?|fix(e[sd])?|resolve[sd]?):?\\s+([A-Za-z0-9_./-]+)?#" + $num + "\\b")) | .number] | map("#" + tostring) | join(", ")' <<<"$raw" 2>/dev/null); then
     echo "worker-startup: delivered-issue check skipped: gh failed" >&2
     return 0
-  }
+  fi
   [ -n "$prs" ] || return 0
   if [ -n "$allow" ]; then
     echo "worker-startup: --allow-delivered: $ref already delivered by $prs ($allow)" >&2
@@ -3447,9 +3468,9 @@ PY
 # After two failed Reviews and a close the issue goes to needs-triage, never back to a builder (#1839, owner Q5 A).
 # A builder start is refused (exit 2) when the issue's most recent closed, unmerged PR (one whose body Closes, Fixes,
 # or Resolves it) has two or more comments that open with "Review: FAIL" or "Verdict: FAIL" (pr-review.sh counts the same),
-# unless ready-for-agent was added to the issue after that close. A missing gh or a failed lookup lets the start go on.
+# unless ready-for-agent was added to the issue after that close. A missing tool or a failed lookup lets the start go on.
 refuse_after_two_fails() { # <spec_file> <title>
-  local spec_file=$1 title=$2 role kind ref repo num last pr closed fails relabeled api_repo
+  local spec_file=$1 title=$2 role kind ref repo num raw last pr closed comments_raw fails relabeled api_repo
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
   kind=$(role_class "$role") || return 0
@@ -3458,21 +3479,23 @@ refuse_after_two_fails() { # <spec_file> <title>
   [ -n "$ref" ] || return 0
   num=${ref##*#}
   repo=${ref%%#*}
-  command -v gh >/dev/null 2>&1 || return 0
-  last=$(gh pr list ${repo:+-R "$repo"} --state closed --search "$num in:body" --limit 30 --json number,closedAt,mergedAt,body \
-    --jq "[.[] | select((.mergedAt // \"\") == \"\" and (.closedAt // \"\") != \"\" and (.body // \"\" | test(\"(?i)\\\\b(close[sd]?|fix(e[sd])?|resolve[sd]?):?\\\\s+([A-Za-z0-9_./-]+)?#$num\\\\b\")))] | sort_by(.closedAt) | last | if . then \"\\(.number) \\(.closedAt)\" else empty end" 2>/dev/null) || {
+  [ -n "$repo" ] || repo=$(cwd_repo_slug)
+  [ -n "$repo" ] || return 0
+  if ! raw=$(gh_rest search-issues --query "is:pr is:closed is:unmerged repo:$repo $num in:body" --limit 30 2>/dev/null) \
+    || ! last=$(jq -r --arg num "$num" '[.[] | select(((.pull_request.merged_at // .merged_at // .mergedAt // "") == "") and ((.closed_at // .closedAt // "") != "") and ((.body // "") | test("(?i)\\b(close[sd]?|fix(e[sd])?|resolve[sd]?):?\\s+([A-Za-z0-9_./-]+)?#" + $num + "\\b")))] | sort_by(.closed_at // .closedAt) | last | if . then "\(.number) \(.closed_at // .closedAt)" else empty end' <<<"$raw" 2>/dev/null); then
     echo "worker-startup: two-FAIL check skipped: gh failed" >&2
     return 0
-  }
+  fi
   [ -n "$last" ] || return 0
   pr=${last%% *}
   closed=${last#* }
-  fails=$(gh pr view "$pr" ${repo:+-R "$repo"} --json comments \
-    --jq '[.comments[] | (.body // "" | split("\n")[0]) | select(test("^(Review|Verdict): FAIL(\\s|$)"))] | length' 2>/dev/null) || {
+  if ! comments_raw=$(gh_rest list-comments --repo "$repo" --number "$pr" 2>/dev/null) \
+    || ! fails=$(jq -r '[.[] | (.body // "" | split("\n")[0]) | select(test("^(Review|Verdict): FAIL(\\s|$)"))] | length' <<<"$comments_raw" 2>/dev/null); then
     echo "worker-startup: two-FAIL check skipped: gh failed" >&2
     return 0
-  }
+  fi
   [ "${fails:-0}" -ge 2 ] 2>/dev/null || return 0
+  command -v gh >/dev/null 2>&1 || return 0
   api_repo=${repo:-"{owner}/{repo}"} # gh fills these from the current checkout
   relabeled=$(gh api "repos/$api_repo/issues/$num/events" --paginate \
     --jq ".[] | select(.event == \"labeled\" and .label.name == \"ready-for-agent\" and .created_at > \"$closed\") | .created_at" 2>/dev/null) || {
@@ -3486,17 +3509,19 @@ refuse_after_two_fails() { # <spec_file> <title>
 
 # The labels of the started issue, read once per start and shared by refuse_large_issue, builder_is_complex and claim_issue
 # (#2434). Sets labels_ref (repo resolved from the start's --repo or worktree when the ref names none) and labels_text.
-# Returns 1 when gh is missing or the lookup fails; the failure is kept too. Call it in this shell, never inside $(...).
+# Returns 1 when the REST lookup fails; the failure is kept too. Call it in this shell, never inside $(...).
 labels_num='' labels_ref='' labels_text='' labels_rc=0
 read_issue_labels() { # <ref> [<repo_sel> <worktree>]
-  local num=${1##*#} repo=${1%%#*}
+  local num=${1##*#} repo=${1%%#*} query_repo issue_json
   [ "$num" != "$labels_num" ] || return "$labels_rc"
   if [ -z "$repo" ] && { [ -n "${2:-}" ] || [ -n "${3:-}" ]; }; then
     repo=$(start_repo_slug "${2:-}" "${3:-}")
   fi
   labels_num=$num labels_ref="$repo#$num" labels_text='' labels_rc=0
-  if ! command -v gh >/dev/null 2>&1 \
-    || ! labels_text=$(gh issue view "$num" ${repo:+-R "$repo"} --json labels --jq '.labels[].name' 2>/dev/null); then
+  query_repo=$repo
+  [ -n "$query_repo" ] || query_repo=$(cwd_repo_slug)
+  if ! issue_json=$(gh_rest get-issue --repo "$query_repo" --number "$num" 2>/dev/null) \
+    || ! labels_text=$(jq -r '(.labels // [])[] | .name // empty' <<<"$issue_json" 2>/dev/null); then
     labels_rc=1
   fi
   return "$labels_rc"
@@ -3797,22 +3822,47 @@ drop_blocked_issues() { # <repo> <issues_json>
 
 # fleet-watch never starts an issue with no acceptance criteria in its body or a comment, so it cannot hold other repos back
 # (#2047). Uses fleet-watch's own parser, reads stdin (comments can exceed the argument limit) and drops the comments from
-# the output. Any failure returns the list unchanged.
-drop_unaccepted_issues() { # <issues_json>
-  local out
-  out=$(printf '%s' "$1" | "$python3" -c '
-import importlib.util, json, sys
+# the output. Fetches comments over REST only when the body lacks acceptance and the REST comments count is non-zero.
+# Any failure returns the list unchanged.
+drop_unaccepted_issues() { # <repo> <issues_json>
+  local repo=$1 issues_json=$2 out
+  [ -n "$issues_json" ] && [ "$issues_json" != "[]" ] || { printf '%s' "$issues_json"; return 0; }
+  out=$(printf '%s' "$issues_json" | "$python3" -c '
+import importlib.util, json, os, subprocess, sys
 spec = importlib.util.spec_from_file_location("fleet_watch_acceptance", sys.argv[1])
 fw = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = fw
 spec.loader.exec_module(fw)
+repo = sys.argv[2]
+gh_rest_cli = sys.argv[3]
+
+def run_rest(args):
+    cmd = [gh_rest_cli] + args if os.access(gh_rest_cli, os.X_OK) else ["bash", gh_rest_cli] + args
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or "gh-rest failed")
+    return json.loads(proc.stdout)
+
 keep = []
 for issue in json.load(sys.stdin):
-    texts = [issue.get("body")] + [c.get("body") for c in issue.pop("comments", None) or []]
-    if any(fw.issue_scan_has_acceptance(t) for t in texts):
+    comments_val = issue.pop("comments", None)
+    body = issue.get("body")
+    if fw.issue_scan_has_acceptance(body):
+        keep.append(issue)
+        continue
+    if isinstance(comments_val, list):
+        comment_bodies = [c.get("body") for c in comments_val if isinstance(c, dict)]
+    elif isinstance(comments_val, int) and comments_val > 0 and issue.get("number") is not None:
+        rows = run_rest(["list-comments", "--repo", repo, "--number", str(issue["number"])])
+        if not isinstance(rows, list):
+            raise RuntimeError("list-comments returned non-list")
+        comment_bodies = [c.get("body") for c in rows if isinstance(c, dict)]
+    else:
+        comment_bodies = []
+    if any(fw.issue_scan_has_acceptance(t) for t in comment_bodies):
         keep.append(issue)
 print(json.dumps(keep))
-' "$here/fleet-watch.py" 2>/dev/null) || { printf '%s' "$1"; return 0; }
+' "$here/fleet-watch.py" "$repo" "$gh_rest_cli" 2>/dev/null) || { printf '%s' "$issues_json"; return 0; }
   printf '%s' "$out"
 }
 
@@ -3823,16 +3873,69 @@ print(json.dumps(keep))
 drop_open_pr_issues() { # <repo> <issues_json> [<state_file>]
   local repo=$1 issues_json=$2 state_file=${3:-} prs_json out
   [ -n "$issues_json" ] && [ "$issues_json" != "[]" ] || { printf '%s' "$issues_json"; return 0; }
-  prs_json=$(gh pr list --repo "$repo" --state open --limit 100 --json number,body,headRefName,headRefOid,state,isDraft,labels,mergedAt,closedAt,statusCheckRollup,comments --jq . 2>/dev/null) || { printf '%s' "$issues_json"; return 0; }
+  prs_json=$(gh_rest list-pulls --repo "$repo" --state open --limit 100 2>/dev/null) || { printf '%s' "$issues_json"; return 0; }
   [ -n "$prs_json" ] && [ "$prs_json" != "[]" ] || { printf '%s' "$issues_json"; return 0; }
-  out=$("$python3" - "$here/fleet-watch.py" "$repo" "$state_file" 3<<<"$issues_json" 4<<<"$prs_json" <<'PY' 2>/dev/null
-import importlib.util, json, os, sys
+  out=$("$python3" - "$here/fleet-watch.py" "$repo" "$state_file" "$gh_rest_cli" 3<<<"$issues_json" 4<<<"$prs_json" <<'PY' 2>/dev/null
+import importlib.util, json, os, subprocess, sys
 spec = importlib.util.spec_from_file_location("fleet_watch_open_prs", sys.argv[1])
 fw = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = fw
 spec.loader.exec_module(fw)
 repo = sys.argv[2]
 state_path = sys.argv[3]
+gh_rest_cli = sys.argv[4]
+
+def run_rest(args):
+    cmd = [gh_rest_cli] + args if os.access(gh_rest_cli, os.X_OK) else ["bash", gh_rest_cli] + args
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or "gh-rest failed")
+    return json.loads(proc.stdout)
+
+def norm_pr(raw):
+    head = raw.get("head") if isinstance(raw.get("head"), dict) else {}
+    merged_at = raw.get("merged_at") if "merged_at" in raw else raw.get("mergedAt")
+    closed_at = raw.get("closed_at") if "closed_at" in raw else raw.get("closedAt")
+    state_val = "MERGED" if (raw.get("merged") is True or merged_at) else str(raw.get("state") or "OPEN").upper()
+    row = {
+        "number": raw.get("number"),
+        "body": raw.get("body") or "",
+        "headRefName": head.get("ref") or raw.get("headRefName") or "",
+        "headRefOid": head.get("sha") or raw.get("headRefOid") or "",
+        "state": state_val,
+        "isDraft": bool(raw.get("draft")) if "draft" in raw else bool(raw.get("isDraft")),
+        "labels": raw.get("labels") or [],
+        "mergedAt": merged_at,
+        "closedAt": closed_at,
+    }
+    if "comments" in raw and isinstance(raw.get("comments"), list):
+        row["comments"] = raw["comments"]
+    if "statusCheckRollup" in raw and isinstance(raw.get("statusCheckRollup"), list):
+        row["statusCheckRollup"] = raw["statusCheckRollup"]
+    return row
+
+def norm_comment(c):
+    created = c.get("created_at") or c.get("createdAt") or ""
+    updated = c.get("updated_at") or c.get("updatedAt") or ""
+    edited = bool(c.get("includesCreatedEdit")) or bool(created and updated and updated != created)
+    user = c.get("user") if isinstance(c.get("user"), dict) else {}
+    return {
+        "body": c.get("body") or "",
+        "url": c.get("html_url") or c.get("url") or "",
+        "createdAt": created,
+        "updatedAt": updated,
+        "includesCreatedEdit": edited,
+        "isMinimized": bool(c.get("isMinimized", False)),
+        "author": c.get("author") or {"login": user.get("login") or ""},
+    }
+
+def norm_check_run(cr):
+    return {
+        "name": cr.get("name") or cr.get("context") or "",
+        "status": str(cr.get("status") or "").upper(),
+        "conclusion": str(cr.get("conclusion") or "").upper(),
+    }
+
 state = {}
 if state_path and os.path.isfile(state_path):
     try:
@@ -3849,13 +3952,24 @@ with os.fdopen(4) as f:
 if not isinstance(issues, list) or not isinstance(prs, list):
     print(json.dumps(issues))
     raise SystemExit(0)
-norm_prs = [dict(pr, state=pr.get("state") or "OPEN") for pr in prs if isinstance(pr, dict)]
+norm_prs = [norm_pr(pr) for pr in prs if isinstance(pr, dict)]
 keep = []
 for issue in issues:
     pr = fw.open_pr_for_issue(norm_prs, int(issue["number"]))
     if pr is None:
         keep.append(issue)
         continue
+    if fw.fix_round_ready_issue(issue) and not pr.get("isDraft"):
+        if "comments" not in pr and pr.get("number") is not None:
+            raw_comments = run_rest(["list-comments", "--repo", repo, "--number", str(pr["number"])])
+            if not isinstance(raw_comments, list):
+                raise RuntimeError("list-comments returned non-list")
+            pr["comments"] = [norm_comment(c) for c in raw_comments if isinstance(c, dict)]
+        if "statusCheckRollup" not in pr and pr.get("headRefOid"):
+            raw_checks = run_rest(["list-check-runs", "--repo", repo, "--ref", str(pr["headRefOid"])])
+            if not isinstance(raw_checks, list):
+                raise RuntimeError("list-check-runs returned non-list")
+            pr["statusCheckRollup"] = [norm_check_run(cr) for cr in raw_checks if isinstance(cr, dict)]
     fix_pr, _tok, _why = fw.classify_fix_round_pr(pr, issue, repo, [], state, {})
     if fix_pr is not None:
         keep.append(issue)
@@ -3992,11 +4106,10 @@ refuse_before_dotfiles() { # <spec_file> <title> <skip_reason> [<run>]
   fi
   [ -n "$dot" ] && [ "$dot" != off ] || return 0
   [ "$repo" != "$dot" ] || return 0
-  command -v gh >/dev/null 2>&1 || return 0
   # A dotfiles issue fleet-watch could not start in its last 15 minutes (placement, host cap, open PR, active fix round,
   # pass budget, overlap) cannot go first, so it does not hold back other repos (#1778, #3281). fleet-watch records it in
   # its state file under dotfiles_deferred and passes FLEET_WATCH_DOTFILES_DEFERRED for cross-host / custom-state starts.
-  local state_file=${FLEET_WATCH_STATE:-} cant_start='[]' env_cant='[]' merged_cant='' ready_json eligible startable dot_tier ref_tier cand_state
+  local state_file=${FLEET_WATCH_STATE:-} cant_start='[]' env_cant='[]' merged_cant='' ready_json eligible startable dot_tier ref_issue_json ref_tier cand_state
   if [ -z "$state_file" ]; then
     for cand_state in \
       "$HOME/.local/state/agent-team/fleet-watch.state.json" \
@@ -4021,8 +4134,8 @@ refuse_before_dotfiles() { # <spec_file> <title> <skip_reason> [<run>]
   # The three tiers of issue_scan_queue_key in fleet-watch.py (#1791): 0 a main red or red gate fixer, 1 a P0 or bug issue,
   # 2 the rest. A lower tier in any repo starts first; within a tier dotfiles goes first.
   local tier_def='def tier: if ((.title // "") | startswith("main red: ") or startswith("red gate: ")) then 0 elif ([.labels[].name] | index("P0") != null or index("bug") != null) then 1 else 2 end; '
-  ready_json=$(gh issue list --repo "$dot" --label ready-for-agent --state open --limit 100 --json number,labels,title,body,comments 2>/dev/null) || ready_json=
-  ready_json=$(drop_unaccepted_issues "$ready_json")
+  ready_json=$(gh_rest list-issues --repo "$dot" --label ready-for-agent --state open --limit 100 2>/dev/null) || ready_json=
+  ready_json=$(drop_unaccepted_issues "$dot" "$ready_json")
   ready_json=$(drop_blocked_issues "$dot" "$ready_json")
   eligible=$(printf '%s' "$ready_json" | jq -c --argjson cant "$cant_start" '[.[] | select(((.number | tostring) as $n | $cant | index($n)) == null) | select((.labels | map(.name)) as $l | ($l | index("ready-for-agent") != null) and (["blocked","owner","deferred","tracking","needs-redesign","needs-elon","status:進行中"] | map(. as $h | $l | index($h) != null) | any | not))]' 2>/dev/null) || eligible=
   eligible=$(drop_open_pr_issues "$dot" "$eligible" "$state_file")
@@ -4031,8 +4144,9 @@ refuse_before_dotfiles() { # <spec_file> <title> <skip_reason> [<run>]
   [ -n "$waiting" ] || return 0
   dot_tier=$(printf '%s' "$startable" | jq -r 'map(.tier) | min' 2>/dev/null) || dot_tier=0
   if [ "${dot_tier:-0}" != 0 ]; then
-    # A failed gh call lets the start go on.
-    ref_tier=$(gh issue view "${ref##*#}" --repo "$repo" --json labels,title 2>/dev/null | jq -r "$tier_def"'tier' 2>/dev/null) || return 0
+    # A failed REST call lets the start go on.
+    ref_issue_json=$(gh_rest get-issue --repo "$repo" --number "${ref##*#}" 2>/dev/null) || return 0
+    ref_tier=$(printf '%s' "$ref_issue_json" | jq -r "$tier_def"'tier' 2>/dev/null) || return 0
     [ -n "$ref_tier" ] || return 0
     [ "$ref_tier" -ge "$dot_tier" ] || return 0
   fi
@@ -4146,15 +4260,22 @@ pr_repo_slug() { # <repo selector>
 
 # Sets PR_START_NUMBER and PR_START_BRANCH. Refuses a closed or merged pull request.
 resolve_pr_branch() { # <number> <repo selector>
-  local number=$1 sel=$2 slug json state merged head
-  command -v gh >/dev/null 2>&1 || die "--pr needs gh to read the pull request"
+  local number=$1 sel=$2 slug json state merged head is_fork
   slug=$(pr_repo_slug "$sel")
-  json=$(gh pr view "$number" --repo "$slug" --json state,mergedAt,headRefName,isCrossRepository 2>/dev/null) \
+  json=$(gh_rest get-pull --repo "$slug" --number "$number" 2>/dev/null) \
     || die "cannot read PR #$number in $slug"
   state=$(jq -r '.state // empty' <<<"$json" 2>/dev/null || true)
-  merged=$(jq -r '.mergedAt // empty' <<<"$json" 2>/dev/null || true)
-  head=$(jq -r '.headRefName // empty' <<<"$json" 2>/dev/null || true)
-  if [ "$(jq -r 'if .isCrossRepository == true then "yes" else "no" end' <<<"$json" 2>/dev/null || true)" = yes ]; then
+  merged=$(jq -r 'if .merged == true then "merged" else (.merged_at // .mergedAt // empty) end' <<<"$json" 2>/dev/null || true)
+  head=$(jq -r '.head.ref // .headRefName // empty' <<<"$json" 2>/dev/null || true)
+  is_fork=$(jq -r --arg slug "$slug" '
+    if .isCrossRepository == true then "yes"
+    elif ((.head | type) == "object" and (.head | has("repo")) and .head.repo == null) then "yes"
+    elif (((.head.repo.full_name // "") != "") and ((.base.repo.full_name // "") != "") and (((.head.repo.full_name // "") | ascii_downcase) != ((.base.repo.full_name // "") | ascii_downcase))) then "yes"
+    elif (((.head.repo.full_name // "") != "") and (((.head.repo.full_name // "") | ascii_downcase) != ($slug | ascii_downcase))) then "yes"
+    else "no"
+    end
+  ' <<<"$json" 2>/dev/null || true)
+  if [ "$is_fork" = yes ]; then
     echo "worker-startup: refused: PR #$number is from a fork" >&2
     exit 2
   fi
@@ -5088,7 +5209,9 @@ close_after_fails() { # --repo owner/name --pr N --comment-file FILE
   done
   [ -n "$repo" ] && [ -n "$pr" ] && [ -f "$comment" ] \
     || die "usage: worker-startup.sh --close-after-fails --repo owner/name --pr N --comment-file FILE"
-  body=$(gh pr view "$pr" -R "$repo" --json body --jq '.body // ""') || die "cannot read PR #$pr in $repo"
+  local pr_json
+  pr_json=$(gh_rest get-pull --repo "$repo" --number "$pr" 2>/dev/null) || die "cannot read PR #$pr in $repo"
+  body=$(jq -r '.body // ""' <<<"$pr_json" 2>/dev/null) || die "cannot read PR #$pr in $repo"
   gh pr close "$pr" -R "$repo" --comment "$(cat "$comment")" >/dev/null || die "cannot close PR #$pr in $repo"
   while read -r ref; do
     [ -n "$ref" ] || continue

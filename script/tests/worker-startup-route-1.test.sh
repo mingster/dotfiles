@@ -64,21 +64,29 @@ mkdir -p "$ghbin"
 cat >"$ghbin/gh" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
-[ "$1 $2" != "issue view" ] || exit 0
-printf '[{"number":8111,"title":"release notes titles (#7298 L103)"},{"number":9,"title":"other (#7298 L1030)"}]\n' \
-  | jq -r "${@: -1}"
 EOS
 chmod +x "$ghbin/gh"
+cat >"$ghbin/gh-rest" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GH_STUB_LOG"
+case "$1" in
+  get-issue) printf '{"labels":[],"title":""}\n' ;;
+  search-issues) printf '[{"number":8111,"title":"release notes titles (#7298 L103)"},{"number":9,"title":"other (#7298 L1030)"}]\n' ;;
+  *) printf '[]\n' ;;
+esac
+EOS
+chmod +x "$ghbin/gh-rest"
 spec_saved=$(cat "$spec_file")
 printf 'Refs acme/app#7298\n\n# fullstack-dev - #7298 L103: titles\n\n%s\n' "$spec_saved" >"$spec_file"
 run_path_saved=$run_path
 run_path="$ghbin:$run_path"
+export GH_REST_CLI="$ghbin/gh-rest"
 export GH_STUB_LOG="$tmp/gh-stub.log"
 : >"$GH_STUB_LOG"
 PICK_STUB_MODE=sonnet route_run "#7298|fullstack-dev" claude claude-sonnet-5-5-medium
 [ "$route_ec" -ne 0 ] && ok || bad "merged backlog line should be refused (ec=$route_ec)"
 grep -q 'L103 already merged in PR #8111' "$tmp/route.err" && ok || bad "refusal should name the merged PR ($(cat "$tmp/route.err"))"
-grep -q -- '-R acme/app' "$GH_STUB_LOG" && ok || bad "lookup should use the Refs repo ($(cat "$GH_STUB_LOG"))"
+grep -q 'repo:acme/app' "$GH_STUB_LOG" && ok || bad "lookup should use the Refs repo ($(cat "$GH_STUB_LOG"))"
 grep -q 'worker-start' "$tmp/orca-route.log" && bad "refused builder must not reach worker-start" || ok
 printf 'Refs acme/app#7298\n\n# fullstack-dev - #7298 L10: titles\n\n%s\n' "$spec_saved" >"$spec_file"
 PICK_STUB_MODE=sonnet route_run "#7298|fullstack-dev" claude claude-sonnet-5-5-medium
@@ -87,16 +95,23 @@ PICK_STUB_MODE=sonnet route_run "#7298|fullstack-dev" claude claude-sonnet-5-5-m
 printf 'Refs acme/app#7298\n\n# qa-sdet - verify #7298 L103\n\n%s\n' "$spec_saved" >"$spec_file"
 PICK_STUB_MODE=sonnet route_run "#7298|qa-sdet" claude claude-sonnet-5-5-medium
 [ "$route_ec" = 0 ] && ok || bad "a verifier for a merged line is not refused (ec=$route_ec) $(cat "$tmp/route.err")"
-grep -q '^pr list' "$GH_STUB_LOG" && bad "non-builder must not look up merged PRs" || ok
+grep -q '^search-issues' "$GH_STUB_LOG" && bad "non-builder must not look up merged PRs" || ok
 
 # A builder brief whose Refs issue a merged PR already closed is refused unless --allow-delivered REASON (#1158).
-cat >"$ghbin/gh" <<'EOS'
+cat >"$ghbin/gh-rest" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
-[ "$1 $2" != "issue view" ] || exit 0
+[ "$1" != "get-issue" ] || { printf '{"labels":[],"title":""}\n'; exit 0; }
 [ "${GH_STUB_FAIL:-}" != 1 ] || exit 1
-printf '[{"number":8280,"body":"Part one.\\nCloses #7880"},{"number":8288,"body":"Fixes acme/app#7880"},{"number":8349,"body":"Refs #7880 only"},{"number":9,"body":"Closes #78801"}]\n' \
-  | jq -r "${@: -1}"
+case "$1" in
+  search-issues)
+    case "$*" in
+      *"is:merged"*)
+        printf '[{"number":8280,"body":"Part one.\\nCloses #7880"},{"number":8288,"body":"Fixes acme/app#7880"},{"number":8349,"body":"Refs #7880 only"},{"number":9,"body":"Closes #78801"}]\n' ;;
+      *) printf '[]\n' ;;
+    esac ;;
+  *) printf '[]\n' ;;
+esac
 EOS
 printf 'Refs acme/app#7880\n\n# fullstack-dev - issue 7880\n\n%s\n' "$spec_saved" >"$spec_file"
 : >"$GH_STUB_LOG"
@@ -115,20 +130,20 @@ printf 'Refs acme/app#7880\n\n## Problem\n\nA child slice of the parent.\n\n%s\n
 : >"$GH_STUB_LOG"
 PICK_STUB_MODE=sonnet route_run "#10099|fullstack-dev" claude claude-sonnet-5-5-medium
 [ "$route_ec" = 0 ] && ok || bad "a child slice must not be refused for its delivered parent (ec=$route_ec) $(cat "$tmp/route.err")"
-grep -q -- '--search 10099 in:body' "$GH_STUB_LOG" && ok || bad "the delivered check should search the title issue ($(cat "$GH_STUB_LOG"))"
-grep -q -- '-R acme/app' "$GH_STUB_LOG" && ok || bad "the child keeps the repo of the parent Refs line ($(cat "$GH_STUB_LOG"))"
-grep -q 'issue view 10099 ' "$GH_STUB_LOG" && ok || bad "the claim should read the child issue ($(cat "$GH_STUB_LOG"))"
-grep -Eq '(issue (view|edit)|in:body).*\b7880\b|7880 in:body' "$GH_STUB_LOG" && bad "the parent must not be checked or claimed ($(cat "$GH_STUB_LOG"))" || ok
+grep -q '10099 in:body' "$GH_STUB_LOG" && ok || bad "the delivered check should search the title issue ($(cat "$GH_STUB_LOG"))"
+grep -q 'repo:acme/app' "$GH_STUB_LOG" && ok || bad "the child keeps the repo of the parent Refs line ($(cat "$GH_STUB_LOG"))"
+grep -q 'get-issue --repo acme/app --number 10099' "$GH_STUB_LOG" && ok || bad "the claim should read the child issue ($(cat "$GH_STUB_LOG"))"
+grep -Eq '(get-issue.*--number 7880|issue edit 7880|7880 in:body)' "$GH_STUB_LOG" && bad "the parent must not be checked or claimed ($(cat "$GH_STUB_LOG"))" || ok
 # #2260: a brief with `Refs #n` (no repo) is checked against the --repo target's GitHub repo, not the folder the script runs in.
-# The stub answers a repo-less `gh pr list` with another repo's closing PR (the cwd repo) and the -R acme/dots list with none.
-cat >"$ghbin/gh" <<'EOS'
+# The stub answers another repo's search with a closing PR and the repo:acme/dots search with none.
+cat >"$ghbin/gh-rest" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
-[ "$1 $2" != "issue view" ] || exit 0
-case " $* " in
-  *" -R acme/dots "*) printf '[]\n' ;;
+[ "$1" != "get-issue" ] || { printf '{"labels":[],"title":""}\n'; exit 0; }
+case "$*" in
+  *"repo:acme/dots"*) printf '[]\n' ;;
   *) printf '[{"number":77,"body":"Closes #7880"}]\n' ;;
-esac | jq -r "${@: -1}"
+esac
 EOS
 dots_repo="$tmp/dots-repo"
 make_repo "$dots_repo" "$tmp/dots-repo.git"
@@ -138,12 +153,12 @@ printf 'Refs #7880\n\n# fullstack-dev - issue 7880\n\n%s\n' "$spec_saved" >"$spe
 : >"$GH_STUB_LOG"
 PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-medium --repo "path:$dots_repo"
 [ "$route_ec" = 0 ] && ok || bad "another repo's PR that closes the same number must not refuse the start (ec=$route_ec) $(cat "$tmp/route.err")"
-grep -q -- 'pr list -R acme/dots' "$GH_STUB_LOG" && ok || bad "the delivered check should list the --repo target's PRs ($(cat "$GH_STUB_LOG"))"
+grep -q 'search-issues --query is:pr is:merged repo:acme/dots' "$GH_STUB_LOG" && ok || bad "the delivered check should list the --repo target's PRs ($(cat "$GH_STUB_LOG"))"
 # A target whose GitHub repo cannot be resolved skips the check instead of reading the folder's PRs.
 : >"$GH_STUB_LOG"
 PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-medium
 [ "$route_ec" = 0 ] && ok || bad "an unresolvable repo must skip the delivered check (ec=$route_ec) $(cat "$tmp/route.err")"
-grep -q 'pr list --state merged' "$GH_STUB_LOG" && bad "no merged PR list without a repo ($(cat "$GH_STUB_LOG"))" || ok
+grep -q 'search-issues --query is:pr is:merged' "$GH_STUB_LOG" && bad "no merged PR list without a repo ($(cat "$GH_STUB_LOG"))" || ok
 grep -q 'delivered-issue check skipped' "$tmp/route.err" && ok || bad "the skip should be said ($(cat "$tmp/route.err"))"
 # A --worktree-path start names its repo through the worktree, so the check runs there too.
 dots_wt="$tmp/dots-wt"
@@ -151,7 +166,7 @@ git -C "$dots_repo" worktree add -q -b wt-7880 "$dots_wt" main
 : >"$GH_STUB_LOG"
 PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-medium --repo "" --worktree-path "$dots_wt"
 [ "$route_ec" = 0 ] && ok || bad "a worktree path start must resolve its repo (ec=$route_ec) $(cat "$tmp/route.err")"
-grep -q -- 'pr list -R acme/dots' "$GH_STUB_LOG" && ok || bad "the delivered check should use the worktree's repo ($(cat "$GH_STUB_LOG"))"
+grep -q 'search-issues --query is:pr is:merged repo:acme/dots' "$GH_STUB_LOG" && ok || bad "the delivered check should use the worktree's repo ($(cat "$GH_STUB_LOG"))"
 # A builder start whose Allowed files overlap other work is refused unless --allow-overlap REASON (#1678).
 overlap_cli="$tmp/overlap-cli.sh"
 printf '#!/usr/bin/env bash\necho "overlap: script/a.sh is also in open PR #5" >&2\necho "check-issue-overlap: overlap found. Bundle the overlapping work into one issue, or wait for the other to merge." >&2\nexit 1\n' >"$overlap_cli"

@@ -97,6 +97,7 @@ grep -q 'issue edit' "$tmp/gh.log" && bad "qa-sdet start must not edit issue lab
 rm -f "$bin/gh"
 
 run_path="$ghbin:$run_path_saved"
+export GH_REST_CLI="$ghbin/gh-rest"
 # #1778: a hand start with `Refs: #n` (no repo) claims the issue in the repo of the start, not the repo of the shell.
 claim_repo="$tmp/claim-repo"
 make_repo "$claim_repo" "$tmp/claim-repo.git"
@@ -145,22 +146,31 @@ cat >"$close_gh/gh" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
 case "$1 $2" in
-  "pr view") printf '%s\n' '{"body":"Closes #1748\nFixes acme/other#13\nRefs #1700\nBuilder: x"}' | jq -r "${@: -1}" ;;
   "pr close") [ -z "${CLOSE_FAIL:-}" ] || exit 1 ;;
 esac
 exit 0
 EOS
 chmod +x "$close_gh/gh"
+cat >"$close_gh/gh-rest" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GH_STUB_LOG"
+case "$1" in
+  get-pull) printf '%s\n' '{"body":"Closes #1748\nFixes acme/other#13\nRefs #1700\nBuilder: x"}' ;;
+  *) printf '[]\n' ;;
+esac
+exit 0
+EOS
+chmod +x "$close_gh/gh-rest"
 printf 'Two failed Reviews; redesign.\n' >"$tmp/lesson.md"
 : >"$GH_STUB_LOG"
-close_out=$(PATH="$close_gh:$run_path" bash "$script" --close-after-fails --repo acme/app --pr 1760 --comment-file "$tmp/lesson.md" 2>&1); close_ec=$?
+close_out=$(PATH="$close_gh:$run_path" GH_REST_CLI="$close_gh/gh-rest" bash "$script" --close-after-fails --repo acme/app --pr 1760 --comment-file "$tmp/lesson.md" 2>&1); close_ec=$?
 [ "$close_ec" = 0 ] && ok || bad "1839: close helper exits 0 ($close_ec) $close_out"
 grep -Fxq 'pr close 1760 -R acme/app --comment Two failed Reviews; redesign.' "$GH_STUB_LOG" && ok || bad "1839: close helper closes the PR with the lesson ($(cat "$GH_STUB_LOG"))"
 grep -Fxq 'issue edit 1748 -R acme/app --remove-label ready-for-agent --add-label needs-triage' "$GH_STUB_LOG" && ok || bad "1839: the closed issue goes to needs-triage ($(cat "$GH_STUB_LOG"))"
 grep -Fxq 'issue edit 13 -R acme/other --remove-label ready-for-agent --add-label needs-triage' "$GH_STUB_LOG" && ok || bad "1839: a Fixes issue in another repo is relabeled there ($(cat "$GH_STUB_LOG"))"
 grep -q '^issue edit 1700 ' "$GH_STUB_LOG" && bad "1839: a Refs parent is not relabeled ($(cat "$GH_STUB_LOG"))" || ok
 : >"$GH_STUB_LOG"
-CLOSE_FAIL=1 PATH="$close_gh:$run_path" bash "$script" --close-after-fails --repo acme/app --pr 1760 --comment-file "$tmp/lesson.md" >/dev/null 2>&1 && bad "1839: a failed close exits non-zero" || ok
+CLOSE_FAIL=1 PATH="$close_gh:$run_path" GH_REST_CLI="$close_gh/gh-rest" bash "$script" --close-after-fails --repo acme/app --pr 1760 --comment-file "$tmp/lesson.md" >/dev/null 2>&1 && bad "1839: a failed close exits non-zero" || ok
 grep -q '^issue edit' "$GH_STUB_LOG" && bad "1839: a failed close relabels nothing" || ok
 
 echo "worker-startup-route-2: $pass passed, $fail failed"

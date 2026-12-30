@@ -294,21 +294,21 @@ print(selected({"medium": "--agent claude --model opus --effort medium",
 EOS
 chmod +x "$tmp/pick-size-2499.py"
 mkdir -p "$tmp/gh-2499"
-cat >"$tmp/gh-2499/gh" <<'EOS'
+cat >"$tmp/gh-2499/gh-rest" <<'EOS'
 #!/usr/bin/env bash
-case "$1 $2" in
-  "pr list") printf '[]\n' | jq -r "${@: -1}" ;;
-  "issue view") printf '{"labels":[{"name":"P2"},{"name":"%s"}]}\n' "${GH_SIZE_2499:-size:S}" | jq -r "${@: -1}" ;;
+case "$1" in
+  get-issue) printf '{"labels":[{"name":"P2"},{"name":"%s"}]}\n' "${GH_SIZE_2499:-size:S}" ;;
+  *) printf '[]\n' ;;
 esac
 EOS
-chmod +x "$tmp/gh-2499/gh"
+chmod +x "$tmp/gh-2499/gh-rest"
 rm -f "$tmp/agy-2499-none.json"
 for marked in host-primary host-overflow; do
   FLEET_WATCH_CONFIG="$tmp/fleet-watch-2374.json" AGY_UNAVAILABLE_STATE="$tmp/agy-2499-none.json" \
     "$python3_real" "$here/../agy-signin.py" mark "$marked" >/dev/null
 done
-saved_run_path=$run_path
-run_path="$tmp/gh-2499:$run_path"
+saved_gh_rest=${GH_REST_CLI:-}
+export GH_REST_CLI="$tmp/gh-2499/gh-rest"
 swap_2499() { # <size label> <title> [extra args...]
   GH_SIZE_2499=$1 AGY_STATE_2374="$tmp/agy-2499-none.json" PICK_2374="$tmp/pick-size-2499.py" \
     run_2374 "$2" --agent antigravity --model gemini-4-neon-medium "${@:3}"
@@ -327,7 +327,7 @@ grep -Fq 'Builder: agent=claude model=fable' "$tmp/remote-brief-2374.txt" && ok 
 swap_2499 size:S "#54|fullstack-dev"
 [ "$ec_2374" = 0 ] && grep -Fq -- '--agent claude --model sonnet' "$remote_args_log" \
   && ok || bad "2499: a swapped start with no size model takes the pick's claude model (ec=$ec_2374) $(cat "$remote_args_log")"
-run_path=$saved_run_path
+export GH_REST_CLI="$saved_gh_rest"
 
 # #2509: the pick's effort on a remote placement, for Claude only.
 cat >"$tmp/pick-raw.py" <<'EOS'

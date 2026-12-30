@@ -7,19 +7,25 @@ here=$(cd "$(dirname "$0")" && pwd)
 setup_shard_fixtures
 set -e
 
-# A gh stub dir ahead of run_path. The sections below overwrite $ghbin/gh, which stays executable.
+# A gh stub dir ahead of run_path. The sections below overwrite $ghbin/gh and $ghbin/gh-rest, which stay executable.
 ghbin="$tmp/ghbin"
 write_gh_stub "$ghbin"
 spec_saved=$(cat "$spec_file")
 run_path="$ghbin:$run_path"
+export GH_REST_CLI="$ghbin/gh-rest"
 export GH_STUB_LOG="$tmp/gh-stub.log"
 
 # A builder start claims its issue before the worker starts (#1192, #1216, #1692). A verify or rework start leaves it.
 cat >"$ghbin/gh" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
-case "$1 $2" in
-  "pr list") printf '[]\n' | jq -r "${@: -1}" ;;
+EOS
+cat >"$ghbin/gh-rest" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GH_STUB_LOG"
+case "$1" in
+  get-issue) printf '{"labels":[],"title":""}\n' ;;
+  *) printf '[]\n' ;;
 esac
 EOS
 printf 'Refs acme/app#7900\n\n# fullstack-dev - issue 7900\n\n%s\n' "$spec_saved" >"$spec_file"
@@ -33,16 +39,18 @@ grep -q '^issue edit' "$GH_STUB_LOG" && bad "a qa-sdet start must not edit issue
 
 # #1692: the claim lands before worker-start; a failed start puts back the labels it changed; an unreadable label set is not claimed.
 prior_spec=$(cat "$spec_file")
-cat >"$ghbin/gh" <<'EOS'
+cat >"$ghbin/gh-rest" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
-case "$1 $2" in
-  "issue view") [ -z "${GH_VIEW_FAIL:-}" ] || exit 1; printf '%s\n' "${GH_LABELS:-}" ;;
-  "pr list") printf '[]\n' | jq -r "${@: -1}" ;;
+case "$1" in
+  get-issue)
+    [ -z "${GH_VIEW_FAIL:-}" ] || exit 1
+    printf '%s\n' "${GH_LABELS:-}" | jq -Rsc 'split("\n") | map(select(length > 0) | {name: .}) | {labels: ., title: ""}' ;;
+  *) printf '[]\n' ;;
 esac
 exit 0
 EOS
-chmod +x "$ghbin/gh"
+chmod +x "$ghbin/gh-rest"
 printf 'Refs acme/app#7901\n\n# fullstack-dev - issue 7901\n\n%s\n' "$spec_saved" >"$spec_file"
 export GH_LABELS=$'ready-for-agent\nP2'
 : >"$tmp/orca-route.log"
@@ -77,13 +85,13 @@ grep -q '^issue edit' "$GH_STUB_LOG" && bad "an unreadable label set must not be
 printf '%s\n' "$prior_spec" >"$spec_file"
 
 # A complex builder start (#1396): fullstack-dev-strong, or a Refs issue labelled size:L, takes the Strong pick.
-cat >"$ghbin/gh" <<'EOS'
+cat >"$ghbin/gh-rest" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
 [ "${GH_STUB_FAIL:-}" != 1 ] || exit 1
-case "$1 $2" in
-  "pr list") printf '[]\n' | jq -r "${@: -1}" ;;
-  "issue view") printf '{"labels":[{"name":"P2"},{"name":"%s"}]}\n' "${GH_STUB_SIZE:-size:S}" | jq -r "${@: -1}" ;;
+case "$1" in
+  get-issue) printf '{"labels":[{"name":"P2"},{"name":"%s"}]}\n' "${GH_STUB_SIZE:-size:S}" ;;
+  *) printf '[]\n' ;;
 esac
 EOS
 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-strong" claude sonnet
@@ -109,7 +117,7 @@ PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-strong" claude sonnet --rou
 grep -Fq 'fable is slow today' "$route_state/route-override.log" && ok || bad "strong route override should log the reason"
 GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet --allow-large "strong routing"
 [ "$route_ec" -ne 0 ] && ok || bad "a size:L issue on sonnet should be refused while fable is allowed (ec=$route_ec)"
-grep -Fq 'issue view 7900 -R acme/app' "$GH_STUB_LOG" && ok || bad "size check should read the Refs issue ($(cat "$GH_STUB_LOG"))"
+grep -Fq 'get-issue --repo acme/app --number 7900' "$GH_STUB_LOG" && ok || bad "size check should read the Refs issue ($(cat "$GH_STUB_LOG"))"
 GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-fable-5-2-high --allow-large "strong routing"
 [ "$route_ec" = 0 ] && ok || bad "a size:L issue on a fable model id should start (ec=$route_ec) $(cat "$tmp/route.err")"
 GH_STUB_SIZE=size:M PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet

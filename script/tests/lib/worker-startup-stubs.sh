@@ -2,12 +2,24 @@
 # Shared stubs and fixtures for worker-startup.test.sh and worker-startup-*.test.sh (#2373).
 # Source it with $here set by this file to the caller's directory (script/tests).
 set -uo pipefail
-# A gh that answers every call with no output and exit 0, so `issue view --json labels` reads as an unlabelled issue
-# (a builder start is refused when the labels cannot be read, #2434). GH_CALL_LOG records the calls.
+# A gh + gh-rest stub that answers every read with empty JSON and exit 0, so `read_issue_labels` reads as an unlabelled
+# issue (a builder start is refused when the labels cannot be read, #2434). GH_CALL_LOG records the calls.
 write_gh_stub() { # <dir>
   mkdir -p "$1"
   printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"${GH_CALL_LOG:-/dev/null}"\n' >"$1/gh"
   chmod +x "$1/gh"
+  cat >"$1/gh-rest" <<'EOS'
+#!/bin/sh
+printf '%s\n' "$*" >>"${GH_CALL_LOG:-/dev/null}"
+case "$1" in
+  get-issue) printf '{"labels":[],"title":""}\n' ;;
+  get-pull) printf '{}\n' ;;
+  list-issues|list-pulls|list-comments|list-check-runs|search-issues) printf '[]\n' ;;
+  *) printf '{}\n' ;;
+esac
+EOS
+  chmod +x "$1/gh-rest"
+  export GH_REST_CLI="$1/gh-rest"
 }
 # A test with its own fixtures takes only write_gh_stub.
 [ "${STUBS_ONLY:-}" != 1 ] || return 0
@@ -257,6 +269,9 @@ cp "$here/../lib/worker-role.sh" "$helper_dir/lib/worker-role.sh"
 cp "$here/../lib/node-modules-store.sh" "$helper_dir/lib/node-modules-store.sh"
 cp "$here/../lib/dotfiles-fresh.sh" "$helper_dir/lib/dotfiles-fresh.sh"
 cp "$here/../lib/protected-paths.sh" "$helper_dir/lib/protected-paths.sh"
+cp "$here/../lib/gh-rest.sh" "$helper_dir/lib/gh-rest.sh"
+cp "$here/../lib/gh_rest.py" "$helper_dir/lib/gh_rest.py"
+chmod +x "$helper_dir/lib/gh-rest.sh"
 [ ! -f "$here/../brief-lint.sh" ] || cp "$here/../brief-lint.sh" "$helper_dir/brief-lint.sh"
 cp "$here/../worker-placement.py" "$helper_dir/worker-placement.py"
 cp "$here/../grok-trust.sh" "$helper_dir/grok-trust.sh"
@@ -525,7 +540,7 @@ cat >"$tmp/fleet-reasons.json" <<'EOS'
 EOS
 }
 
-# A hand start on the coordinator host "thishost": a hostname stub, and a gh stub in $ghbin (not yet on run_path)
+# A hand start on the coordinator host "thishost": a hostname stub, and gh + gh-rest stubs in $ghbin
 # whose answers the GH_STUB_* variables set. $ready_issue is one ready dotfiles issue.
 setup_hand_start_fixtures() {
 ghbin="$tmp/ghbin"
@@ -537,19 +552,48 @@ write_thishost_stub
 cat >"$ghbin/gh" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
-case "$*" in *"--json labels --jq"*) [ -n "${GH_STUB_VIEW:-}" ] || exit 0 ;; esac # the size check reads the labels (#2434)
 [ "${GH_STUB_FAIL:-}" != 1 ] || exit 1
-view_default='{"labels":[],"title":"feat: x"}'
 case "$1 $2" in
-  "issue list") printf '%s\n' "$GH_STUB_ISSUES" ;;
+  "issue list") printf '%s\n' "${GH_STUB_ISSUES:-[]}" ;;
   "api repos/"*) case "$*" in *"--jq .state"*) printf '%s\n' "${GH_STUB_BLOCKER_STATE:-CLOSED}" ;; *) exit 1 ;; esac ;;
-  "issue view") case "$*" in *"--json labels --jq"*) ;; *) [ "${GH_STUB_VIEW_FAIL:-}" != 1 ] || exit 1 ;; esac
-    case "$*" in *"--json state"*) printf '%s\n' "${GH_STUB_BLOCKER_STATE:-CLOSED}" ;; *) printf '%s\n' "${GH_STUB_VIEW:-$view_default}" ;; esac ;;
+  "issue view")
+    case "$*" in *"--json state"*) printf '%s\n' "${GH_STUB_BLOCKER_STATE:-CLOSED}" ;; *) printf '%s\n' "${GH_STUB_VIEW:-{\"labels\":[],\"title\":\"feat: x\"}}" ;; esac ;;
   "pr list") printf '[]\n' | jq -r "${@: -1}" ;;
 esac
 EOS
-ready_issue='[{"number":5,"body":"## Acceptance\n- [ ] x","labels":[{"name":"ready-for-agent"},{"name":"P2"}]}]'
 chmod +x "$ghbin/gh"
+cat >"$ghbin/gh-rest" <<'EOS'
+#!/usr/bin/env bash
+prev=$(tail -n 1 "$GH_STUB_LOG" 2>/dev/null || true)
+printf '%s\n' "$*" >>"$GH_STUB_LOG"
+view_default='{"labels":[],"title":"feat: x"}'
+case "$1" in
+  list-issues)
+    [ "${GH_STUB_FAIL:-}" != 1 ] || exit 1
+    printf '%s\n' "${GH_STUB_ISSUES:-[]}" ;;
+  list-comments)
+    [ "${GH_STUB_FAIL:-}" != 1 ] || exit 1
+    printf '%s\n' "${GH_STUB_COMMENTS:-[]}" ;;
+  get-issue)
+    # refuse_large_issue reads labels before list-issues/list-pulls; tier lookup reads after (#2434).
+    case "$prev" in
+      list-issues*|list-pulls*|list-comments*)
+        [ "${GH_STUB_FAIL:-}" != 1 ] || exit 1
+        [ "${GH_STUB_VIEW_FAIL:-}" != 1 ] || exit 1
+        printf '%s\n' "${GH_STUB_VIEW:-$view_default}" ;;
+      *)
+        printf '%s\n' "${GH_STUB_VIEW:-$view_default}" ;;
+    esac ;;
+  list-pulls|list-check-runs|search-issues)
+    [ "${GH_STUB_FAIL:-}" != 1 ] || exit 1
+    printf '[]\n' ;;
+  get-pull)
+    [ "${GH_STUB_FAIL:-}" != 1 ] || exit 1
+    printf '{}\n' ;;
+esac
+EOS
+chmod +x "$ghbin/gh-rest"
+ready_issue='[{"number":5,"body":"## Acceptance\n- [ ] x","labels":[{"name":"ready-for-agent"},{"name":"P2"}]}]'
 }
 
 # What a shard inherits from the sections that run before it in worker-startup.test.sh:

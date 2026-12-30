@@ -17,17 +17,27 @@ cat >"$dup_gh/gh" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
 case "$1 $2" in
-  "pr list")
-    case "$*" in
-      *"--state closed"*) printf '%s\n' "${DUP_CLOSED:-[]}" | jq -r "${@: -1}" ;;
-      *) printf '[]\n' | jq -r "${@: -1}" ;;
-    esac ;;
-  "pr view") printf '%s\n' "${DUP_COMMENTS:-{\"comments\":[]}}" | jq -r "${@: -1}" ;;
   "api "*) printf '%s\n' "${DUP_EVENTS:-[]}" | jq -r "${@: -1}" ;;
 esac
 exit 0
 EOS
 chmod +x "$dup_gh/gh"
+cat >"$dup_gh/gh-rest" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GH_STUB_LOG"
+case "$1" in
+  search-issues)
+    case "$*" in
+      *"is:closed"*) printf '%s\n' "${DUP_CLOSED:-[]}" ;;
+      *) printf '[]\n' ;;
+    esac ;;
+  list-comments) printf '%s\n' "${DUP_COMMENTS:-[]}" ;;
+  get-issue) printf '{"labels":[],"title":""}\n' ;;
+  *) printf '[]\n' ;;
+esac
+exit 0
+EOS
+chmod +x "$dup_gh/gh-rest"
 cat >"$tmp/orca-dup" <<EOS
 #!/usr/bin/env bash
 case " \$* " in
@@ -67,6 +77,7 @@ chmod +x "$tmp/orca-dup"
 dup_spec_saved=$(cat "$spec_file")
 run_path_dup_saved=$run_path
 run_path="$dup_gh:$run_path_dup_saved"
+export GH_REST_CLI="$dup_gh/gh-rest"
 export GH_STUB_LOG="$tmp/dup-gh.log"
 dup_run() { # <title> [extra args...]
   printf 'Refs acme/app#%s\n\n# %s\n\n%s\n' "$(printf '%s' "$1" | sed -E 's/^#([0-9]+).*/\1/')" "$1" "$dup_spec_saved" >"$spec_file"
@@ -147,17 +158,17 @@ DUP_LIST_NOTOK=1 dup_run "#1748|fullstack-dev"
 DUP_LIST_FAIL=1 dup_run "#1748|fullstack-dev" --allow-overlap x
 [ "$route_ec" = 0 ] && grep -q 'worker-start' "$tmp/orca-route.log" && ok || bad "1839d: a hand start with --allow-overlap starts (ec=$route_ec) $(cat "$tmp/route.err")"
 # (c) a builder start whose last closed PR has two Review FAILs and no newer ready-for-agent label exits 2.
-two_fails='{"comments":[{"body":"Review: FAIL head=a model=x\nbad"},{"body":"Verdict: FAIL head=b\nworse"},{"body":"Review: PASS"}]}'
-closed_prs='[{"number":1760,"closedAt":"2026-11-25T03:00:00Z","mergedAt":null,"body":"Closes acme/app#1748"},{"number":1700,"closedAt":"2026-11-20T03:00:00Z","mergedAt":null,"body":"Closes #1748"},{"number":1761,"closedAt":"2026-11-25T04:00:00Z","mergedAt":"2026-11-25T04:00:00Z","body":"Closes #1748"}]'
+two_fails='[{"body":"Review: FAIL head=a model=x\nbad"},{"body":"Verdict: FAIL head=b\nworse"},{"body":"Review: PASS"}]'
+closed_prs='[{"number":1760,"closed_at":"2026-11-25T03:00:00Z","pull_request":{"merged_at":null},"body":"Closes acme/app#1748"},{"number":1700,"closed_at":"2026-11-20T03:00:00Z","pull_request":{"merged_at":null},"body":"Closes #1748"},{"number":1761,"closed_at":"2026-11-25T04:00:00Z","pull_request":{"merged_at":"2026-11-25T04:00:00Z"},"body":"Closes #1748"}]'
 DUP_CLOSED=$closed_prs DUP_COMMENTS=$two_fails DUP_EVENTS='[{"event":"labeled","label":{"name":"needs-triage"},"created_at":"2026-11-25T03:00:05Z"}]' dup_run "#1748|fullstack-dev"
 [ "$route_ec" = 2 ] && ok || bad "1839c: two FAILs then a close refuses a builder (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -Fq 'refused: last PR #1760 closed after two FAILs; relabel needs-triage' "$tmp/route.err" && ok || bad "1839c: refusal names the PR and needs-triage ($(cat "$tmp/route.err"))"
-grep -Fq 'pr view 1760 -R acme/app' "$GH_STUB_LOG" && ok || bad "1839c: reads the latest closed unmerged PR ($(cat "$GH_STUB_LOG"))"
+grep -Fq 'list-comments --repo acme/app --number 1760' "$GH_STUB_LOG" && ok || bad "1839c: reads the latest closed unmerged PR ($(cat "$GH_STUB_LOG"))"
 DUP_CLOSED=$closed_prs DUP_COMMENTS=$two_fails DUP_EVENTS='[{"event":"labeled","label":{"name":"ready-for-agent"},"created_at":"2026-11-25T05:00:00Z"}]' dup_run "#1748|fullstack-dev"
 [ "$route_ec" = 0 ] && ok || bad "1839c: ready-for-agent added after the close lets it start (ec=$route_ec) $(cat "$tmp/route.err")"
-DUP_CLOSED=$closed_prs DUP_COMMENTS='{"comments":[{"body":"Review: FAIL head=a"}]}' dup_run "#1748|fullstack-dev"
+DUP_CLOSED=$closed_prs DUP_COMMENTS='[{"body":"Review: FAIL head=a"}]' dup_run "#1748|fullstack-dev"
 [ "$route_ec" = 0 ] && ok || bad "1839c: one FAIL does not refuse (ec=$route_ec) $(cat "$tmp/route.err")"
-DUP_CLOSED='[{"number":1762,"closedAt":"2026-11-25T03:00:00Z","mergedAt":null,"body":"Closes #1700\nRefs #1748"}]' DUP_COMMENTS=$two_fails dup_run "#1748|fullstack-dev"
+DUP_CLOSED='[{"number":1762,"closed_at":"2026-11-25T03:00:00Z","pull_request":{"merged_at":null},"body":"Closes #1700\nRefs #1748"}]' DUP_COMMENTS=$two_fails dup_run "#1748|fullstack-dev"
 [ "$route_ec" = 0 ] && ok || bad "1839c: a PR that only Refs the issue does not refuse it (ec=$route_ec) $(cat "$tmp/route.err")"
 DUP_CLOSED=$closed_prs DUP_COMMENTS=$two_fails dup_run "#1748|qa-sdet"
 [ "$route_ec" = 0 ] && ok || bad "1839c: a verifier is not refused for two FAILs (ec=$route_ec) $(cat "$tmp/route.err")"

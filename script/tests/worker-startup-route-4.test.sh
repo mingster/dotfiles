@@ -39,12 +39,13 @@ PICK_STUB_MODE=sonnet route_run "#5|elon" antigravity gemini-4-neon-high
 [ "$route_ec" = 0 ] && ok || bad "strong role must not hit the builder gate (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -q '^elon$' "$tmp/pick-stub.log" && bad "strong role must not be asked to yield to claude" || ok
 
-# A gh stub dir ahead of run_path. The sections below overwrite $ghbin/gh, which stays executable.
+# A gh stub dir ahead of run_path. The sections below overwrite $ghbin/gh and $ghbin/gh-rest, which stay executable.
 ghbin="$tmp/ghbin"
 write_gh_stub "$ghbin"
 spec_saved=$(cat "$spec_file")
 run_path_saved=$run_path
 run_path="$ghbin:$run_path"
+export GH_REST_CLI="$ghbin/gh-rest"
 export GH_STUB_LOG="$tmp/gh-stub.log"
 printf 'Refs acme/app#7900\n\n# fullstack-dev - issue 7900\n\n%s\n' "$spec_saved" >"$spec_file"
 prior_spec=$(cat "$spec_file")
@@ -53,13 +54,20 @@ prior_spec=$(cat "$spec_file")
 cat >"$ghbin/gh" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
-case "$1 $2" in
-  "pr list") printf '[]\n' | jq -r "${@: -1}" ;;
-  "issue view") [ -z "${GH_VIEW_FAIL:-}" ] || exit 1; printf '%s\n' "${GH_LABELS:-P2}" ;;
+exit 0
+EOS
+cat >"$ghbin/gh-rest" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GH_STUB_LOG"
+case "$1" in
+  get-issue)
+    [ -z "${GH_VIEW_FAIL:-}" ] || exit 1
+    printf '%s\n' "${GH_LABELS:-P2}" | jq -Rsc 'split("\n") | map(select(length > 0) | {name: .}) | {labels: ., title: ""}' ;;
+  *) printf '[]\n' ;;
 esac
 exit 0
 EOS
-views() { grep -c '^issue view .*--json labels' "$GH_STUB_LOG" || true; } # label reads; the overlap check reads the body
+views() { grep -c '^get-issue ' "$GH_STUB_LOG" || true; } # label reads; the overlap check reads the body
 started() { grep -q 'orchestration worker-start' "$tmp/orca-route.log"; }
 large_run() { # <title> <model> [extra args...]
   : >"$GH_STUB_LOG"
@@ -86,7 +94,7 @@ EOS
 GH_VIEW_FAIL=1 large_run "#7960|fullstack-dev" $sonnet --allow-large "gh is down"
 [ "$route_ec" = 0 ] && grep -q 'allow-large: could not read the labels of acme/app#7960 (gh is down)' "$tmp/route.err" && [ "$(views)" = 1 ] && started && ok || bad "--allow-large should start an unreadable issue and log (ec=$route_ec views=$(views)) $(cat "$tmp/route.err")"
 
-# No gh on PATH. Linux keeps gh in /usr/bin, so there the system tools are linked into a dir without it.
+# No gh on PATH and no GH_TOKEN/GITHUB_TOKEN: real gh-rest.sh fails token resolution and refuses.
 nogh_path="$bin:/usr/bin:/bin"
 if [ -x /usr/bin/gh ] || [ -x /bin/gh ]; then
   mkdir -p "$tmp/nogh"
@@ -96,7 +104,10 @@ if [ -x /usr/bin/gh ] || [ -x /bin/gh ]; then
 fi
 run_path_gh=$run_path
 run_path=$nogh_path
-large_run "#7960|fullstack-dev" $sonnet
+saved_rest_cli=$GH_REST_CLI
+unset GH_REST_CLI
+GH_TOKEN='' GITHUB_TOKEN='' large_run "#7960|fullstack-dev" $sonnet
+export GH_REST_CLI="$saved_rest_cli"
 [ "$route_ec" -ne 0 ] && grep -q 'refused: could not read the labels of acme/app#7960' "$tmp/route.err" && ! started && ok || bad "a start with no gh should refuse (ec=$route_ec) $(cat "$tmp/route.err")"
 run_path=$run_path_gh
 
