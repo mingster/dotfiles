@@ -1,0 +1,1 @@
+- Cache `usage-gate.py pick` and remote verifier lookups per pass in `script/fleet-watch.py`, normalize `no_ui` out of cache keys, short-circuit remote probes on fleet-wide pauses, and guard `babysit` with a soft probe budget so blocked verifier pools never starve `issue_scan` builders (#3365).

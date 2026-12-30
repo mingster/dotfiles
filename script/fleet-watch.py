@@ -3277,6 +3277,8 @@ class PassCounts:
         self.worker_starts = 0
         self.host_starts = {}
         self.restarted_dispatches = set()
+        self.pick_cache = {}
+        self.remote_verifier_cache = {}
 
     def phase(self, name, now=None):
         """Close the running phase and open `name` (None closes only)."""
@@ -13545,6 +13547,8 @@ def pr_close_start_fits(cost, config, workers, host_loads=None, waves_done=0):
 PASS_HARD_END = 250.0  # the pass stops new work here, ahead of the automation's 280 s precheck timeout (#1838)
 PASS_KILL_LIMIT = 280.0  # automation precheck timeout that kills a running pass (#3184)
 EARLY_RECOVERY_SECONDS = 30.0  # shared budget for early open_handoffs and stall recovery before babysit (#3332)
+BABYSIT_PROBE_BUDGET_SECONDS = 30.0  # soft wall-clock budget for uncached usage-gate probes inside babysit (#3365)
+BABYSIT_PROBE_SOFT_END = PASS_KILL_LIMIT - START_COST_AGY - START_TAIL  # reserve time for issue_scan floor wave (#3365)
 _DEADLINE_SKIPPED = []
 
 
@@ -13800,6 +13804,15 @@ def babysit_cap(config):
     except (TypeError, ValueError):
         cap = BABYSIT_PASS_CAP
     return cap if cap > 0 else 0
+
+
+def babysit_probe_budget(config):
+    raw = (config.get('babysit') or {}).get('probe_budget_seconds', BABYSIT_PROBE_BUDGET_SECONDS)
+    try:
+        budget = float(raw)
+    except (TypeError, ValueError):
+        budget = BABYSIT_PROBE_BUDGET_SECONDS
+    return budget if math.isfinite(budget) and budget > 0 else BABYSIT_PROBE_BUDGET_SECONDS
 
 
 def babysit_dispatch_repos(config):
@@ -14420,7 +14433,42 @@ def _usage_gate_argv():
     return [cli]
 
 
+def _pick_role_cache_key(
+    role, avoid_family=None, tier=None, avoid_provider=None, sensitive=False,
+    host=None, skip_model=None, run=None,
+):
+    """Normalized per-pass cache key for pick_role (#3365).
+
+    Excludes no_ui because usage-gate.py pick ignores --no-ui since #3055.
+    """
+    run_key = 'default' if run is None or run is _ORIG_SUBPROCESS_RUN else run
+    try:
+        hash(run_key)
+    except TypeError:
+        run_key = id(run_key)
+    return (
+        tuple(_usage_gate_argv()),
+        run_key,
+        str(role or ''),
+        str(avoid_family or ''),
+        str(tier or ''),
+        str(avoid_provider or ''),
+        bool(sensitive),
+        str(host or ''),
+        str(skip_model or ''),
+    )
+
+
 def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_provider=None, sensitive=False, no_ui=False, host=None, skip_model=None):
+    cache = _PASS.pick_cache if _PASS is not None else None
+    cache_key = None
+    if cache is not None:
+        cache_key = _pick_role_cache_key(
+            role, avoid_family=avoid_family, tier=tier, avoid_provider=avoid_provider,
+            sensitive=sensitive, host=host, skip_model=skip_model, run=run,
+        )
+        if cache_key in cache:
+            return copy.deepcopy(cache[cache_key])
     command = _usage_gate_argv() + ['pick', '--role', role, '--json', '--auto']
     if avoid_family:
         command += ['--avoid-family', avoid_family]
@@ -14440,12 +14488,18 @@ def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_prov
     try:
         proc = run(command, capture_output=True, text=True, timeout=60, check=False)
     except (subprocess.SubprocessError, OSError):
+        if cache is not None:
+            cache[cache_key] = None
         return None
     try:
         data = json.loads(proc.stdout or '')
     except json.JSONDecodeError:
+        if cache is not None:
+            cache[cache_key] = None
         return None
     if not isinstance(data, dict):
+        if cache is not None:
+            cache[cache_key] = None
         return None
     rc = getattr(proc, 'returncode', 0)
     if rc != 0:
@@ -14459,6 +14513,8 @@ def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_prov
                 record_gate_refusal(candidate.get('provider'), candidate['verdict'], candidate.get('reason'),
                                     candidate.get('reading_age_min'),
                                     candidate.get('last_headroom') if headroom is None else headroom)
+    if cache is not None:
+        cache[cache_key] = copy.deepcopy(data)
     return data
 
 
@@ -14504,7 +14560,78 @@ def _candidate_headroom(picked, agent, model):
     return None
 
 
-def find_remote_agy_verifier(config, role, avoid_family, avoid_provider, no_ui, avoid, avoid_providers, pick_fn):
+def _candidate_fleet_paused(candidate, check_live_pauses=False, now=None):
+    """True when a pick candidate is blocked by a fleet-wide pause that applies on every remote host (#3365)."""
+    if not isinstance(candidate, dict):
+        return False
+    if candidate.get('fleet_pause') or candidate.get('scope') == 'fleet':
+        return True
+    reason = str(candidate.get('reason') or '')
+    if not check_live_pauses or not reason.startswith('paused until '):
+        return False
+    provider = candidate.get('provider') or candidate.get('agent')
+    model = candidate.get('model')
+    if not isinstance(provider, str) or not provider:
+        return False
+    try:
+        gate = _sibling('usage_gate_family', 'usage-gate.py')
+        ts = time.time() if now is None else now
+        return bool(gate.active_pause(provider, model, ts, include_runtime=False))
+    except Exception:
+        return False
+
+
+def _local_pick_rules_out_remote_verifier(local_picked, avoid=None, avoid_providers=(), check_live_pauses=False, now=None):
+    """True when the local pick's candidates prove no remote host can yield an eligible verifier (#3365)."""
+    if not isinstance(local_picked, dict):
+        return False
+    candidates = local_picked.get('candidates')
+    if not isinstance(candidates, list) or not candidates:
+        return False
+    skipped = {p.lower() for p in (avoid_providers or ()) if isinstance(p, str) and p}
+    for cand in candidates:
+        if not isinstance(cand, dict):
+            continue
+        agent = cand.get('provider') or cand.get('agent')
+        model = cand.get('model')
+        if not isinstance(agent, str) or not agent or not isinstance(model, str) or not model:
+            continue
+        low_agent = agent.lower()
+        if low_agent in ('grok', 'cursor') or low_agent in skipped:
+            continue
+        if cand.get('excluded_family') or cand.get('excluded_provider') or cand.get('same_family_fallback'):
+            continue
+        if _same_agent_model(agent, model, avoid):
+            continue
+        if _candidate_fleet_paused(cand, check_live_pauses=check_live_pauses, now=now):
+            continue
+        return False
+    return True
+
+
+def _remote_verifier_cache_key(remotes, role, avoid_family, avoid_provider, avoid, avoid_providers, pick_fn):
+    avoid_norm = (avoid[0].lower(), avoid[1].lower()) if avoid and len(avoid) == 2 else None
+    provs_norm = tuple(sorted(p.lower() for p in (avoid_providers or ()) if isinstance(p, str) and p))
+    try:
+        hash(pick_fn)
+        pick_key = pick_fn
+    except TypeError:
+        pick_key = id(pick_fn)
+    return (
+        tuple(remotes),
+        str(role or ''),
+        str(avoid_family or ''),
+        str(avoid_provider or ''),
+        avoid_norm,
+        provs_norm,
+        pick_key,
+    )
+
+
+def find_remote_agy_verifier(
+    config, role, avoid_family, avoid_provider, no_ui, avoid, avoid_providers, pick_fn,
+    local_picked=None, check_live_pauses=None, probe_budget_exceeded=None, remote_cache=None,
+):
     """Find a remote fleet host with verifier headroom (before same-family fallback).
 
     Returns (agent, model, tag, picked, remote_host) or None.
@@ -14512,12 +14639,32 @@ def find_remote_agy_verifier(config, role, avoid_family, avoid_provider, no_ui, 
     remotes = _remote_fleet_hosts(config)
     if not remotes:
         return None
+    cache = remote_cache if remote_cache is not None else (_PASS.remote_verifier_cache if _PASS is not None else None)
+    cache_key = None
+    if cache is not None:
+        cache_key = _remote_verifier_cache_key(remotes, role, avoid_family, avoid_provider, avoid, avoid_providers, pick_fn)
+        if cache_key in cache:
+            cached = cache[cache_key]
+            if cached is None:
+                return None
+            return cached[0], cached[1], cached[2], copy.deepcopy(cached[3]), cached[4]
+    live_pause_check = (pick_fn is pick_role) if check_live_pauses is None else bool(check_live_pauses)
+    if _local_pick_rules_out_remote_verifier(
+        local_picked, avoid=avoid, avoid_providers=avoid_providers, check_live_pauses=live_pause_check,
+    ):
+        if cache is not None:
+            cache[cache_key] = None
+        return None
     try:
         agy_usable = _sibling('agy_signin_for_watch', 'agy-signin.py').usable
     except Exception:
         agy_usable = lambda _agent, _host, _cfg=None: True  # noqa: E731
     options = []
+    aborted = False
     for idx, rhost in enumerate(remotes):
+        if probe_budget_exceeded is not None and probe_budget_exceeded():
+            aborted = True
+            break
         try:
             remote_picked = pick_fn(
                 role,
@@ -14547,9 +14694,14 @@ def find_remote_agy_verifier(config, role, avoid_family, avoid_provider, no_ui, 
         )
         options.append((rank, agent, model, tag, remote_picked, rhost))
     if not options:
+        if cache is not None and not aborted:
+            cache[cache_key] = None
         return None
     _rank, agent, model, tag, remote_picked, rhost = min(options, key=lambda item: item[0])
-    return agent, model, tag, remote_picked, rhost
+    result = (agent, model, tag, remote_picked, rhost)
+    if cache is not None and not aborted:
+        cache[cache_key] = (agent, model, tag, copy.deepcopy(remote_picked), rhost)
+    return result
 
 
 def _exact_pair(agent, model, avoid):
@@ -16775,6 +16927,10 @@ def babysit_pass(
             return True
         builder = builder_pair(pr_row, workers)
         avoid_fam = _avoid_family(builder) if builder else None
+        if not _pick_is_cached('reviewer', avoid_fam) and probe_budget_exceeded():
+            lines.append(_babysit_line(repo_name, number, head, 'skip', 'review-retry-probe-budget'))
+            log_bits.append('review_retry_probe_budget=%s' % number)
+            return True
         picked = cached_pick('reviewer', avoid_fam)
         chosen = choose_pick(picked, avoid=builder)
         if not chosen:
@@ -16836,8 +16992,31 @@ def babysit_pass(
             return 'verifier-runs-unread'
         return 'verifier-live-other-run' if live_verifier_for_pr(pr_row, sibling_rows[0], repo=repo_name) else ''
 
+    probe_budget = babysit_probe_budget(config)
+    probe_elapsed = [0.0]
+    remote_picks = {}
+
+    def probe_budget_exceeded():
+        if probe_elapsed[0] >= probe_budget:
+            return True
+        if _PASS_BEGAN is not None and probe_elapsed[0] > 0.0 and time.time() - _PASS_BEGAN >= BABYSIT_PROBE_SOFT_END:
+            return True
+        return False
+
+    def _pick_is_cached(role, avoid_family=None, avoid_provider=None, host=None):
+        key = (role, avoid_family or '', avoid_provider or '', host or '')
+        if key in picks:
+            return True
+        if pick is pick_role and _PASS is not None:
+            rkey = _pick_role_cache_key(
+                role, avoid_family=avoid_family, avoid_provider=avoid_provider, host=host,
+            )
+            return rkey in _PASS.pick_cache
+        return False
+
     def cached_pick(role, avoid_family=None, avoid_provider=None, no_ui=False, host=None):
-        key = (role, avoid_family or '', avoid_provider or '', bool(no_ui), host or '')
+        # no_ui is normalized out because usage-gate.py pick ignores --no-ui since #3055 (#3365).
+        key = (role, avoid_family or '', avoid_provider or '', host or '')
         if key not in picks:
             kwargs = {}
             if avoid_family:
@@ -16848,6 +17027,13 @@ def babysit_pass(
                 kwargs['no_ui'] = True
             if host:
                 kwargs['host'] = host
+            was_pass_cached = (
+                pick is pick_role and _PASS is not None
+                and _pick_role_cache_key(
+                    role, avoid_family=avoid_family, avoid_provider=avoid_provider, host=host,
+                ) in _PASS.pick_cache
+            )
+            t0 = time.time()
             try:
                 picks[key] = pick(role, **kwargs) if kwargs else pick(role)
             except TypeError:
@@ -16861,6 +17047,11 @@ def babysit_pass(
                         picks[key] = pick(role)
                 else:
                     picks[key] = pick(role)
+            finally:
+                if not was_pass_cached:
+                    dt = time.time() - t0
+                    if dt > 0:
+                        probe_elapsed[0] += dt
         return picks[key]
 
     verifier_wave = []
@@ -17081,6 +17272,10 @@ def babysit_pass(
             # No usable Builder metadata: the required secops verifier still starts, on the default pick (no family to avoid).
             log_bits.append('secops_builder_unknown=%s' % number)
         avoid_providers = {'grok'}  # secops-finops never takes Grok or Cursor (usage-gate STRONG_NO_GROK)
+        if not _pick_is_cached(SECOPS_ROLE, avoid_fam, 'grok') and probe_budget_exceeded():
+            lines.append(_babysit_line(repo, number, head, 'skip', 'secops-probe-budget'))
+            log_bits.append('secops_probe_budget=%s' % number)
+            return
         picked = cached_pick(SECOPS_ROLE, avoid_fam, 'grok', no_ui=True)
         chosen = choose_pick(picked, avoid=builder, avoid_providers=avoid_providers)
         if not chosen:
@@ -17438,16 +17633,26 @@ def babysit_pass(
         avoid_prov = 'grok' if 'grok' in avoid_providers else None
         no_ui = kind == 'verifier' and not pr_needs_browser(repo, pr_row)
         remote_host = None
+        if not _pick_is_cached(role, avoid_fam, avoid_prov) and probe_budget_exceeded():
+            lines.append(_babysit_line(repo, number, head, 'skip', 'probe-budget'))
+            log_bits.append('babysit_probe_budget=%s' % number)
+            continue
         picked = cached_pick(role, avoid_fam, avoid_prov, no_ui=no_ui)
         chosen = choose_pick(picked, avoid=avoid, avoid_providers=avoid_providers)
         if kind == 'verifier' and (not chosen or chosen[2] == 'same-family-different-model'):
             remote_hit = find_remote_agy_verifier(
-                config, role, avoid_fam, avoid_prov, no_ui, avoid, avoid_providers, cached_pick
+                config, role, avoid_fam, avoid_prov, no_ui, avoid, avoid_providers, cached_pick,
+                local_picked=picked,
+                check_live_pauses=(pick is pick_role),
+                probe_budget_exceeded=probe_budget_exceeded,
+                remote_cache=remote_picks if _PASS is None else _PASS.remote_verifier_cache,
             )
             if remote_hit is not None:
                 _ra, _rm, _rt, picked, remote_host = remote_hit
                 chosen = (_ra, _rm, _rt)
                 log_bits.append('remote_agy_host=%s:%s' % (number, remote_host))
+            elif probe_budget_exceeded():
+                log_bits.append('babysit_probe_budget=%s' % number)
         if not chosen:
             why = pick_failure_reason(picked, avoid)
             lines.append(_babysit_line(repo, number, head, 'skip', 'no-pick'))
@@ -22674,6 +22879,9 @@ def write_claude_model_runtime_pause(model, until_iso, reason, now=None, path=No
                 except OSError:
                     pass
                 return {'ok': False, 'written': False, 'path': target, 'entry': None, 'error': str(exc)}
+            if _PASS is not None:
+                _PASS.pick_cache.clear()
+                _PASS.remote_verifier_cache.clear()
             return {'ok': True, 'written': True, 'path': target, 'entry': entry, 'error': None}
     except OSError as exc:
         log_fleet_watch('claude_model_pause_lock_failed path=%s err=%s' % (target, type(exc).__name__))
