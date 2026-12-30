@@ -3,10 +3,18 @@
 # Then self-regression-daily-brief.py turns that output into the owner's daily brief. A brief failure never fails the audit job.
 set -uo pipefail
 usage='Usage: automation-precheck-team-audit-daily.sh [-h|--help]'
+bottleneck_only=0
+if [ "${TEAM_AUDIT_BOTTLENECK_ONLY:-0}" = "1" ]; then
+  bottleneck_only=1
+fi
 if [ $# -gt 0 ]; then
   if [ $# -eq 1 ] && { [ "$1" = -h ] || [ "$1" = --help ]; }; then echo "$usage"; exit 0; fi
-  echo "$usage" >&2
-  exit 2
+  if [ $# -eq 1 ] && [ "$1" = --bottleneck-check ]; then
+    bottleneck_only=1
+  else
+    echo "$usage" >&2
+    exit 2
+  fi
 fi
 DOTFILES="${DOTFILES:-$HOME/dotfiles}"
 log=${TEAM_AUDIT_DAILY_LOG:-$HOME/.local/state/agent-team/team-audit-daily.log}
@@ -17,6 +25,21 @@ set_trace_summary() {
     printf '%s\n' "$1" >"$AUTOMATION_TRACE_SUMMARY_FILE"
   fi
 }
+
+if [ "$bottleneck_only" -eq 1 ]; then
+  brief_script="$DOTFILES/script/self-regression-daily-brief.py"
+  if [ -f "$brief_script" ]; then
+    alert_line=$(python3 "$brief_script" --bottleneck-check 2>>"$log") || alert_line="mode=bottleneck-check notice=failed"
+    set_trace_summary "${alert_line:-mode=bottleneck-check notice=failed}"
+    {
+      printf '%s team-audit-bottleneck-2h\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')"
+      printf '%s\n' "${alert_line:-mode=bottleneck-check notice=failed}"
+    } >>"$log" 2>&1
+    exit $?
+  fi
+  printf '%s team-audit-bottleneck-2h\nbrief=missing %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$brief_script" >>"$log" 2>&1
+  exit $?
+fi
 
 script_path="$DOTFILES/script/team-audit.sh"
 # Orca kills this job at 600 seconds and the brief needs up to 110, so the audit gets 480 at most. This stops

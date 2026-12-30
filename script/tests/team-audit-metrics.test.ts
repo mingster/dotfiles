@@ -2,7 +2,19 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { computeMetrics, countDispatches, median, parseDispatches, passTimes, percentile, sizeOf, toPr, type Data } from "../team-audit-metrics";
+import {
+  analyzePrComments,
+  computeMetrics,
+  countDispatches,
+  detectP0OverlapStarvation,
+  median,
+  parseDispatches,
+  passTimes,
+  percentile,
+  sizeOf,
+  toPr,
+  type Data,
+} from "../team-audit-metrics";
 
 const dir = import.meta.dir;
 const script = join(dir, "..", "team-audit-metrics.ts");
@@ -282,4 +294,224 @@ test("worker starts count rows keyed by the PR number as well as the closing iss
   // PR 50: 3 rows under issue 7 plus 1 verifier row under 50. PR 51: only a verifier row under 51.
   const m = computeMetrics(d, 7, new Map(), new Map([[7, 3], [50, 1], [51, 1]]));
   expect([m.worker_starts_per_pr_s_n, m.worker_starts_per_pr_s_max, m.worker_starts_per_pr_s_median]).toEqual(["2", "4", "2.5"]);
+});
+
+test("p0_cycle_time flags P0 PRs over 30m open->merge or >1 review rework round, ignoring P2s", () => {
+  const at = (m: number) => new Date(Date.parse("2026-12-30T00:00:00Z") + m * 60000).toISOString();
+  const m = computeMetrics({
+    now: at(200),
+    prs: [
+      {
+        number: 101,
+        title: "fix(p0): fast clean",
+        labels: ["P0"],
+        createdAt: at(0),
+        mergedAt: at(25),
+        firstChecksConclusion: "success",
+        closingIssue: null,
+        reviewFailCount: 1,
+      },
+      {
+        number: 102,
+        title: "fix(p0): slow merge",
+        labels: [],
+        createdAt: at(0),
+        mergedAt: at(45),
+        firstChecksConclusion: "success",
+        closingIssue: { number: 12, readyAt: null, reopened: false, labels: ["P0"] },
+        reviewFailCount: 0,
+      },
+      {
+        number: 103,
+        title: "fix(p0): heavy rework",
+        labels: ["P0"],
+        createdAt: at(0),
+        mergedAt: at(20),
+        firstChecksConclusion: "success",
+        closingIssue: null,
+        reviewFailCount: 2,
+      },
+      {
+        number: 104,
+        title: "feat(p2): slow non-p0 ignored",
+        labels: ["P2"],
+        createdAt: at(0),
+        mergedAt: at(120),
+        firstChecksConclusion: "success",
+        closingIssue: null,
+        reviewFailCount: 4,
+      },
+    ],
+    issues: [],
+  });
+  expect(m.p0_cycle_time_n).toBe("3");
+  expect(m.p0_cycle_time_median_minutes).toBe("25");
+  expect(m.p0_cycle_time_max_minutes).toBe("45");
+  expect(m.p0_rework_max).toBe("2");
+  expect(m.p0_cycle_time_breaches).toBe("2");
+});
+
+test("allowed_files_test_bounces, mechanical_redesign_kills, and duplicate_head_checks_per_sha detect real failures", () => {
+  const sha = "a".repeat(40);
+  const sha2 = "b".repeat(40);
+  const analyzed = analyzePrComments([
+    {
+      createdAt: "2026-12-30T01:00:00Z",
+      body: `Review: FAIL head=${sha}\nClass: mechanical agent=claude model=opus\nEdited tests/seed.spec.ts outside Allowed files`,
+    },
+    {
+      createdAt: "2026-12-30T01:10:00Z",
+      body: `Review: FAIL head=${sha}\nClass: mechanical agent=claude model=opus\nStill fails lint`,
+    },
+    {
+      createdAt: "2026-12-30T01:20:00Z",
+      body: `Review: FAIL head=${sha}\nClass: mechanical agent=claude model=opus\n\nRedesign due: 3rd FAIL. No further patch on this PR.`,
+    },
+    { createdAt: "2026-12-30T01:25:00Z", body: `Checks: PASS head=${sha}` },
+    { createdAt: "2026-12-30T01:26:00Z", body: `Checks: PASS head=${sha}` },
+    { createdAt: "2026-12-30T01:27:00Z", body: `Checks: PASS head=${sha}` },
+    { createdAt: "2026-12-30T01:28:00Z", body: `Checks: PASS head=${sha2}` },
+    { createdAt: "2026-12-30T01:29:00Z", body: `Checks: PASS head=${sha2}`, isMinimized: true },
+  ]);
+  expect(analyzed).toEqual({
+    reviewFailCount: 3,
+    allowedFilesTestBounce: true,
+    mechanicalRedesignKill: true,
+    duplicateHeadChecksCount: 1,
+  });
+
+  // Clean PR with non-mechanical design redesign and single Checks: PASS per SHA -> 0 mechanical kills / bounces / dup checks.
+  const clean = analyzePrComments([
+    {
+      createdAt: "2026-12-30T01:00:00Z",
+      body: `Review: FAIL head=${sha}\nClass: design agent=claude model=opus\n\nRedesign due: wrong data model.`,
+    },
+    { createdAt: "2026-12-30T01:05:00Z", body: `Checks: PASS head=${sha}` },
+    { createdAt: "2026-12-30T01:10:00Z", body: `Checks: PASS head=${sha2}` },
+  ]);
+  expect(clean).toEqual({
+    reviewFailCount: 1,
+    allowedFilesTestBounce: false,
+    mechanicalRedesignKill: false,
+    duplicateHeadChecksCount: 0,
+  });
+
+  const m = computeMetrics({
+    now: "2026-12-30T06:00:00Z",
+    prs: [
+      {
+        number: 201,
+        title: "fix: dup checks",
+        mergedAt: "2026-12-30T02:00:00Z",
+        createdAt: "2026-12-30T01:50:00Z",
+        labels: ["P0"],
+        firstChecksConclusion: "success",
+        closingIssue: null,
+        duplicateHeadChecksCount: 1,
+      },
+    ],
+    closedUnmergedPrs: [
+      {
+        number: 202,
+        title: "fix: killed over test file",
+        closedAt: "2026-12-30T03:00:00Z",
+        comments: [
+          {
+            createdAt: "2026-12-30T02:30:00Z",
+            body: `Review: FAIL head=${sha}\nClass: mechanical agent=claude\nscripts/seed.test.ts is not in Allowed files\n\nRedesign due: 3rd FAIL.`,
+          },
+        ],
+      },
+    ],
+    issues: [],
+  });
+  expect(m.allowed_files_test_bounces).toBe("1");
+  expect(m.mechanical_redesign_kills).toBe("1");
+  expect(m.duplicate_head_checks_per_sha).toBe("1");
+  expect(m.p0_cycle_time_breaches).toBe("0");
+});
+
+test("p0_overlap_downstream_starvation flags waiting P0 unblocker behind overlapping leaf work >20m", () => {
+  const nowMs = Date.parse("2026-12-30T04:00:00Z");
+  const issues = [
+    {
+      number: 500,
+      createdAt: "2026-12-30T03:00:00Z",
+      state: "OPEN",
+      labels: ["P0", "ready-for-agent"],
+      body: "## Allowed files\n- src/core/router.ts\n- changelog.d/\n",
+    },
+    {
+      number: 501,
+      createdAt: "2026-12-30T03:10:00Z",
+      state: "OPEN",
+      labels: ["P1", "blocked"],
+      body: "Blocked by: #500\n## Allowed files\n- src/feature/a.ts\n",
+    },
+    {
+      number: 502,
+      createdAt: "2026-12-30T03:05:00Z",
+      state: "OPEN",
+      labels: ["P0", "status:進行中"],
+      body: "## Allowed files\n- src/core/router.ts\n",
+    },
+    // Waiting only 10m -> must NOT fire (>20m threshold).
+    {
+      number: 503,
+      createdAt: "2026-12-30T03:50:00Z",
+      state: "OPEN",
+      labels: ["P0", "ready-for-agent"],
+      body: "## Allowed files\n- src/core/router.ts\n",
+    },
+    {
+      number: 504,
+      createdAt: "2026-12-30T03:51:00Z",
+      state: "OPEN",
+      labels: ["P1", "blocked"],
+      body: "Blocked by: #503\n",
+    },
+  ];
+  const hits = detectP0OverlapStarvation(issues, [], nowMs);
+  expect(hits).toEqual([
+    {
+      issueNumber: 500,
+      waitMinutes: 60,
+      dependents: 1,
+      blocker: "#502",
+      blockerDependents: 0,
+    },
+  ]);
+
+  // Shared-only overlap (changelog.d/) must NOT fire starvation.
+  const noStarve = detectP0OverlapStarvation(
+    [
+      {
+        number: 600,
+        createdAt: "2026-12-30T03:00:00Z",
+        state: "OPEN",
+        labels: ["P0", "ready-for-agent"],
+        body: "## Allowed files\n- src/a.ts\n- changelog.d/\n",
+      },
+      {
+        number: 601,
+        createdAt: "2026-12-30T03:01:00Z",
+        state: "OPEN",
+        labels: ["P1"],
+        body: "Blocked by: #600\n",
+      },
+      {
+        number: 602,
+        createdAt: "2026-12-30T03:02:00Z",
+        state: "OPEN",
+        labels: ["P0", "status:進行中"],
+        body: "## Allowed files\n- src/b.ts\n- changelog.d/\n",
+      },
+    ],
+    [],
+    nowMs,
+  );
+  expect(noStarve).toEqual([]);
+
+  const m = computeMetrics({ now: "2026-12-30T04:00:00Z", prs: [], issues });
+  expect(m.p0_overlap_downstream_starvation).toBe("1");
 });

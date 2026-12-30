@@ -26,11 +26,17 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
 HERE = pathlib.Path(__file__).resolve().parent
 HOME_REPO = "mingster/dotfiles"  # team-audit.sh always audits it and files its issues there
 WINDOW = dt.timedelta(hours=24)
+BOTTLENECK_WINDOW_HOURS = 2
+BOTTLENECK_COOLDOWN_SECONDS = 2 * 3600
+BOTTLENECK_GH_BUDGET = 12  # seconds for lightweight 2h scan (strictly under 15s Perf target)
+BOTTLENECK_LIST_LIMIT = 50
+BOTTLENECK_SAMPLE_LIMIT = 10
 CALL_TIMEOUT = 20  # seconds per gh or orca call
 GH_BUDGET = 90  # seconds for all gh calls: Orca kills the whole precheck at 600
 LIST_LIMIT = 500
@@ -42,6 +48,9 @@ MERGE_TAIL_SLOW_MINUTES = 5.0
 MERGE_TAIL_MIN_SAMPLES = 3
 VERDICT_BOUNCE_RATE = 0.30
 AWAITING_CLOSE_MINUTES = 10.0
+P0_CYCLE_TIME_LIMIT_MINUTES = 30.0
+P0_REWORK_LIMIT = 1
+P0_STARVATION_WAIT_MINUTES = 20.0
 
 DURATION_RE = re.compile(r"\bduration_s=(\d+)\b")
 HEAD_RE = re.compile(r"\bhead=([0-9a-f]{7,40})\b", re.I)
@@ -53,6 +62,36 @@ VERDICT_PASS_NOTES_RE = re.compile(r"^Verdict:\s*PASS\+NOTES\b")
 VERDICT_PASS_RE = re.compile(r"^Verdict:\s*PASS(?:\+NOTES)?\b")
 VERDICT_FAIL_RE = re.compile(r"^Verdict:\s*FAIL\b")
 SHIP_REFUSED_RE = re.compile(r"\bSHIP REFUSED\b")
+MECHANICAL_CLASS_RE = re.compile(r"^Class:\s*mechanical\b", re.M)
+REDESIGN_DUE_RE = re.compile(r"(?:^|\n)Redesign due:")
+ALLOWED_FILES_BOUNCE_RE = re.compile(
+    r"\b(?:allowed files|outside allowed|not in allowed|out of allowed|scope violation|allowlist)\b",
+    re.I,
+)
+TEST_OR_SEED_FILE_RE = re.compile(
+    r"(?:\btests?/|\b__tests__\b|\bfixtures?/|\bseed(?:er|s|ing)?\b|"
+    r"[\w.-]+\.(?:test|spec)\.[a-z0-9]+|\btest_[\w.-]+\.py\b|[\w.-]+_test\.[a-z0-9]+)",
+    re.I,
+)
+BOUNCE_CONTEXT_RE = re.compile(r"(?:^(?:Review|Verdict|Checks):\s*FAIL\b|\bSHIP REFUSED\b|\bbrief-lint\b)", re.M)
+OWNER_ONLY_RECEIPT_RE = re.compile(
+    r"(?:\.claude/hooks(?:/|\b)|\.claude/settings\.json\b|bin/owner-approve\.sh\b|"
+    r"script/lib/protected-paths\.sh\b|script/agent-hooks/guard\.sh\b|"
+    r"docs/intent(?:/|\b)|\.rules\b)",
+    re.I,
+)
+WAIVED_ROLE_RECEIPT_RE = re.compile(
+    r"\btouches\s+(?:templates/agent-team/)?(?:\.claude/agents(?:/[^\s]*)?|\.claude/model-routing\.md|"
+    r"docs/agents(?:/[^\s]*)?)\s+without\b",
+    re.I,
+)
+BLOCKED_BY_LINE_RE = re.compile(r"^\s*(?:[-*]\s+)?blocked by\b:?(?!\s+red gate\b)(.*)$", re.I)
+BLOCKED_BY_HEADING_RE = re.compile(r"^#{1,6}\s*blocked by\b:?(.*)$", re.I)
+ANY_HEADING_RE = re.compile(r"^#{1,6}\s")
+ISSUE_REF_RE = re.compile(r"(?:([\w.-]+/[\w.-]+))?#(\d+)\b")
+ALLOWED_START_RE = re.compile(r"^(?:## Allowed files\b|(?:\*\*Allowed files:\*\*|Allowed files:)(.*))", re.I)
+ALLOWED_STOP_RE = re.compile(r"^(?:#|(?:- )?\*\*[^*]+:\*\*|[A-Z][A-Za-z -]*: )")
+CI_LATENCY_BREACH_RE = re.compile(r"\b(?:checks_latency|pr_cycle_time|ci_churn)\b", re.I)
 
 AUTO_FILE_RE = re.compile(r"^AUTO-FILE ([A-Z][A-Z-]*)[ :]+(.*)$")
 SEVERITY_RE = re.compile(r"\((P[0-3])\)")
@@ -117,6 +156,10 @@ BOTTLENECKS = (
      "find the slowest PR stage and dispatch a fix for it (rebase, split the PR, or speed up the stuck check)"),
     (re.compile(r"body_gate|parked", re.I), "body_gate_and_parked",
      "fix PR bodies that fail check-pr-body.sh and restart parked rework"),
+    (re.compile(r"checks_latency", re.I), "checks_latency",
+     "cut slow head-checks/CI shards so p95 checks latency returns under 12m"),
+    (re.compile(r"ci_churn", re.I), "ci_churn",
+     "stop post-PASS push churn and repeated CI reruns so average runs/PR stays <=2.0"),
     (re.compile(r"backlog_floor", re.I), "backlog_floor",
      "architect-pm grooms and briefs approved issues per the Backlog supply floor rule (team.md, Rule table)"),
     (re.compile(r"single_test_file_outlier", re.I), "single_test_file_outlier",
@@ -137,6 +180,10 @@ class Audit:
     filed: list = field(default_factory=list)
     suppressed: list = field(default_factory=list)  # (reason, text)
     other: list = field(default_factory=list)
+    waived_receipts: int = 0
+    open_dedup_fps: set = field(default_factory=set)
+    cooldown_suppressed_fps: set = field(default_factory=set)
+    rate_capped_fps: set = field(default_factory=set)
 
 
 @dataclass
@@ -172,6 +219,27 @@ class GitHub:
     open_prs_awaiting_close: list = field(default_factory=list)
     awaiting_close_checked: int = 0
     awaiting_close_skipped: int = 0
+    p0_cycle_time_breaches: list = field(default_factory=list)
+    allowed_files_test_bounces: list = field(default_factory=list)
+    mechanical_redesign_kills: list = field(default_factory=list)
+    duplicate_head_checks: list = field(default_factory=list)
+    p0_overlap_starvations: list = field(default_factory=list)
+
+
+def is_waived_role_receipt(detail):
+    """True when a receipt finding is for a role/agent-guide path waived by the 2026-11-28 owner decision.
+
+    Never waives genuine owner-only/protected paths (.claude/hooks, .claude/settings.json,
+    bin/owner-approve.sh, script/lib/protected-paths.sh, docs/intent, *.rules).
+    """
+    if OWNER_ONLY_RECEIPT_RE.search(detail or ""):
+        return False
+    return bool(WAIVED_ROLE_RECEIPT_RE.search(detail or ""))
+
+
+def _extract_auto_file_fp(rest):
+    parts = (rest or "").strip().split()
+    return parts[0].rstrip(":").lower() if parts else ""
 
 
 def parse_audit(text, exit_code):
@@ -181,9 +249,13 @@ def parse_audit(text, exit_code):
             audit.finished = exit_code == 0
         elif line.startswith("FINDING "):
             check, _, detail = line[len("FINDING "):].partition(":")
-            severity = SEVERITY_RE.search(detail)
+            check_s, detail_s = check.strip(), detail.strip()
+            if check_s.lower() == "receipt" and is_waived_role_receipt(detail_s):
+                audit.waived_receipts += 1
+                continue
+            severity = SEVERITY_RE.search(detail_s)
             # team-audit.sh pick_severity: a finding that names no severity is P1.
-            audit.findings.append((check.strip(), severity.group(1) if severity else "P1", detail.strip()))
+            audit.findings.append((check_s, severity.group(1) if severity else "P1", detail_s))
         elif line.startswith("WARN "):
             audit.warnings.append(line[len("WARN "):])
         else:
@@ -194,7 +266,17 @@ def parse_audit(text, exit_code):
             if action in FILED_ACTIONS:
                 audit.filed.append(rest)
             elif action in SUPPRESSED:
-                audit.suppressed.append((SUPPRESSED[action], rest))
+                reason = SUPPRESSED[action]
+                if reason == "digest_only" and rest.lower().startswith("receipt ") and is_waived_role_receipt(rest):
+                    continue
+                fp = _extract_auto_file_fp(rest)
+                if reason == "dedup" and fp:
+                    audit.open_dedup_fps.add(fp)
+                elif reason == "cooldown" and fp:
+                    audit.cooldown_suppressed_fps.add(fp)
+                elif reason == "rate_cap" and fp:
+                    audit.rate_capped_fps.add(fp)
+                audit.suppressed.append((reason, rest))
             else:
                 audit.other.append(f"{action} {rest}")
     return audit
@@ -241,16 +323,20 @@ def _gh_budget():
     return GH_BUDGET
 
 
-def gh_list(args, deadline, budget=GH_BUDGET):
-    timeout = min(CALL_TIMEOUT, deadline - time.monotonic())
+def gh_list(args, deadline, budget=GH_BUDGET, limit=LIST_LIMIT, call_timeout=CALL_TIMEOUT):
+    timeout = min(call_timeout, deadline - time.monotonic())
     if timeout <= 0:
         raise RuntimeError(f"skipped, the {budget:g}s limit for gh was used up")
     try:
-        proc = subprocess.run(["gh", *args, "--limit", str(LIST_LIMIT)], capture_output=True, text=True,
+        proc = subprocess.run(["gh", *args, "--limit", str(limit)], capture_output=True, text=True,
                               timeout=timeout, check=False)
         if proc.returncode != 0:
             raise RuntimeError(((proc.stderr or proc.stdout).strip().splitlines() or [f"exit {proc.returncode}"])[-1])
         rows = json.loads(proc.stdout)
+    except subprocess.TimeoutExpired as exc:
+        if deadline - time.monotonic() <= 0:
+            raise RuntimeError(f"skipped, the {budget:g}s limit for gh was used up") from exc
+        raise RuntimeError(str(exc)) from exc
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         raise RuntimeError(str(exc)) from exc
     if not isinstance(rows, list):
@@ -258,8 +344,8 @@ def gh_list(args, deadline, budget=GH_BUDGET):
     return rows
 
 
-def gh_api_comments(repo, number, deadline, budget=GH_BUDGET):
-    timeout = min(CALL_TIMEOUT, deadline - time.monotonic())
+def gh_api_comments(repo, number, deadline, budget=GH_BUDGET, call_timeout=CALL_TIMEOUT):
+    timeout = min(call_timeout, deadline - time.monotonic())
     if timeout <= 0:
         raise _BudgetExhausted(f"skipped, the {budget:g}s limit for gh was used up")
     try:
@@ -418,40 +504,375 @@ def _open_pr_awaiting_close(pr, comments, now):
     return idle_minutes
 
 
+def _label_names(row):
+    out = []
+    for label in row.get("labels") or []:
+        if isinstance(label, dict) and label.get("name"):
+            out.append(str(label["name"]))
+        elif isinstance(label, str) and label:
+            out.append(label)
+    return out
+
+
+def _is_p0_labels(labels):
+    return any(str(name).lower() == "p0" for name in (labels or ()))
+
+
+def _is_p0_pr(pr, p0_issue_urls=None, p0_issue_nums=None):
+    if _is_p0_labels(_label_names(pr)):
+        return True
+    for ref in pr.get("closingIssuesReferences") or []:
+        if not isinstance(ref, dict):
+            continue
+        if _is_p0_labels(_label_names(ref)):
+            return True
+        if p0_issue_urls and ref.get("url") in p0_issue_urls:
+            return True
+        if p0_issue_nums and ref.get("number") in p0_issue_nums:
+            return True
+    return False
+
+
+def _analyze_pr_p0_comments(comments):
+    """Analyze one PR's comments for P0 rework, allowed-files test bounces, mechanical redesign kills, and dup Checks: PASS."""
+    review_fails = 0
+    mechanical_fails = 0
+    allowed_files_test_bounce = False
+    has_redesign_due = False
+    redesign_on_mechanical = False
+    checks_pass_by_sha = Counter()
+    for item in comments or []:
+        if not isinstance(item, dict) or item.get("isMinimized"):
+            continue
+        body = item.get("body") or ""
+        first_line = (body.splitlines() or [""])[0].strip()
+        is_review_fail = bool(REVIEW_FAIL_RE.match(first_line))
+        is_mechanical = bool(MECHANICAL_CLASS_RE.search(body))
+        if is_review_fail:
+            review_fails += 1
+            if is_mechanical:
+                mechanical_fails += 1
+        if REDESIGN_DUE_RE.search(body):
+            has_redesign_due = True
+            if is_mechanical:
+                redesign_on_mechanical = True
+        if (BOUNCE_CONTEXT_RE.search(body)
+                and ALLOWED_FILES_BOUNCE_RE.search(body)
+                and TEST_OR_SEED_FILE_RE.search(body)):
+            allowed_files_test_bounce = True
+        if CHECKS_PASS_RE.match(first_line):
+            head_match = HEAD_RE.search(first_line)
+            if head_match:
+                checks_pass_by_sha[head_match.group(1).lower()] += 1
+    dup_shas = sorted((sha, count) for sha, count in checks_pass_by_sha.items() if count >= 2)
+    mechanical_redesign_kill = bool(
+        has_redesign_due and (redesign_on_mechanical or (review_fails > 0 and mechanical_fails == review_fails))
+    )
+    return {
+        "review_fails": review_fails,
+        "allowed_files_test_bounce": allowed_files_test_bounce,
+        "mechanical_redesign_kill": mechanical_redesign_kill,
+        "dup_checks_shas": dup_shas,
+    }
+
+
+def _parse_blocked_by_numbers(issue, repo, fw=None):
+    if fw is not None and hasattr(fw, "issue_blocker_refs"):
+        return [num for ref_repo, num in fw.issue_blocker_refs(issue, repo) if ref_repo == repo]
+    refs = []
+    self_num = int(issue.get("number") or 0)
+    in_section = False
+    for line in (issue.get("body") or "").splitlines():
+        stripped = line.strip()
+        text = None
+        if ANY_HEADING_RE.match(stripped):
+            hm = BLOCKED_BY_HEADING_RE.match(stripped)
+            in_section = hm is not None
+            if hm:
+                text = hm.group(1)
+        else:
+            lm = BLOCKED_BY_LINE_RE.match(line)
+            if lm:
+                text = lm.group(1)
+            elif in_section:
+                text = line
+        if not text or not text.strip():
+            continue
+        for match in ISSUE_REF_RE.finditer(text):
+            ref_repo = match.group(1) or repo
+            num = int(match.group(2))
+            if ref_repo == repo and num != self_num and num not in refs:
+                refs.append(num)
+    return refs
+
+
+def _expand_braces(path, limit=64):
+    if "{" not in path:
+        return [path]
+    out = [path]
+    while True:
+        nxt, changed = [], False
+        for item in out:
+            m = re.search(r"\{([^{},]+(?:,[^{},]+)+)\}", item)
+            if not m:
+                nxt.append(item)
+                continue
+            changed = True
+            pre, suf = item[:m.start()], item[m.end():]
+            for opt in m.group(1).split(","):
+                nxt.append(pre + opt.strip() + suf)
+                if len(nxt) > limit:
+                    return [path]
+        out = nxt
+        if not changed:
+            return out
+
+
+def _parse_allowed_paths(issue, fw=None):
+    if fw is not None and hasattr(fw, "issue_scan_allowed_paths"):
+        return fw.issue_scan_allowed_paths(issue)
+    stripped = re.sub(r"^```.*?^```", "", issue.get("body") or "", flags=re.M | re.S)
+    paths, inside = [], False
+    for line in stripped.splitlines():
+        start = ALLOWED_START_RE.match(line)
+        if start:
+            inside, line = True, start.group(1) or ""
+        elif ALLOWED_STOP_RE.match(line):
+            inside = False
+        if not inside:
+            continue
+        cleaned = re.sub(r"\(\s*via\b[^)]*\)", "", line, flags=re.I)
+        for tok in cleaned.split():
+            raw = tok.lstrip("-*([`\"'").rstrip(".,;:)]`\"'")
+            if not raw or raw == "N/A":
+                continue
+            for expanded in _expand_braces(raw):
+                if expanded != "N/A" and re.search(r"/|\.[A-Za-z0-9]+$", expanded) and expanded not in paths:
+                    paths.append(expanded)
+    return paths
+
+
+def _is_shared_overlap_path(path):
+    norm = path.lstrip("./")
+    return norm == "changelog.d" or norm.startswith("changelog.d/") or norm.startswith("locales/") or "/locales/" in norm
+
+
+def _paths_overlap(paths_a, paths_b, fw=None, config=None):
+    if fw is not None and hasattr(fw, "_paths_overlap_ignoring_shared"):
+        return bool(fw._paths_overlap_ignoring_shared(paths_a, paths_b, config))
+    def norm(p):
+        n = p.lstrip("./")
+        return re.sub(r"/\*+$", "/", n) if re.search(r"/\*+$", n) else n
+    clean_a = [norm(p) for p in paths_a if p and not _is_shared_overlap_path(p)]
+    clean_b = [norm(p) for p in paths_b if p and not _is_shared_overlap_path(p)]
+    for pa in clean_a:
+        for pb in clean_b:
+            if pa == pb or (pa.endswith("/") and pb.startswith(pa)) or (pb.endswith("/") and pa.startswith(pb)):
+                return True
+    return False
+
+
+def _detect_repo_p0_starvation(repo, opened_issues, open_prs, now, fw=None, config=None):
+    dependents = {}
+    for row in opened_issues:
+        num = row.get("number")
+        if not isinstance(num, int):
+            continue
+        for ref in _parse_blocked_by_numbers(row, repo, fw=fw):
+            dependents.setdefault(ref, set()).add(num)
+
+    claimed = [row for row in opened_issues if CLAIM_LABEL in _label_names(row)]
+    hits = []
+    for row in opened_issues:
+        labels = _label_names(row)
+        if not _is_p0_labels(labels) or CLAIM_LABEL in labels:
+            continue
+        num = row.get("number")
+        if not isinstance(num, int):
+            continue
+        dep_count = len(dependents.get(num, ()))
+        if dep_count < 1:
+            continue
+        wait_ts = parse_time(row.get("readyAt") or row.get("createdAt"))
+        if wait_ts is None:
+            continue
+        wait_minutes = (now - wait_ts).total_seconds() / 60.0
+        if wait_minutes <= P0_STARVATION_WAIT_MINUTES:
+            continue
+        mine = _parse_allowed_paths(row, fw=fw)
+        if not mine:
+            continue
+
+        blocker = None
+        for other in claimed:
+            other_num = other.get("number")
+            if other_num == num:
+                continue
+            other_deps = len(dependents.get(other_num, ()))
+            if other_deps >= dep_count:
+                continue
+            if _paths_overlap(mine, _parse_allowed_paths(other, fw=fw), fw=fw, config=config):
+                blocker = {"label": f"#{other_num}", "dependents": other_deps}
+                break
+        if blocker is None:
+            for pr in open_prs:
+                closing_nums = [
+                    ref.get("number") for ref in pr.get("closingIssuesReferences") or []
+                    if isinstance(ref, dict) and isinstance(ref.get("number"), int)
+                ]
+                if num in closing_nums:
+                    continue
+                pr_deps = max((len(dependents.get(n, ())) for n in closing_nums), default=0)
+                if pr_deps >= dep_count:
+                    continue
+                pr_files = [
+                    f.get("path") if isinstance(f, dict) else f
+                    for f in pr.get("files") or []
+                    if (isinstance(f, dict) and f.get("path")) or isinstance(f, str)
+                ]
+                if _paths_overlap(mine, pr_files, fw=fw, config=config):
+                    blocker = {"label": f"PR #{pr.get('number')}", "dependents": pr_deps}
+                    break
+        if blocker is not None:
+            hits.append({
+                "repo": repo,
+                "number": num,
+                "title": row.get("title") or "",
+                "url": row.get("url") or "",
+                "wait_minutes": round(wait_minutes, 1),
+                "dependents": dep_count,
+                "blocker": blocker["label"],
+                "blocker_dependents": blocker["dependents"],
+            })
+    return hits
+
+
 def priority(row):
     names = [label.get("name", "") for label in row.get("labels") or []]
     return min((name for name in names if re.fullmatch(r"P[0-3]", name)), default="no priority")
 
 
-def read_github(repos, now, config=None, gh_budget=None):
+def read_github(repos, now, config=None, gh_budget=None, window=None, lightweight=False):
     result = GitHub()
-    since = now - WINDOW
+    win = WINDOW if window is None else window
+    since = now - win
     stamp = since.strftime("%Y-%m-%dT%H:%M:%SZ")
     budget = _gh_budget() if gh_budget is None else gh_budget
     deadline = time.monotonic() + budget
+    list_limit = BOTTLENECK_LIST_LIMIT if lightweight else LIST_LIMIT
+    sample_limit = BOTTLENECK_SAMPLE_LIMIT if lightweight else STAGE_SAMPLE_LIMIT
+    call_timeout = min(6, CALL_TIMEOUT) if lightweight else CALL_TIMEOUT
     issue_fields = "number,title,url,createdAt,labels,body,assignees"
     issues, pulls = {}, []
     open_candidates = []
+    closed_unmerged_candidates = []
     merged_by_repo = {}
-    fw = _load_fleet_watch()
+    p0_issue_urls_by_repo = {}
+    p0_issue_nums_by_repo = {}
+    fw = None if lightweight else _load_fleet_watch()
     state_labels = getattr(fw, "WORKFLOW_STATE_LABELS", WORKFLOW_STATE_LABELS) if fw is not None else WORKFLOW_STATE_LABELS
-    for repo in repos:
+
+    def fetch_repo_lists(repo):
+        if lightweight:
+            def run_list(args, lim):
+                return gh_list(args, deadline, budget, limit=lim, call_timeout=call_timeout)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                f_open_iss = pool.submit(
+                    run_list, ["issue", "list", "--repo", repo, "--state", "open", "--json", issue_fields], list_limit,
+                )
+                f_merged = pool.submit(
+                    run_list,
+                    ["pr", "list", "--repo", repo, "--state", "merged", "--search", f"merged:>={stamp}",
+                     "--json", "number,title,url,createdAt,mergedAt,labels,closingIssuesReferences"],
+                    list_limit,
+                )
+                f_open_pr = pool.submit(
+                    run_list,
+                    ["pr", "list", "--repo", repo, "--state", "open", "--json",
+                     "number,title,url,headRefName,headRefOid,mergeable,createdAt,isDraft,body,files,labels,closingIssuesReferences"],
+                    list_limit,
+                )
+                f_closed_pr = pool.submit(
+                    run_list,
+                    ["pr", "list", "--repo", repo, "--state", "closed", "--search", f"is:unmerged closed:>={stamp}",
+                     "--json", "number,title,url,createdAt,closedAt,mergedAt,labels,closingIssuesReferences"],
+                    min(list_limit, 50),
+                )
+                opened = f_open_iss.result()
+                merged = f_merged.result()
+                closed = []
+                try:
+                    prs = f_open_pr.result()
+                    prs_err = None
+                except RuntimeError as exc:
+                    prs = None
+                    prs_err = exc
+                try:
+                    closed_prs = f_closed_pr.result()
+                except RuntimeError:
+                    closed_prs = []
+            return repo, opened, closed, merged, prs, prs_err, closed_prs
+
+        opened = gh_list(
+            ["issue", "list", "--repo", repo, "--state", "open", "--json", issue_fields],
+            deadline, budget, limit=list_limit, call_timeout=call_timeout,
+        )
+        closed = gh_list(
+            ["issue", "list", "--repo", repo, "--state", "closed", "--search", f"closed:>={stamp}",
+             "--json", issue_fields],
+            deadline, budget, limit=list_limit, call_timeout=call_timeout,
+        )
+        merged = gh_list(
+            ["pr", "list", "--repo", repo, "--state", "merged", "--search", f"merged:>={stamp}",
+             "--json", "number,title,url,createdAt,mergedAt,labels,closingIssuesReferences"],
+            deadline, budget, limit=list_limit, call_timeout=call_timeout,
+        )
         try:
-            opened = gh_list(["issue", "list", "--repo", repo, "--state", "open", "--json", issue_fields], deadline, budget)
-            closed = gh_list(["issue", "list", "--repo", repo, "--state", "closed", "--search", f"closed:>={stamp}",
-                              "--json", issue_fields], deadline, budget)
-            merged = gh_list(["pr", "list", "--repo", repo, "--state", "merged", "--search", f"merged:>={stamp}",
-                              "--json", "number,title,url,createdAt,mergedAt,closingIssuesReferences"], deadline, budget)
+            prs = gh_list(
+                ["pr", "list", "--repo", repo, "--state", "open", "--json",
+                 "number,title,url,headRefName,headRefOid,mergeable,createdAt,isDraft,body,files,labels,closingIssuesReferences"],
+                deadline, budget, limit=list_limit, call_timeout=call_timeout,
+            )
+            prs_err = None
         except RuntimeError as exc:
-            result.notes.append(f"gh: {repo} was not read ({exc}).")
-            continue
+            prs = None
+            prs_err = exc
+        try:
+            closed_prs = gh_list(
+                ["pr", "list", "--repo", repo, "--state", "closed", "--search", f"is:unmerged closed:>={stamp}",
+                 "--json", "number,title,url,createdAt,closedAt,mergedAt,labels,closingIssuesReferences"],
+                deadline, budget, limit=min(list_limit, 50), call_timeout=call_timeout,
+            )
+        except RuntimeError:
+            closed_prs = []
+        return repo, opened, closed, merged, prs, prs_err, closed_prs
+
+    repo_payloads = []
+    if lightweight and len(repos) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(repos))) as pool:
+            futs = [pool.submit(fetch_repo_lists, repo) for repo in repos]
+            for repo, fut in zip(repos, futs):
+                try:
+                    repo_payloads.append(fut.result())
+                except RuntimeError as exc:
+                    result.notes.append(f"gh: {repo} was not read ({exc}).")
+    else:
+        for repo in repos:
+            try:
+                repo_payloads.append(fetch_repo_lists(repo))
+            except RuntimeError as exc:
+                result.notes.append(f"gh: {repo} was not read ({exc}).")
+
+    for repo, opened, closed, merged, prs, prs_err, closed_prs in repo_payloads:
         result.read += 1
+        p0_urls = {row["url"] for row in opened + closed if row.get("url") and _is_p0_labels(_label_names(row))}
+        p0_nums = {row["number"] for row in opened + closed if isinstance(row.get("number"), int) and _is_p0_labels(_label_names(row))}
+        p0_issue_urls_by_repo[repo] = p0_urls
+        p0_issue_nums_by_repo[repo] = p0_nums
+
         repo_prs = []
-        try:
-            prs = gh_list(["pr", "list", "--repo", repo, "--state", "open", "--json",
-                           "number,title,url,headRefName,headRefOid,mergeable,createdAt,isDraft,body,files"], deadline, budget)
-        except RuntimeError as exc:
-            result.notes.append(f"gh: open PRs in {repo} were not read for conflicts or overlap-adjusted supply ({exc}).")
+        if prs_err is not None or prs is None:
+            result.notes.append(f"gh: open PRs in {repo} were not read for conflicts or overlap-adjusted supply ({prs_err}).")
         else:
             repo_prs = prs
             result.conflicts_read += 1
@@ -461,13 +882,28 @@ def read_github(repos, now, config=None, gh_budget=None):
                     continue
                 created = parse_time(row.get("createdAt"))
                 age_minutes = (now - created).total_seconds() / 60.0 if created is not None else None
+                is_p0 = _is_p0_pr(row, p0_urls, p0_nums)
                 if age_minutes is not None and age_minutes > 60.0:
                     result.open_prs_over_60m.append({**row, "repo": repo, "age_minutes": age_minutes})
-                if row.get("mergeable") != "CONFLICTING":
+                if lightweight or is_p0:
+                    open_candidates.append({**row, "repo": repo, "_age_minutes": age_minutes, "_is_p0": is_p0})
+                elif row.get("mergeable") != "CONFLICTING":
                     if age_minutes is not None and age_minutes <= AWAITING_CLOSE_MINUTES:
                         result.awaiting_close_checked += 1
                     else:
-                        open_candidates.append({**row, "repo": repo, "_age_minutes": age_minutes})
+                        open_candidates.append({**row, "repo": repo, "_age_minutes": age_minutes, "_is_p0": False})
+
+        for row in closed_prs:
+            if row.get("mergedAt"):
+                continue
+            closed_at = parse_time(row.get("closedAt"))
+            if closed_at is not None and closed_at < since:
+                continue
+            closed_unmerged_candidates.append({**row, "repo": repo})
+
+        result.p0_overlap_starvations.extend(
+            _detect_repo_p0_starvation(repo, opened, repo_prs, now, fw=fw, config=config)
+        )
 
         ready_rows = []
         claimed_rows = []
@@ -489,7 +925,7 @@ def read_github(repos, now, config=None, gh_budget=None):
             )
         else:
             result.ready += len(ready_rows)
-        if LIST_LIMIT in (len(opened), len(closed), len(merged)):
+        if not lightweight and LIST_LIMIT in (len(opened), len(closed), len(merged)):
             result.notes.append(f"gh: {repo} hit the {LIST_LIMIT} row limit, so its counts may be low.")
         for row in opened + closed:
             if is_self_regression(row["title"]):
@@ -520,67 +956,142 @@ def read_github(repos, now, config=None, gh_budget=None):
         in_win = [row for row in merged_by_repo.get(repo, []) if in_window(row.get("mergedAt"))]
         in_win.sort(key=lambda row: parse_time(row.get("mergedAt")) or epoch_min, reverse=True)
         if in_win:
-            per_repo_samples.append(in_win[:STAGE_SAMPLE_LIMIT])
+            per_repo_samples.append(in_win[:sample_limit])
     merged_candidates = []
-    for idx in range(STAGE_SAMPLE_LIMIT):
+    for idx in range(sample_limit):
         for bucket in per_repo_samples:
             if idx < len(bucket):
                 merged_candidates.append(bucket[idx])
     open_candidates.sort(key=lambda row: -(row["_age_minutes"] if row["_age_minutes"] is not None else -1.0))
+    if lightweight:
+        open_candidates = open_candidates[:sample_limit]
+        closed_unmerged_candidates = closed_unmerged_candidates[:sample_limit]
+
+    def record_p0_comment_findings(row, comments, is_merged=False, is_open=False):
+        stats = _analyze_pr_p0_comments(comments)
+        repo_name = row["repo"]
+        is_p0 = row.get("_is_p0") if "_is_p0" in row else _is_p0_pr(
+            row, p0_issue_urls_by_repo.get(repo_name), p0_issue_nums_by_repo.get(repo_name),
+        )
+        if is_p0:
+            created = parse_time(row.get("createdAt"))
+            end_ts = parse_time(row.get("mergedAt")) if is_merged else (now if is_open else None)
+            elapsed_m = ((end_ts - created).total_seconds() / 60.0) if (created and end_ts and end_ts >= created) else None
+            if (elapsed_m is not None and elapsed_m > P0_CYCLE_TIME_LIMIT_MINUTES) or stats["review_fails"] > P0_REWORK_LIMIT:
+                result.p0_cycle_time_breaches.append({
+                    **row,
+                    "elapsed_minutes": round(elapsed_m, 1) if elapsed_m is not None else None,
+                    "review_fails": stats["review_fails"],
+                    "state": "merged" if is_merged else "open",
+                })
+        if stats["allowed_files_test_bounce"]:
+            result.allowed_files_test_bounces.append(row)
+        if stats["mechanical_redesign_kill"]:
+            result.mechanical_redesign_kills.append(row)
+        for sha, count in stats["dup_checks_shas"]:
+            result.duplicate_head_checks.append({**row, "sha": sha[:12], "count": count})
 
     comment_error = ""
     budget_hit = False
-    for idx, row in enumerate(merged_candidates):
-        if budget_hit:
-            result.stage_skipped += len(merged_candidates) - idx
-            break
-        try:
-            comments = gh_api_comments(row["repo"], row["number"], deadline, budget)
-        except _BudgetExhausted as exc:
-            comment_error = str(exc)
-            budget_hit = True
-            result.stage_skipped += len(merged_candidates) - idx
-            break
-        except RuntimeError as exc:
-            comment_error = str(exc)
-            result.stage_skipped += 1
-            continue
-        result.stage_sampled += 1
-        stages, had_checks_fail, had_verdict, had_verdict_bounce = _analyze_merged_pr_comments(row, comments)
-        if "open_to_review" in stages:
-            result.stage_open_to_review.append(stages["open_to_review"])
-        if "open_to_checks" in stages:
-            result.stage_open_to_checks.append(stages["open_to_checks"])
-        if "open_to_verdict" in stages:
-            result.stage_open_to_verdict.append(stages["open_to_verdict"])
-        if "last_gate_to_merge" in stages:
-            result.stage_last_gate_to_merge.append(stages["last_gate_to_merge"])
-        if had_checks_fail:
-            result.checks_fail_prs += 1
-        if had_verdict:
-            result.verdict_prs += 1
-        if had_verdict_bounce:
-            result.verdict_bounce_prs += 1
+    if lightweight:
+        all_comment_jobs = (
+            [("merged", row) for row in merged_candidates]
+            + [("open", row) for row in open_candidates]
+            + [("closed", row) for row in closed_unmerged_candidates]
+        )
+        if all_comment_jobs:
+            def fetch_one_comment(kind, row):
+                return kind, row, gh_api_comments(row["repo"], row["number"], deadline, budget, call_timeout=call_timeout)
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                fut_map = {pool.submit(fetch_one_comment, kind, row): (kind, row) for kind, row in all_comment_jobs}
+                for fut in as_completed(fut_map):
+                    kind, row = fut_map[fut]
+                    try:
+                        _k, _r, comments = fut.result()
+                    except (_BudgetExhausted, RuntimeError) as exc:
+                        comment_error = str(exc)
+                        if kind == "merged":
+                            result.stage_skipped += 1
+                        elif kind == "open":
+                            result.awaiting_close_skipped += 1
+                        continue
+                    if kind == "merged":
+                        result.stage_sampled += 1
+                        record_p0_comment_findings(row, comments, is_merged=True)
+                    elif kind == "open":
+                        result.awaiting_close_checked += 1
+                        record_p0_comment_findings(row, comments, is_open=True)
+                    else:
+                        record_p0_comment_findings(row, comments)
+    else:
+        for idx, row in enumerate(merged_candidates):
+            if budget_hit:
+                result.stage_skipped += len(merged_candidates) - idx
+                break
+            try:
+                comments = gh_api_comments(row["repo"], row["number"], deadline, budget, call_timeout=call_timeout)
+            except _BudgetExhausted as exc:
+                comment_error = str(exc)
+                budget_hit = True
+                result.stage_skipped += len(merged_candidates) - idx
+                break
+            except RuntimeError as exc:
+                comment_error = str(exc)
+                result.stage_skipped += 1
+                continue
+            result.stage_sampled += 1
+            stages, had_checks_fail, had_verdict, had_verdict_bounce = _analyze_merged_pr_comments(row, comments)
+            if "open_to_review" in stages:
+                result.stage_open_to_review.append(stages["open_to_review"])
+            if "open_to_checks" in stages:
+                result.stage_open_to_checks.append(stages["open_to_checks"])
+            if "open_to_verdict" in stages:
+                result.stage_open_to_verdict.append(stages["open_to_verdict"])
+            if "last_gate_to_merge" in stages:
+                result.stage_last_gate_to_merge.append(stages["last_gate_to_merge"])
+            if had_checks_fail:
+                result.checks_fail_prs += 1
+            if had_verdict:
+                result.verdict_prs += 1
+            if had_verdict_bounce:
+                result.verdict_bounce_prs += 1
+            record_p0_comment_findings(row, comments, is_merged=True)
 
-    for idx, row in enumerate(open_candidates):
-        if budget_hit:
-            result.awaiting_close_skipped += len(open_candidates) - idx
-            break
-        try:
-            comments = gh_api_comments(row["repo"], row["number"], deadline, budget)
-        except _BudgetExhausted as exc:
-            comment_error = str(exc)
-            budget_hit = True
-            result.awaiting_close_skipped += len(open_candidates) - idx
-            break
-        except RuntimeError as exc:
-            comment_error = str(exc)
-            result.awaiting_close_skipped += 1
-            continue
-        result.awaiting_close_checked += 1
-        idle_minutes = _open_pr_awaiting_close(row, comments, now)
-        if idle_minutes is not None:
-            result.open_prs_awaiting_close.append({**row, "idle_minutes": idle_minutes})
+        for idx, row in enumerate(open_candidates):
+            if budget_hit:
+                result.awaiting_close_skipped += len(open_candidates) - idx
+                break
+            try:
+                comments = gh_api_comments(row["repo"], row["number"], deadline, budget, call_timeout=call_timeout)
+            except _BudgetExhausted as exc:
+                comment_error = str(exc)
+                budget_hit = True
+                result.awaiting_close_skipped += len(open_candidates) - idx
+                break
+            except RuntimeError as exc:
+                comment_error = str(exc)
+                result.awaiting_close_skipped += 1
+                continue
+            result.awaiting_close_checked += 1
+            if row.get("mergeable") != "CONFLICTING":
+                idle_minutes = _open_pr_awaiting_close(row, comments, now)
+                if idle_minutes is not None:
+                    result.open_prs_awaiting_close.append({**row, "idle_minutes": idle_minutes})
+            record_p0_comment_findings(row, comments, is_open=True)
+
+        for row in closed_unmerged_candidates:
+            if budget_hit:
+                break
+            try:
+                comments = gh_api_comments(row["repo"], row["number"], deadline, budget, call_timeout=call_timeout)
+            except _BudgetExhausted as exc:
+                comment_error = str(exc)
+                budget_hit = True
+                break
+            except RuntimeError as exc:
+                comment_error = str(exc)
+                continue
+            record_p0_comment_findings(row, comments)
 
     result.open_prs_awaiting_close.sort(key=lambda row: -row["idle_minutes"])
     total_comment_skipped = result.stage_skipped + result.awaiting_close_skipped
@@ -628,14 +1139,123 @@ def filed_count(filed, github, repos):
     return f"at least {len(filed)}" if filed and github.read == 0 else github_count(filed, github, repos)
 
 
+def _has_active_ci_latency_breach(audit):
+    for check, severity, detail in audit.findings:
+        if severity in ("P0", "P1") and (
+            (check == "pipeline-sla" and CI_LATENCY_BREACH_RE.search(detail))
+            or check == "ci-perf"
+        ):
+            return True
+    return False
+
+
+def _audit_finding_fp(check, detail):
+    low_c = check.strip().lower()
+    if low_c == "pipeline-sla":
+        m = re.match(r"([a-z0-9_]+)\s*\(", detail.strip())
+        if m:
+            return f"pipeline-sla:{m.group(1)}"
+    elif low_c == "ci-perf":
+        m = re.match(r"([a-z0-9_]+)\s+breach\b", detail.strip())
+        if m:
+            return f"ci-perf:{m.group(1)}"
+    elif low_c == "fleet-health":
+        return "fleet-health:report" if re.match(r"report (missing|malformed|stale) ", detail.strip()) else "fleet-health:hosts"
+    return f"{low_c}:{detail.strip().split(':', 1)[0].split()[0].lower()}" if detail.strip() else low_c
+
+
+def _p0_detector_bottlenecks(github):
+    """Structured (priority_rank, severity, name, evidence, remedy, fp) for the 4 P0/pipeline detectors (#3352)."""
+    items = []
+    if github.p0_cycle_time_breaches:
+        parts = []
+        keys = []
+        for row in github.p0_cycle_time_breaches[:TOP_BACKLOG]:
+            mins = f"{int(round(row['elapsed_minutes']))}m" if row.get("elapsed_minutes") is not None else "n/a"
+            parts.append(f"{link(row)} ({mins}, {row['review_fails']} review FAILs)")
+            keys.append(f"{row['repo']}#{row['number']}")
+        more = (f" (+{len(github.p0_cycle_time_breaches) - TOP_BACKLOG} more)"
+                if len(github.p0_cycle_time_breaches) > TOP_BACKLOG else "")
+        items.append((
+            0, "P0", "p0_cycle_time",
+            f"{len(github.p0_cycle_time_breaches)} P0 PR(s) exceeded 30m or >1 review rework: {', '.join(parts)}{more}",
+            "fast-track P0 review/checks and cut rework loops so P0 PRs merge <=30m with <=1 FAIL",
+            "p0_cycle_time:" + ",".join(sorted(f"{r['repo']}#{r['number']}" for r in github.p0_cycle_time_breaches)),
+        ))
+    if github.p0_overlap_starvations:
+        parts = []
+        keys = []
+        for row in github.p0_overlap_starvations[:TOP_BACKLOG]:
+            parts.append(
+                f"{link(row)} ({int(round(row['wait_minutes']))}m wait, {row['dependents']} dep(s), "
+                f"behind {row['blocker']} with {row['blocker_dependents']} dep(s))"
+            )
+            keys.append(f"{row['repo']}#{row['number']}:{row['blocker']}")
+        more = (f" (+{len(github.p0_overlap_starvations) - TOP_BACKLOG} more)"
+                if len(github.p0_overlap_starvations) > TOP_BACKLOG else "")
+        items.append((
+            1, "P0", "p0_overlap_downstream_starvation",
+            f"{len(github.p0_overlap_starvations)} P0 unblocker(s) waiting >20m behind lower-fanout overlap: {', '.join(parts)}{more}",
+            "prioritize high-fanout P0 unblockers ahead of overlapping leaf issues in fleet-watch dispatch",
+            "p0_overlap_downstream_starvation:" + ",".join(sorted(
+                f"{r['repo']}#{r['number']}:{r['blocker']}" for r in github.p0_overlap_starvations
+            )),
+        ))
+    if github.duplicate_head_checks:
+        parts = [f"{link(row)} ({row['count']}x on sha {row['sha']})" for row in github.duplicate_head_checks[:TOP_BACKLOG]]
+        more = (f" (+{len(github.duplicate_head_checks) - TOP_BACKLOG} more)"
+                if len(github.duplicate_head_checks) > TOP_BACKLOG else "")
+        items.append((
+            2, "P0", "duplicate_head_checks_per_sha",
+            f"{len(github.duplicate_head_checks)} (PR, head_sha) posted >=2 Checks: PASS receipts: {', '.join(parts)}{more}",
+            "dedupe head-checks.sh posting per (PR, head_sha) so CI never posts duplicate Checks: PASS comments",
+            "duplicate_head_checks_per_sha:" + ",".join(sorted(
+                f"{r['repo']}#{r['number']}@{r['sha']}" for r in github.duplicate_head_checks
+            )),
+        ))
+    if github.mechanical_redesign_kills:
+        shown = ", ".join(link(row) for row in github.mechanical_redesign_kills[:TOP_BACKLOG])
+        more = (f" (+{len(github.mechanical_redesign_kills) - TOP_BACKLOG} more)"
+                if len(github.mechanical_redesign_kills) > TOP_BACKLOG else "")
+        items.append((
+            3, "P0", "mechanical_redesign_kills",
+            f"{len(github.mechanical_redesign_kills)} PR(s) killed by mechanical Redesign due: {shown}{more}",
+            "fix mechanical review bounce causes instead of burning Redesign due kills on lint/test-file fixes",
+            "mechanical_redesign_kills:" + ",".join(sorted(
+                f"{r['repo']}#{r['number']}" for r in github.mechanical_redesign_kills
+            )),
+        ))
+    if github.allowed_files_test_bounces:
+        shown = ", ".join(link(row) for row in github.allowed_files_test_bounces[:TOP_BACKLOG])
+        more = (f" (+{len(github.allowed_files_test_bounces) - TOP_BACKLOG} more)"
+                if len(github.allowed_files_test_bounces) > TOP_BACKLOG else "")
+        items.append((
+            4, "P0", "allowed_files_test_bounces",
+            f"{len(github.allowed_files_test_bounces)} PR(s) bounced over test/seed files outside Allowed files: {shown}{more}",
+            "include required test and seed files in issue Allowed files briefs before dispatch",
+            "allowed_files_test_bounces:" + ",".join(sorted(
+                f"{r['repo']}#{r['number']}" for r in github.allowed_files_test_bounces
+            )),
+        ))
+    return items
+
+
 def bottlenecks(audit, github, repos, worker_startup=None):
     """(name, evidence, remedy) for each bottleneck seen today, in BOTTLENECKS order."""
     texts = [f"{check}: {detail}" for check, _, detail in audit.findings] + audit.warnings
+    ci_latency_breaching = _has_active_ci_latency_breach(audit)
     found = []
     for pattern, name, remedy in BOTTLENECKS:
         hits = [text for text in texts if pattern.search(text)]
         if hits:
-            found.append((name, "; ".join(hits)[:300], remedy))
+            evidence = "; ".join(hits)[:300]
+            if name == "single_test_file_outlier" and ci_latency_breaching and "ci-perf:single_test_file_outlier" in audit.rate_capped_fps:
+                evidence += " (surfaced past rate-cap: CI latency breaching)"
+            elif f"pipeline-sla:{name}" in audit.cooldown_suppressed_fps and f"pipeline-sla:{name}" not in audit.open_dedup_fps:
+                evidence += " (active breach past 24h cooldown)"
+            found.append((name, evidence, remedy))
+    for _rank, _sev, name, evidence, remedy, _fp in _p0_detector_bottlenecks(github):
+        found.append((name, evidence, remedy))
     # A partial read is only a lower bound, so it never proves the floor was missed.
     if github.read and github.read == len(repos) and github.ready < READY_FLOOR \
             and not any(name == "backlog_floor" for name, _, _ in found):
@@ -690,6 +1310,85 @@ def bottlenecks(audit, github, repos, worker_startup=None):
             "inspect fleet-watch merge/verdict dispatch and run ship.sh or post-verdict.sh on the ready PRs",
         ))
     return found
+
+
+def collect_escalation_bottlenecks(audit, github):
+    """Ranked list of actionable P0/pipeline bottlenecks for proactive 2h escalation to Elon.
+
+    Suppresses an audit breach ONLY when an issue is still open (dedup) or the live metric recovered
+    (no FINDING). Never suppresses live breaches because a prior SLA issue closed <24h ago (cooldown),
+    and surfaces single_test_file_outlier when P0/P1 CI latency is breaching.
+    """
+    items = list(_p0_detector_bottlenecks(github))
+    ci_latency_breaching = _has_active_ci_latency_breach(audit)
+
+    for check, severity, detail in audit.findings:
+        fp = _audit_finding_fp(check, detail)
+        if fp in audit.open_dedup_fps:
+            continue
+        if check == "receipt":
+            items.append((
+                5, "P0", "protected_path_receipt",
+                detail[:180],
+                "verify owner approval for protected hook/settings/guard path change immediately",
+                f"receipt:{detail[:80]}",
+            ))
+            continue
+        for pattern, name, remedy in BOTTLENECKS:
+            if name == "backlog_floor":
+                continue
+            if not pattern.search(f"{check}: {detail}"):
+                continue
+            eff_sev = severity
+            rank = 6 if severity == "P0" else 7
+            note = ""
+            if name == "single_test_file_outlier":
+                if not ci_latency_breaching:
+                    break
+                eff_sev = "P1"
+                rank = 8
+                if fp in audit.rate_capped_fps:
+                    note = " [past rate-cap]"
+            elif fp in audit.cooldown_suppressed_fps:
+                note = " [active past cooldown]"
+            items.append((rank, eff_sev, name, f"{detail[:160]}{note}", remedy, f"audit:{fp}"))
+            break
+
+    dedup_by_fp = {}
+    for item in sorted(items, key=lambda row: (row[0], row[2])):
+        dedup_by_fp.setdefault(item[5], item)
+    return list(dedup_by_fp.values())
+
+
+def load_alert_state(path):
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        sent = raw.get("sent") if isinstance(raw, dict) else {}
+        return {"sent": sent if isinstance(sent, dict) else {}}
+    except (OSError, ValueError):
+        return {"sent": {}}
+
+
+def save_alert_state(path, state, now):
+    cutoff = now - dt.timedelta(hours=24)
+    pruned = {}
+    for fp, ts_raw in (state.get("sent") or {}).items():
+        ts = parse_time(ts_raw)
+        if ts is not None and ts >= cutoff:
+            pruned[fp] = ts_raw
+    save(json.dumps({"sent": pruned}, indent=2, sort_keys=True) + "\n", [path])
+
+
+def format_bottleneck_escalation(items, now, window_hours=BOTTLENECK_WINDOW_HOURS):
+    """Compact <=15-line Top-3 Real Bottlenecks escalation body for Elon."""
+    top = items[:3]
+    lines = [f"Top-{len(top)} Real Bottlenecks ({window_hours}h scan, {now.astimezone(dt.timezone.utc):%Y-%m-%d %H:%M} UTC):"]
+    for idx, (_rank, sev, name, evidence, remedy, _fp) in enumerate(top, 1):
+        clean_ev = " ".join(evidence.replace("\n", " ").split())[:150]
+        clean_fix = " ".join(remedy.replace("\n", " ").split())[:110]
+        lines.append(f"{idx}. [{sev}] {name}: {clean_ev} | Fix: {clean_fix}")
+    lines.append("Action: triage on this turn and escalate owner-action items now.")
+    return "\n".join(lines[:15])
 
 
 def worker_startup_lines(worker_startup):
@@ -883,8 +1582,8 @@ def notice(audit, github, repos, notes, path, worker_startup=None):
     return "\n".join([*lines, f"Full brief: {path}"])
 
 
-def send_notice(config, body):
-    """Return (status, sentence). A status message, because a sender with no dispatch may not escalate (#2297)."""
+def send_notice(config, body, msg_type="status", subject="Daily self-regression brief"):
+    """Return (status, sentence). Daily summary uses status; 2h top-3 bottleneck alerts use escalation."""
     runs = config.get("runs")
     run = runs[0] if isinstance(runs, list) and runs and isinstance(runs[0], dict) else {}
     run_id = str(run.get("id") or "").strip()
@@ -896,7 +1595,7 @@ def send_notice(config, body):
         "orchestration", "send", "--to", f"run:{run_id}", "--run", run_id]
     if run.get("terminal"):  # a scheduled job has no Orca terminal of its own
         command += ["--from", str(run["terminal"])]
-    command += ["--type", "status", "--subject", "Daily self-regression brief", "--body", body, "--json"]
+    command += ["--type", msg_type, "--subject", subject, "--body", body, "--json"]
     try:
         proc = subprocess.run(command, capture_output=True, text=True, timeout=CALL_TIMEOUT, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -915,11 +1614,110 @@ def save(text, paths):
         partial.replace(path)
 
 
+def run_bottleneck_check(args, now):
+    """Lightweight 2h bottleneck scan: reads local state + recent PR metadata (<15s) and sends <=15-line escalation."""
+    state_dir = pathlib.Path.home() / ".local/state/agent-team"
+    alert_state_path = pathlib.Path(
+        args.state_file or os.environ.get("BOTTLENECK_ALERTS_STATE_FILE") or (state_dir / "bottleneck-alerts-state.json")
+    )
+    cooldown_s = args.cooldown_seconds
+    if cooldown_s is None:
+        raw_cd = os.environ.get("BOTTLENECK_ALERT_COOLDOWN_S", "").strip()
+        cooldown_s = int(raw_cd) if raw_cd.isdigit() else BOTTLENECK_COOLDOWN_SECONDS
+    gh_budget = args.gh_budget
+    if gh_budget is None:
+        raw_b = os.environ.get("SELF_REGRESSION_GH_BUDGET", "").strip()
+        try:
+            gh_budget = float(raw_b) if raw_b else BOTTLENECK_GH_BUDGET
+        except ValueError:
+            gh_budget = BOTTLENECK_GH_BUDGET
+
+    audit_text = ""
+    if args.audit_file:
+        try:
+            audit_text = pathlib.Path(args.audit_file).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            audit_text = ""
+    elif args.read_stdin:
+        audit_text = sys.stdin.read()
+    audit = parse_audit(audit_text, args.audit_exit)
+
+    notes = []
+    config, repos = load_config(notes)
+    github = read_github(
+        repos,
+        now,
+        config=config,
+        gh_budget=gh_budget,
+        window=dt.timedelta(hours=args.window_hours),
+        lightweight=True,
+    )
+    items = collect_escalation_bottlenecks(audit, github)
+    if not items:
+        print("mode=bottleneck-check breaches=0 escalated=0 deduped=0 notice=clean")
+        return 0
+
+    alert_state = load_alert_state(alert_state_path)
+    sent_map = alert_state["sent"]
+    fresh = []
+    deduped = 0
+    for item in items:
+        fp = item[5]
+        prev_ts = parse_time(sent_map.get(fp)) if fp in sent_map else None
+        if prev_ts is not None and 0 <= (now - prev_ts).total_seconds() < cooldown_s:
+            deduped += 1
+            continue
+        fresh.append(item)
+
+    if not fresh:
+        print(f"mode=bottleneck-check breaches={len(items)} escalated=0 deduped={deduped} notice=deduped")
+        return 0
+
+    top = fresh[:3]
+    body = format_bottleneck_escalation(top, now, window_hours=args.window_hours)
+    status, _delivery = send_notice(
+        config,
+        body,
+        msg_type="escalation",
+        subject="Self-regression Top-3 P0 bottlenecks",
+    )
+    if status == "sent":
+        stamp = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for item in top:
+            sent_map[item[5]] = stamp
+        try:
+            save_alert_state(alert_state_path, alert_state, now)
+        except OSError as exc:
+            print(f"self-regression-daily-brief: cannot save alert state: {exc}", file=sys.stderr)
+    print(f"mode=bottleneck-check breaches={len(items)} escalated={len(top) if status == 'sent' else 0} deduped={deduped} notice={status}")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Write the daily self-regression brief from team-audit output on stdin.")
     parser.add_argument("--audit-exit", type=int, default=0, help="exit code of the team-audit.sh run")
+    parser.add_argument("--bottleneck-check", action="store_true",
+                        help="lightweight 2h P0 bottleneck scan pushing <=15-line Top-3 escalation to Elon")
+    parser.add_argument("--window-hours", type=int, default=BOTTLENECK_WINDOW_HOURS,
+                        help="lookback hours for --bottleneck-check (default 2)")
+    parser.add_argument("--cooldown-seconds", type=int, default=None,
+                        help="dedup cooldown window in seconds for --bottleneck-check (default 7200)")
+    parser.add_argument("--gh-budget", type=float, default=None,
+                        help="GitHub call budget in seconds for --bottleneck-check (default 12)")
+    parser.add_argument("--state-file", default=None,
+                        help="fingerprint dedup state JSON path for --bottleneck-check")
+    parser.add_argument("--audit-file", default=None,
+                        help="optional local team-audit output file to inspect during --bottleneck-check")
+    parser.add_argument("--read-stdin", action="store_true",
+                        help="read team-audit output from stdin during --bottleneck-check")
     args = parser.parse_args(argv)
-    now = dt.datetime.now(dt.timezone.utc)
+    now_override = os.environ.get("SELF_REGRESSION_NOW", "").strip()
+    now = parse_time(now_override) if now_override else None
+    if now is None:
+        now = dt.datetime.now(dt.timezone.utc)
+    if args.bottleneck_check:
+        return run_bottleneck_check(args, now)
+
     state = pathlib.Path.home() / ".local/state/agent-team"
     latest = state / "self-regression-daily.md"
     paths = [state / "self-regression-briefs" / f"{now.astimezone():%Y-%m-%d}.md", latest]

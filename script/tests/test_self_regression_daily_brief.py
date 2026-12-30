@@ -110,7 +110,8 @@ class DailyBriefTest(unittest.TestCase):
             self.executable(self.home / "bin" / name, body)
         self.env = {"HOME": str(self.home), "PATH": f"{self.home / 'bin'}:{os.environ['PATH']}",
                     "FAKE_GH_DATA": str(self.home / "gh.json"), "FAKE_ORCA_CALL": str(self.call),
-                    "FLEET_WATCH_CONFIG": str(self.home / "fleet.json")}
+                    "FLEET_WATCH_CONFIG": str(self.home / "fleet.json"),
+                    "SELF_REGRESSION_NOW": NOW.strftime("%Y-%m-%dT%H:%M:%SZ")}
         self.configure({"runs": [{"id": "run_1", "terminal": "term_1"}], "pr_watch": {"repos": ["example-org/app"]}})
         self.github({})
 
@@ -746,7 +747,7 @@ class DailyBriefTest(unittest.TestCase):
 
         # Budget exhaustion during comment reads degrades cleanly with explicit partial/unknown notes.
         self.github({
-            "sleep_api": 0.25,
+            "sleep_api": 0.45,
             "mingster/dotfiles": {
                 "pr merged": merged_25[:4],
                 "pr open": [
@@ -760,7 +761,7 @@ class DailyBriefTest(unittest.TestCase):
                 ],
             },
         })
-        text_budget = self.brief(CLEAN, SELF_REGRESSION_GH_BUDGET="0.4")
+        text_budget = self.brief(CLEAN, SELF_REGRESSION_GH_BUDGET="1.0")
         cap_budget = self.section(text_budget, "Fleet capacity and bottlenecks")
         self.assertIn("limit for gh was used up", self.section(text_budget, "Degraded mode"))
         self.assertRegex(cap_budget, r"PR stage latency \(24h.*(?:partial: \d+ unread|unknown, PR comments could not be read)")
@@ -782,6 +783,205 @@ class DailyBriefTest(unittest.TestCase):
         self.assertIn("PR stage latency (24h): unknown, PR comments could not be read (HTTP 502: Bad Gateway).", cap_err)
         self.assertIn("Open PRs awaiting close (>10m): unknown, PR comments could not be read (1 open PRs unread).", cap_err)
         self.assertIn("PR comments were not read for 3 PR(s)", self.section(text_err, "Degraded mode"))
+
+    def bottleneck_check(self, extra_args=(), audit_input="", **env):
+        cmd = [sys.executable, str(SCRIPT), "--bottleneck-check", *extra_args]
+        proc = subprocess.run(cmd, input=audit_input, capture_output=True, text=True, env={**self.env, **env}, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout.strip()
+
+    def test_receipt_waiver_drops_historical_agent_role_noise_but_keeps_protected_paths(self):
+        audit = "\n".join([
+            "FINDING receipt: /repo/dotfiles: e8166061 touches templates/agent-team/.claude/agents without an Owner-approved: trailer (docs: update role)",
+            "FINDING receipt: /repo/app: c2d4a324 touches .claude/agents without an Owner-approved: trailer (docs: agent)",
+            "FINDING receipt: /repo/dotfiles: a1111111 touches .claude/model-routing.md without an Owner-approved: trailer (docs: routing)",
+            "FINDING receipt: /repo/dotfiles: b2222222 touches .claude/hooks/guard-bash.py without an Owner-approved: trailer (edit hook)",
+            "FINDING receipt: /repo/dotfiles: c3333333 touches .claude/settings.json without an Owner-approved: trailer (edit settings)",
+            "FINDING receipt: /repo/dotfiles: d4444444 touches bin/owner-approve.sh without an Owner-approved: trailer (edit approve)",
+            "FINDING receipt: /repo/dotfiles: e5555555 touches script/lib/protected-paths.sh without an Owner-approved: trailer (edit guard)",
+            "## Auto-file summary (x, repo=o/r, dry_run=no)",
+            "AUTO-FILE DIGEST-ONLY receipt (receipt:role-1): /repo/dotfiles: e8166061 touches templates/agent-team/.claude/agents without an Owner-approved: trailer (docs: update role) (needs-elon)",
+            "AUTO-FILE DIGEST-ONLY receipt (receipt:hook-1): /repo/dotfiles: b2222222 touches .claude/hooks/guard-bash.py without an Owner-approved: trailer (edit hook) (needs-elon)",
+        ]) + "\n"
+        text = self.brief(audit)
+        found = self.section(text, "Findings today")
+        self.assertTrue(found.startswith("Findings today: 4 findings\n"), found)
+        self.assertIn("### receipt (P1): 4", found)
+        for kept in (".claude/hooks/guard-bash.py", ".claude/settings.json", "bin/owner-approve.sh", "script/lib/protected-paths.sh"):
+            self.assertIn(kept, found)
+        for waived in ("e8166061", "c2d4a324", "a1111111"):
+            self.assertNotIn(waived, text)
+        suppressed = self.section(text, "Suppressed")
+        self.assertTrue(suppressed.startswith("Suppressed, no issue filed: 1\n"), suppressed)
+        self.assertIn(".claude/hooks/guard-bash.py", suppressed)
+
+        # Pure historical .claude/agents noise produces 0 findings and 0 escalations in 2h mode.
+        waived_only = "\n".join([
+            "FINDING receipt: /repo/dotfiles: e8166061 touches templates/agent-team/.claude/agents without an Owner-approved: trailer (docs: role)",
+            "FINDING receipt: /repo/app: c2d4a324 touches .claude/agents without an Owner-approved: trailer (docs: agent)",
+            "## Auto-file summary (x, repo=o/r, dry_run=no)",
+            "AUTO-FILE DIGEST-ONLY receipt (receipt:role-1): /repo/dotfiles: e8166061 touches templates/agent-team/.claude/agents without an Owner-approved: trailer (docs: role) (needs-elon)",
+        ]) + "\n"
+        if self.call.exists():
+            self.call.unlink()
+        out = self.bottleneck_check(("--read-stdin",), audit_input=waived_only)
+        self.assertEqual(out, "mode=bottleneck-check breaches=0 escalated=0 deduped=0 notice=clean")
+        self.assertFalse(self.call.exists())
+
+    def test_four_p0_detectors_surface_in_brief_and_2h_escalation_with_dedup_and_clean_negative_path(self):
+        mins_ago = lambda m: (NOW - dt.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        sha = "abcdef1234567890abcdef1234567890abcdef12"
+
+        # (a) Negative path: clean 0-breach run emits zero escalations to Elon.
+        self.github({})
+        out_clean = self.bottleneck_check()
+        self.assertEqual(out_clean, "mode=bottleneck-check breaches=0 escalated=0 deduped=0 notice=clean")
+        self.assertFalse(self.call.exists())
+
+        # Populate all 4 P0/pipeline bottleneck detectors simultaneously.
+        self.github({
+            "mingster/dotfiles": {
+                "issue open": [
+                    {
+                        "number": 500, "title": "P0 unblocker", "url": "https://example.test/home/issues/500",
+                        "createdAt": mins_ago(45), "labels": [{"name": "P0"}, {"name": "ready-for-agent"}],
+                        "body": "## Allowed files\n- src/core/router.ts\n", "assignees": [],
+                    },
+                    {
+                        "number": 501, "title": "Downstream dependent", "url": "https://example.test/home/issues/501",
+                        "createdAt": mins_ago(40), "labels": [{"name": "P1"}, {"name": "blocked"}],
+                        "body": "Blocked by: #500\n## Allowed files\n- src/leaf.ts\n", "assignees": [],
+                    },
+                    {
+                        "number": 502, "title": "Leaf P0 holding file", "url": "https://example.test/home/issues/502",
+                        "createdAt": mins_ago(35), "labels": [{"name": "P0"}, {"name": "status:\u9032\u884c\u4e2d"}],
+                        "body": "## Allowed files\n- src/core/router.ts\n", "assignees": [],
+                    },
+                ],
+                "pr merged": [
+                    {
+                        "number": 801, "title": "fix(p0): slow P0 PR with dup checks",
+                        "url": "https://example.test/pull/801",
+                        "createdAt": mins_ago(55), "mergedAt": mins_ago(10),
+                        "labels": [{"name": "P0"}], "closingIssuesReferences": [],
+                    },
+                ],
+                "pr closed": [
+                    {
+                        "number": 802, "title": "fix: killed over seed test file",
+                        "url": "https://example.test/pull/802",
+                        "createdAt": mins_ago(50), "closedAt": mins_ago(15), "mergedAt": None,
+                        "labels": [{"name": "P1"}], "closingIssuesReferences": [],
+                    },
+                ],
+            },
+            "comments": {
+                "mingster/dotfiles#801": [
+                    {"created_at": mins_ago(40), "body": f"Review: FAIL head={sha}\nClass: mechanical agent=claude"},
+                    {"created_at": mins_ago(30), "body": f"Review: FAIL head={sha}\nClass: mechanical agent=claude"},
+                    {"created_at": mins_ago(20), "body": f"Checks: PASS head={sha}"},
+                    {"created_at": mins_ago(18), "body": f"Checks: PASS head={sha}"},
+                    {"created_at": mins_ago(16), "body": f"Checks: PASS head={sha}"},
+                ],
+                "mingster/dotfiles#802": [
+                    {
+                        "created_at": mins_ago(25),
+                        "body": f"Review: FAIL head={sha}\nClass: mechanical agent=claude\ntests/seed.test.ts is outside Allowed files\n\nRedesign due: 3rd FAIL.",
+                    },
+                ],
+            },
+        })
+
+        # Daily brief reports all 5 detector bottlenecks.
+        cap = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
+        for name in (
+            "p0_cycle_time",
+            "p0_overlap_downstream_starvation",
+            "duplicate_head_checks_per_sha",
+            "mechanical_redesign_kills",
+            "allowed_files_test_bounces",
+        ):
+            self.assertIn(f"- `{name}`", cap)
+
+        # 2h bottleneck check sends compact <=15-line Top-3 alert as --type escalation to runs[0].id.
+        state_file = self.home / "alerts-state.json"
+        if self.call.exists():
+            self.call.unlink()
+        t0 = NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
+        out1 = self.bottleneck_check(("--state-file", str(state_file)), SELF_REGRESSION_NOW=t0)
+        self.assertEqual(out1, "mode=bottleneck-check breaches=5 escalated=3 deduped=0 notice=sent")
+        call = json.loads(self.call.read_text())
+        option = dict(zip(call[2::2], call[3::2]))
+        self.assertEqual((option["--to"], option["--run"], option["--type"]), ("run:run_1", "run_1", "escalation"))
+        body_lines = option["--body"].splitlines()
+        self.assertLessEqual(len(body_lines), 15)
+        self.assertIn("p0_cycle_time", option["--body"])
+        self.assertIn("p0_overlap_downstream_starvation", option["--body"])
+        self.assertIn("duplicate_head_checks_per_sha", option["--body"])
+
+        # (b) Negative path: identical repeated breaches within cooldown window are deduplicated (0 escalations).
+        # Keep only the 3 already-escalated breaches active on the next tick 30m later.
+        gh_only_top3 = json.loads((self.home / "gh.json").read_text())
+        gh_only_top3["mingster/dotfiles"]["pr closed"] = []
+        self.github(gh_only_top3)
+        self.call.unlink()
+        t_within = (NOW + dt.timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        out2 = self.bottleneck_check(("--state-file", str(state_file)), SELF_REGRESSION_NOW=t_within)
+        self.assertEqual(out2, "mode=bottleneck-check breaches=3 escalated=0 deduped=3 notice=deduped")
+        self.assertFalse(self.call.exists())
+
+        # After the 2h cooldown expires, still-active breaches escalate again.
+        t_after = (NOW + dt.timedelta(hours=2, minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        out3 = self.bottleneck_check(
+            ("--state-file", str(state_file), "--window-hours", "4"),
+            SELF_REGRESSION_NOW=t_after,
+        )
+        self.assertEqual(out3, "mode=bottleneck-check breaches=3 escalated=3 deduped=0 notice=sent")
+        self.assertTrue(self.call.exists())
+
+    def test_cooldown_and_rate_cap_do_not_hide_active_sla_and_outlier_breaches(self):
+        audit_active = "\n".join([
+            "FINDING pipeline-sla: checks_latency (P1): Push to Checks PASS latency metrics={\"p95_minutes\": 14.33}",
+            "FINDING pipeline-sla: ci_churn (P1): CI churn metrics={\"average_checks_runs\": 2.27}",
+            "FINDING ci-perf: single_test_file_outlier breach (P2): pr-review.test.sh 142s",
+            "## Auto-file summary (x, repo=o/r, dry_run=no)",
+            "AUTO-FILE COOLDOWN pipeline-sla:checks_latency: closed at 2026-12-29T08:51:10Z (24h cooldown active)",
+            "AUTO-FILE DEDUP pipeline-sla:ci_churn: already open as #3174",
+            "AUTO-FILE RATE-CAP ci-perf:single_test_file_outlier: skipped (24h cap 10/2 reached)",
+        ]) + "\n"
+        state_file = self.home / "sla-alerts.json"
+        out = self.bottleneck_check(("--read-stdin", "--state-file", str(state_file)), audit_input=audit_active)
+        self.assertEqual(out, "mode=bottleneck-check breaches=2 escalated=2 deduped=0 notice=sent")
+        call = json.loads(self.call.read_text())
+        option = dict(zip(call[2::2], call[3::2]))
+        self.assertEqual(option["--type"], "escalation")
+        self.assertIn("checks_latency", option["--body"])
+        self.assertIn("[active past cooldown]", option["--body"])
+        self.assertIn("single_test_file_outlier", option["--body"])
+        self.assertIn("[past rate-cap]", option["--body"])
+        # Open deduped issue (#3174) IS suppressed cleanly.
+        self.assertNotIn("ci_churn", option["--body"])
+
+    def test_precheck_bottleneck_check_mode_skips_full_audit_and_runs_2h_escalation(self):
+        tree = self.home / "dotfiles-2h"
+        (tree / "script").mkdir(parents=True)
+        # Stub team-audit.sh fails if called, proving --bottleneck-check never runs full audit.
+        self.executable(tree / "script/team-audit.sh", "#!/usr/bin/env bash\nexit 99\n")
+        (tree / "script/self-regression-daily-brief.py").symlink_to(SCRIPT)
+        summary, log = self.home / "summary-2h.txt", self.home / "daily-2h.log"
+        proc = subprocess.run(
+            ["bash", str(PRECHECK), "--bottleneck-check"],
+            capture_output=True, text=True, timeout=30,
+            env={
+                **self.env,
+                "DOTFILES": str(tree),
+                "TEAM_AUDIT_DAILY_LOG": str(log),
+                "AUTOMATION_TRACE_SUMMARY_FILE": str(summary),
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(summary.read_text().strip(), "mode=bottleneck-check breaches=0 escalated=0 deduped=0 notice=clean")
+        self.assertIn("team-audit-bottleneck-2h", log.read_text())
 
 
 if __name__ == "__main__":
