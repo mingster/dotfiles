@@ -2303,7 +2303,7 @@ pathlib.Path({str(seen)!r}).write_text(json.dumps(sys.argv[1:]))
         proc = subprocess.Popen(['bash', str(scripts / 'heavy-gate.sh'), *admission, '--', *command],
                                 env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.processes.append(proc)
-        self.finish(proc)
+        _, self.last_stderr = self.finish(proc)
         return json.loads(seen.read_text())
 
     def test_parallel_cap_from_sensors(self):
@@ -2375,12 +2375,44 @@ pathlib.Path({str(seen)!r}).write_text(json.dumps(sys.argv[1:]))
             (['bash', '-c', 'bun test --parallel=2'], 1, ['bash', '-c', 'bun test --parallel=1']),
             (['bash', '-c', 'bun test &>/tmp/out --parallel=8'], 3,
              ['bash', '-c', 'bun test &>/tmp/out --parallel=3']),
+            (['bash', '-c', 'cd web && \\\n  bun test --parallel'], 3,
+             ['bash', '-c', 'cd web && \\\n  bun test --parallel=3']),
+            (['bash', '-c', 'FOO=1 \\\n  bun test'], 1,
+             ['bash', '-c', 'FOO=1 \\\n  bun test --parallel=1']),
+            (['bash', '-c', 'bun test --parallel=$(sysctl -n hw.ncpu)'], 1,
+             ['bash', '-c', 'bun test --parallel=1']),
+            (['bash', '-c', 'bun test --parallel=$N'], 3,
+             ['bash', '-c', 'bun test --parallel=3']),
+            (['bash', '-c', 'bun test --parallel="$N"'], 1,
+             ['bash', '-c', 'bun test --parallel=1']),
+            (['bash', '-c', 'bun test --parallel=`nproc`'], 3,
+             ['bash', '-c', 'bun test --parallel=3']),
+            (['bash', '-c', 'out=$(bun test --parallel 2>&1); echo "$out"'], 1,
+             ['bash', '-c', 'out=$(bun test --parallel=1 2>&1); echo "$out"']),
+            (['bash', '-c', 'out=$(cd web && bun run test)'], 3,
+             ['bash', '-c', 'out=$(cd web && bun run test --parallel=3)']),
+            (['bash', '-c', 'out=`bun test --parallel`'], 3,
+             ['bash', '-c', 'out=`bun test --parallel=3`']),
+            (['bash', '-c', 'x=$(echo $(bun test --parallel))'], 1,
+             ['bash', '-c', 'x=$(echo $(bun test --parallel=1))']),
+            (['env', '-S', "bash -c 'bun run test'"], 3,
+             ['env', '-S', "bash -c 'bun run test --parallel=3'"]),
+            (['env', '-i', '-S', 'bun test --parallel'], 1,
+             ['env', '-i', '-S', 'bun test --parallel=1']),
+            (['timeout', '600', 'bun', 'test', '--parallel'], 3,
+             ['timeout', '600', 'bun', 'test', '--parallel=3']),
+            (['timeout', '-k', '5', '-s', 'TERM', '600', 'bun', 'run', 'test'], 1,
+             ['timeout', '-k', '5', '-s', 'TERM', '600', 'bun', 'run', 'test', '--parallel=1']),
+            (['bun', 'run', '--', 'test'], 3, ['bun', 'run', '--', 'test', '--parallel=3']),
+            (['bun', '--', 'test'], 3, ['bun', '--', 'test', '--parallel=3']),
             (['bash', '-c', "cat <<'EOF'\nbun test\nEOF\nbun run test"], 3,
              ['bash', '-c', "cat <<'EOF'\nbun test\nEOF\nbun run test --parallel=3"]),
         ]
         for argv, cap, expected in cases:
             with self.subTest(argv=argv, cap=cap):
                 self.assertEqual(module.cap_bun_test_command(argv, cap=cap), expected)
+        self.assertTrue(module.full_suite(['bun', 'run', '--', 'test']))
+        self.assertTrue(module.full_suite(['timeout', '600', 'bun', 'test', '--parallel']))
 
     def test_non_test_bun_commands_pass_through_unchanged(self):
         untouched = [
@@ -2392,16 +2424,23 @@ pathlib.Path({str(seen)!r}).write_text(json.dumps(sys.argv[1:]))
             ['bunx', 'playwright', 'test'],
             ['bun', 'src/index.ts'],
             ['bun', '--version'],
-            ['bun', '--', 'test'],
             ['echo', 'bun', 'test'],
+            ['env', '-S', 'echo bun test'],
+            ['timeout', '600', 'echo', 'bun', 'test'],
             ['bash', '-c', 'bun run build && echo bun test'],
             ['bash', '-c', '# bun test\necho done'],
             ['bash', '-c', "cat <<'EOF'\nbun test\nEOF"],
+            ['bash', '-c', 'gh pr comment --body "$(cat <<\'EOF\'\nFix quote: "\nbun test\nEOF\n)"'],
         ]
         with mock.patch.object(module, 'sample', side_effect=AssertionError('sensor sampled for non-test command')):
             for argv in untouched:
                 with self.subTest(argv=argv):
                     self.assertEqual(module.cap_bun_test_command(argv), argv)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            unparseable = ['bash', '-c', "echo 'unclosed && bun test"]
+            self.assertEqual(module.cap_bun_test_command(unparseable), unparseable)
+        self.assertIn('could not parse shell script', err.getvalue())
 
     def test_gate_wraps_bun_test_for_idle_heavy_and_negative_paths(self):
         self.config(2)
@@ -2417,13 +2456,17 @@ pathlib.Path({str(seen)!r}).write_text(json.dumps(sys.argv[1:]))
         # Heavy by high load per core (9 / 12 = 0.75 >= 0.7, still under load_max=12).
         self.set_reading('9 90')
         self.assertEqual(self.run_bun_gate(['bun', 'test']), ['test', '--parallel=1'])
+        self.assertIn('heavy-gate: bun test --parallel=1 (load/core 0.75 >= 0.7)', self.last_stderr)
         self.assertEqual(self.run_bun_gate(['bun', 'test', '--parallel=2']), ['test', '--parallel=1'])
         self.assertEqual(self.run_bun_gate(['bash', '-c', 'bun run test']), ['run', 'test', '--parallel=1'])
+        self.assertEqual(self.run_bun_gate(['bash', '-c', 'out=$(bun test --parallel); true']), ['test', '--parallel=1'])
 
         # Heavy by low free memory (30% < 35%, still above 20% admission floor).
         self.set_reading('0 30')
         self.assertEqual(self.run_bun_gate(['bun', 'test', '--parallel=6']), ['test', '--parallel=1'])
+        self.assertIn('heavy-gate: bun test --parallel=1 (free memory 30.0% < 35%)', self.last_stderr)
         self.assertEqual(self.run_bun_gate(['bun', 'run', 'build']), ['run', 'build'])
+        self.assertNotIn('--parallel=', self.last_stderr)
 
         # Heavy by active heavy-gate slot contention (another job holds slot 1).
         self.set_reading('0 90')
@@ -2431,6 +2474,7 @@ pathlib.Path({str(seen)!r}).write_text(json.dumps(sys.argv[1:]))
         self.wait_for(lambda: self.started('holder'))
         try:
             self.assertEqual(self.run_bun_gate(['bun', 'test']), ['test', '--parallel=1'])
+            self.assertIn('heavy-gate: bun test --parallel=1 (active heavy-gate contention)', self.last_stderr)
             self.assertEqual(self.run_bun_gate(['bun', 'test'], measure=True), ['test', '--parallel=1'])
         finally:
             self.release('holder')
