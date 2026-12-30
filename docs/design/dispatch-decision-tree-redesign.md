@@ -1,6 +1,8 @@
 # Dispatch decision tree redesign
 
-Status: Proposed (2026-12-30). Issue: #3329. Awaiting owner review. No script changes ship with this document.
+Status: Accepted (2026-12-30)  
+Owner-approved: mingster 2026-12-30 (chat: 1:a 2:a 3:a 4:a 5:a)  
+Issue: #3329. The five decisions are in section 5. No script changes ship with this document. The build issues are in section 4.
 
 **Goal.** Every label means one thing. Twelve runnable issues are always ready, from one config key. The coordinator (Elon) is asked only when nothing else can resolve it.
 
@@ -38,7 +40,7 @@ Four of the eight have a different cause from the one the issue gives.
 | 4 | Ambiguous labels | Confirmed by a live census (section 2.4). | Six scripts write labels with raw `gh` calls, and the gate itself has two holes (1.3, rows B and C). |
 | 5 | `Redesign due` PRs hold locks for 100 to 200 minutes | **Rare, but real.** For 14 PRs opened that day (UTC) and closed with `needs-redesign`, label to close was 3.4 minutes at the median. Three took over 15 minutes: #18710 (17), #18721 (32), #18663 (130). | Closing waits for Elon each time. `pr-review.sh:2000` says so in the comment it posts. |
 | 6 | False `PASS+NOTES` refusals | Confirmed, and **still broken after #3320**. Replaying both Verdicts through today's parser gives 7 for #18719 (3 real notes) and 6 for #18723 (1 real note). | `ship.sh:712`. A notes section ends only at a Markdown heading, so an `Unchecked paths` paragraph and its bullets are counted. With no plural `Notes` header, every body line is counted. |
-| 7 | Stuck workers hold slots | Confirmed. No script recognises the `agy` feedback survey. `agy-signin.py:57` knows only the sign in screen. | Missing screen class, plus the skipped `stall` phase in 1.1. |
+| 7 | Stuck workers hold slots | Confirmed. No script recognises the `agy` feedback survey. `agy-signin.py:57` knows only the sign in screen. | The survey is left on. `agy` has a setting to turn it off (`showFeedbackSurvey`), and our tracked settings file does not set it. The skipped `stall` phase in 1.1 then leaves the worker in place. |
 | 8 | Floor counts raw ready issues | **Not so.** `ready_supply_by_repo` (`:12143`) already counts only issues that can run side by side. | The count is right and mostly far under the floor: the median was 3 in the 192 passes logged below it. The refill cannot keep up (1.3, rows E and F). |
 
 ### 1.3 Other failures found
@@ -182,8 +184,8 @@ flowchart TD
   heal --> dead{"In progress, no live worker, no open PR?"}
   dead -- "First return" --> ready["ready-for-agent"]
   dead -- "Second return" --> triage["needs-triage"]
-  dead -- "No" --> stuck{"Worker on survey screen or terminal gone?"}
-  stuck -- "Yes" --> reap["Dismiss once, else stop and release"]
+  dead -- "No" --> stuck{"Worker silent past its limit or terminal gone?"}
+  stuck -- "Yes" --> reap["Stop and release, unless it holds unpushed work"]
   reap --> ready
   stuck -- "No" --> redo{"PR has needs-redesign and guards pass?"}
   redo -- "Yes" --> closepr["Close PR, link findings on issue"]
@@ -226,7 +228,7 @@ This fits inside today's single pass. It does not replace the monitor and dispat
 | **Unblock** | Clear `Blocked by: #N` when closed, `Blocked until:` when the date has come, and `Blocked by deploy:` when the live build SHA equals or descends from the named SHA. The build URL comes from private config. An unreachable URL means not yet. |
 | **Close redesigns** | Close a PR with `needs-redesign` when all hold: labeled 10 minutes ago or more, no commit since the label, no Countersign at the head, no live worker on it, no unanswered owner question on the PR or its issue. Post the FAIL links on the issue and move it to `needs-triage`. The branch stays, so a close can be undone. The guards matter, because two PRs labeled that day were merged later. #18697 got a Countersign 2 minutes after the label, so it would be kept. #18545 waited over 2 hours for owner approval of its screenshots with nothing new pushed, so only the owner question guard keeps it, and only if the question was posted. |
 | **Count notes** | `post-verdict.sh` refuses `PASS+NOTES` without a `## Notes` heading and at least one bullet. `ship.sh` counts only top level bullets in that section. For older Verdicts the section also ends at a plain label line such as `Unchecked paths ...:`, and `Note (...):` counts as one note. A Verdict it cannot read is still refused. |
-| **Recycle workers** | `agy` survey screen: dismiss once, then stop and release if it is still there next pass. Terminal gone on two good inventories: release. Never stop a worker that holds unpushed work. Restart it in the same worktree. |
+| **Recycle workers** | The `agy` survey is turned off in its settings, so there is no screen to read. A silent worker goes through the stall phase. Terminal gone on two good inventories: release. Never stop a worker that holds unpushed work. Restart it in the same worktree. |
 | **Requeue orphans** | Move `status:進行中` back per the table in 2.3, for every issue, not only those fleet-watch started. |
 | **Count supply** | Keep `ready_supply_by_repo`. Pass it live claims only, and use one overlap function everywhere. |
 | **Place** | Choose the mapped host with the most free seats after this pass's own starts. |
@@ -250,7 +252,7 @@ This fits inside today's single pass. It does not replace the monitor and dispat
 
 **Trigger.** Runnable supply under `ready_floor`, or any `needs-triage` issue created by Layer 1. The timer is per repo, 10 minutes apart at least, and one refill per repo may be live.
 
-**Authority.** The PM makes any move the table in 2.3 gives it. This replaces the ban in all five places listed in 1.2, row 2. The ban came from an owner decision (#2943), so the owner's approval of this document is what lifts it. Two limits stay: the PM never answers an owner question, and never marks an intent Accepted.
+**Authority.** The PM makes any move the table in 2.3 gives it. This replaces the ban in all five places listed in 1.2, row 2. The ban came from an owner decision (#2943), and the owner lifted it on 2026-12-30 (decision 5). Two limits stay: the PM never answers an owner question, and never marks an intent Accepted.
 
 | Job | Rule |
 | --- | --- |
@@ -260,7 +262,7 @@ This fits inside today's single pass. It does not replace the monitor and dispat
 | **2. Clear holds** | Fix typed lines, move answered issues, close finished parents, and turn mislabeled parents like #18566 back into work. |
 | **Fold** | Before promoting, group candidates by shared file. Fold unstarted `size:S` or copy only issues on one file into one issue. Never fold `P0`, and never fold across repos or risk tiers. |
 
-**Spec parity rule.** When a PR merges an Accepted intent, its `spec.md` must say either `Status: Accepted (inherits intent)` or `Status: Proposed (open: <question>)`. The intent root check (`check-intent-roots.sh` here, `check-intent-roots.py` in the project) enforces it, and `lib/protected-paths.sh` accepts the `intent <repo>#<PR> accepted` trailer for a `spec.md`. It applies to new intents only. The 54 old specs must not be filed in bulk, because some may be built or out of date. See question 3.
+**Spec parity rule.** When a PR merges an Accepted intent, its `spec.md` must say either `Status: Accepted (inherits intent)` or `Status: Proposed (open: <question>)`. The intent root check (`check-intent-roots.sh`, which `head-checks.sh` already runs on project repos) enforces it, and `lib/protected-paths.sh` accepts the `intent <repo>#<PR> accepted` trailer for a `spec.md`. It applies to folders dated 2026-12-31 or later. The 54 old specs must not be filed in bulk, because some may be built or out of date. See decision 3.
 
 **What "always 12" can promise.** The loop refills until 24 are runnable or every remaining open issue has a recorded reason. It never invents work. If approved work runs out, 12 is impossible, and that is the one supply case that reaches Elon.
 
@@ -294,7 +296,7 @@ What happens to today's requests to Elon:
 
 ## 4. P0 implementation plan
 
-Seven of the ten slices edit `fleet-watch.py`, so by our own overlap rule they run one after another. The other lanes run beside them.
+Six of the ten slices edit `fleet-watch.py`, so by our own overlap rule they run one after another. The other lanes run beside them.
 
 | Slice | Change | Files | Test | Expected effect |
 | --- | --- | --- | --- | --- |
@@ -304,12 +306,27 @@ Seven of the ten slices edit `fleet-watch.py`, so by our own overlap rule they r
 | **D1** | Move the refill brief out of Python, then add Job 1c, the new authority, folding and the main check | New `backlog-refill-brief.md` in the template docs, `triage-worker-brief.md`, `architect-pm-work.md`, and the loader in `fleet-watch.py` | Brief lint, and a test that no "only reports" ban remains | Main source of new supply |
 | **A2** | Label writes go through `issue_state.py`. Add `reconcile`: heal, requeue orphans, typed blockers | `fleet-watch.py` | New reconcile test: each healing pair, date, deploy, unreadable list | Orphans clear in minutes. The worst seen was 5431 |
 | **A3** | Close redesigns automatically | `fleet-watch.py`, wording in `pr-review.sh` | Each guard blocks a close; the issue ends with only `needs-triage` | Label to close about 10 to 15 minutes at most. The worst seen was 130 |
-| **A4** | `ready_floor`, live claims only, one overlap function, timer per repo | `fleet-watch.py`, `check-issue-overlap.sh`, `check-backlog-floor.*`, example config | `test_check_issue_overlap.py`, `test_check_backlog_floor.py`: the same glob case through all callers | One goal, and refills overlap across repos |
-| **A5** | Detached starts and freest host placement | `fleet-watch.py` | Slow start stub: the pass ends under 120 s, with no double start after a killed pass | Largest cut in `issue_start_budget` holds, since the pass stops waiting 43 to 136 s per start |
-| **C2** | Survey screen class for `agy` | `agy-signin.py`, `fleet-watch.py` caller | A **captured** survey screen as fixture; dismiss once, then release | Frees seats held by the survey |
-| **E1** | Spec parity rule | `lib/protected-paths.sh`, `check-intent-roots.sh`, and the project's own check | Intent trailer accepted for `spec.md`, still refused for `intent.md` | New specs reach Job 1b at once |
+| **A4** | `ready_floor`, live claims only, one overlap function, timer per repo | `fleet-watch.py`, new `lib/overlap_paths.py`, `check-issue-overlap.sh`, `issue-label-gate.sh`, `check-backlog-floor.sh`, `check-pipeline-sla.py`, example config | `test_check_issue_overlap.py`, `test_check_backlog_floor.py`: the same glob case through all callers | One goal, and refills overlap across repos |
+| **A5** | Detached starts and freest host placement | `fleet-watch.py`, new `record-start.py` | Slow start stub: the pass ends under 120 s, with no double start after a killed pass | Largest cut in `issue_start_budget` holds, since the pass stops waiting 43 to 136 s per start |
+| **C2** | Turn off the `agy` feedback survey | `.gemini/antigravity-cli/settings.json` | `setup-antigravity-hooks.test.sh`: the written settings have the survey off | Frees seats held by the survey |
+| **E1** | Spec parity rule | `lib/protected-paths.sh`, `check-intent-roots.sh` | Intent trailer accepted for `spec.md`, still refused for `intent.md` | New specs reach Job 1b at once |
 
-**Order.** Lane A: A1, D1 loader, A2, A3, A4, A5, then the C2 caller. A2 needs C1. B1, C1 and E1 can start on day one beside A1. After A2, one last change runs the migration in 2.4, deletes the retired labels, and updates `labels.md`, `team.md`, `elon-dispatch.md` and `issue-labels-migrate.py`.
+**Issues.** `blocked` is used only where a slice needs the result of another. Slices that only share a file stay in the queue and wait on the overlap hold.
+
+| Slice | Issue | State when filed | Waits for |
+| --- | --- | --- | --- |
+| A1 | #3332 | `ready-for-agent` | Nothing |
+| B1 | #3333 | `ready-for-agent` | Nothing |
+| C1 | #3334 | `ready-for-agent` | Nothing |
+| C2 | #3335 | `ready-for-agent` | Nothing |
+| E1 | #3336 | `ready-for-agent` | Nothing |
+| D1 | #3337 | `blocked` | C1 |
+| A2 | #3338 | `blocked` | A1, C1 |
+| A3 | #3339 | `blocked` | A2 |
+| A4 | #3340 | `blocked` | D1, C1 |
+| A5 | #3341 | `blocked` | A2 |
+
+**Not filed yet: the board migration.** After A2 lands, one last change applies section 2.4 to open issues, deletes the retired labels from each repo, moves the label write in `ship.sh` to `issue_state.py`, and updates `team.md`, `elon-dispatch.md` and `issue-labels-migrate.py`. Decision 2 is complete only when it ships.
 
 **Gates.** B1 edits `ship.sh`, so it needs a Countersign. E1 edits the approval check, so it needs an `Owner-approved:` trailer.
 
@@ -325,10 +342,12 @@ Seven of the ten slices edit `fleet-watch.py`, so by our own overlap rule they r
 | Open issues with no state label or a conflicting pair | 30 (section 2.4) | 0 |
 | Notices to Elon outside section 3.4 | Not counted today | 0 |
 
-## 5. Questions for the owner
+## 5. Owner decisions
 
-1. **Floor.** The live config says 15, changed from 12 on 2026-12-30. Your directive says 12. **A (recommended): 12, refilled to 24.** B: 15, refilled to 27.
-2. **Board labels.** `status:接下來` and `status:等你決定` repeat `ready-for-agent` and `owner`. **A (recommended): delete both.** B: keep the Chinese names and delete the English ones, which costs a wider script change.
-3. **The 54 old specs under an accepted intent.** **A (recommended): the PM sorts them into built, outdated and still wanted, and you approve one list.** B: treat all as accepted. This fills the queue fastest but may build outdated work.
-4. **Automatic redesign close.** **A (recommended): cron closes the PR after 10 minutes under the guards in 3.2.** B: cron only alerts, and the file lock stays until someone acts.
-5. **PM authority.** Approving this document lifts the #2943 limit, so the PM can move `blocked` and answered `owner` issues itself. **A (recommended): yes.** B: `blocked` only.
+All five were approved as recommended on 2026-12-30 (chat: 1:a 2:a 3:a 4:a 5:a). They are locked. A change needs a new owner decision.
+
+1. **Floor.** `work_order.ready_floor` is 12, and the refill target is 24.
+2. **Board labels.** `status:接下來` and `status:等你決定` are deleted. `ready-for-agent` and `owner` carry those meanings. `status:進行中` stays, because it is the in progress state and not a copy of another label.
+3. **The 54 old specs under an accepted intent.** The PM sorts them into one list, and the owner approves or archives them in one batch. None is filed before that answer. The list is project issue #18776.
+4. **Redesign PRs.** Cron closes them after 10 minutes, under the guards in section 3.2.
+5. **PM authority.** The PM may move `blocked` issues and answered `owner` issues. This lifts the #2943 limit. The PM still never answers an owner question.
