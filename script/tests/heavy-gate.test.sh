@@ -2482,13 +2482,185 @@ pathlib.Path({str(seen)!r}).write_text(json.dumps(sys.argv[1:]))
         self.assertEqual(self.run_bun_gate(['bun', 'test'], measure=True), ['test', '--parallel=3'])
 
 
+class XcodebuildParallelCapTests(unittest.TestCase):
+    """#3286: enforce `-parallel-testing-enabled NO` on `xcodebuild` `test` / `test-without-building`."""
+    setUp = GateTests.setUp
+    stop = GateTests.stop
+    config = GateTests.config
+    finish = GateTests.finish
+
+    def fake_xcodebuild(self):
+        bindir = self.root / 'bin'
+        bindir.mkdir(exist_ok=True)
+        seen = self.root / 'xcodebuild-argv.json'
+        seen.unlink(missing_ok=True)
+        fake = bindir / 'xcodebuild'
+        fake.write_text(f'''#!{sys.executable}
+import json, pathlib, sys
+pathlib.Path({str(seen)!r}).write_text(json.dumps(sys.argv[1:]))
+''')
+        fake.chmod(0o755)
+        return bindir, seen
+
+    def run_xcode_gate(self, command, *, measure=False):
+        bindir, seen = self.fake_xcodebuild()
+        env = dict(self.env, PATH=f'{bindir}:{os.environ["PATH"]}')
+        admission = ['--measure'] if measure else ['--weight', '1']
+        proc = subprocess.Popen(['bash', str(scripts / 'heavy-gate.sh'), *admission, '--', *command],
+                                env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.processes.append(proc)
+        _, self.last_stderr = self.finish(proc)
+        return json.loads(seen.read_text())
+
+    def test_cap_xcodebuild_test_command_injects_and_clamps(self):
+        cases = [
+            (['xcodebuild', 'test'],
+             ['xcodebuild', '-parallel-testing-enabled', 'NO', 'test']),
+            (['xcodebuild', 'test-without-building', '-scheme', 'App'],
+             ['xcodebuild', '-parallel-testing-enabled', 'NO', 'test-without-building', '-scheme', 'App']),
+            (['/usr/bin/xcodebuild', '-project', 'App.xcodeproj', '-scheme', 'App',
+              '-destination', 'platform=iOS Simulator,name=iPhone 16', 'test'],
+             ['/usr/bin/xcodebuild', '-parallel-testing-enabled', 'NO', '-project', 'App.xcodeproj',
+              '-scheme', 'App', '-destination', 'platform=iOS Simulator,name=iPhone 16', 'test']),
+            (['xcodebuild', 'clean', 'test', '-scheme', 'App'],
+             ['xcodebuild', '-parallel-testing-enabled', 'NO', 'clean', 'test', '-scheme', 'App']),
+            (['xcodebuild', 'build-for-testing', 'test-without-building', '-scheme', 'App'],
+             ['xcodebuild', '-parallel-testing-enabled', 'NO', 'build-for-testing',
+              'test-without-building', '-scheme', 'App']),
+            (['xcodebuild', '-only-testing:AppTests/Foo', 'test'],
+             ['xcodebuild', '-parallel-testing-enabled', 'NO', '-only-testing:AppTests/Foo', 'test']),
+            (['xcodebuild', '-only-testing', 'AppTests/Foo', 'test'],
+             ['xcodebuild', '-parallel-testing-enabled', 'NO', '-only-testing', 'AppTests/Foo', 'test']),
+            (['xcodebuild', 'test', '-scheme', 'App', '-parallel-testing-enabled', 'YES'],
+             ['xcodebuild', 'test', '-scheme', 'App', '-parallel-testing-enabled', 'NO']),
+            (['xcodebuild', 'test-without-building', '-parallel-testing-enabled', 'YES', '-scheme', 'App'],
+             ['xcodebuild', 'test-without-building', '-parallel-testing-enabled', 'NO', '-scheme', 'App']),
+            (['xcodebuild', 'test', '-parallel-testing-enabled', 'yes'],
+             ['xcodebuild', 'test', '-parallel-testing-enabled', 'NO']),
+            (['xcodebuild', 'test', '-parallel-testing-enabled', 'NO', '-parallel-testing-enabled', 'YES'],
+             ['xcodebuild', 'test', '-parallel-testing-enabled', 'NO', '-parallel-testing-enabled', 'NO']),
+            (['xcodebuild', 'test', '-scheme', 'App', '-parallel-testing-enabled', 'NO'],
+             ['xcodebuild', 'test', '-scheme', 'App', '-parallel-testing-enabled', 'NO']),
+            (['xcodebuild', 'test', '-parallel-testing-enabled'],
+             ['xcodebuild', 'test', '-parallel-testing-enabled', 'NO']),
+            (['xcodebuild', 'test', '-parallel-testing-enabled=YES'],
+             ['xcodebuild', 'test', '-parallel-testing-enabled=NO']),
+            (['xcrun', 'xcodebuild', 'test', '-scheme', 'App'],
+             ['xcrun', 'xcodebuild', '-parallel-testing-enabled', 'NO', 'test', '-scheme', 'App']),
+            (['xcrun', '--sdk', 'iphonesimulator', 'xcodebuild', 'test-without-building', '-scheme', 'App'],
+             ['xcrun', '--sdk', 'iphonesimulator', 'xcodebuild', '-parallel-testing-enabled', 'NO',
+              'test-without-building', '-scheme', 'App']),
+            (['env', 'CI=1', 'xcodebuild', 'test', '-scheme', 'App'],
+             ['env', 'CI=1', 'xcodebuild', '-parallel-testing-enabled', 'NO', 'test', '-scheme', 'App']),
+            (['timeout', '600', 'xcodebuild', 'test', '-scheme', 'App'],
+             ['timeout', '600', 'xcodebuild', '-parallel-testing-enabled', 'NO', 'test', '-scheme', 'App']),
+            (['env', '-S', "bash -c 'xcodebuild test -scheme App'"],
+             ['env', '-S', "bash -c 'xcodebuild -parallel-testing-enabled NO test -scheme App'"]),
+            (['env', '-i', '-S', 'xcodebuild test -parallel-testing-enabled YES'],
+             ['env', '-i', '-S', 'xcodebuild test -parallel-testing-enabled NO']),
+            (['bash', '-c', 'cd ios && xcodebuild test -scheme App 2>&1 | tail -20'],
+             ['bash', '-c', 'cd ios && xcodebuild -parallel-testing-enabled NO test -scheme App 2>&1 | tail -20']),
+            (['bash', '-c', 'xcodebuild test-without-building -scheme App -parallel-testing-enabled YES'],
+             ['bash', '-c', 'xcodebuild test-without-building -scheme App -parallel-testing-enabled NO']),
+            (['bash', '-c', 'xcodebuild test -scheme App -parallel-testing-enabled "$PAR"'],
+             ['bash', '-c', 'xcodebuild test -scheme App -parallel-testing-enabled NO']),
+            (['bash', '-c', 'xcodebuild test -scheme App -parallel-testing-enabled $(echo YES)'],
+             ['bash', '-c', 'xcodebuild test -scheme App -parallel-testing-enabled NO']),
+            (['bash', '-c', 'out=$(xcodebuild test -scheme App 2>&1); echo "$out"'],
+             ['bash', '-c', 'out=$(xcodebuild -parallel-testing-enabled NO test -scheme App 2>&1); echo "$out"']),
+            (['bash', '-c', 'cd ios && \\\n  xcodebuild test -scheme App'],
+             ['bash', '-c', 'cd ios && \\\n  xcodebuild -parallel-testing-enabled NO test -scheme App']),
+            (['bash', '-c', 'xcodebuild build -scheme App && xcodebuild test-without-building -scheme App'],
+             ['bash', '-c', 'xcodebuild build -scheme App && xcodebuild -parallel-testing-enabled NO test-without-building -scheme App']),
+            (['bash', '-c', "cat <<'EOF'\nxcodebuild test\nEOF\nxcodebuild test -scheme App"],
+             ['bash', '-c', "cat <<'EOF'\nxcodebuild test\nEOF\nxcodebuild -parallel-testing-enabled NO test -scheme App"]),
+        ]
+        for argv, expected in cases:
+            with self.subTest(argv=argv):
+                self.assertEqual(module.cap_xcodebuild_test_command(argv), expected)
+
+    def test_non_test_xcodebuild_commands_pass_through_unchanged(self):
+        untouched = [
+            ['xcodebuild', 'build', '-scheme', 'App'],
+            ['xcodebuild', 'archive', '-scheme', 'App', '-archivePath', 'build/App.xcarchive'],
+            ['xcodebuild', 'build-for-testing', '-scheme', 'App'],
+            ['xcodebuild', 'clean', 'build', '-scheme', 'App'],
+            ['xcodebuild', 'build', '-scheme', 'test'],
+            ['xcodebuild', 'archive', '-configuration', 'test'],
+            ['xcodebuild', 'build', '-derivedDataPath', 'test-without-building'],
+            ['xcodebuild', 'build', '-parallel-testing-enabled', 'YES'],
+            ['xcodebuild', '-exportArchive', '-archivePath', 'test', '-exportPath', 'test',
+             '-exportOptionsPlist', 'test'],
+            ['xcodebuild', '-showBuildSettings', '-scheme', 'test'],
+            ['xcodebuild', '-list', '-project', 'App.xcodeproj'],
+            ['xcodebuild', '-version'],
+            ['xcrun', '--find', 'xcodebuild', 'test'],
+            ['xcrun', 'simctl', 'boot', 'ABCD'],
+            ['echo', 'xcodebuild', 'test'],
+            ['bash', '-c', 'xcodebuild build -scheme App && xcodebuild archive -scheme App'],
+            ['bash', '-c', '# xcodebuild test\necho done'],
+            ['bash', '-c', "cat <<'EOF'\nxcodebuild test\nEOF"],
+        ]
+        for argv in untouched:
+            with self.subTest(argv=argv):
+                self.assertEqual(module.cap_xcodebuild_test_command(argv), argv)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            unparseable = ['bash', '-c', "echo 'unclosed && xcodebuild test"]
+            self.assertEqual(module.cap_xcodebuild_test_command(unparseable), unparseable)
+        self.assertIn('could not parse shell script', err.getvalue())
+
+    def test_gate_wraps_xcodebuild_test_and_leaves_build_and_archive_unchanged(self):
+        self.config(2)
+        self.assertEqual(
+            self.run_xcode_gate(['xcodebuild', 'test', '-scheme', 'App']),
+            ['-parallel-testing-enabled', 'NO', 'test', '-scheme', 'App'])
+        self.assertIn('heavy-gate: xcodebuild -parallel-testing-enabled NO', self.last_stderr)
+
+        self.assertEqual(
+            self.run_xcode_gate(['xcodebuild', 'test-without-building', '-scheme', 'App']),
+            ['-parallel-testing-enabled', 'NO', 'test-without-building', '-scheme', 'App'])
+        self.assertIn('heavy-gate: xcodebuild -parallel-testing-enabled NO', self.last_stderr)
+
+        self.assertEqual(
+            self.run_xcode_gate(['xcodebuild', 'test', '-scheme', 'App', '-parallel-testing-enabled', 'YES']),
+            ['test', '-scheme', 'App', '-parallel-testing-enabled', 'NO'])
+        self.assertIn('heavy-gate: xcodebuild -parallel-testing-enabled NO', self.last_stderr)
+
+        self.assertEqual(
+            self.run_xcode_gate(['xcodebuild', 'test', '-scheme', 'App', '-parallel-testing-enabled', 'NO']),
+            ['test', '-scheme', 'App', '-parallel-testing-enabled', 'NO'])
+        self.assertNotIn('heavy-gate: xcodebuild -parallel-testing-enabled NO', self.last_stderr)
+
+        self.assertEqual(
+            self.run_xcode_gate(['bash', '-c', 'xcodebuild test -scheme App']),
+            ['-parallel-testing-enabled', 'NO', 'test', '-scheme', 'App'])
+        self.assertIn('heavy-gate: xcodebuild -parallel-testing-enabled NO', self.last_stderr)
+
+        self.assertEqual(
+            self.run_xcode_gate(['xcodebuild', 'test', '-scheme', 'App'], measure=True),
+            ['-parallel-testing-enabled', 'NO', 'test', '-scheme', 'App'])
+        self.assertIn('heavy-gate: xcodebuild -parallel-testing-enabled NO', self.last_stderr)
+
+        self.assertEqual(
+            self.run_xcode_gate(['xcodebuild', 'build', '-scheme', 'App']),
+            ['build', '-scheme', 'App'])
+        self.assertNotIn('-parallel-testing-enabled', self.last_stderr)
+
+        self.assertEqual(
+            self.run_xcode_gate(['xcodebuild', 'archive', '-scheme', 'App']),
+            ['archive', '-scheme', 'App'])
+        self.assertNotIn('-parallel-testing-enabled', self.last_stderr)
+
+
 suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(GateTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(LightOnlyHostTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(SimulatorSlotTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(ReleaseTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(FullSuiteLockTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(CalibrationMathTests),
-                           unittest.defaultTestLoader.loadTestsFromTestCase(BunTestParallelCapTests)])
+                           unittest.defaultTestLoader.loadTestsFromTestCase(BunTestParallelCapTests),
+                           unittest.defaultTestLoader.loadTestsFromTestCase(XcodebuildParallelCapTests)])
 if os.environ.get('HEAVY_GATE_TEST_FILTER'):
     names = os.environ['HEAVY_GATE_TEST_FILTER'].split(',')
     suite = unittest.TestSuite(test for group in suite for test in group

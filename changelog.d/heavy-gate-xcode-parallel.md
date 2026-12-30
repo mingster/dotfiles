@@ -1,0 +1,1 @@
+* `heavy-gate.py` now enforces `-parallel-testing-enabled NO` on `xcodebuild` `test` and `test-without-building` invocations (injecting it when absent and clamping non-`NO` values such as `YES` to `NO`), leaving non-test `xcodebuild` commands such as `build` and `archive` unchanged (#3286).
