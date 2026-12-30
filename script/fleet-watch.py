@@ -9021,8 +9021,37 @@ def checks_pass_at_head(pr):
     return bool(rollup) and all(check.get('conclusion') == 'SUCCESS' for check in rollup)
 
 
+_CHECKS_FAIL_MAIN_RE = re.compile(
+    r'^Checks: FAIL head=(?P<head>[0-9a-f]{40}) main=(?P<main>[0-9a-f]{40})(?:\s|$)'
+)
+
+
 def checks_fail_at_head(pr):
     return newest_checks_kind(pr.get('comments'), pr.get('headRefOid') or '') == 'FAIL' and not _rollup_supersedes_checks_fail(pr)
+
+
+def checks_fail_main_sha(pr):
+    """40-char main=<sha> from the newest Checks: FAIL receipt at head, or None (#3304)."""
+    head = (pr.get('headRefOid') or '').strip()
+    if not head or not checks_fail_at_head(pr):
+        return None
+    comment = newest_checks_comment(pr.get('comments'), head)
+    if not comment:
+        return None
+    match = _CHECKS_FAIL_MAIN_RE.match(_receipt_first_line(comment.get('body')))
+    return match.group('main') if match else None
+
+
+def repo_origin_main_sha(repo_root):
+    """40-char commit SHA of origin/main in repo_root, or None when unavailable (#3304)."""
+    if not repo_root or not os.path.isdir(repo_root):
+        return None
+    sha = _git_out(repo_root, 'rev-parse', '--verify', '-q', 'refs/remotes/origin/main^{commit}')
+    return sha if sha and re.fullmatch(r'[0-9a-f]{40}', sha) else None
+
+
+def stale_main_rerun_key(head, current_main):
+    return '%s:%s' % (head, current_main)
 
 
 def checks_receipt_at_head(pr):
@@ -9233,15 +9262,69 @@ def pr_verdict_valid_for_head(pr_row, repo_root=None):
     return False
 
 
-SHIP_FALLBACK_AFTER = 15 * 60
+SHIP_FALLBACK_AFTER = 2 * 60
 # A ship.sh run that broke on GitHub or the clock, not on a gate, tries the same head again (#2346).
-SHIP_RETRY_AFTER = 10 * 60
+SHIP_RETRY_AFTER = 2 * 60
 SHIP_RETRY_MAX = 3  # tries in all for one head: the first and up to 2 retries
 # ship.sh's refusals that come from gh, git or the clock: its 'cannot read/list/resolve/fetch/...' lines, a failed
 # merge or read-back, and GitHub not having computed mergeability yet. Any other refusal is a gate.
 _SHIP_TRANSIENT_RE = re.compile(
     r'timed out|\bcannot (?:read|list|resolve|build|create|fetch|find)\b|cannot be fetched|gh pr merge failed'
     r'|not MERGED after merge|has no merge commit|mergeable=UNKNOWN')
+_POST_VERDICT_VERIFIED_SAFE_RE = re.compile(r'\bverified safe:', re.I)
+
+
+def _is_verdict_receipt(comment):
+    if not isinstance(comment, dict):
+        return False
+    match = rs.HEAD_RECEIPT_RE.match(_receipt_first_line(comment.get('body')))
+    return bool(match and match.group('label') == 'Verdict')
+
+
+def _comment_is_minimized(comment):
+    return bool(comment.get('isMinimized') or comment.get('minimized'))
+
+
+def _comment_posted_after(comment, idx, ref_created, ref_idx):
+    if idx == ref_idx:
+        return False
+    c_created = comment.get('createdAt') or ''
+    if c_created and ref_created:
+        c_epoch = _iso_epoch(c_created)
+        r_epoch = _iso_epoch(ref_created)
+        if c_epoch is not None and r_epoch is not None:
+            if c_epoch != r_epoch:
+                return c_epoch > r_epoch
+            return idx > ref_idx
+        if c_created != ref_created:
+            return c_created > ref_created
+        return idx > ref_idx
+    return idx > ref_idx
+
+
+def has_post_verdict_resolution(pr_row):
+    """True when a non-minimized comment posted after the newest Verdict contains `verified safe:` or starts with `Countersign:` (#3304)."""
+    comments = [(idx, c) for idx, c in enumerate(pr_row.get('comments') or []) if isinstance(c, dict)]
+    verdicts = [(idx, c) for idx, c in comments if _is_verdict_receipt(c) and not _comment_is_minimized(c)]
+    if not verdicts:
+        return False
+    v_idx, v_comment = max(
+        verdicts,
+        key=lambda pair: (_iso_epoch(pair[1].get('createdAt')) or -1.0, pair[1].get('createdAt') or '', pair[0]),
+    )
+    v_created = v_comment.get('createdAt') or ''
+    for idx, comment in comments:
+        if _comment_is_minimized(comment):
+            continue
+        if not _comment_posted_after(comment, idx, v_created, v_idx):
+            continue
+        body = comment.get('body') or ''
+        first = _receipt_first_line(body).lstrip()
+        if first.startswith('Countersign:'):
+            return True
+        if not first.startswith(('Checks:', 'Review:', 'Verdict:')) and _POST_VERDICT_VERIFIED_SAFE_RE.search(body):
+            return True
+    return False
 
 
 def verdict_age_seconds(pr_row, now):
@@ -9682,9 +9765,21 @@ def build_head_checks_command(config, repo, pr_row):
 
 
 def ship_gate_fingerprint(pr_row):
-    """What can clear a ship.sh refusal with no new commit: the PR body, Countersign and Verdict comments (#2346)."""
-    signs = [line for line in (_receipt_first_line(c.get('body')) for c in pr_row.get('comments') or []
-                               if isinstance(c, dict)) if line.startswith(('Countersign: Elon head=', 'Verdict: '))]
+    """What can clear a ship.sh refusal with no new commit: PR body, Countersign, Verdict, and verified-safe comments (#2346, #3304)."""
+    signs = []
+    for c in pr_row.get('comments') or []:
+        if not isinstance(c, dict):
+            continue
+        body = c.get('body') or ''
+        first = _receipt_first_line(body)
+        if first.startswith(('Countersign: Elon head=', 'Verdict: ')):
+            signs.append(first)
+        elif not _comment_is_minimized(c):
+            stripped_first = first.lstrip()
+            if stripped_first.startswith('Countersign:'):
+                signs.append(stripped_first)
+            elif not stripped_first.startswith(('Checks:', 'Review:', 'Verdict:')) and _POST_VERDICT_VERIFIED_SAFE_RE.search(body):
+                signs.append(body)
     return hashlib.sha256(json.dumps([pr_row.get('body') or '', signs]).encode('utf-8')).hexdigest()
 
 
@@ -18288,6 +18383,9 @@ def _issue_scan_pass(
         shipped = ship_heads.setdefault(repo, {})
         ship_pending = ship_pending_map.setdefault(repo, {})
         ship_retries = state.setdefault('issue_scan_ship_retry', {}).setdefault(repo, {})
+        stale_main_reruns = state.setdefault('head_checks_stale_main_reruns', {}).setdefault(repo, {})
+        repo_main_loaded = False
+        repo_main_sha = None
         seen = rework_heads.setdefault(repo, {})
         pending = rework_pending.setdefault(repo, {})
         pending_at_repo = rework_pending_at_map.setdefault(repo, {})
@@ -18322,12 +18420,28 @@ def _issue_scan_pass(
                 and not review_failed_at_head(pr_row)
                 and not pr_checks_all_success(pr_row)
             )
+            stale_main_key = None
+            if (not needs_head_checks and bool(root)
+                    and not checks_pass_at_head(pr_row)
+                    and not checks_skipped_at_head(pr_row)
+                    and not review_failed_at_head(pr_row)
+                    and not pr_checks_all_success(pr_row)):
+                old_main = checks_fail_main_sha(pr_row)
+                if old_main and build_head_checks_command(config, repo, pr_row):
+                    if not repo_main_loaded:
+                        repo_main_sha = repo_origin_main_sha(root)
+                        repo_main_loaded = True
+                    if repo_main_sha and repo_main_sha != old_main:
+                        candidate_key = stale_main_rerun_key(head, repo_main_sha)
+                        if not stale_main_reruns.get(candidate_key):
+                            needs_head_checks = True
+                            stale_main_key = candidate_key
             if needs_head_checks:
                 held = red_gate_hold(pr_row, lambda repo=repo: (red_gates or fetch_red_gate_numbers)(repo))
                 if held:
                     needs_head_checks = False
                     log_bits.append('head_checks_red_gate=%s#%d' % (head[:8], held))
-            if needs_head_checks and checks_infra_runs(pr_row) > head_checks_infra_cap(config):
+            if needs_head_checks and not stale_main_key and checks_infra_runs(pr_row) > head_checks_infra_cap(config):
                 needs_head_checks = False
                 capped = state.setdefault('head_checks_infra_capped', {}).setdefault(repo, {})
                 if not capped.get(head):
@@ -18342,15 +18456,24 @@ def _issue_scan_pass(
                 hc_key = park_id('head_checks', repo, pr_num, head)
                 if park_is_active(state, hc_key, config):
                     log_bits.append('head_checks_parked=%s' % head[:8])
-                elif not head_checks_lock_live(root, lock_live=checks_lock_live):
+                elif head_checks_lock_live(root, lock_live=checks_lock_live):
+                    if stale_main_key:
+                        log_bits.append('head_checks_stale_main_lock=%s' % head[:8])
+                        continue
+                else:
                     command = build_head_checks_command(config, repo, pr_row)
                     if command:
                         code, reason = start_result_parts(start_detached(command))
                         if code == 0:
+                            if stale_main_key:
+                                stale_main_reruns[stale_main_key] = now
+                                log_bits.append('head_checks_stale_main=%s' % head[:8])
                             log_bits.append('head_checks_start=%s' % head[:8])
                             count_started()
                             if persist_state:
                                 persist_state()
+                            if stale_main_key:
+                                continue
                         else:
                             if park_failure(state, hc_key, reason, config, repo=repo, pr=pr_num, head=head):
                                 notices.append(park_notice('head checks', '%s#%s' % (repo, pr_num), reason))
@@ -18381,8 +18504,9 @@ def _issue_scan_pass(
                         persist_state()
                 if shipped.get(head) == gate and not ship_retry_due(ship_retries, pr_num, head, now):
                     continue
-                # The verifier ships right after its PASS (#1679). This fallback waits 15 minutes for it.
-                if verdict_age_seconds(pr_row, now) < SHIP_FALLBACK_AFTER:
+                # The verifier ships right after its PASS (#1679). This fallback waits 2 minutes for it,
+                # or ships immediately once a post-verdict resolution comment lands (#3304).
+                if not has_post_verdict_resolution(pr_row) and verdict_age_seconds(pr_row, now) < SHIP_FALLBACK_AFTER:
                     log_bits.append('ship_wait=%d' % pr_num)
                     continue
                 command = build_ship_command(repo, pr_row, root)
