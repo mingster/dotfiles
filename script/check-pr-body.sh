@@ -12,11 +12,14 @@
 # Readers: rule (#1882): --diff <file>, else the target checkout's diff from its merge base with origin/HEAD
 # (or origin/main) to HEAD; outside a checkout the rule is off. --asked yes|no is passed on (no means the
 # Decisions: rule applies).
+# Mobile parity (#3308): when the target checkout has bin/check-mobile-parity.ts (or web/bin/check-mobile-parity.ts),
+# bun is installed, and the merge-base..HEAD diff touches ios/, android/, web/src/app/api/mobile/v1/,
+# web/src/app/storeAdmin/, or web/src/actions/storeAdmin/, runs it with --base <merge-base> --head HEAD --body <file>.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 usage() { echo "usage: check-pr-body.sh [--issue <n>] [--title <PR title>] [--repo <owner/name>] [--diff <file>] [--asked yes|no] [--repo-dir <dir>] [--branch <name>] <body file>" >&2; exit 2; }
 
-issue="" file="" title="" repo="" diff="" asked="" repo_dir=. branch=""
+issue="" file="" title="" repo="" diff="" asked="" repo_dir=. branch="" base=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) usage ;;
@@ -58,6 +61,47 @@ if [ -n "$title" ]; then
     echo "check-pr-body: refused: the body does not match the title's issues" >&2
     exit 1
   }
+fi
+
+# Repo mobile-parity check (#3308): when the target checkout ships bin/check-mobile-parity.ts (or
+# web/bin/check-mobile-parity.ts), bun is installed, and the branch diff touches mobile or Store Admin
+# paths, validate the draft PR body with --base <merge-base> --head HEAD --body <abs_file>.
+parity_root=$(git -C "$repo_dir" rev-parse --show-toplevel 2>/dev/null || true)
+parity_cwd=""
+if [ -n "$parity_root" ]; then
+  if [ -f "$parity_root/bin/check-mobile-parity.ts" ]; then
+    parity_cwd=$parity_root
+  elif [ -f "$parity_root/web/bin/check-mobile-parity.ts" ]; then
+    parity_cwd="$parity_root/web"
+  fi
+fi
+if [ -n "$parity_cwd" ] && command -v bun >/dev/null 2>&1; then
+  parity_base=$base
+  if [ -z "$parity_base" ]; then
+    parity_base=$(git -C "$parity_root" merge-base HEAD origin/HEAD 2>/dev/null || git -C "$parity_root" merge-base HEAD origin/main 2>/dev/null) || parity_base=""
+  fi
+  if [ -n "$parity_base" ]; then
+    parity_touched=0
+    while IFS= read -r changed_path; do
+      case "$changed_path" in
+        ios/*|android/*|web/src/app/api/mobile/v1/*|web/src/app/storeAdmin/*|web/src/actions/storeAdmin/*)
+          parity_touched=1
+          ;;
+      esac
+    done < <(git -C "$parity_root" diff --name-only "$parity_base" HEAD 2>/dev/null || true)
+    if [ "$parity_touched" -eq 1 ]; then
+      abs_file="$(cd "$(dirname -- "$file")" && pwd)/$(basename -- "$file")"
+      if ! parity_out=$(cd "$parity_cwd" && bun bin/check-mobile-parity.ts --base "$parity_base" --head HEAD --body "$abs_file" 2>&1); then
+        if [ -n "$parity_out" ]; then
+          echo "check-pr-body: refused: mobile parity check failed:" >&2
+          printf '%s\n' "$parity_out" >&2
+        else
+          echo "check-pr-body: refused: mobile parity check failed" >&2
+        fi
+        exit 1
+      fi
+    fi
+  fi
 fi
 
 # Linked issue acceptance (#2334): each "- [ ]" box under the issue's ## Acceptance needs its own
