@@ -1216,6 +1216,12 @@ class IssueLabelGateOverlap(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn('could not list ready-for-agent issues', r.stderr)
 
+    def test_elon_dispatch_forbids_file_overlap_blocked_chains(self):
+        doc = (SCRIPT_DIR.parent / 'templates/agent-team/docs/agents/elon-dispatch.md').read_text(encoding='utf-8')
+        self.assertIn('Never add `blocked` or `Blocked by` for file overlap alone', doc)
+        self.assertIn('overlap_held', doc)
+        self.assertNotIn('(blocked-by on overlap)', doc)
+
 
 if __name__ == '__main__':
     unittest.main()

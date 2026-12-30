@@ -149,6 +149,189 @@ class PassDeadline(unittest.TestCase):
         self.assertEqual(calls, ['audit'])
         self.assertEqual(fw.pass_deadline_line(), 'pass deadline 250s: skipped stall')
 
+    def test_issue_scan_breaks_without_calling_place_on_remote_when_budget_exhausted(self):
+        # #3272: when even the cheapest start cannot fit the pass, break immediately and never
+        # call remote admission, repo lookup, or brief-lint for remaining candidates.
+        cfg = tier_config('/tmp/app')
+        cfg['host_caps'] = {'local': 1, 'host-a': 8}
+        cfg['work_order'] = {'min_active': 12, 'target_workers': 18, 'max_workers': 18}
+        repo = cfg['issue_scan']['repos'][0]
+        issues = [
+            {
+                'number': n,
+                'title': 'feat: item %d' % n,
+                'body': '## Acceptance\n- [ ] ok\n\n## Allowed files\n- src/f%d.py\n' % n,
+                'comments': [],
+                'labels': [{'name': 'ready-for-agent'}, {'name': 'P1'}],
+                'createdAt': '2026-01-01T00:00:00Z',
+                'updatedAt': '2026-01-01T00:00:00Z',
+            }
+            for n in range(1, 16)
+        ]
+        for label, elapsed, workers in (
+            ('floor_wave_exhausted', 211.0, []),  # 211 + 45 + 25 = 281 > PASS_KILL_LIMIT (280)
+            ('normal_exhausted', 181.0, [         # 181 + 45 + 25 = 251 > PASS_HARD_END (250)
+                {'dispatchId': 'd%d' % i, 'dispatchStatus': 'ready', 'terminalState': 'active',
+                 '_task_title': '#%d|fullstack-dev' % (900 + i),
+                 'projection': {'liveness': {'verdict': 'live'}, 'host': {'id': 'host-a'}}}
+                for i in range(12)
+            ]),
+        ):
+            with self.subTest(case=label):
+                remote_admits, lookups, lints, starts = [], [], [], []
+
+                def admit(host, _c, _w):
+                    if host == 'local':
+                        return {'admitted': False, 'occupied': 1, 'cap': 1, 'reason': 'host_cap'}
+                    remote_admits.append(host)
+                    return {'admitted': True, 'occupied': 0, 'cap': 8}
+
+                with patch.object(fw.time, 'time', Clock(elapsed)), \
+                        patch.object(fw, 'run_gh', return_value=0), \
+                        patch.object(fw, 'lint_issue_body', return_value=('clean', [])), \
+                        patch.object(fw, 'brief_lint_missing', side_effect=lambda p: (lints.append(p), [])[1]), \
+                        patch.object(fw, '_host_maps_repo', return_value=True):
+                    fw.begin_pass_clock(now=T0)
+                    _n, bits = fw.issue_scan_pass(
+                        cfg, {'issue_scan_backlog_sweep_at': T0}, T0, workers,
+                        list_issues=lambda _r: issues,
+                        pr_fetch=lambda _r: [],
+                        list_claimed=lambda _r: [],
+                        gate_check=lambda _c: True,
+                        admit_fn=admit,
+                        repo_id_lookup=lambda h, r: (lookups.append((h, r)), 'rem-1')[1],
+                        start_worker=lambda cmd: (starts.append(cmd), 0)[1],
+                        act=lambda _c: 0,
+                    )
+                self.assertEqual(starts, [], bits)
+                self.assertEqual(remote_admits, [], bits)
+                self.assertEqual(lookups, [], bits)
+                self.assertEqual(lints, [], bits)
+                for n in range(1, 16):
+                    self.assertIn('issue_start_budget=%d' % n, bits)
+
+    def test_issue_scan_skips_placement_for_doomed_floor_wave_builders_but_starts_cheaper_claude(self):
+        # #3272: at 180s under floor_wave, builder cost (105s) does not fit (180+105+25=310>280),
+        # so builders must skip remote placement, while a role:qa Claude issue (45s, 180+45+25=250<=280) starts.
+        cfg = tier_config('/tmp/app')
+        cfg['host_caps'] = {'local': 1, 'host-a': 8}
+        cfg['work_order'] = {'min_active': 12, 'target_workers': 18, 'max_workers': 18}
+        issues = [
+            {
+                'number': n,
+                'title': 'feat: builder %d' % n,
+                'body': '## Acceptance\n- [ ] ok\n\n## Allowed files\n- src/b%d.py\n' % n,
+                'comments': [],
+                'labels': [{'name': 'ready-for-agent'}, {'name': 'P1'}],
+                'createdAt': '2026-01-01T00:00:00Z',
+                'updatedAt': '2026-01-01T00:00:00Z',
+            }
+            for n in range(1, 11)
+        ] + [{
+            'number': 99,
+            'title': 'test: qa check',
+            'body': '## Acceptance\n- [ ] ok\n\n## Allowed files\n- src/qa.py\n',
+            'comments': [],
+            'labels': [{'name': 'ready-for-agent'}, {'name': 'P2'}, {'name': 'role:qa'}],
+            'createdAt': '2026-01-01T00:00:00Z',
+            'updatedAt': '2026-01-01T00:00:00Z',
+        }]
+        remote_admits, lookups, starts = [], [], []
+
+        def admit(host, _c, _w):
+            if host == 'local':
+                return {'admitted': False, 'occupied': 1, 'cap': 1, 'reason': 'host_cap'}
+            remote_admits.append(host)
+            return {'admitted': True, 'occupied': 0, 'cap': 8}
+
+        with patch.object(fw.time, 'time', Clock(180.0)), \
+                patch.object(fw, 'run_gh', return_value=0), \
+                patch.object(fw, 'lint_issue_body', return_value=('clean', [])), \
+                patch.object(fw, 'brief_lint_missing', return_value=[]), \
+                patch.object(fw, '_host_maps_repo', return_value=True):
+            fw.begin_pass_clock(now=T0)
+            _n, bits = fw.issue_scan_pass(
+                cfg, {'issue_scan_backlog_sweep_at': T0}, T0, [],
+                list_issues=lambda _r: issues,
+                pr_fetch=lambda _r: [],
+                list_claimed=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=admit,
+                repo_id_lookup=lambda h, r: (lookups.append((h, r)), 'rem-1')[1],
+                pick_fn=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus'}},
+                start_worker=lambda cmd: (starts.append(cmd), 0)[1],
+                act=lambda _c: 0,
+            )
+        self.assertEqual(len(starts), 1, bits)
+        self.assertIn('issue_start=99', bits)
+        self.assertEqual(len(remote_admits), 1, 'remote admit should run only for the one fitting issue')
+        self.assertEqual(len(lookups), 1, 'repo lookup should run only for the one fitting issue')
+        for n in range(1, 11):
+            self.assertIn('issue_start_budget=%d' % n, bits)
+
+    def test_issue_scan_caches_remote_placement_and_starts_full_floor_wave_with_large_backlog(self):
+        # #3272: when active < min_active and 16 issues are ready-for-agent at 130s elapsed,
+        # each uncached remote admit/lookup would cost ~4s and starve the pass to 0 starts.
+        # Per-pass caching keeps pre-start overhead bounded so a full first wave starts.
+        clock = Clock(130.0)
+        cfg = tier_config('/tmp/app')
+        cfg['host_caps'] = {'local': 1, 'host-a': 10, 'host-b': 10}
+        cfg['work_order'] = {'min_active': 12, 'target_workers': 18, 'max_workers': 18}
+        issues = [
+            {
+                'number': n,
+                'title': 'feat: item %d' % n,
+                'body': '## Acceptance\n- [ ] ok\n\n## Allowed files\n- src/f%d.py\n' % n,
+                'comments': [],
+                'labels': [{'name': 'ready-for-agent'}, {'name': 'P1'}],
+                'createdAt': '2026-01-01T00:00:00Z',
+                'updatedAt': '2026-01-01T00:00:00Z',
+            }
+            for n in range(1, 17)
+        ]
+        remote_admits, lookups, local_selectors, starts = [], [], [], []
+
+        def admit(host, _c, _w):
+            if host == 'local':
+                return {'admitted': False, 'occupied': 1, 'cap': 1, 'reason': 'host_cap'}
+            clock.now += 4.0  # simulate real remote placement latency per uncached call
+            remote_admits.append(host)
+            return {'admitted': True, 'occupied': 0, 'cap': 10}
+
+        def lookup(host, repo):
+            clock.now += 4.0  # simulate remote `orca repo list --environment <host>` latency
+            lookups.append((host, repo))
+            return 'rem-' + host
+
+        def start_worker(cmd):
+            starts.append(cmd)
+            clock.now += 5.0
+            return 0
+
+        with patch.object(fw.time, 'time', clock), \
+                patch.object(fw, 'run_gh', return_value=0), \
+                patch.object(fw, 'lint_issue_body', return_value=('clean', [])), \
+                patch.object(fw, 'brief_lint_missing', return_value=[]), \
+                patch.object(fw, 'local_repo_selector', side_effect=lambda r: (local_selectors.append(r), 'id:loc')[1]), \
+                patch.object(fw, '_host_maps_repo', return_value=True):
+            fw.begin_pass_clock(now=T0)
+            _n, bits = fw.issue_scan_pass(
+                cfg, {'issue_scan_backlog_sweep_at': T0}, T0, [],
+                list_issues=lambda _r: issues,
+                pr_fetch=lambda _r: [],
+                list_claimed=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=admit,
+                repo_id_lookup=lookup,
+                start_worker=start_worker,
+                act=lambda _c: 0,
+            )
+        started = [b for b in bits if b.startswith('issue_start=')]
+        self.assertGreaterEqual(len(started), fw.ISSUE_START_WAVE, bits)
+        self.assertEqual(len(remote_admits), 1, 'host-a admit should be cached across the pass')
+        self.assertEqual(len(lookups), 1, '(host-a, repo) lookup should be cached across the pass')
+        self.assertEqual(local_selectors, [], 'remote starts should not call local_repo_selector')
+
 
 if __name__ == '__main__':
     unittest.main()

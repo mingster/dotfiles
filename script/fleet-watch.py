@@ -9197,7 +9197,7 @@ def fetch_claimed_issues(repo, run=subprocess.run):
     """Open issues that carry the in-progress status label worker-startup's claim sets (#1811)."""
     command = [
         'gh', 'issue', 'list', '--repo', repo, '--label', ISSUE_CLAIM_LABEL, '--state', 'open',
-        '--limit', '100', '--json', 'number,title,body,labels',
+        '--limit', '100', '--json', 'number,title,body,labels,updatedAt',
     ]
     try:
         output = run(command, capture_output=True, text=True, timeout=30, check=True)
@@ -9672,9 +9672,14 @@ def build_issue_start_command(config, repo, issue_row, placement=None, route=Non
         command += ['--agent', agent]
     if model:
         command += ['--model', model]
+    if placement:
+        # With --pr and --on, worker-startup.sh resolves --pr via owner/name before translating --repo (#3239).
+        repo_arg = ('id:' + placement[1]) if pr_number is None else repo
+    else:
+        repo_arg = local_repo_selector(root)
     command += [
         '--name', 'issue-%d' % issue_row['number'],
-        '--repo', local_repo_selector(root),
+        '--repo', repo_arg,
     ]
     if is_builder_scan_role(role):
         if code_build or issue_scan_sensitive(issue_row):
@@ -9688,11 +9693,6 @@ def build_issue_start_command(config, repo, issue_row, placement=None, route=Non
     elif issue_scan_sensitive(issue_row):
         command.append('--sensitive')
     if placement:
-        if pr_number is None:
-            command[command.index('--repo') + 1] = 'id:' + placement[1]
-        else:
-            # With --pr and --on, worker-startup.sh resolves --pr via owner/name before translating --repo (#3239).
-            command[command.index('--repo') + 1] = repo
         command += ['--on', placement[0]]
     if pr_number is not None:
         command += ['--pr', str(pr_number)]
@@ -15973,6 +15973,82 @@ def pr_unowned_notice(state, now, repo, pr_row, workers):
         repo, pr_row['number'], int((now - updated) // 60)))
 
 
+STALE_IN_PROGRESS_SECONDS = 30 * 60  # non-tracking status:進行中 with no live worker and no open PR (#3272)
+STALE_IN_PROGRESS_REPEAT_SECONDS = 30 * 60
+
+
+def stale_in_progress_notices(
+    state, now, repo, claimed_issues, workers, live_term_issues, pending_numbers, pr_list_fn, restarted_numbers, log_bits,
+):
+    """Digest lines for non-tracking status:進行中 issues idle >30m with no live worker and no open PR (#3272)."""
+    book = state.setdefault('issue_scan_stale_in_progress', {}).setdefault(repo, {})
+    seen = book.setdefault('seen', {})
+    last_active = book.setdefault('last_active', {})
+    notified = book.setdefault('notified', {})
+    current_keys = set()
+    notices = []
+    pending_set = set(pending_numbers or ())
+    restarted_set = set(restarted_numbers or ())
+    prs_loaded = False
+    prs = None
+
+    for claimed in claimed_issues or ():
+        if not isinstance(claimed, dict):
+            continue
+        number = claimed.get('number')
+        if not isinstance(number, int) or isinstance(number, bool):
+            continue
+        key = str(number)
+        if number in restarted_set:
+            continue
+        if 'tracking' in _issue_label_names(claimed):
+            continue
+        current_keys.add(key)
+        is_live = (
+            issue_has_live_dispatch(workers, number)
+            or number in (live_term_issues or ())
+            or number in pending_set
+        )
+        if is_live:
+            last_active[key] = now
+            seen.pop(key, None)
+            notified.pop(key, None)
+            continue
+        updated = _iso_epoch(claimed.get('updatedAt'))
+        active_at = last_active.get(key)
+        if updated is not None:
+            idle_since = max(updated, float(active_at)) if active_at is not None else updated
+        elif active_at is not None:
+            idle_since = float(active_at)
+        else:
+            idle_since = float(seen.setdefault(key, now))
+        age = now - idle_since
+        if age < STALE_IN_PROGRESS_SECONDS:
+            continue
+        if not prs_loaded:
+            prs = pr_list_fn()
+            prs_loaded = True
+        if prs is None:
+            continue
+        if open_pr_for_issue(prs, number) is not None:
+            seen.pop(key, None)
+            notified.pop(key, None)
+            continue
+        log_bits.append('issue_stale_in_progress=%d' % number)
+        prev = notified.get(key)
+        if prev is None or now - float(prev) >= STALE_IN_PROGRESS_REPEAT_SECONDS:
+            notified[key] = now
+            notices.append(
+                'stale %s %s #%d: no live worker and no open PR for %d minutes'
+                % (ISSUE_CLAIM_LABEL, repo, number, int(age // 60))
+            )
+
+    for store in (seen, last_active, notified):
+        for old_key in [k for k in store if k not in current_keys]:
+            store.pop(old_key, None)
+    return notices
+
+
 HANDOFF_ESCALATE_SECONDS = 15 * 60  # an open handoff with no matching worker this long goes to elon as an escalation (#2242)
 HANDOFF_REPEAT_SECONDS = 30 * 60  # and again every 30 minutes until its worker starts or its PR closes
 
@@ -16650,6 +16726,27 @@ def _issue_scan_pass(
             host, config, admission, extra_starts, host_loads=effective_loads, local_waiting=local_waiting,
         )
 
+    remote_admit_cache = {}
+    host_maps_repo_cache = {}
+    remote_repo_id_cache = {}
+
+    def cached_admit_remote(candidate):
+        if candidate not in remote_admit_cache:
+            remote_admit_cache[candidate] = admit_fn(candidate, config, workers)
+        return remote_admit_cache[candidate]
+
+    def cached_host_maps_repo(candidate, target_repo):
+        key = (candidate, target_repo)
+        if key not in host_maps_repo_cache:
+            host_maps_repo_cache[key] = _host_maps_repo(config, candidate, target_repo)
+        return host_maps_repo_cache[key]
+
+    def cached_repo_id_lookup(candidate, target_repo):
+        key = (candidate, target_repo)
+        if key not in remote_repo_id_cache:
+            remote_repo_id_cache[key] = lookup(candidate, target_repo)
+        return remote_repo_id_cache[key]
+
     def host_has_room(candidate, waiting_there=0, pending_refusals=None):
         """True when a remote host admits one more start under its cap and hardware headroom. Logs why not."""
         def record_refusal(tok):
@@ -16658,7 +16755,7 @@ def _issue_scan_pass(
             else:
                 count_refused(tok)
 
-        receipt = admit_fn(candidate, config, workers)
+        receipt = cached_admit_remote(candidate)
         if not receipt.get('admitted'):
             why = re.sub(r'[,;\s]+', ' ', str(receipt.get('reason') or 'unknown')).strip()
             log_bits.append('issue_scan_refused_%s=%s' % (candidate, why))
@@ -16699,11 +16796,11 @@ def _issue_scan_pass(
                 log_bits.append('issue_scan_agy_%s' % candidate)
                 agy_out += 1
                 continue
-            if not _host_maps_repo(config, candidate, target_repo):
+            if not cached_host_maps_repo(candidate, target_repo):
                 log_bits.append('issue_scan_no_repo_%s' % candidate)
                 unmapped += 1
                 continue
-            repo_id = lookup(candidate, target_repo)
+            repo_id = cached_repo_id_lookup(candidate, target_repo)
             if not repo_id:
                 log_bits.append('issue_scan_no_repo_%s' % candidate)
                 unmapped += 1
@@ -17389,6 +17486,7 @@ def _issue_scan_pass(
                 fix_round_prs[(repo, row['number'])] = fix_round_pr
             candidates.append((repo, row))
         listed_numbers = ready_numbers[repo] = {r['number'] for r in issues}
+        restarted_orphans = set()
         if started.get(repo):
             for claimed in claimed_by_repo[repo]:
                 number = claimed.get('number')
@@ -17408,6 +17506,25 @@ def _issue_scan_pass(
                 if act(['gh', 'issue', 'edit', str(number), '--repo', repo,
                         '--add-label', 'ready-for-agent', '--remove-label', ISSUE_CLAIM_LABEL]) == 0:
                     restart_started(repo, number, 'orphaned')
+                    restarted_orphans.add(number)
+        if claimed_by_repo[repo] or (state.get('issue_scan_stale_in_progress') or {}).get(repo):
+            def _repo_prs(r=repo):
+                if r not in listed:
+                    listed[r] = pr_fetch(r)
+                return listed[r]
+
+            repo_workers = [
+                w for w in workers or ()
+                if isinstance(w, dict) and (w.get('_repo') or repo_for_worker(w, config) or repo).lower() == repo.lower()
+            ]
+            stale_notices = stale_in_progress_notices(
+                state, now, repo, claimed_by_repo[repo], repo_workers, live_term_issues,
+                issue_pending.get(repo, []), _repo_prs, restarted_orphans, log_bits,
+            )
+            if stale_notices:
+                notices.extend(stale_notices)
+                if persist_state:
+                    persist_state()
 
     # Lint sweep (#2310): a queued body fix whose issue was not linted at ready time this pass (relabeled, held or claimed)
     # is fetched once, so a body fixed or closed outside ready-for-agent still leaves the queue.
@@ -17473,7 +17590,7 @@ def _issue_scan_pass(
             if not host_has_room(candidate, waiting_there, pending_refusals=pending_refusals) or not _agy_signin().usable(agent, candidate, config):
                 continue
             for repo in rooted:
-                repo_id = lookup(candidate, repo) if _host_maps_repo(config, candidate, repo) else None
+                repo_id = cached_repo_id_lookup(candidate, repo) if cached_host_maps_repo(candidate, repo) else None
                 if repo_id:
                     return repo, (candidate, repo_id)
         for tok in pending_refusals:
@@ -17601,6 +17718,9 @@ def _issue_scan_pass(
         issue_waiting = sum(1 for item in waiting if item.kind == 'issue')
         return (len(waiting) >= wave_cap or attempts + issue_waiting >= per_pass
                 or at_max_workers(config, workers, slack=-len(waiting), host_loads=effective_loads) or at_target()
+                # Flush waiting starts immediately if no additional start can fit alongside them (#3272).
+                or (not under_floor_first_wave()
+                    and not start_fits_pass(START_COST_OTHER + START_COST_SHARED, floor_wave=False))
                 # With no remote hosts, flush a full local wave first so a failed start frees its seat in this pass.
                 or (not spill_hosts and local_is_full() and any(not item.placement for item in waiting))
                 # This pick reads the live Grok workers, which a waiting start may still add to.
@@ -17857,6 +17977,12 @@ def _issue_scan_pass(
             for rest_repo, rest_row in candidates[index:]:
                 hold_for_budget(rest_repo, rest_row)
             break
+        # Check pass time budget BEFORE shelling out to pick_fn, place_on_remote, or brief-lint (#3272).
+        floor_wave = under_floor_first_wave()
+        if not start_fits_pass(START_COST_OTHER, floor_wave=floor_wave):
+            for rest_repo, rest_row in candidates[index:]:
+                hold_for_budget(rest_repo, rest_row)
+            break
         # The local cap is full when local admission passed but this pass's starts and the occupied seats reach it (#2012).
         local_full = local_is_full()
         if local_full and not spill_hosts:
@@ -17905,6 +18031,18 @@ def _issue_scan_pass(
                 continue
             route = (labelled[0], chosen[0], chosen[1], chosen[2])
         start_agent = route[1] if route else None
+        if route:
+            planned_agent = route[1]
+        else:
+            planned_role = labelled[0] if labelled and is_builder_scan_role(labelled[0]) else (scan.get('role') or 'builder')
+            planned_agent = None if is_builder_scan_role(planned_role) else (scan.get('agent') or 'claude')
+        if floor_wave:
+            pre_cost = agent_start_cost(planned_agent) if planned_agent else START_COST_AGY
+        else:
+            pre_cost = (agent_start_cost(planned_agent) if planned_agent else START_COST_OTHER) + (START_COST_SHARED if waiting else 0.0)
+        if not start_fits_pass(pre_cost, floor_wave=floor_wave):
+            hold_for_budget(repo, row)
+            continue
         if remote_hosts or local_full:
             placement, unmapped, agy_out, cand_refusals = place_on_remote(
                 repo, start_agent=start_agent, waiting_items=waiting,
@@ -17961,9 +18099,12 @@ def _issue_scan_pass(
             # No second lint and no comment here: the ready-time outcome of this pass decides (#2310).
             outcome = body_lint.get((repo, row['number']))
             if outcome is not None and outcome.verdict == 'fail':
+                reason_text = 'brief_lint: missing %s' % ' and '.join(missing)
                 relabeled = relabel_for_lint(outcome, act, repo, row['number'])
                 log_bits.append(('issue_needs_triage=%d' if relabeled else 'issue_lint_relabel_fail=%d') % row['number'])
-                note_issue_skip(state, now, repo, row['number'], 'brief_lint: missing %s' % ' and '.join(missing))
+                note_issue_skip(state, now, repo, row['number'], reason_text)
+                if relabeled:
+                    notices.append('brief-lint demoted %s #%d to needs-triage: %s' % (repo, row['number'], reason_text))
             else:
                 # The body is clean, so the failing brief came from an Acceptance comment: that comment needs the fix.
                 defer_issue(state, now, repo, row['number'], 'brief_lint: start brief missing %s' % ' and '.join(missing),
@@ -17985,6 +18126,10 @@ def _issue_scan_pass(
         cost = floor_wave_start_cost(command) if floor_wave else start_cost(command) + (START_COST_SHARED if waiting else 0.0)
         if not start_fits_pass(cost, floor_wave=floor_wave):
             hold_for_budget(repo, row)
+            if not start_fits_pass(START_COST_OTHER, floor_wave=floor_wave):
+                for rest_repo, rest_row in candidates[index + 1:]:
+                    hold_for_budget(rest_repo, rest_row)
+                break
             continue
         waiting.append(IssueStart(repo, row, command, placement, start_agent, cost, fix_pr))
     if waiting:
