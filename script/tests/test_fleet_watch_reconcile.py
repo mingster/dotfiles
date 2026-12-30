@@ -268,6 +268,112 @@ class OrphanRequeue(unittest.TestCase):
         self.assertEqual(acts, [])
         self.assertIn('reconcile_skip=42:unpushed_work', log)
 
+    def test_remote_unreleased_worker_with_empty_resource_blocks_requeue(self):
+        state = {}
+        orphan = issue(42, [fw.ISSUE_CLAIM_LABEL], BRIEF)
+        remote_retained = {
+            'dispatchId': 'ctx_rem',
+            'dispatchStatus': 'stopped',
+            'terminalState': 'retained',
+            '_repo': REPO,
+            '_task_title': '#42|fullstack-dev',
+            'projection': {'liveness': {'verdict': 'exited'}, 'host': {'id': 'overflow-host-a'}},
+        }
+        acts = []
+        for step in range(2):
+            log = fw.reconcile_pass(
+                CONFIG, state, NOW + step * 300, [remote_retained],
+                list_open=lambda _r: [orphan],
+                pr_fetch=lambda _r: [],
+                act=lambda cmd: acts.append(cmd) or 0,
+                inventory_ok=True,
+            )
+        self.assertEqual(acts, [])
+        self.assertIn('reconcile_skip=42:unpushed_work', log)
+
+    def test_issue_scan_after_reconcile_never_bypasses_unpushed_or_second_return_for_started_issue(self):
+        state = {'issue_scan_backlog_sweep_at': NOW, 'issue_scan_started': {REPO: [42]}}
+        orphan = issue(42, [fw.ISSUE_CLAIM_LABEL, 'P1'], BRIEF)
+        exited_unpushed = {
+            'dispatchId': 'ctx_dead',
+            'dispatchStatus': 'stopped',
+            'terminalState': 'retained',
+            '_repo': REPO,
+            '_task_title': '#42|fullstack-dev',
+            'resource': {'worktreeId': 'r::/no/such/path', 'retainedReason': 'unpushed'},
+            'projection': {'liveness': {'verdict': 'exited'}, 'host': {'id': 'local'}},
+        }
+        acts = []
+        for step in range(2):
+            fw.reconcile_pass(
+                CONFIG, state, NOW + step * 300, [exited_unpushed],
+                list_open=lambda _r: [orphan], pr_fetch=lambda _r: [],
+                act=lambda cmd: acts.append(cmd) or 0, inventory_ok=True,
+            )
+            fw.issue_scan_pass(
+                CONFIG, state, NOW + step * 300, [exited_unpushed],
+                list_issues=lambda _r: [], list_claimed=lambda _r: [orphan],
+                pr_fetch=lambda _r: [], gate_check=lambda _c: True,
+                admit_fn=lambda *_a: {'admitted': True, 'occupied': 0},
+                start_worker=lambda _c: 0, act=lambda cmd: acts.append(cmd) or 0,
+                inventory_ok=True,
+                pick_fn=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus'}},
+            )
+        self.assertEqual(acts, [])
+
+    def test_unreadable_pass_between_two_misses_resets_consecutive_streak(self):
+        state = {}
+        orphan = issue(42, [fw.ISSUE_CLAIM_LABEL], BRIEF)
+        acts = []
+
+        # Pass 1 (good): miss 1.
+        fw.reconcile_pass(
+            CONFIG, state, NOW, [],
+            list_open=lambda _r: [orphan], pr_fetch=lambda _r: [],
+            act=lambda cmd: acts.append(cmd) or 0, inventory_ok=True,
+            unpushed_check=lambda _r, _n, _w: False,
+        )
+        self.assertEqual(acts, [])
+        # Pass 2 (unreadable inventory): resets consecutive streak.
+        fw.reconcile_pass(
+            CONFIG, state, NOW + 300, [],
+            list_open=lambda _r: [orphan], pr_fetch=lambda _r: [],
+            act=lambda cmd: acts.append(cmd) or 0, inventory_ok=False,
+        )
+        self.assertEqual(acts, [])
+        # Pass 3 (good): must be miss 1 again, NOT miss 2.
+        fw.reconcile_pass(
+            CONFIG, state, NOW + 600, [],
+            list_open=lambda _r: [orphan], pr_fetch=lambda _r: [],
+            act=lambda cmd: acts.append(cmd) or 0, inventory_ok=True,
+            unpushed_check=lambda _r, _n, _w: False,
+        )
+        self.assertEqual(acts, [])
+        # Pass 4 (unreadable PR list for repo): resets repo streak again.
+        fw.reconcile_pass(
+            CONFIG, state, NOW + 900, [],
+            list_open=lambda _r: [orphan], pr_fetch=lambda _r: None,
+            act=lambda cmd: acts.append(cmd) or 0, inventory_ok=True,
+        )
+        self.assertEqual(acts, [])
+        # Pass 5 (good): miss 1.
+        fw.reconcile_pass(
+            CONFIG, state, NOW + 1200, [],
+            list_open=lambda _r: [orphan], pr_fetch=lambda _r: [],
+            act=lambda cmd: acts.append(cmd) or 0, inventory_ok=True,
+            unpushed_check=lambda _r, _n, _w: False,
+        )
+        self.assertEqual(acts, [])
+        # Pass 6 (good, second consecutive): requeues!
+        log6 = fw.reconcile_pass(
+            CONFIG, state, NOW + 1500, [],
+            list_open=lambda _r: [orphan], pr_fetch=lambda _r: [],
+            act=lambda cmd: acts.append(cmd) or 0, inventory_ok=True,
+            unpushed_check=lambda _r, _n, _w: False,
+        )
+        self.assertEqual(len(acts), 1, acts)
+        self.assertIn('reconcile=42:status:進行中:ready-for-agent', log6)
+
     def test_orphan_with_real_unpushed_commit_or_dirty_worktree_is_not_requeued_and_clean_pushed_is(self):
         with tempfile.TemporaryDirectory() as tmp:
             origin = Path(tmp) / 'origin.git'
@@ -693,6 +799,38 @@ class LimitsBudgetAndSourceCheck(unittest.TestCase):
         self.assertEqual(offenders, [], f'raw gh issue edit command(s) found in script/fleet-watch.py: {offenders}')
         self.assertIn("return _sibling('issue_state', 'issue_state.py')", source)
         self.assertIn('ist.move_issue(', source)
+
+    def test_settle_logs_issue_start_label_failed_when_claim_was_missing_on_github(self):
+        """When act is not injected (live path) and the issue still carries only ready-for-agent,
+        cron cannot transition ready-for-agent -> status:進行中; settle() must log the refusal and not strip labels."""
+        row = issue(55, ['ready-for-agent', 'P1'], BRIEF)
+        gh_edits = []
+
+        def fake_run_gh(cmd):
+            gh_edits.append(cmd)
+            return 0
+
+        ist = fw._issue_state()
+        refused = ist.MoveResult(
+            exit_code=1, repo=REPO, issue=55, to_state=fw.ISSUE_CLAIM_LABEL,
+            actor='cron', reason='issue started', refused=True,
+            message='actor cron may not move ready-for-agent -> status:進行中',
+        )
+        with patch.object(fw, 'run_gh', side_effect=fake_run_gh), \
+                patch.object(fw, 'issue_state_move', return_value=refused):
+            _notices, log = fw.issue_scan_pass(
+                CONFIG, {'issue_scan_backlog_sweep_at': NOW}, NOW, [],
+                list_issues=lambda _r: [row],
+                list_claimed=lambda _r: [],
+                pr_fetch=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=lambda *_a: {'admitted': True, 'occupied': 0},
+                start_worker=lambda _c: 0,
+                inventory_ok=True,
+                pick_fn=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus'}},
+            )
+        self.assertEqual(gh_edits, [])
+        self.assertTrue(any(b.startswith('issue_start_label_failed=55:') for b in log), log)
 
 
 if __name__ == '__main__':

@@ -2431,7 +2431,6 @@ def heavy_gate_notices(config, state, now, act=None, issue_exists=None):
     repo = block.get('issue_repo')
     if not repo:
         return [], []
-    act_injected = act is not None
     if act is None:
         act = run_gh
     if issue_exists is None:
@@ -2982,7 +2981,6 @@ def wrap_up_notices(config, state, now, stamp_age=None, act=None, issue_exists=N
         return [], []
     if stamp_age is None:
         stamp_age = wrap_up_last_line_age_seconds
-    act_injected = act is not None
     if act is None:
         act = run_gh
     if issue_exists is None:
@@ -8446,21 +8444,27 @@ def _fetch_all_open(kind, repo, fields, run):
                 raw = client.list_issues(repo, state='open', limit=1000)
                 if len(raw) >= 1000:
                     return None
-                return [
-                    {
+                out = []
+                for row in raw:
+                    if not isinstance(row, dict):
+                        continue
+                    labels = _rest_labels(row.get('labels'))
+                    has_blocked = any(l.get('name') == 'blocked' for l in labels)
+                    out.append({
                         'number': row.get('number'),
                         'body': str(row.get('body') or ''),
-                        'labels': _rest_labels(row.get('labels')),
-                        'blockedBy': _rest_blocked_by(client, repo, owner, name, row),
-                    }
-                    for row in raw if isinstance(row, dict)
-                ]
+                        'labels': labels,
+                        'blockedBy': _rest_blocked_by(client, repo, owner, name, row) if has_blocked else {'nodes': []},
+                    })
+                return out
             if kind == 'pr':
                 raw = client.list_pulls(repo, state='open', limit=1000)
                 if len(raw) >= 1000:
                     return None
                 return [
                     {
+                        'number': row.get('number'),
+                        'state': str(row.get('state') or 'open').upper(),
                         'title': str(row.get('title') or ''),
                         'body': str(row.get('body') or ''),
                         'headRefName': str((row.get('head') or {}).get('ref') or '')
@@ -8542,6 +8546,11 @@ def fetch_open_issue_rows(repo, run=subprocess.run):
 
 def fetch_tracking_prs(repo, run=subprocess.run):
     return _fetch_all_open('pr', repo, 'title,body,headRefName', run)
+
+
+def fetch_reconcile_open_prs(repo, run=subprocess.run):
+    """Lightweight list of all open PRs (up to 1000, None if truncated/unreadable) for reconcile (#3338)."""
+    return _fetch_all_open('pr', repo, 'number,state,title,body,headRefName', run)
 
 
 def tracking_epic_pass(config, state, now, workers, list_issues=fetch_open_issue_rows, list_prs=fetch_tracking_prs):
@@ -18592,7 +18601,8 @@ def issue_has_unpushed_work(repo, number, workers, config, worktree_cache=None, 
         if _unpushed_resource(w):
             return True
         if worker_execution_host_id(w) != 'local':
-            if (_resource_holds_seat(w.get('resource'))
+            if (not worker_terminal_released(w)
+                    or _resource_holds_seat(w.get('resource'))
                     or _resource_holds_seat((w.get('projection') or {}).get('resource'))):
                 return True
         else:
@@ -18647,6 +18657,11 @@ def reconcile_pass(
     """
     log_bits = []
     if not inventory_ok or not terminal_list_ok:
+        rec = state.get('reconcile')
+        if isinstance(rec, dict) and rec.get('orphan_misses'):
+            rec['orphan_misses'] = {}
+            if persist_state:
+                persist_state()
         log_bits.append('reconcile_skipped=%s' % ('inventory_unreadable' if not inventory_ok else 'terminal_list_unreadable'))
         return log_bits
     repos = list((config.get('issue_scan') or {}).get('repos') or [])
@@ -18654,7 +18669,7 @@ def reconcile_pass(
         return log_bits
 
     list_open_fn = fetch_open_issue_rows if list_open is None else list_open
-    pr_fetch_fn = fetch_open_prs if pr_fetch is None else pr_fetch
+    pr_fetch_fn = fetch_reconcile_open_prs if pr_fetch is None else pr_fetch
     issue_state_fn = fetch_ref_state if issue_state is None else issue_state
     comment_act = run_gh if act is None else act
     ist = _issue_state()
@@ -18693,10 +18708,14 @@ def reconcile_pass(
 
         open_issues = list_open_fn(repo)
         if not isinstance(open_issues, list):
+            if orphan_misses_all.pop(repo, None):
+                state_dirty = True
             log_bits.append('reconcile_list_failed=%s:issues' % repo)
             continue
         open_prs = pr_fetch_fn(repo)
         if not isinstance(open_prs, list):
+            if orphan_misses_all.pop(repo, None):
+                state_dirty = True
             log_bits.append('reconcile_list_failed=%s:prs' % repo)
             continue
 
@@ -18918,7 +18937,7 @@ def _issue_scan_pass(
     start_detached=None, checks_lock_live=None, workflow_watch_prior=None,
     babysit_repos=None, repo_id_lookup=None, pick_fn=None, list_backlog=None, red_gates=None,
     issue_state=None,
-    deferred=None, list_claimed=None, notify_worker=None, fetch_issue=None, list_blocked=None,
+    deferred=None, list_claimed=None, notify_worker=None, fetch_issue=None,
     rate_limit_check=None, github_read_only=False, terminal_titles=None, host_loads=None,
     triage_activity=None, messages=None, read_full=None, list_needs_triage=None, list_open=None,
 ):
@@ -19937,29 +19956,8 @@ def _issue_scan_pass(
                     persist_state()
             candidates.append((repo, row))
         listed_numbers = ready_numbers[repo] = {r['number'] for r in issues}
-        if started.get(repo):
-            for claimed in claimed_by_repo[repo]:
-                number = claimed.get('number')
-                if number not in started[repo] or number in listed_numbers or not started_is_stale(repo, number):
-                    continue
-                if issue_has_live_dispatch(workers, number) or number in issue_pending.get(repo, []):
-                    continue
-                if repo not in listed:
-                    listed[repo] = pr_fetch(repo)
-                if listed[repo] is None:
-                    log_bits.append('issue_restart_skipped=%d:pr_list' % number)
-                    continue
-                if open_pr_for_issue(listed[repo], number):
-                    continue
-                # The claim took ready-for-agent off, so put it back: the next pass lists and starts the issue (#1811).
-                # A failed edit keeps the issue in started, so a later pass tries again.
-                cur_labels = _issue_label_names(claimed) or {ISSUE_CLAIM_LABEL}
-                res = issue_state_move(
-                    repo, number, 'ready-for-agent', 'orphaned started issue',
-                    act=act, current_labels=cur_labels,
-                )
-                if res.exit_code == 0:
-                    restart_started(repo, number, 'orphaned')
+        # Orphaned status:進行中 issues (including ones started by fleet-watch) are requeued exclusively by reconcile_pass
+        # after two consecutive good inventories, an unpushed-work check, and the 2nd-return needs-triage rule (#3338).
 
     # Lint sweep (#2310): a queued body fix whose issue was not linted at ready time this pass (relabeled, held or claimed)
     # is fetched once, so a body fixed or closed outside ready-for-agent still leaves the queue.
@@ -20283,10 +20281,14 @@ def _issue_scan_pass(
             started_in_pass[repo].append(row)
             started_at.setdefault(repo, {})[str(row['number'])] = now
             cur_labels = (_issue_label_names(row) | {ISSUE_CLAIM_LABEL}) if act_injected else None
-            issue_state_move(
+            move_res = issue_state_move(
                 repo, row['number'], ISSUE_CLAIM_LABEL, 'issue started',
                 act=act if act_injected else None, current_labels=cur_labels,
             )
+            if move_res.exit_code != 0:
+                log_bits.append('issue_start_label_failed=%d:%s' % (
+                    row['number'], skip_reason_text(move_res.message or 'refused'),
+                ))
             notices.append('issue %s #%d' % (repo, row['number']))
             log_bits.append('issue_start=%d' % row['number'])
             count_worker_started()
@@ -20297,11 +20299,13 @@ def _issue_scan_pass(
             park_key = park_id('issue', repo, row['number'], updated)
             if park_failure(state, park_key, reason, config, repo=repo, issue=row['number']):
                 notices.append(handoff_notice(state, now, 'issue', repo, row['number'], reason, command))
-            issue_state_move(
+            fail_res = issue_state_move(
                 repo, row['number'], 'needs-triage', 'issue start failed',
                 act=act if act_injected else None,
                 current_labels=_issue_label_names(row) or ('ready-for-agent',),
             )
+            if fail_res.exit_code != 0:
+                log_bits.append('issue_start_fail_label_failed=%d' % row['number'])
             if persist_state:
                 persist_state()
             log_bits.append('issue_start_fail=%d%s' % (row['number'], suffix))
@@ -20850,7 +20854,6 @@ def workflow_notices(config, state, now, fetch=None, act=None):
     """
     if fetch is None:
         fetch = fetch_failed_runs
-    act_injected = act is not None
     if act is None:
         act = run_gh
     watch = config.get('pr_watch') or {}
@@ -21027,7 +21030,6 @@ def backup_age_seconds(config, now, stamp_time=os.path.getmtime):
 
 def backup_notices(config, state, now, stamp_time=os.path.getmtime, act=None, backup_issue_exists=None):
     """Open one issue per outage when the last good backup is over 30 minutes old."""
-    act_injected = act is not None
     if act is None:
         act = run_gh
     if backup_issue_exists is None:
@@ -24085,6 +24087,7 @@ def _main():
 
     open_prs_cache = {}
     open_issues_cache = {}
+    reconcile_prs_cache = {}
 
     def fetch_open_once(repo):
         if gh_read_only:
@@ -24092,6 +24095,13 @@ def _main():
         if repo not in open_prs_cache:
             open_prs_cache[repo] = fetch_open_prs(repo)
         return open_prs_cache[repo]
+
+    def fetch_reconcile_prs_once(repo):
+        if gh_read_only:
+            return None
+        if repo not in reconcile_prs_cache:
+            reconcile_prs_cache[repo] = fetch_reconcile_open_prs(repo)
+        return reconcile_prs_cache[repo]
 
     def fetch_open_issues_once(repo):
         if gh_read_only:
@@ -24121,7 +24131,7 @@ def _main():
                 return reconcile_pass(
                     config, state, now, workers,
                     list_open=fetch_open_issues_once,
-                    pr_fetch=fetch_open_once,
+                    pr_fetch=fetch_reconcile_prs_once,
                     issue_state=fetch_ref_state,
                     inventory_ok=inventory_ok,
                     terminal_list_ok=terminal_list_ok,
