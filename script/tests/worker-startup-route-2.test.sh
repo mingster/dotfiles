@@ -85,37 +85,48 @@ grep -q 'ctx_done1' "$tmp/live.err" && bad "a completed verifier must not warn" 
 live_verifier_run "#1263|qa-sdet"
 grep -Fq 'ctx_rem1' "$tmp/live.err" && ok || bad "a verifier titled by its PR number only should warn ($(cat "$tmp/live.err"))"
 
-# 1271: a verifier start never removes ready-for-agent from the issue it refs.
+# 1271 / #3334: a verifier start on an issue already in progress makes no label call.
 cat >"$bin/gh" <<EOS
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >>"$tmp/gh.log"
 EOS
 chmod +x "$bin/gh"
+cat >"$bin/gh-rest" <<'EOS'
+#!/usr/bin/env bash
+case "$1" in
+  get-issue) printf '{"number":99,"state":"OPEN","labels":[{"name":"status:進行中"},{"name":"P2"}],"title":"feat: x"}\n' ;;
+  *) printf '[]\n' ;;
+esac
+EOS
+chmod +x "$bin/gh-rest"
 : >"$tmp/gh.log"
-live_verifier_run "#99|qa-sdet|verify PR 77" --name verify-77
-grep -q 'issue edit' "$tmp/gh.log" && bad "qa-sdet start must not edit issue labels ($(cat "$tmp/gh.log"))" || ok
-rm -f "$bin/gh"
+GH_REST_CLI="$bin/gh-rest" live_verifier_run "#99|qa-sdet|verify PR 77" --name verify-77
+grep -q 'issue edit' "$tmp/gh.log" && bad "verifier start on in-progress issue must not edit issue labels ($(cat "$tmp/gh.log"))" || ok
+rm -f "$bin/gh" "$bin/gh-rest"
 
 run_path="$ghbin:$run_path_saved"
 export GH_REST_CLI="$ghbin/gh-rest"
-# #1778: a hand start with `Refs: #n` (no repo) claims the issue in the repo of the start, not the repo of the shell.
+# #1778 / #3334: a hand start with `Refs: #n` (no repo) claims the issue in the repo of the start, not the repo of the shell.
 claim_repo="$tmp/claim-repo"
 make_repo "$claim_repo" "$tmp/claim-repo.git"
 git -C "$claim_repo" remote set-url origin git@github.com:acme/widgets.git
 git -C "$claim_repo" config url."$tmp/claim-repo.git".insteadOf git@github.com:acme/widgets.git
 printf 'Refs: #7950\n\n# fullstack-dev - issue 7950\n\n%s\n' "$spec_saved" >"$spec_file"
+ready_view='{"number":7950,"state":"OPEN","labels":[{"name":"ready-for-agent"},{"name":"P2"}],"title":"feat: x"}'
 : >"$GH_STUB_LOG"
-GH_STUB_ISSUES='[]' DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium --repo "path:$claim_repo"
+GH_STUB_VIEW=$ready_view GH_STUB_ISSUES='[]' DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium --repo "path:$claim_repo"
 [ "$route_ec" = 0 ] && ok || bad "a Refs: #n start should go on (ec=$route_ec) $(cat "$tmp/route.err")"
-grep -Fxq -- 'issue edit 7950 -R acme/widgets --remove-label ready-for-agent --add-label status:進行中 --remove-label needs-triage' "$GH_STUB_LOG" && ok || bad "Refs: #n should claim in the --repo of the start ($(cat "$GH_STUB_LOG"))"
+grep -Fxq -- 'issue edit 7950 --repo acme/widgets --add-label status:進行中 --remove-label ready-for-agent' "$GH_STUB_LOG" && ok || bad "Refs: #n should claim in the --repo of the start ($(cat "$GH_STUB_LOG"))"
 printf 'Refs acme/app#7950\n\n# fullstack-dev - issue 7950\n\n%s\n' "$spec_saved" >"$spec_file"
-# A started issue gets the in flight board label, and the gate runs before the start.
+# A started issue gets the in flight state label through issue_state.py, and the gate runs before the start.
 : >"$GH_STUB_LOG"
-GH_STUB_ISSUES='[]' DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium
-grep -Fxq -- 'issue edit 7950 -R acme/app --remove-label ready-for-agent --add-label status:進行中 --remove-label needs-triage' "$GH_STUB_LOG" && ok || bad "a started issue should get status:進行中 ($(cat "$GH_STUB_LOG"))"
+GH_STUB_VIEW=$ready_view GH_STUB_ISSUES='[]' DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium
+grep -Fxq -- 'issue edit 7950 --repo acme/app --add-label status:進行中 --remove-label ready-for-agent' "$GH_STUB_LOG" && ok || bad "a started issue should get status:進行中 ($(cat "$GH_STUB_LOG"))"
 : >"$GH_STUB_LOG"
-GH_STUB_ISSUES=$ready_issue DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium --skip-dotfiles-first "test"
-grep -Fxq -- 'issue edit 5 --repo acme/dots --add-label status:接下來' "$GH_STUB_LOG" && ok || bad "the label gate should run at a hand start ($(cat "$GH_STUB_LOG"))"
+unlabeled_issue='[{"number":5,"body":"## Acceptance\n- [ ] x","labels":[]}]'
+GH_STUB_VIEW=$ready_view GH_STUB_ISSUES=$unlabeled_issue DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium --skip-dotfiles-first "test"
+grep -Fxq -- 'issue edit 5 --repo acme/dots --add-label needs-triage,P2' "$GH_STUB_LOG" && ok || bad "the label gate should run at a hand start ($(cat "$GH_STUB_LOG"))"
+grep -q 'status:接下來' "$GH_STUB_LOG" && bad "the label gate must not add retired status:接下來 ($(cat "$GH_STUB_LOG"))" || ok
 
 # A successful start logs one duration_s line for team-audit.sh --report (#1330).
 rm -f "$route_state/durations.log"
@@ -139,7 +150,7 @@ grep -Fq 'dispatch ctx_late exists although a later start step failed (exit 7)' 
 orca_fail_stub="$tmp/orca-late" fail_start "$tmp/orca-late.log" --worktree-path "$wt_proof"
 [ "$fail_ec" = 7 ] && ok || bad "1839: an older live worker in a reused worktree does not turn a failed start into success ($fail_ec)"
 
-# 1839: --close-after-fails closes the PR with the lesson and relabels every linked issue needs-triage.
+# 1839 / #3334: --close-after-fails closes the PR with the lesson and leaves each linked issue with only needs-triage.
 close_gh="$tmp/close-gh"
 mkdir -p "$close_gh"
 cat >"$close_gh/gh" <<'EOS'
@@ -156,6 +167,12 @@ cat >"$close_gh/gh-rest" <<'EOS'
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
 case "$1" in
   get-pull) printf '%s\n' '{"body":"Closes #1748\nFixes acme/other#13\nRefs #1700\nBuilder: x"}' ;;
+  get-issue)
+    case " $* " in
+      *"--number 1748"*) printf '%s\n' '{"number":1748,"state":"OPEN","labels":[{"name":"status:進行中"},{"name":"P2"}]}' ;;
+      *"--number 13"*) printf '%s\n' '{"number":13,"state":"OPEN","labels":[{"name":"status:進行中"},{"name":"ready-for-agent"},{"name":"status:接下來"},{"name":"P1"}]}' ;;
+      *) printf '%s\n' '{"number":0,"state":"OPEN","labels":[]}' ;;
+    esac ;;
   *) printf '[]\n' ;;
 esac
 exit 0
@@ -166,8 +183,8 @@ printf 'Two failed Reviews; redesign.\n' >"$tmp/lesson.md"
 close_out=$(PATH="$close_gh:$run_path" GH_REST_CLI="$close_gh/gh-rest" bash "$script" --close-after-fails --repo acme/app --pr 1760 --comment-file "$tmp/lesson.md" 2>&1); close_ec=$?
 [ "$close_ec" = 0 ] && ok || bad "1839: close helper exits 0 ($close_ec) $close_out"
 grep -Fxq 'pr close 1760 -R acme/app --comment Two failed Reviews; redesign.' "$GH_STUB_LOG" && ok || bad "1839: close helper closes the PR with the lesson ($(cat "$GH_STUB_LOG"))"
-grep -Fxq 'issue edit 1748 -R acme/app --remove-label ready-for-agent --add-label needs-triage' "$GH_STUB_LOG" && ok || bad "1839: the closed issue goes to needs-triage ($(cat "$GH_STUB_LOG"))"
-grep -Fxq 'issue edit 13 -R acme/other --remove-label ready-for-agent --add-label needs-triage' "$GH_STUB_LOG" && ok || bad "1839: a Fixes issue in another repo is relabeled there ($(cat "$GH_STUB_LOG"))"
+grep -Fxq 'issue edit 1748 --repo acme/app --add-label needs-triage --remove-label status:進行中' "$GH_STUB_LOG" && ok || bad "3334: closed issue gets only needs-triage and drops status:進行中 ($(cat "$GH_STUB_LOG"))"
+grep -Fxq 'issue edit 13 --repo acme/other --add-label needs-triage --remove-label ready-for-agent,status:進行中,status:接下來' "$GH_STUB_LOG" && ok || bad "3334: Fixes issue in another repo drops all other states and retired labels ($(cat "$GH_STUB_LOG"))"
 grep -q '^issue edit 1700 ' "$GH_STUB_LOG" && bad "1839: a Refs parent is not relabeled ($(cat "$GH_STUB_LOG"))" || ok
 : >"$GH_STUB_LOG"
 CLOSE_FAIL=1 PATH="$close_gh:$run_path" GH_REST_CLI="$close_gh/gh-rest" bash "$script" --close-after-fails --repo acme/app --pr 1760 --comment-file "$tmp/lesson.md" >/dev/null 2>&1 && bad "1839: a failed close exits non-zero" || ok

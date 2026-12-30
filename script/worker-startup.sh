@@ -3804,25 +3804,34 @@ started_issue_ref() { # <spec_file> <title>
   printf '%s#%s\n' "$repo" "$num"
 }
 
-# Owner 2026-11-24 (#1692): a builder start claims its issue before the worker starts. ready-for-agent comes off and the
-# in-progress status label goes on, so issue_scan never starts a second worker for it (#1192, #1216). claimed_* record what
-# the claim changed, so release_claim puts it back when the start fails. Best effort: a missing gh or a failed edit warns
-# and never fails the start itself.
+# Owner 2026-11-24 (#1692), updated #3334: every role (including qa-sdet and muggle) claims its issue before the worker
+# starts, only when the issue is ready-for-agent or needs-triage. State writes go through script/issue_state.py so the issue
+# always ends with one state label (status:進行中). A verifier start on an issue already in progress changes nothing.
+# claimed_prev_state records the prior state so release_claim puts it back when the start fails.
 claimed_ref=
-claimed_ready=0
-claimed_triage=0
-claimed_status=0
+claimed_prev_state=
+
+issue_state_script() {
+  if [ -f "$here/issue_state.py" ]; then
+    printf '%s' "$here/issue_state.py"
+  elif [ -n "${DOTFILES_DIR:-}" ] && [ -f "$DOTFILES_DIR/script/issue_state.py" ]; then
+    printf '%s' "$DOTFILES_DIR/script/issue_state.py"
+  else
+    printf '%s' "$here/issue_state.py"
+  fi
+}
 
 # A brief that says `Refs: #n` names no repo: the issue lives in the repo of the start (its --repo, or the worktree), not in the
 # directory this script runs from (#1778). <repo_sel> and <worktree> are the start's own values.
 claim_issue() { # <spec_file> <title> [<repo_sel> <worktree>]
-  local spec_file=$1 title=$2 start_repo=${3:-} start_wt=${4:-} role btype ref repo num
+  local spec_file=$1 title=$2 start_repo=${3:-} start_wt=${4:-} role btype ref repo num prev_state state_script
   claimed_ref=
+  claimed_prev_state=
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
-  case "$role" in qa-sdet|muggle) return 0 ;; esac # a verifier or muggle start never edits the issue labels (#1271)
   btype=$(sed -n 's/^Type:[[:space:]]*//p' "$spec_file" | head -1)
   case "$btype" in rework|verify) return 0 ;; esac
+  [ -z "${PR_START_NUMBER:-}" ] || return 0
   ref=$(started_issue_ref "$spec_file" "$title")
   [ -n "$ref" ] || return 0
   command -v gh >/dev/null 2>&1 || return 0
@@ -3833,32 +3842,43 @@ claim_issue() { # <spec_file> <title> [<repo_sel> <worktree>]
   ref=$labels_ref
   num=${ref##*#}
   repo=${ref%%#*}
-  claimed_ready=0
-  claimed_triage=0
-  claimed_status=0
-  grep -qx 'ready-for-agent' <<<"$labels_text" && claimed_ready=1
-  grep -qx 'needs-triage' <<<"$labels_text" && claimed_triage=1
-  grep -qx 'status:進行中' <<<"$labels_text" && claimed_status=1
-  if gh issue edit "$num" ${repo:+-R "$repo"} --remove-label ready-for-agent --add-label "status:進行中" --remove-label needs-triage >/dev/null 2>&1; then
-    claimed_ref=$ref
+  [ -n "$repo" ] || repo=$(cwd_repo_slug)
+  [ -n "$repo" ] || return 0
+  # Claim only when the issue is ready-for-agent or needs-triage, and not already in progress or held.
+  if grep -qxE 'status:進行中|blocked|owner|tracking|deferred|ready-for-human|needs-elon|needs-redesign' <<<"$labels_text"; then
+    return 0
+  fi
+  if grep -qx 'ready-for-agent' <<<"$labels_text"; then
+    prev_state=ready-for-agent
+  elif grep -qx 'needs-triage' <<<"$labels_text"; then
+    prev_state=needs-triage
   else
-    echo "worker-startup: could not claim $ref (ready-for-agent off, status:進行中 on)" >&2
+    return 0
+  fi
+  state_script=$(issue_state_script)
+  if ISSUE_STATE_READER=rest "$python3" "$state_script" move --repo "$repo" --issue "$num" \
+      --to "status:進行中" --actor worker --reason "worker-startup claim ($role)" --apply >/dev/null 2>&1; then
+    claimed_ref="$repo#$num"
+    claimed_prev_state=$prev_state
+  else
+    echo "worker-startup: could not claim $repo#$num ($prev_state -> status:進行中)" >&2
   fi
   return 0
 }
 
-release_claim() { # a failed start: put back the labels claim_issue changed
-  local num repo add=() remove=()
+release_claim() { # a failed start: put back the state claim_issue changed
+  local num repo prev_state state_script
   [ -n "$claimed_ref" ] || return 0
   num=${claimed_ref##*#}
   repo=${claimed_ref%%#*}
-  [ "$claimed_ready" = 1 ] && add+=(--add-label ready-for-agent)
-  [ "$claimed_triage" = 1 ] && add+=(--add-label needs-triage)
-  [ "$claimed_status" = 1 ] || remove+=(--remove-label "status:進行中")
+  prev_state=${claimed_prev_state:-ready-for-agent}
   claimed_ref=
-  [ "${#add[@]}" -gt 0 ] || [ "${#remove[@]}" -gt 0 ] || return 0
-  gh issue edit "$num" ${repo:+-R "$repo"} ${add[@]+"${add[@]}"} ${remove[@]+"${remove[@]}"} >/dev/null 2>&1 \
-    || echo "worker-startup: could not restore the labels on #$num after a failed start" >&2
+  claimed_prev_state=
+  [ -n "$repo" ] || return 0
+  state_script=$(issue_state_script)
+  ISSUE_STATE_READER=rest "$python3" "$state_script" move --repo "$repo" --issue "$num" \
+    --to "$prev_state" --actor cron --reason "worker-startup failed start" --apply >/dev/null 2>&1 \
+    || echo "worker-startup: could not restore $prev_state on $repo#$num after a failed start" >&2
   return 0
 }
 
@@ -5244,10 +5264,10 @@ run_mode() {
   return 0
 }
 
-# The close helper for a PR after two failed Reviews (#1839, owner Q5 A): close it with the lesson comment, then move every
-# issue its body Closes, Fixes or Resolves (not a Refs parent) from ready-for-agent to needs-triage, so no builder restarts it.
+# The close helper for a PR after two failed Reviews (#1839, owner Q5 A, #3334): close it with the lesson comment, then move
+# every issue its body Closes, Fixes or Resolves (not a Refs parent) to needs-triage through issue_state.py.
 close_after_fails() { # --repo owner/name --pr N --comment-file FILE
-  local repo='' pr='' comment='' body ref num irepo rc=0
+  local repo='' pr='' comment='' body ref num irepo target_repo state_script rc=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --repo|--pr|--comment-file)
@@ -5263,14 +5283,17 @@ close_after_fails() { # --repo owner/name --pr N --comment-file FILE
   pr_json=$(gh_rest get-pull --repo "$repo" --number "$pr" 2>/dev/null) || die "cannot read PR #$pr in $repo"
   body=$(jq -r '.body // ""' <<<"$pr_json" 2>/dev/null) || die "cannot read PR #$pr in $repo"
   gh pr close "$pr" -R "$repo" --comment "$(cat "$comment")" >/dev/null || die "cannot close PR #$pr in $repo"
+  state_script=$(issue_state_script)
   while read -r ref; do
     [ -n "$ref" ] || continue
     num=${ref##*#}
     irepo=${ref%%#*}
-    if gh issue edit "$num" -R "${irepo:-$repo}" --remove-label ready-for-agent --add-label needs-triage >/dev/null; then
-      echo "worker-startup: ${irepo:-$repo}#$num relabeled needs-triage"
+    target_repo=${irepo:-$repo}
+    if ISSUE_STATE_READER=rest "$python3" "$state_script" move --repo "$target_repo" --issue "$num" \
+        --to needs-triage --actor cron --reason "PR #$pr closed after two FAILs" --apply >/dev/null; then
+      echo "worker-startup: $target_repo#$num relabeled needs-triage"
     else
-      echo "worker-startup: could not relabel ${irepo:-$repo}#$num needs-triage" >&2
+      echo "worker-startup: could not relabel $target_repo#$num needs-triage" >&2
       rc=1
     fi
   done < <(grep -oiE '(close[sd]?|fix(e[sd])?|resolve[sd]?):?[[:space:]]+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+' <<<"$body" \

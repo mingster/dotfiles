@@ -23,16 +23,67 @@ The Matt Pocock skills (`triage`, `to-spec`, `to-tickets`) speak in five triage 
 | `ready-for-human`  | `owner`           | Waits on the owner                                   |
 | `wontfix`          | none              | Close the issue with the reason "not planned"        |
 
-## State (4)
+## State (6)
 
-An open issue without a hold label carries `needs-triage` or `ready-for-agent`, never both.
+An open issue carries **exactly one** of six state labels. A closed issue carries none. `script/issue_state.py` is the single writer and checker (`move` and `check` subcommands; dry run by default). Every state write adds the target state and removes every other state label plus the retired board labels (`status:接下來`, `status:等你決定`) in one `gh issue edit` call. `deferred`, `ready-for-human`, `needs-elon` and `needs-redesign` on an issue count as old holds: only `pm` or `owner` may move such an issue.
 
-| Label | Meaning | Set by and when | What happens next |
-| ----- | ------- | --------------- | ----------------- |
-| `needs-triage` | Brief incomplete, failed `script/brief-lint.sh`, or awaiting priority and routing review. | architect-pm (Team rules below, Labels). `script/fleet-watch.py` adds it and removes `ready-for-agent` when the brief lint fails on a ready issue, and when a worker start fails with no PR. `script/issue-labels-migrate.py` gives it to an open issue with no state and no hold label. | architect-pm rewrites and labels the issue. fleet-watch never starts it. A second lint failure on the same brief adds an `issue_lint_stuck=<n>` digest line instead of another comment. |
-| `ready-for-agent` | Lint clean brief, one P label, no hold label, no open `blockedBy` edge. | architect-pm or the owner, after triage. | fleet-watch starts it when it is eligible (acceptance criteria present, no hold label, not blocked, no open PR already closing it, unless a planned fix round is due). A planned fix round (#3239) starts through the same issue start path with `--pr <n>` when the body carries `## Fix round` and the non-draft open PR has an unanswered Review or Verdict FAIL at its head (no live worker, no `needs-redesign` or `needs-elon` label, once per head, up to 2 rounds). `script/worker-startup.sh` claims the issue before a builder start (`claim_issue`) and `script/fleet-watch.py` removes the label when its start succeeds, so the issue scan never starts a second worker. issue_scan also skips any issue with a live dispatch whose title starts with `#<n>|`, whatever its labels. `script/worker-startup.sh` (`refuse_live_duplicate`) refuses, with exit 2, any start for an issue that already has a live worker of the same role class in the same repo (builder roles are one class; a bundle covers every `#n` on its `Issues:` and `Refs:` lines). An unreadable task list refuses too. A hand start overrides both with `--allow-overlap REASON`. fleet-watch never passes it, and with `FLEET_WATCH=1` in the environment an unreadable list refuses even with it. fleet-watch parks a refused issue and relabels it `needs-triage`, except transient waits (including `is already checked out` on `--pr`, which tries another free host or defers and keeps `ready-for-agent`). A builder start whose last closed, unmerged PR that Closes, Fixes or Resolves the issue has two `Review: FAIL` comments is refused until `ready-for-agent` is added again after the close (`refuse_after_two_fails`). `worker-startup.sh --close-after-fails` closes such a PR and moves its issues to `needs-triage`. |
-| `needs-redesign` | A PR failed Verdict or Review twice with a repeated defect or a design flaw, or failed three times. | Automation only. `script/fleet-watch.py` adds it to the PR when the second rework round is spent and the head is still red. `script/pr-review.sh` adds it when it posts a `Review: FAIL` that is the third FAIL on the PR, or the second with a class other than `mechanical` (#2559). A second FAIL with `Class: mechanical` gets no label and one more patch on the same PR (`Third patch allowed`). Every Review or Verdict FAIL by the reviewer login counts, edited ones included. Once the label is on, a `Redesign due:` line was posted, or the PR has three FAIL comments, `pr-review.sh` refuses every later review on the PR: it posts nothing, runs no reviewer and exits 3. | The coordinator closes the PR with the lesson and dispatches a redesign. fleet-watch skips a PR that carries it. |
-| `needs-elon` | An automation cap was reached. | Read by `script/fleet-watch.py` (the name comes from `worker_stall.needs_elon_label` in `script/fleet-watch.config.example.json`) and skipped for rework. No script adds it today (the "failed twice" issue was retired, see `docs/agents/fleet-watch-design.md`), so a person or a role applies it. | The coordinator decides and removes it. |
+| Label | The one meaning | Who acts next | Notes |
+| ----- | --------------- | ------------- | ----- |
+| `needs-triage` | The brief is not ready to build. | PM (`architect-pm`) | Set at filing (when no state label is present), on failed `script/brief-lint.sh`, after `close_after_fails`, or when a hold clears without a ready brief. fleet-watch never starts it. |
+| `ready-for-agent` | A worker can start from this brief, with no question left. | Cron (`fleet-watch`) | Lint clean brief, one P label, no hold label, no open blocker, not `size:L`. `script/worker-startup.sh` (`claim_issue`) claims it for every role (including `qa-sdet` and `muggle`) through `script/issue_state.py` before starting the worker, and `release_claim` puts it back on a failed start. A verifier start on an issue already in progress changes nothing. |
+| `status:進行中` | A live worker or an open PR holds this issue. | Worker | Set by `script/worker-startup.sh` (`claim_issue`) from `ready-for-agent` or `needs-triage`. Removed on merge by `ship.sh` (`closed`), or moved back on failed start (`release_claim`), redesign close (`close_after_fails`), or orphan requeue. |
+| `blocked` | Waits for a fact a script can check. | Cron | Must carry one or more typed lines (`Blocked by: #N`, `Blocked until: YYYY-MM-DD`, `Blocked by deploy: <repo>@<sha>`). File overlap is never a `blocked` state. |
+| `owner` | Waits for an answer only the owner or an outside party can give. | Owner | Lettered questions with a recommendation posted on the issue. Only `owner` can wait without limit. |
+| `tracking` | A parent with child issues. Never built directly. | PM | Tracks child slices; never dispatched to a builder. |
+
+### Transition table
+
+`script/issue_state.py` holds this table as data (`TRANSITIONS`) and refuses any move or actor not in it (exit 1). Actor `owner` is permitted for every transition. "Lint" is `script/brief-lint.sh`.
+
+| From | To | Trigger | Actor | Guard |
+| --- | --- | --- | --- | --- |
+| none | `needs-triage` | Issue filed, reopened, or seen without a state | `cron` | Adds `P2` if no priority |
+| `needs-triage` | `ready-for-agent` | Brief is complete | `pm` | Lint passes, not `size:L`, not already on main, same file issues folded |
+| `needs-triage` | `status:進行中` | Worker start on a `needs-triage` issue (hand start or triage worker) | `worker` | Every role (`claim_issue`) |
+| `needs-triage` | `blocked` | A true dependency | `pm` | At least one typed blocker line, and no blocker is a parent of this issue |
+| `needs-triage` | `owner` | An owner decision is missing | `pm` | No recorded answer covers it; lettered questions with a recommendation posted |
+| `needs-triage` | `tracking` | Needs more than one PR | `pm` | At least one child filed |
+| `ready-for-agent` | `status:進行中` | Worker start | `worker` | Every role (`claim_issue`), usage gate, free seat, no live duplicate, no live overlap |
+| `ready-for-agent` | `needs-triage` | Lint fails, work already delivered, or the brief is withdrawn | `cron`, `pm` | Reason in a comment |
+| `ready-for-agent` | `blocked`, `owner` | Dependency or missing owner decision found before start | `pm` | Removes `ready-for-agent` in the same edit |
+| `status:進行中` | `ready-for-agent` | Start failed (`release_claim`), or worker is gone | `cron` | No live worker, no open PR, no unpushed work |
+| `status:進行中` | `ready-for-agent` | Fix round planned after a FAIL | `pm` | PR open, unanswered FAIL, body has `## Fix round` |
+| `status:進行中` | `needs-triage` | PR closed as a redesign (`close_after_fails`), or returned a second time | `cron` | Findings linked on the issue |
+| `status:進行中` | `blocked`, `owner` | Worker finds a true dependency or a missing decision | `pm` | Same guards as from `needs-triage` |
+| `status:進行中` | `closed` | PR merged | `ship` | PR closes the issue |
+| `status:進行中` | `closed` | Work with no PR is done | `pm` | Acceptance evidence on the issue |
+| `blocked` | `ready-for-agent` | Every typed line is satisfied | `cron`, `pm` | Lint passes, no line asks for a person |
+| `blocked` | `needs-triage` | Lines satisfied but lint fails, no typed line, or block outdated | `cron`, `pm` | Reason recorded on the issue |
+| `blocked` | `owner` | Missing owner answer found | `pm` | Never moves directly to `ready-for-agent` |
+| `owner` | `needs-triage` | Owner answer recorded on this issue, or settled by an accepted doc | `cron`, `pm` | Link to the answer or accepted doc |
+| `tracking` | `closed` | All children closed | `pm` | Parent Acceptance is met |
+| `tracking` | `needs-triage` | Actually one unit of work | `pm` | No open child |
+| any open | `closed` | Duplicate, already fixed, or not planned | `pm` | Evidence linked; "not planned" on an owner request needs the owner |
+
+**Healing duplicate states.** When `cron` encounters an open issue carrying more than one state label, `script/issue_state.py` keeps the highest-precedence state in this order: `status:進行中`, `owner`, `tracking`, `blocked`, `needs-triage`, `ready-for-agent` (never promoting to `ready-for-agent` by mistake).
+
+### Retired labels
+
+These labels are retired (see `docs/design/dispatch-decision-tree-redesign.md` section 2.2). Until the board migration deletes them from GitHub, `status:接下來` and `status:等你決定` are removed automatically on any `script/issue_state.py` write, and the four old holds (`deferred`, `ready-for-human`, `needs-elon`, `needs-redesign` on issues) restrict moves to `pm` or `owner`.
+
+| Retired label | Replaced by | Why |
+| --- | --- | --- |
+| `status:接下來` | `ready-for-agent` | Duplicate view that drifted beside `status:進行中`. |
+| `status:等你決定` | `owner` | Duplicate view of `owner`. |
+| `deferred` | `blocked` with `Blocked until:`, or closed with `status:ideas` | An undated park never ends. |
+| `ready-for-human` | `owner` | Duplicate hold label. |
+| `needs-elon` | Notice to Elon (design section 3.4) | Escalations are messages, not a state. |
+| `needs-redesign` (on issues) | `needs-triage` | `needs-redesign` is PR-only; the issue goes back to `needs-triage`. |
+| `role:dev` | No role label | Same meaning as the default (`fullstack-dev`). |
+| `needs-info` | `owner`, or `needs-triage` if PM can resolve | Named no next actor. |
+| `bug`, `hotfix`, `incident` | `P0` to `P3` | Priority is already carried by `P` labels. |
+| `wontfix` | Closed as not planned | GitHub records the close reason. |
+| `design:*`, `review-strong` | `size:` and review rules | Old routing labels. |
 
 An issue body whose `## Allowed files` names a page or server action of an admin app that also ships on mobile (the path pattern is in `script/brief-lint.sh`, Mobile parity) also fails `script/brief-lint.sh --issue-body`, with any labels, until it has one of these lines (#2716):
 
@@ -42,7 +93,7 @@ An issue body whose `## Allowed files` names a page or server action of an admin
 
 Test files (under `__tests__/`, or ending in `.test.ts` or `.test.tsx`) do not count as admin paths. Other pages need no line.
 
-`script/team-audit.sh` (the `labels` check) reports any open `ready-for-agent` issue that also carries `blocked`, `owner`, `deferred`, `tracking`, `needs-triage`, `needs-elon` or `needs-redesign`. The remedy is to remove `ready-for-agent` until the conflicting label is cleared.
+`script/issue_state.py check --repo OWNER/REPO [--issue N]` prints each open issue with no state label or more than one state label and exits 1 when any violation exists. `script/team-audit.sh` (the `labels` check) also flags contradictory pairs.
 
 ## Priority (4)
 
@@ -90,24 +141,22 @@ A hold label keeps fleet-watch from starting the issue (`ISSUE_HOLD_LABELS` in `
 
 ## Gate at filing
 
-Every open issue carries one state label and one P label from the minute it is filed. `script/issue-label-gate.sh [--apply] [--repo OWNER/REPO]` is the mechanical check (`script/tests/issue-label-gate.test.sh` is its test). The default is a dry run that prints what it would change. It applies these rules:
+Every open issue carries one state label and one P label from the minute it is filed. `script/issue-label-gate.sh [--apply] [--repo OWNER/REPO]` is the mechanical check (`script/tests/issue-label-gate.test.sh` is its test). The default is a dry run that prints what it would change. It sends every state change through `script/issue_state.py`, keeps overlap and `brief-lint.sh` checks for `--issue N --add-label ready-for-agent`, and never adds `status:接下來` or `status:等你決定`:
 
-- No state label (`needs-triage`, `ready-for-agent`, a hold label or `status:進行中`): add `needs-triage`.
-- No `P0` to `P3` label: add `P2`.
-- `status:進行中` beats a leftover `needs-triage` or `ready-for-agent`: both come off.
-- Board status labels follow the state (see Status below).
+- No state label (and no old hold): move to `needs-triage` (`cron`) and add `P2` if no `P0` to `P3` label is present.
+- Multiple state labels: heal to the highest-precedence state via `script/issue_state.py`.
+- Retired board labels (`status:接下來`, `status:等你決定`): removed on any write.
+- Old hold labels (`deferred`, `ready-for-human`, `needs-elon`, `needs-redesign`): left for `pm` or `owner` to move.
 
 Who runs it: `script/worker-startup.sh` runs it with `--apply` before every hand dispatch, so a worker start labels any issue filed without labels. The coordinator and architect-pm also run it right after filing an issue (`templates/agent-team/.claude/agents/elon.md`, Musts), and file with `gh issue create --label needs-triage --label P2` so the labels exist at filing. The gate only fills gaps: architect-pm still sets the real priority and moves the issue to `ready-for-agent` at triage. It never starts an issue. The gate reads only open issues of one repo, so run it once per project repo. fleet-watch does not run it yet.
 
 ## Status (board view)
 
-Four labels show the state on the board in plain words. They are views of the state above, never routing inputs: fleet-watch ignores them. They sit outside the 22 issue labels.
+`status:進行中` is now one of the six state labels above. `status:接下來` and `status:等你決定` are retired: `script/issue-label-gate.sh` no longer adds them and `script/issue_state.py` removes them when present. `status:ideas` stays for closed issues only.
 
 | Label | Meaning | Set by and when | What happens next |
 | ----- | ------- | --------------- | ----------------- |
-| `status:接下來` | Ready and queued: the next batch to dispatch. | `script/issue-label-gate.sh`: added to a `ready-for-agent` issue with no hold label and not in flight, removed when the issue is no longer ready. | Goes when the worker starts. |
-| `status:進行中` | A worker is building it now. | `script/worker-startup.sh` (`claim_issue`): added before a builder start, with `needs-triage` and `ready-for-agent` removed in the same edit. A failed start puts back the labels it changed (`release_claim`). Rework and verify starts leave it alone. | The issue closes with the merged PR, and `script/ship.sh` removes the label from every issue the PR body closes, in this repo or another (`clear_in_progress_after_merge`). A failed removal only warns. An issue closed any other way keeps the label until someone removes it by hand. If the worker dies without a PR, the coordinator removes the label and relabels the issue. |
-| `status:等你決定` | Waits on the owner. | `script/issue-label-gate.sh`: added to an issue that carries `owner`, removed when `owner` is gone. | The owner acts and the `owner` label comes off. |
+| `status:進行中` | A live worker or an open PR holds this issue. | `script/worker-startup.sh` (`claim_issue`) moves `ready-for-agent` or `needs-triage` to `status:進行中` through `script/issue_state.py` for every role (including `qa-sdet` and `muggle`). A failed start puts back the previous state (`release_claim`). Rework, verify, and starts on an issue already in progress make no label call. | The issue closes with the merged PR, and `script/ship.sh` removes the label (`clear_in_progress_after_merge`). `worker-startup.sh --close-after-fails` moves linked issues to `needs-triage` through `script/issue_state.py`. |
 | `status:ideas` | Ideas and deferred concepts waiting for real demand. | Set by hand or the coordinator when closing a deferred idea as `NOT_PLANNED` to keep it out of `state:open`. `script/issue-label-gate.sh` never adds it to open issues, and `fleet-watch` ignores it. | Stays on the closed issue until real demand warrants reopening or filing a new issue. |
 
 ## Start order

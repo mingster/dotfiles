@@ -501,4 +501,69 @@ check "persona-less non-tw brief starts cleanly ($(tail -3 "$tmp/out.log" | tr '
 check "persona-less non-tw brief points to muggle.md" "$(grep -c "$HOME/.claude/agents/muggle.md" "$tmp/sent.md")" 1
 check "persona-less non-tw brief does not inject Taiwan" "$(grep -ci 'Taiwan' "$tmp/sent.md")" 0
 
+# #3334: muggle claims a ready-for-agent issue via issue_state.py, and leaves an already in-progress issue alone.
+muggle_gh="$tmp/muggle-gh"
+mkdir -p "$muggle_gh"
+muggle_gh_log="$tmp/muggle-gh.log"
+muggle_labels="$tmp/muggle-labels.txt"
+cat >"$muggle_gh/gh" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$MUGGLE_GH_LOG"
+if [ "${1:-} ${2:-}" = "issue edit" ] && [ -f "$MUGGLE_LABELS" ]; then
+  shift 2
+  add_csv='' rm_csv=''
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --add-label) add_csv=$2; shift 2 ;;
+      --remove-label) rm_csv=$2; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  python3 - "$MUGGLE_LABELS" "$add_csv" "$rm_csv" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+cur = [l for l in p.read_text(encoding='utf-8').splitlines() if l]
+for lbl in [x for x in sys.argv[3].split(',') if x]:
+    if lbl in cur:
+        cur.remove(lbl)
+for lbl in [x for x in sys.argv[2].split(',') if x]:
+    if lbl not in cur:
+        cur.append(lbl)
+p.write_text('\n'.join(cur) + ('\n' if cur else ''), encoding='utf-8')
+PY
+fi
+exit 0
+EOS
+chmod +x "$muggle_gh/gh"
+cat >"$muggle_gh/gh-rest" <<'EOS'
+#!/usr/bin/env bash
+case "$1" in
+  get-issue)
+    jq -Rsc 'split("\n") | map(select(length > 0) | {name: .}) | {number: 1, state: "OPEN", labels: ., title: ""}' "$MUGGLE_LABELS" ;;
+  *) printf '[]\n' ;;
+esac
+EOS
+chmod +x "$muggle_gh/gh-rest"
+slot_claim="$walks_root/slot-claim"
+mkdir -p "$slot_claim"
+muggle_claim_repo="$tmp/muggle-claim-repo"
+git clone -q "$tmp/origin" "$muggle_claim_repo"
+git -C "$muggle_claim_repo" remote set-url origin git@github.com:acme/app.git
+git -C "$muggle_claim_repo" config url."$tmp/origin".insteadOf git@github.com:acme/app.git
+printf 'ready-for-agent\nrole:muggle\nP2\n' >"$muggle_labels"
+: >"$muggle_gh_log"
+PATH="$muggle_gh:$PATH" GH_REST_CLI="$muggle_gh/gh-rest" MUGGLE_GH_LOG="$muggle_gh_log" MUGGLE_LABELS="$muggle_labels" \
+  start --agent claude --worktree-path "$slot_claim" --repo "path:$muggle_claim_repo" --walk-id 2026-12-30-claim
+check "3334: muggle start on ready-for-agent issue exits 0 ($(tail -3 "$tmp/out.log" | tr '\n' ' '))" "$(started)" 1
+check "3334: muggle start on ready-for-agent issue claims status:進行中" \
+  "$(grep -cxF 'issue edit 1 --repo acme/app --add-label status:進行中 --remove-label ready-for-agent' "$muggle_gh_log")" 1
+check "3334: muggle start leaves only status:進行中 state" \
+  "$(sort "$muggle_labels" | tr '\n' ',')" "P2,role:muggle,status:進行中,"
+: >"$muggle_gh_log"
+PATH="$muggle_gh:$PATH" GH_REST_CLI="$muggle_gh/gh-rest" MUGGLE_GH_LOG="$muggle_gh_log" MUGGLE_LABELS="$muggle_labels" \
+  start --agent claude --worktree-path "$slot_claim" --repo "path:$muggle_claim_repo" --walk-id 2026-12-30-claim2
+check "3334: second muggle start on in-progress issue makes no label call" \
+  "$(grep -c '^issue edit' "$muggle_gh_log" || true)" 0
+
 exit "$fail"

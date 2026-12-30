@@ -441,13 +441,20 @@ class IssueLabelGateR13Tests(unittest.TestCase):
             env, log_file = self._setup_fake_gh(Path(tmp), list_json=json.dumps(issues))
             res = self._run_gate(env, '--apply')
             self.assertEqual(res.returncode, 0, res.stderr)
-            for num in range(1, 6):
+            log_text = log_file.read_text()
+            # Healing precedence (design 2.3): needs-triage beats ready-for-agent so cron never starts work by mistake.
+            self.assertIn('#1 -ready-for-agent -status:接下來', res.stdout)
+            self.assertIn('issue edit 1 --repo %s --remove-label ready-for-agent,status:接下來' % REPO, log_text)
+            for num in (2, 3, 5):
                 self.assertIn('#%d -needs-triage' % num, res.stdout)
-                self.assertIn('issue edit %d --repo %s --remove-label needs-triage' % (num, REPO), log_file.read_text())
+                self.assertIn('issue edit %d --repo %s --remove-label needs-triage' % (num, REPO), log_text)
+            # Old hold (deferred) is left for pm or owner to move, never edited by cron sweep.
+            self.assertNotIn('issue edit 4 ', log_text)
 
     def test_adding_terminal_label_automatically_removes_needs_triage(self):
+        view = {'number': 42, 'state': 'OPEN', 'labels': [{'name': 'needs-triage'}, {'name': 'P2'}]}
         with tempfile.TemporaryDirectory() as tmp:
-            env, log_file = self._setup_fake_gh(Path(tmp))
+            env, log_file = self._setup_fake_gh(Path(tmp), view_json=json.dumps(view))
             res = self._run_gate(env, '--apply', '--issue', '42', '--add-label', 'blocked')
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn('#42 +blocked -needs-triage', res.stdout)
