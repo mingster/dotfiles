@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The babysit fallback ships a PR whose Verdict PASS is at the head and 15 minutes old, once per head (#1679). Fakes only.
+# The babysit fallback ships a PR whose Verdict PASS is at the head and 2 minutes old, once per head (#1679, #3304). Fakes only.
 set -euo pipefail
 # Keep fixture lines out of ~/.orca/logs/fleet-watch.log (#1864).
 if [ -z "$(printf %s "${FLEET_WATCH_LOG_PATH:-}" | tr -d '[:space:]')" ]; then
@@ -66,8 +66,8 @@ def scan(prs, state, code=0, reason=''):
 
 
 class AutoShip(unittest.TestCase):
-    def test_pass_at_head_ships_after_fifteen_minutes(self):
-        starts, _n, log = scan([pr(HEAD, 16 * 60)], {})
+    def test_pass_at_head_ships_after_two_minutes(self):
+        starts, _n, log = scan([pr(HEAD, 121)], {})
         self.assertEqual(len(starts), 1)
         self.assertIn('ship_start=%s' % HEAD[:8], log)
 
@@ -78,11 +78,11 @@ class AutoShip(unittest.TestCase):
         self.assertEqual(len(starts), 1)
         self.assertEqual(fw.classify_open_pr(row), 'ready')
 
-    def test_pass_younger_than_fifteen_minutes_waits_for_the_verifier(self):
+    def test_pass_younger_than_two_minutes_waits_for_the_verifier(self):
         state = {}
-        starts, _n, _l = scan([pr(HEAD, 5 * 60)], state)
+        starts, _n, _l = scan([pr(HEAD, 60)], state)
         self.assertEqual(starts, [])
-        starts, _n, _l = scan([pr(HEAD, 16 * 60)], state)
+        starts, _n, _l = scan([pr(HEAD, 121)], state)
         self.assertEqual(len(starts), 1)
 
     def test_pass_at_an_old_head_does_not_ship(self):

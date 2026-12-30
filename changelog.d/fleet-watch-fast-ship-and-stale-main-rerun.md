@@ -1,0 +1,1 @@
+- `script/fleet-watch.py`: reduced `SHIP_FALLBACK_AFTER` and `SHIP_RETRY_AFTER` to 2 minutes, bypassed the fallback ship wait immediately after a non-minimized post-verdict `verified safe:` or `Countersign:` comment, and added one automatic `head-checks` rerun per `(head, current_main)` pair when a PR's newest `Checks: FAIL` receipt ran against an older `origin/main` (#3304).
