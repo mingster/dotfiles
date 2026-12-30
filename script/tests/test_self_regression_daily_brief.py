@@ -21,10 +21,28 @@ PRECHECK = ROOT / "script" / "automation-precheck-team-audit-daily.sh"
 NOW = dt.datetime.now(dt.timezone.utc)
 
 FAKE_GH = """#!{python}
-import json, os, sys
+import json, os, re, sys, time
 args = sys.argv[1:]
-repo = args[args.index("--repo") + 1]
 data = json.load(open(os.environ["FAKE_GH_DATA"]))
+log_path = os.environ.get("FAKE_GH_LOG")
+if log_path:
+    with open(log_path, "a") as fh:
+        fh.write(" ".join(args) + "\\n")
+if args and args[0] == "api":
+    sleep_s = float(data.get("sleep_api", 0) or 0)
+    if sleep_s > 0:
+        time.sleep(sleep_s)
+    endpoint = args[1] if len(args) > 1 else ""
+    m = re.match(r"^repos/([^/]+/[^/]+)/issues/(\\d+)/comments", endpoint)
+    if not m:
+        sys.exit(f"unexpected api endpoint: {{endpoint}}")
+    repo, num = m.group(1), m.group(2)
+    fail_api = set(data.get("fail_api", []))
+    if "*" in fail_api or repo in fail_api or f"{{repo}}#{{num}}" in fail_api:
+        sys.exit("HTTP 502: Bad Gateway")
+    print(json.dumps(data.get("comments", {{}}).get(f"{{repo}}#{{num}}", [])))
+    sys.exit(0)
+repo = args[args.index("--repo") + 1]
 if repo in data.get("fail", []) or repo in data.get("fail " + args[0] + " " + args[args.index("--state") + 1], []):
     sys.exit("HTTP 401: Bad credentials")
 print(json.dumps(data.get(repo, {{}}).get(args[0] + " " + args[args.index("--state") + 1], [])))
@@ -465,6 +483,305 @@ class DailyBriefTest(unittest.TestCase):
         cap = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
         self.assertIn("PR time-to-close (24h): unknown, gh could not be read.", cap)
         self.assertIn("Open PRs > 60m: unknown, open PRs could not be read.", cap)
+        self.assertIn("PR stage latency (24h): unknown, gh could not be read.", cap)
+        self.assertIn("Open PRs awaiting close (>10m): unknown, open PRs could not be read.", cap)
+
+    def test_worker_startup_latency_metrics_and_slow_bottleneck(self):
+        log_path = self.home / ".local/state/worker-startup/durations.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [
+            f"{ago(30)} worker-startup run=old duration_s=400",
+            "malformed line with no timestamp",
+            f"{ago(5)} worker-startup run=bad duration_s=notanumber",
+            f"{ago(4)} worker-startup run=r1 duration_s=20",
+            f"{ago(3)} worker-startup run=r2 duration_s=30",
+            f"{ago(2)} worker-startup run=r3 duration_s=40",
+            f"{ago(1)} worker-startup run=r4 duration_s=100",
+            f"{ago(0.5)} worker-startup run=r5 duration_s=150",
+        ]
+        log_path.write_text("\n".join(lines) + "\n")
+        cap = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
+        self.assertIn("Worker startup (24h): median 40s, P90 150s, >=90s: 2/5.", cap)
+        self.assertIn("`worker_startup_slow`", cap)
+        self.assertIn("durations.log", cap)
+        self.assertIn("Fleet bottlenecks: 2.", self.call.read_text())  # backlog_floor + worker_startup_slow
+
+        # Below n=5 sample threshold: reports metrics, does not fire worker_startup_slow bottleneck.
+        alt_log = self.home / "alt-durations.log"
+        alt_log.write_text("\n".join([
+            f"{ago(2)} worker-startup run=r1 duration_s=120",
+            f"{ago(1)} worker-startup run=r2 duration_s=140",
+            f"{ago(0.5)} worker-startup run=r3 duration_s=150",
+            f"{ago(0.2)} worker-startup run=r4 duration_s=160",
+        ]) + "\n")
+        cap_small = self.section(
+            self.brief(CLEAN, WORKER_STARTUP_DURATIONS_LOG=str(alt_log)),
+            "Fleet capacity and bottlenecks",
+        )
+        self.assertIn("Worker startup (24h): median 145s, P90 160s, >=90s: 4/4.", cap_small)
+        self.assertNotIn("`worker_startup_slow`", cap_small)
+
+        # Fast launches (P90 < 90s): no worker_startup_slow bottleneck.
+        alt_log.write_text("\n".join(
+            f"{ago(0.1 * (i + 1))} worker-startup run=f{i} duration_s={20 + i * 5}" for i in range(6)
+        ) + "\n")
+        cap_fast = self.section(
+            self.brief(CLEAN, WORKER_STARTUP_DURATIONS_LOG=str(alt_log)),
+            "Fleet capacity and bottlenecks",
+        )
+        self.assertIn("Worker startup (24h): median 32s, P90 45s, >=90s: 0/6.", cap_fast)
+        self.assertNotIn("`worker_startup_slow`", cap_fast)
+
+    def test_worker_startup_negative_paths_missing_empty_malformed_unreadable(self):
+        # Missing default durations.log
+        cap_missing = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
+        self.assertIn("Worker startup (24h): unknown, durations.log not found.", cap_missing)
+        self.assertNotIn("`worker_startup_slow`", cap_missing)
+
+        # Empty log
+        empty_log = self.home / "empty-durations.log"
+        empty_log.write_text("")
+        cap_empty = self.section(
+            self.brief(CLEAN, WORKER_STARTUP_DURATIONS_LOG=str(empty_log)),
+            "Fleet capacity and bottlenecks",
+        )
+        self.assertIn("Worker startup (24h): no entries in the last 24 hours.", cap_empty)
+
+        # Only stale and malformed entries
+        empty_log.write_text(f"{ago(48)} worker-startup run=old duration_s=120\nnot-a-timestamp duration_s=99\n")
+        cap_stale = self.section(
+            self.brief(CLEAN, WORKER_STARTUP_DURATIONS_LOG=str(empty_log)),
+            "Fleet capacity and bottlenecks",
+        )
+        self.assertIn("Worker startup (24h): no entries in the last 24 hours.", cap_stale)
+
+        # Unreadable path (a directory instead of a file)
+        unreadable = self.home / "dir-as-log"
+        unreadable.mkdir()
+        text_unreadable = self.brief(CLEAN, WORKER_STARTUP_DURATIONS_LOG=str(unreadable))
+        self.assertIn("Worker startup (24h): unknown, could not read durations.log",
+                      self.section(text_unreadable, "Fleet capacity and bottlenecks"))
+        self.assertIn("worker-startup: could not read durations.log", self.section(text_unreadable, "Degraded mode"))
+
+    def test_pr_stage_latency_merge_tail_bounces_and_bottleneck(self):
+        mins_ago = lambda m: (NOW - dt.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.github({
+            "mingster/dotfiles": {
+                "pr merged": [
+                    {"number": 701, "title": "feat: a", "url": "https://example.test/pull/701",
+                     "createdAt": mins_ago(100), "mergedAt": mins_ago(60), "closingIssuesReferences": []},
+                    {"number": 702, "title": "feat: b", "url": "https://example.test/pull/702",
+                     "createdAt": mins_ago(90), "mergedAt": mins_ago(45), "closingIssuesReferences": []},
+                    {"number": 703, "title": "feat: c", "url": "https://example.test/pull/703",
+                     "createdAt": mins_ago(80), "mergedAt": mins_ago(38), "closingIssuesReferences": []},
+                ],
+            },
+            "comments": {
+                "mingster/dotfiles#701": [
+                    {"created_at": mins_ago(90), "body": "Review: PASS head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa model=opus"},
+                    {"created_at": mins_ago(88), "body": "Checks: FAIL head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nlint failed"},
+                    {"created_at": mins_ago(80), "body": "Checks: PASS head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+                    {"created_at": mins_ago(70), "body": "Verdict: PASS head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa verifier=v1 author=b1"},
+                ],
+                "mingster/dotfiles#702": [
+                    {"created_at": mins_ago(80), "body": "Review: PASS head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb model=opus"},
+                    {"created_at": mins_ago(70), "body": "Checks: PASS head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+                    {"created_at": mins_ago(60), "body": "Verdict: PASS+NOTES head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb verifier=v2 author=b2"},
+                    {"created_at": mins_ago(55), "body": "post-verdict: SHIP REFUSED: branch behind main"},
+                ],
+                "mingster/dotfiles#703": [
+                    {"created_at": mins_ago(60), "body": "Review: PASS head=cccccccccccccccccccccccccccccccccccccccc model=opus"},
+                    {"created_at": mins_ago(50), "body": "Checks: PASS head=cccccccccccccccccccccccccccccccccccccccc"},
+                    {"created_at": mins_ago(40), "body": "Verdict: PASS head=cccccccccccccccccccccccccccccccccccccccc verifier=v3 author=b3"},
+                ],
+            },
+        })
+        cap = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
+        self.assertIn(
+            "PR stage latency (24h, n=3): Open->Review 10m, Open->Checks 20m, Open->Verdict 30m, "
+            "LastGate->Merge median 10m / P90 15m (n=3).",
+            cap,
+        )
+        self.assertIn("PR bounces (24h): Checks: FAIL 1/3 PRs, PASS+NOTES/SHIP REFUSED 1/3 Verdict PRs.", cap)
+        self.assertIn("`pr_merge_tail_slow`", cap)
+        self.assertIn("LastGate->Merge median 10m, P90 15m (n=3)", cap)
+        self.assertIn("PASS+NOTES/SHIP REFUSED bounces on 1/3 Verdict PRs (33%)", cap)
+
+        # Bounce-only trigger: fast merge tail (2m) but >=30% Verdict bounces still surfaces pr_merge_tail_slow.
+        self.github({
+            "mingster/dotfiles": {
+                "pr merged": [
+                    {"number": 711, "title": "feat: fast1", "url": "https://example.test/pull/711",
+                     "createdAt": mins_ago(40), "mergedAt": mins_ago(18), "closingIssuesReferences": []},
+                    {"number": 712, "title": "feat: fast2", "url": "https://example.test/pull/712",
+                     "createdAt": mins_ago(30), "mergedAt": mins_ago(8), "closingIssuesReferences": []},
+                ],
+            },
+            "comments": {
+                "mingster/dotfiles#711": [
+                    {"created_at": mins_ago(20), "body": "Verdict: PASS+NOTES head=dddddddddddddddddddddddddddddddddddddddd verifier=v1 author=b1"},
+                ],
+                "mingster/dotfiles#712": [
+                    {"created_at": mins_ago(10), "body": "Verdict: PASS head=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee verifier=v2 author=b2"},
+                ],
+            },
+        })
+        cap_bounce = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
+        self.assertIn("`pr_merge_tail_slow`", cap_bounce)
+        self.assertIn("PASS+NOTES/SHIP REFUSED bounces on 1/2 Verdict PRs (50%)", cap_bounce)
+
+        # Clean fast merge tail (2m) with 0 bounces: does not surface pr_merge_tail_slow.
+        self.github({
+            "mingster/dotfiles": {
+                "pr merged": [
+                    {"number": 721, "title": "feat: clean1", "url": "https://example.test/pull/721",
+                     "createdAt": mins_ago(40), "mergedAt": mins_ago(18), "closingIssuesReferences": []},
+                    {"number": 722, "title": "feat: clean2", "url": "https://example.test/pull/722",
+                     "createdAt": mins_ago(35), "mergedAt": mins_ago(13), "closingIssuesReferences": []},
+                    {"number": 723, "title": "feat: clean3", "url": "https://example.test/pull/723",
+                     "createdAt": mins_ago(30), "mergedAt": mins_ago(8), "closingIssuesReferences": []},
+                ],
+            },
+            "comments": {
+                "mingster/dotfiles#721": [{"created_at": mins_ago(20), "body": "Verdict: PASS head=1111111111111111111111111111111111111111 verifier=v1 author=b1"}],
+                "mingster/dotfiles#722": [{"created_at": mins_ago(15), "body": "Verdict: PASS head=2222222222222222222222222222222222222222 verifier=v1 author=b1"}],
+                "mingster/dotfiles#723": [{"created_at": mins_ago(10), "body": "Verdict: PASS head=3333333333333333333333333333333333333333 verifier=v1 author=b1"}],
+            },
+        })
+        cap_clean = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
+        self.assertIn("LastGate->Merge median 2m / P90 2m (n=3).", cap_clean)
+        self.assertNotIn("`pr_merge_tail_slow`", cap_clean)
+
+    def test_open_prs_awaiting_close_and_bottleneck(self):
+        mins_ago = lambda m: (NOW - dt.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.github({
+            "mingster/dotfiles": {
+                "pr open": [
+                    {"number": 910, "title": "ready review and checks", "url": "https://example.test/pull/910",
+                     "headRefName": "dev/910", "headRefOid": "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+                     "mergeable": "MERGEABLE", "createdAt": mins_ago(45), "isDraft": False},
+                    {"number": 911, "title": "ready with verdict", "url": "https://example.test/pull/911",
+                     "headRefName": "dev/911", "headRefOid": "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222",
+                     "mergeable": "MERGEABLE", "createdAt": mins_ago(50), "isDraft": False},
+                    {"number": 912, "title": "recent verdict 5m ago", "url": "https://example.test/pull/912",
+                     "headRefName": "dev/912", "headRefOid": "cccc3333cccc3333cccc3333cccc3333cccc3333",
+                     "mergeable": "MERGEABLE", "createdAt": mins_ago(45), "isDraft": False},
+                    {"number": 913, "title": "stale head pass only", "url": "https://example.test/pull/913",
+                     "headRefName": "dev/913", "headRefOid": "dddd4444dddd4444dddd4444dddd4444dddd4444",
+                     "mergeable": "MERGEABLE", "createdAt": mins_ago(45), "isDraft": False},
+                    {"number": 914, "title": "failing checks", "url": "https://example.test/pull/914",
+                     "headRefName": "dev/914", "headRefOid": "eeee5555eeee5555eeee5555eeee5555eeee5555",
+                     "mergeable": "MERGEABLE", "createdAt": mins_ago(45), "isDraft": False},
+                    {"number": 915, "title": "draft pr", "url": "https://example.test/pull/915",
+                     "headRefName": "dev/915", "headRefOid": "ffff6666ffff6666ffff6666ffff6666ffff6666",
+                     "mergeable": "MERGEABLE", "createdAt": mins_ago(45), "isDraft": True},
+                ],
+            },
+            "comments": {
+                "mingster/dotfiles#910": [
+                    {"created_at": mins_ago(30), "body": "Review: PASS head=aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111 model=opus"},
+                    {"created_at": mins_ago(25), "body": "Checks: PASS head=aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"},
+                ],
+                "mingster/dotfiles#911": [
+                    {"created_at": mins_ago(40), "body": "Review: PASS head=bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222 model=opus"},
+                    {"created_at": mins_ago(35), "body": "Checks: PASS head=bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222"},
+                    {"created_at": mins_ago(15), "body": "Verdict: PASS head=bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222 verifier=v1 author=b1"},
+                ],
+                "mingster/dotfiles#912": [
+                    {"created_at": mins_ago(40), "body": "Review: PASS head=cccc3333cccc3333cccc3333cccc3333cccc3333 model=opus"},
+                    {"created_at": mins_ago(35), "body": "Checks: PASS head=cccc3333cccc3333cccc3333cccc3333cccc3333"},
+                    {"created_at": mins_ago(5), "body": "Verdict: PASS head=cccc3333cccc3333cccc3333cccc3333cccc3333 verifier=v1 author=b1"},
+                ],
+                "mingster/dotfiles#913": [
+                    {"created_at": mins_ago(30), "body": "Review: PASS head=0000000000000000000000000000000000000000 model=opus"},
+                    {"created_at": mins_ago(25), "body": "Checks: PASS head=0000000000000000000000000000000000000000"},
+                ],
+                "mingster/dotfiles#914": [
+                    {"created_at": mins_ago(30), "body": "Review: PASS head=eeee5555eeee5555eeee5555eeee5555eeee5555 model=opus"},
+                    {"created_at": mins_ago(25), "body": "Checks: FAIL head=eeee5555eeee5555eeee5555eeee5555eeee5555"},
+                ],
+                "mingster/dotfiles#915": [
+                    {"created_at": mins_ago(30), "body": "Review: PASS head=ffff6666ffff6666ffff6666ffff6666ffff6666 model=opus"},
+                    {"created_at": mins_ago(25), "body": "Checks: PASS head=ffff6666ffff6666ffff6666ffff6666ffff6666"},
+                ],
+            },
+        })
+        cap = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
+        self.assertIn("Open PRs awaiting close (>10m): 2.", cap)
+        self.assertIn("[mingster/dotfiles#910](https://example.test/pull/910) ready review and checks (25m since last gate)", cap)
+        self.assertIn("[mingster/dotfiles#911](https://example.test/pull/911) ready with verdict (15m since last gate)", cap)
+        for skipped in ("#912", "#913", "#914", "#915"):
+            self.assertNotIn(skipped, cap)
+        self.assertIn("`prs_awaiting_close`", cap)
+        self.assertIn("2 open PR(s) passed gates and idle >10m", cap)
+
+    def test_stage_sample_limit_and_budget_exhaustion_negative_paths(self):
+        mins_ago = lambda m: (NOW - dt.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # Zero merged PRs degrades cleanly with explicit message.
+        cap_zero = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
+        self.assertIn("PR stage latency (24h): no merged PRs in the last 24 hours.", cap_zero)
+        self.assertIn("Open PRs awaiting close (>10m): 0.", cap_zero)
+
+        # 25 merged PRs in one repo -> bounded to STAGE_SAMPLE_LIMIT = 20 REST reads, no GraphQL.
+        gh_log = self.home / "gh.log"
+        merged_25 = [
+            {"number": 800 + i, "title": f"feat: pr {i}", "url": f"https://example.test/pull/{800 + i}",
+             "createdAt": mins_ago(60 + i), "mergedAt": mins_ago(10 + i), "closingIssuesReferences": []}
+            for i in range(25)
+        ]
+        self.github({
+            "mingster/dotfiles": {"pr merged": merged_25},
+            "comments": {
+                f"mingster/dotfiles#{800 + i}": [
+                    {"created_at": mins_ago(12 + i), "body": "Review: PASS head=1111111111111111111111111111111111111111 model=opus"}
+                ]
+                for i in range(25)
+            },
+        })
+        cap_25 = self.section(self.brief(CLEAN, FAKE_GH_LOG=str(gh_log)), "Fleet capacity and bottlenecks")
+        self.assertIn("PR stage latency (24h, n=20):", cap_25)
+        api_calls = [line for line in gh_log.read_text().splitlines() if line.startswith("api ")]
+        self.assertEqual(len(api_calls), 20)
+        self.assertFalse(any("graphql" in line for line in gh_log.read_text().splitlines()))
+
+        # Budget exhaustion during comment reads degrades cleanly with explicit partial/unknown notes.
+        self.github({
+            "sleep_api": 0.25,
+            "mingster/dotfiles": {
+                "pr merged": merged_25[:4],
+                "pr open": [
+                    {"number": 950, "title": "open a", "url": "https://example.test/pull/950",
+                     "headRefName": "dev/950", "mergeable": "MERGEABLE", "createdAt": mins_ago(40), "isDraft": False},
+                ],
+            },
+            "comments": {
+                "mingster/dotfiles#800": [
+                    {"created_at": mins_ago(12), "body": "Review: PASS head=1111111111111111111111111111111111111111 model=opus"}
+                ],
+            },
+        })
+        text_budget = self.brief(CLEAN, SELF_REGRESSION_GH_BUDGET="0.4")
+        cap_budget = self.section(text_budget, "Fleet capacity and bottlenecks")
+        self.assertIn("limit for gh was used up", self.section(text_budget, "Degraded mode"))
+        self.assertRegex(cap_budget, r"PR stage latency \(24h.*(?:partial: \d+ unread|unknown, PR comments could not be read)")
+        self.assertIn("Open PRs awaiting close (>10m): unknown, PR comments could not be read", cap_budget)
+
+        # Total gh api error on comments -> unknown + degraded mode, never false clean.
+        self.github({
+            "fail_api": ["*"],
+            "mingster/dotfiles": {
+                "pr merged": merged_25[:2],
+                "pr open": [
+                    {"number": 951, "title": "open b", "url": "https://example.test/pull/951",
+                     "headRefName": "dev/951", "mergeable": "MERGEABLE", "createdAt": mins_ago(40), "isDraft": False},
+                ],
+            },
+        })
+        text_err = self.brief(CLEAN)
+        cap_err = self.section(text_err, "Fleet capacity and bottlenecks")
+        self.assertIn("PR stage latency (24h): unknown, PR comments could not be read (HTTP 502: Bad Gateway).", cap_err)
+        self.assertIn("Open PRs awaiting close (>10m): unknown, PR comments could not be read (1 open PRs unread).", cap_err)
+        self.assertIn("PR comments were not read for 3 PR(s)", self.section(text_err, "Degraded mode"))
 
 
 if __name__ == "__main__":
