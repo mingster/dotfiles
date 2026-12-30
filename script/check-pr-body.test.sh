@@ -256,6 +256,133 @@ if [ "$rc" -eq 1 ] && grep -qF "shared: caller only" <<<"$refusal_line" && ! gre
   ok "bare Readers: item before sibling metadata labels still fails without flagging sibling labels"; else bad "readers bare sibling (rc=$rc, $out)"; fi
 rm -f "$TMP/py-top-level.diff" "$TMP/readers-sibling.md" "$TMP/readers-bare-sibling.md"
 
+# #3308: when the target checkout has bin/check-mobile-parity.ts (or web/bin/check-mobile-parity.ts),
+# bun is installed, and the diff touches mobile or Store Admin paths, check-pr-body.sh runs it on the draft body.
+mkdir -p "$TMP/bun-bin"
+cat >"$TMP/bun-bin/bun" <<EOS
+#!/usr/bin/env bash
+printf '%s | %s\n' "\$PWD" "\$*" >>"$TMP/bun.log"
+script_arg=\${1:-}
+[ "\$script_arg" = "bin/check-mobile-parity.ts" ] || { echo "unexpected script: \$script_arg" >&2; exit 2; }
+base_arg="" head_arg="" body_arg=""
+shift
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    --base) base_arg=\${2:-}; shift 2 ;;
+    --head) head_arg=\${2:-}; shift 2 ;;
+    --body) body_arg=\${2:-}; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "\$base_arg" ] && [ "\$head_arg" = "HEAD" ] && [ -f "\$body_arg" ] || { echo "missing flags" >&2; exit 2; }
+if grep -qE '^Mobile parity: (paired|deferred) #[0-9]+[[:space:]]*\$' "\$body_arg"; then
+  echo "Mobile parity line found"
+  exit 0
+fi
+echo "web-only does not cover ios/App/Model.swift: this change touches mobile code." >&2
+exit 1
+EOS
+chmod +x "$TMP/bun-bin/bun"
+PATH_WITH_BUN="$TMP/bun-bin:$PATH"
+PATH_NO_BUN=$(python3 -c 'import os; print(":".join(d for d in os.environ["PATH"].split(":") if d and not os.path.isfile(os.path.join(d, "bun"))))')
+
+gp() { git -C "$TMP/parity-repo" -c user.name=t -c user.email=t@example.test "$@" >/dev/null 2>&1; }
+git init -q --bare "$TMP/parity-origin.git"
+git init -q -b main "$TMP/parity-repo"
+mkdir -p "$TMP/parity-repo/docs" "$TMP/parity-repo/web"
+echo "base" >"$TMP/parity-repo/docs/notes.md"
+gp add -A; gp commit -m base; gp remote add origin "$TMP/parity-origin.git"; gp push origin main; gp fetch origin
+parity_base=$(git -C "$TMP/parity-repo" rev-parse origin/main)
+
+{ cat "$TMP/good.md"; printf '\nMobile parity: web-only (wrong for mobile)\n'; } >"$TMP/parity-bad.md"
+{ cat "$TMP/good.md"; printf '\nMobile parity: deferred #99\n'; } >"$TMP/parity-good.md"
+
+# Negative path 1: mobile diff without check-mobile-parity.ts skips cleanly without invoking bun.
+gp checkout -b ios-change
+mkdir -p "$TMP/parity-repo/ios/App"
+echo "struct Model {}" >"$TMP/parity-repo/ios/App/Model.swift"
+gp add -A; gp commit -m "add ios model"
+: >"$TMP/bun.log"
+out=$(PATH="$PATH_WITH_BUN" bash "$SCRIPT" --repo-dir "$TMP/parity-repo" "$TMP/parity-bad.md" 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && [ ! -s "$TMP/bun.log" ]; then
+  ok "mobile diff in repo without check-mobile-parity.ts skips without invoking bun"
+else
+  bad "no parity script (rc=$rc, out=$out, bun=$(cat "$TMP/bun.log"))"
+fi
+
+# Negative path 2: checker present, diff touches only unrelated files -> skips without invoking bun.
+gp checkout -b docs-only origin/main
+mkdir -p "$TMP/parity-repo/bin"
+echo "// stub" >"$TMP/parity-repo/bin/check-mobile-parity.ts"
+echo "updated" >>"$TMP/parity-repo/docs/notes.md"
+gp add -A; gp commit -m "docs only"
+: >"$TMP/bun.log"
+out=$(PATH="$PATH_WITH_BUN" bash "$SCRIPT" --repo-dir "$TMP/parity-repo" "$TMP/parity-bad.md" 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && [ ! -s "$TMP/bun.log" ]; then
+  ok "unrelated diff with check-mobile-parity.ts skips without invoking bun"
+else
+  bad "unrelated diff (rc=$rc, out=$out, bun=$(cat "$TMP/bun.log"))"
+fi
+
+# Positive fail + pass paths with bin/check-mobile-parity.ts (and relative body path + before gh call).
+gp checkout ios-change
+mkdir -p "$TMP/parity-repo/bin"
+echo "// stub" >"$TMP/parity-repo/bin/check-mobile-parity.ts"
+gp add bin/check-mobile-parity.ts; gp commit -m "add parity script"
+: >"$TMP/bun.log"
+: >"$TMP/gh.args"
+out=$(cd "$TMP" && PATH="$PATH_WITH_BUN" bash "$SCRIPT" --repo-dir "$TMP/parity-repo" parity-bad.md 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && grep -qF "web-only does not cover ios/App/Model.swift" <<<"$out" \
+  && grep -qF "$TMP/parity-repo | bin/check-mobile-parity.ts --base $parity_base --head HEAD --body $TMP/parity-bad.md" "$TMP/bun.log" \
+  && [ ! -s "$TMP/gh.args" ]; then
+  ok "mobile diff with invalid Mobile parity fails with checker error before gh call"
+else
+  bad "mobile fail (rc=$rc, out=$out, bun=$(cat "$TMP/bun.log"), gh=$(cat "$TMP/gh.args"))"
+fi
+
+: >"$TMP/bun.log"
+out=$(cd "$TMP" && PATH="$PATH_WITH_BUN" bash "$SCRIPT" --repo-dir "$TMP/parity-repo" parity-good.md 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && [ -z "$out" ] && [ -s "$TMP/bun.log" ]; then
+  ok "mobile diff with valid Mobile parity passes cleanly"
+else
+  bad "mobile pass (rc=$rc, out=$out, bun=$(cat "$TMP/bun.log"))"
+fi
+
+# Subdirectory --repo-dir still resolves the repo root's bin/check-mobile-parity.ts.
+: >"$TMP/bun.log"
+out=$(PATH="$PATH_WITH_BUN" bash "$SCRIPT" --repo-dir "$TMP/parity-repo/web" "$TMP/parity-bad.md" 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && grep -qF "web-only does not cover ios/App/Model.swift" <<<"$out"; then
+  ok "--repo-dir pointing to a subdir still invokes root bin/check-mobile-parity.ts"
+else
+  bad "subdir repo-dir (rc=$rc, out=$out)"
+fi
+
+# Negative path 3: bun absent from PATH skips cleanly.
+out=$(PATH="$PATH_NO_BUN" bash "$SCRIPT" --repo-dir "$TMP/parity-repo" "$TMP/parity-bad.md" 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ok "missing bun skips mobile-parity check cleanly" || bad "no bun (rc=$rc, out=$out)"
+
+# Fallback layout web/bin/check-mobile-parity.ts + Store Admin path (web/src/actions/storeAdmin/*).
+gp checkout -b store-admin origin/main
+mkdir -p "$TMP/parity-repo/web/bin" "$TMP/parity-repo/web/src/actions/storeAdmin"
+echo "// stub" >"$TMP/parity-repo/web/bin/check-mobile-parity.ts"
+echo "export const x = 1;" >"$TMP/parity-repo/web/src/actions/storeAdmin/save.ts"
+gp add -A; gp commit -m "storeAdmin action"
+: >"$TMP/bun.log"
+out=$(PATH="$PATH_WITH_BUN" bash "$SCRIPT" --repo-dir "$TMP/parity-repo" "$TMP/parity-bad.md" 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && grep -qF "web-only does not cover" <<<"$out" \
+  && grep -qF "$TMP/parity-repo/web | bin/check-mobile-parity.ts --base $parity_base --head HEAD --body $TMP/parity-bad.md" "$TMP/bun.log"; then
+  ok "Store Admin diff with web/bin/check-mobile-parity.ts refuses invalid body"
+else
+  bad "storeAdmin fail (rc=$rc, out=$out, bun=$(cat "$TMP/bun.log"))"
+fi
+: >"$TMP/bun.log"
+out=$(PATH="$PATH_WITH_BUN" bash "$SCRIPT" --repo-dir "$TMP/parity-repo" "$TMP/parity-good.md" 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && [ -s "$TMP/bun.log" ]; then
+  ok "Store Admin diff with web/bin/check-mobile-parity.ts passes valid body"
+else
+  bad "storeAdmin pass (rc=$rc, out=$out, bun=$(cat "$TMP/bun.log"))"
+fi
+
 run "$TMP/missing.md"
 [ "$rc" -eq 2 ] && ok "a missing file is a usage error" || bad "missing file (rc=$rc)"
 run
