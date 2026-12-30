@@ -1,0 +1,1 @@
+- Update `docs/agents/fleet-watch.md` and the `script/fleet-watch.py` `--help` docstring to match `floor_wave_start_cost`, `pr_close_start_fits`, and `babysit.per_pass_cap` (default 8) (#3284).
