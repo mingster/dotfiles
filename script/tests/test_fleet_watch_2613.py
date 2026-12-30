@@ -87,37 +87,44 @@ class BacklogSweep(unittest.TestCase):
     def brief(self):
         return Path(arg(self.starts[0], '--spec')).read_text(encoding='utf-8')
 
-    def test_the_brief_names_the_four_holds_and_leaves_held_issues_alone(self):
-        self.run_pass()
-        for part in ('`blocked`', '`deferred`', '`tracking`', '`owner`', 'Refs #0', 'Setup: none',
-                     '## Allowed files\nNone', 'No other issue that was open before this run was changed',
-                     'Do not answer an owner decision'):
-            self.assertIn(part, self.brief())
-
-    def test_the_brief_has_the_pm_group_relabel_and_close_finished_parents(self):  # #3273
+    def test_the_brief_names_the_four_holds_and_pm_authority_limits(self):
         self.run_pass()
         text = self.brief()
-        for part in ('gh issue list --state open', 'issue-label-gate.sh --apply', 'Fold small fixes that touch the same files into one issue',
-                     'Never add `Blocked by` or `blocked` for a file overlap alone', 'at least 15 `ready-for-agent` issues that can run side by side',
+        for part in ('`blocked`', '`deferred`', '`tracking`', '`owner`', 'Refs #0', 'Setup: none',
+                     '## Allowed files\nNone', 'issue-label-gate.sh',
+                     'Never answer an owner question', 'never mark an intent Accepted'):
+            self.assertIn(part, text)
+
+    def test_the_brief_has_the_pm_group_relabel_and_close_finished_parents(self):  # #3273, #3337
+        self.run_pass()
+        text = self.brief()
+        for part in ('gh issue list --state open', 'issue-label-gate.sh --apply',
+                     'unstarted `size:S` or copy only issues that share a file into one issue',
+                     'Never add `Blocked by` or `blocked` for a file overlap alone',
+                     'at least 15 `ready-for-agent` issues that can run side by side',
                      'Close a `tracking` parent epic when every child is closed'):
             self.assertIn(part, text)
 
-    def test_the_brief_refills_from_two_sources_up_to_the_target_behind_both_checks(self):  # #2943, #3037
+    def test_the_brief_refills_from_three_sources_up_to_the_target_behind_both_checks(self):  # #2943, #3037, #3337
         self.run_pass()
         text = self.brief()
-        for part in ('Ready supply is 0', 'The target is 24', 'at most 24 tickets', '5 to 6 groups', 'share that one limit of 24'):
+        for part in ('Ready supply is 0', 'under the floor of 15', 'The target is 24', 'at most 24 tickets',
+                     '5 to 6 groups', 'share that one limit of 24'):
             self.assertIn(part, text)
         self.assertNotIn('{', text)
         promote, rest = text.split('## Job 1a:')[1].split('## Job 1b:')
-        file_new = rest.split('## Job 2:')[0]
-        for job in (promote, file_new):
+        file_new, rest2 = rest.split('## Job 1c:')
+        slice_parents = rest2.split('## Job 2:')[0]
+        for job in (promote, file_new, slice_parents):
             for part in ('brief-lint.sh --issue-body', 'check-issue-overlap.sh', 'swap `needs-triage` for `ready-for-agent`'):
                 self.assertIn(part, job)
         for part in ('labeled `needs-triage`', 'root cause is concrete', 'needs no owner product decision',
                      'Leave an ambiguous issue, or one that needs a product decision, as it is'):
             self.assertIn(part, promote)
-        for part in ('says Accepted', 'says Shipped', 'file nothing', 'Never invent work'):
+        for part in ('`intent.md` is Accepted', 'says Shipped', '2026-12-31', 'file nothing', 'Never invent work'):
             self.assertIn(part, file_new)
+        for part in ('git log origin/main', 'closed issues', 'tick the item', 'one `owner` child issue per parent'):
+            self.assertIn(part, slice_parents)
         self.assertIn('Refill: nothing left', text)
 
     def test_the_brief_target_never_ends_under_a_raised_floor(self):  # #2943

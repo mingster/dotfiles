@@ -632,7 +632,7 @@ else
   bad "R16(4): mixed span and plain <pr> (ec=$ec, out=$out)"
 fi
 
-# R16(4) rework: real _BACKLOG_SWEEP_BRIEF from fleet-watch.py with placeholders filled passes.
+# R16(4) rework: real backlog_sweep_brief from fleet-watch.py with placeholders filled passes.
 sweep_brief_file="$tmp/r16-fleet-sweep.md"
 python3 - "$root/script/fleet-watch.py" "$sweep_brief_file" <<'PY'
 import importlib.util, pathlib, sys
@@ -641,15 +641,15 @@ spec = importlib.util.spec_from_file_location('fleet_watch_ro', fw_path)
 fw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fw)
 pathlib.Path(out_path).write_text(
-    fw._BACKLOG_SWEEP_BRIEF.format(supply=5, target=24, room=19),
+    fw.backlog_sweep_brief({}, 5),
     encoding='utf-8',
 )
 PY
 run_lint "$sweep_brief_file"
 if [ "$ec" -eq 0 ] && [ -z "$out" ]; then
-  ok "R16(4): real _BACKLOG_SWEEP_BRIEF from fleet-watch.py passes"
+  ok "R16(4): real backlog_sweep_brief from fleet-watch.py passes"
 else
-  bad "R16(4): real _BACKLOG_SWEEP_BRIEF from fleet-watch.py (ec=$ec, out=$out, err=$err)"
+  bad "R16(4): real backlog_sweep_brief from fleet-watch.py (ec=$ec, out=$out, err=$err)"
 fi
 
 # R16(4) rework: issue #3182 Acceptance text (placeholders inside inline code spans) has no unresolved placeholder error.
