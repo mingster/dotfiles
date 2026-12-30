@@ -1539,9 +1539,9 @@ if [ "$ec" -eq 1 ] && [[ "$out" == "$size_msg"* ]]; then ok; else bad "2434: Siz
 bash "$lint" --issue-body --labels >/dev/null 2>&1
 if [ $? -eq 2 ]; then ok; else bad "2434: --labels with no value is a usage error"; fi
 
-# 2714, 3182 (R15). App UI files require UI-MOCKUP: PASS or UX reviewed: (Sales reviewed: cannot bypass); wording files accept Sales reviewed:.
+# 2714, 3182 (R15), 3291. App UI files require UI-MOCKUP: PASS or UX reviewed: (Sales reviewed: cannot bypass); wording/locale files require bot:sales-agent or explicit exempt.
 app_ui_msg='brief-lint: App UI brief requires UI-MOCKUP: PASS or UX reviewed: exempt (<reason>) (Sales reviewed: does not satisfy UI review)'
-sales_msg='brief-lint: UI/wording brief requires Sales review (add Sales reviewed: or UI-MOCKUP: PASS)'
+sales_msg='brief-lint: wording/locale brief must be reviewed by bot:sales-agent by default (add Sales reviewed: Yes (bot:sales-agent <date>) or Sales reviewed: exempt (<reason>))'
 phone2714='## Phone\n- [ ] Screenshot the page at 390x844.\n'
 s2714() { # <allowed path> <sales line> [type/role head]
   g2434 "- $1" 'it works.' "$phone2714\nSimulator: no\nMobile parity: paired #1\n$2\n" "${3:-}"
@@ -1555,27 +1555,51 @@ for f in web/src/app/page.tsx 'web/src/app/(store)/page.tsx' 'src/Widget.tsx (on
   if [ "$ec" -eq 1 ] && [ "$out" = "$app_ui_msg" ]; then ok; else bad "2714: $f issue body without UX review fails (ec=$ec, out=$out)"; fi
 done
 for f in web/src/app/i18n/locales/en/translation.json locales/tw/translation.json \
-  web/locales/tw.json translation.json ios/App/Localizable.xcstrings app/src/main/res/values/strings.xml web/content/marketing.json; do
+  web/locales/tw.json translation.json ios/App/Localizable.xcstrings app/src/main/res/values/strings.xml \
+  app/src/main/res/values-ja/strings_store.xml web/content/marketing.json; do
   s2714 "$f" ''
   g_run
   if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2714: $f without a Sales line fails (ec=$ec, out=$out)"; fi
   g_run --issue-body --labels 'ready-for-agent,role:dev'
   if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2714: $f issue body without a Sales line fails (ec=$ec, out=$out)"; fi
 done
-for line in 'Sales reviewed: Yes (sales-marketing 2026-12-20)' '- **Sales reviewed:** Yes (bot:sales-agent)' 'Sales reviewed: exempt (pure logic fix, zero UI or wording change)'; do
+for line in 'Sales reviewed: Yes (bot:sales-agent 2026-12-30)' 'Sales reviewed: Yes (sales-marketing 2026-12-20)' \
+  '- **Sales reviewed:** Yes (bot:sales-agent)' 'Sales reviewed: exempt (single-locale owner verbatim only)' \
+  'Sales reviewed: exempt (pure logic fix, zero UI or wording change)' 'Sales reviewed: exempt (僅限繁中原文)'; do
   s2714 web/locales/en/translation.json "$line"
   g_run
-  if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2714: '$line' passes for wording file (ec=$ec, out=$out)"; fi
+  if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2714/3291: '$line' passes for wording file (ec=$ec, out=$out)"; fi
   s2714 web/src/app/page.tsx "$line"
   g_run
   if [ "$ec" -eq 1 ] && [ "$out" = "$app_ui_msg" ]; then ok; else bad "3182: '$line' cannot bypass UX review for App UI (ec=$ec, out=$out)"; fi
 done
+# 3291: wording/locale briefs reject self-stamped Sales reviewed: lines (e.g. owner or coordinator hand-translated) and placeholders.
+for line in 'Sales reviewed: owner 2026-12-30' 'Sales reviewed: Yes (coordinator hand-translated)' \
+  'Sales reviewed: Yes (owner 2026-12-30)' 'Sales reviewed: Yes' 'Sales reviewed: bot:sales-agent' \
+  'Sales reviewed: exempt' 'Sales reviewed: exempt ()' 'Sales reviewed: exempt (TBD)' 'Sales reviewed: exempt (pending)' \
+  'Sales reviewed: No' 'Sales reviewed: TBD' '```\nSales reviewed: Yes (bot:sales-agent 2026-12-30)\n```'; do
+  s2714 web/locales/en/translation.json "$line"
+  g_run
+  if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "3291: '$line' must fail on wording brief (ec=$ec, out=$out)"; fi
+  g_run --issue-body --labels 'ready-for-agent,role:dev'
+  if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "3291: '$line' must fail on wording issue body (ec=$ec, out=$out)"; fi
+done
+# 3291: combined App UI + locale brief requires both UX review and bot:sales-agent review (cannot bypass via UI-MOCKUP: PASS or owner stamp).
+g2434 '- web/src/app/page.tsx\n- web/locales/en/translation.json' 'it works.' \
+  "$phone2714\nSimulator: no\nMobile parity: paired #1\nUI-MOCKUP: PASS\nSales reviewed: owner 2026-12-30\n"
+g_run
+if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "3291: UI+locale brief with owner Sales stamp fails (ec=$ec, out=$out)"; fi
+g2434 '- web/src/app/page.tsx\n- web/locales/en/translation.json' 'it works.' \
+  "$phone2714\nSimulator: no\nMobile parity: paired #1\nUI-MOCKUP: PASS\nSales reviewed: Yes (bot:sales-agent 2026-12-30)\n"
+g_run
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "3291: UI+locale brief with UI-MOCKUP: PASS and bot:sales-agent passes (ec=$ec, out=$out)"; fi
 for line in 'UI-MOCKUP: PASS' '- `UI-MOCKUP: PASS` (issue comment)'; do
-  for f in web/src/app/page.tsx web/locales/en/translation.json; do
-    s2714 "$f" "$line"
-    g_run
-    if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2714: '$line' passes for $f (ec=$ec, out=$out)"; fi
-  done
+  s2714 web/src/app/page.tsx "$line"
+  g_run
+  if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2714: '$line' passes for web/src/app/page.tsx (ec=$ec, out=$out)"; fi
+  s2714 web/locales/en/translation.json "$line"
+  g_run
+  if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "3291: '$line' alone does not bypass bot:sales-agent for wording file (ec=$ec, out=$out)"; fi
 done
 # A line that is empty, says no, or has no reason is not a review, and neither is a fence, a to-do or PASS+TWEAKS.
 for line in 'Sales reviewed:' 'Sales reviewed: TBD' 'Sales reviewed: pending' 'Sales reviewed: No' 'Sales reviewed: exempt' 'Sales reviewed: exempt ()' 'UI-MOCKUP: PASS+TWEAKS' \
@@ -1597,13 +1621,11 @@ g_run --issue-body --labels 'role:ux,ready-for-agent'
 if [ "$ec" -eq 1 ] && [ "$out" = "$app_ui_msg" ]; then ok; else bad "2794: role:ux issue body fails without UX review (ec=$ec, out=$out)"; fi
 for line in 'UX reviewed: Yes (ux-uat 2026-12-21)' '- **UX reviewed:** Yes (ux-uat)' 'UX reviewed: exempt (pure logic fix, zero UI or wording change)' \
   'UI-MOCKUP: PASS'; do
-  for f in web/src/app/page.tsx web/locales/en/translation.json; do
-    s2714 "$f" "$line"
-    g_run
-    if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2794: '$line' passes for $f (ec=$ec, out=$out)"; fi
-    g_run --issue-body --labels 'role:ux,ready-for-agent'
-    if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2794: '$line' passes for role:ux $f (ec=$ec, out=$out)"; fi
-  done
+  s2714 web/src/app/page.tsx "$line"
+  g_run
+  if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2794: '$line' passes for web/src/app/page.tsx (ec=$ec, out=$out)"; fi
+  g_run --issue-body --labels 'role:ux,ready-for-agent'
+  if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2794: '$line' passes for role:ux web/src/app/page.tsx (ec=$ec, out=$out)"; fi
 done
 for line in 'UX reviewed:' 'UX reviewed: TBD' 'UX reviewed: pending' 'UX reviewed: No' 'UX reviewed: exempt' 'UX reviewed: exempt ()' \
   'UX reviewed: not yet' '```\nUX reviewed: Yes (ux-uat)\n```'; do
@@ -1756,7 +1778,7 @@ b3058() { # <label> <entry the message names, empty to pass> ; lints the brief i
     else bad "3058: $1 ($mode) fails naming '$2' (ec=$ec, out=$out)"; fi
   done
 }
-ui3058="$phone2714\nUI-MOCKUP: PASS\nMobile parity: paired #1\n"
+ui3058="$phone2714\nUI-MOCKUP: PASS\nSales reviewed: Yes (bot:sales-agent 2026-12-30)\nMobile parity: paired #1\n"
 for f in 'web/src/app/i18n/locales/{tw,en,jp}/translation.json' 'src/{a,b}.ts' '{src,lib}/a.ts' 'docs/part{1..3}.md' 'src/{a..c}/x.ts' 'src/{a,{b,c}}.ts' \
   'locales/{tw, en, jp}/translation.json' 'src/[storeId]/{page,layout}.tsx' 'src/{slug}/{a,b}.ts'; do
   want=$f

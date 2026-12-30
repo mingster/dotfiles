@@ -79,6 +79,9 @@
 #   Context/Out of scope fail closed; DELTA walk briefs exceeding scope cap emit a warning on stderr.
 #   R17: a brief adding a new Store Admin route requires all 5 Store Admin route registry files in Allowed files;
 #   when the target repo has .agents/brief-lint-extra.sh, brief-lint.sh runs it and fails closed on non-zero exit.
+# #3291: wording/locale briefs (locales/, .xcstrings, strings*.xml, translation.json, marketing.json) require
+#   "Sales reviewed: Yes (...bot:sales-agent...)" / "Sales reviewed: Yes (...sales-marketing...)" or
+#   "Sales reviewed: exempt (<reason>)"; self-stamped lines such as "Sales reviewed: owner ..." fail closed.
 # Usage: brief-lint.sh [--issue-body [--labels <csv>]] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
 set -euo pipefail
 
@@ -464,7 +467,7 @@ function app_ui_path(t) {
 
 function wording_path(t) {
   if (t ~ /(^|\/)(tests?|__tests__)(\/|$)/ || t ~ /\.(test|spec)\./) return 0
-  return (t ~ /(^|\/)locales(\/(.*\.json)?)?$/ || t ~ /(^|[\/}])(translation|marketing)\.json$/ || t ~ /\.xcstrings$/ || t ~ /(^|\/)strings\.xml$/)
+  return (t ~ /(^|\/)locales(\/|$)/ || t ~ /(^|[\/}])(translation|marketing)\.json$/ || t ~ /\.xcstrings$/ || t ~ /(^|\/)strings[^\/]*\.xml$/)
 }
 
 # #2714, #2794, #3182 (R15) UX review line (UI-MOCKUP: PASS or UX reviewed: with a real answer).
@@ -480,16 +483,33 @@ function ux_review_line(line,    v) {
   return (v != "" && v != "exempt" && v !~ /^(no|not|none|n a|tbd|todo|pending)( |$)/)
 }
 
-# #2714, #3182 (R15) Sales review line (valid for wording/marketing files, never bypasses App UI review).
-function sales_only_line(line,    v) {
+# #2714, #3182 (R15), #3291 Sales review line (valid for wording/locale files, never bypasses App UI review).
+# Requires "Sales reviewed: Yes (...bot:sales-agent...)" / "Sales reviewed: Yes (...sales-marketing...)"
+# or "Sales reviewed: exempt (<reason>)". Rejects self-stamped lines such as "Sales reviewed: owner ...".
+function sales_only_line(line,    raw, inner, clean) {
   gsub(/[*`]/, "", line)
   sub(/^[[:space:]]*(-[[:space:]]+)?/, "", line)
   if (line !~ /^Sales reviewed:/) return 0
-  v = tolower(line)
-  sub(/^sales reviewed:/, "", v)
-  gsub(/[^a-z0-9]+/, " ", v)
-  gsub(/^ | $/, "", v)
-  return (v != "" && v != "exempt" && v !~ /^(no|not|none|n a|tbd|todo|pending)( |$)/)
+  raw = tolower(line)
+  sub(/^sales reviewed:[[:space:]]*/, "", raw)
+  sub(/[[:space:].;]+$/, "", raw)
+  if (raw ~ /^yes[[:space:]]*\(.*\)/) {
+    inner = raw
+    sub(/^yes[[:space:]]*\(/, "", inner)
+    sub(/\)[^)]*$/, "", inner)
+    return (inner ~ /(^|[^a-z0-9_:-])(bot:sales-agent|sales-marketing)([^a-z0-9_:-]|$)/)
+  }
+  if (raw ~ /^exempt[[:space:]]*\(.*\)/) {
+    inner = raw
+    sub(/^exempt[[:space:]]*\(/, "", inner)
+    sub(/\)[^)]*$/, "", inner)
+    clean = inner
+    gsub(/[[:space:][:punct:]]/, "", clean)
+    if (clean == "") return 0
+    if (clean ~ /^(tbd|todo|pending|none|na)$/) return 0
+    return 1
+  }
+  return 0
 }
 
 # #3182 (R15) Threat model line for Role: secops-finops briefs.
@@ -957,12 +977,14 @@ END {
   if (role_word == "secops-finops" && kind != "verify" && !has_threat_model) {
     print "brief-lint: secops-finops brief requires a Threat model: line"; rc = 1
   }
-  # R15(3): App UI files require UI-MOCKUP: PASS or UX reviewed: exempt (Sales reviewed: cannot bypass UI review).
+  # R15(3), #3291: App UI files require UI-MOCKUP: PASS or UX reviewed: (Sales reviewed: cannot bypass UI review);
+  # wording/locale files require Sales reviewed: Yes (...bot:sales-agent...|...sales-marketing...) or Sales reviewed: exempt (<reason>).
   sales_scope = (need_refs == 1 || (("ready-for-agent" in has_label) && (("role:dev" in has_label) || ("role:growth" in has_label) || ("role:ux" in has_label))))
   if (app_ui_work && sales_scope && !has_ux_review) {
     print "brief-lint: App UI brief requires UI-MOCKUP: PASS or UX reviewed: exempt (<reason>) (Sales reviewed: does not satisfy UI review)"; rc = 1
-  } else if (wording_work && sales_scope && !(has_ux_review || has_sales_review)) {
-    print "brief-lint: UI/wording brief requires Sales review (add Sales reviewed: or UI-MOCKUP: PASS)"; rc = 1
+  }
+  if (wording_work && sales_scope && !has_sales_review) {
+    print "brief-lint: wording/locale brief must be reviewed by bot:sales-agent by default (add Sales reviewed: Yes (bot:sales-agent <date>) or Sales reviewed: exempt (<reason>))"; rc = 1
   }
   # R15(2): all UI briefs (not only storeAdmin) require Mobile parity:.
   if (kind == "build" && !exempt && !canned_brief && !has_parity) {
