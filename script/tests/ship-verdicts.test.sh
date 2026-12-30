@@ -623,6 +623,65 @@ gh pr comment "$so_pr" --repo example/repo --body "verified safe: replay window 
 verified safe: rounding uses integer minor units" >/dev/null
 run_ship --repo example/repo --pr "$so_pr"; so_expect "secops PASS+NOTES with Notes header merges after 2 answers" merged
 
+# #3303: PASS+NOTES items already containing inline verified safe: <evidence> or #<issue> count as addressed.
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Verified all checks locally.
+- Summary bullet 1
+- Summary bullet 2
+
+Notes:
+1. Retry backoff limit: Verified Safe: bounded to 3 in unit test
+2. Error copy wording tracked in #1234
+3. Wrapped note check
+   verified safe: covered by fixture" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES with all Notes items inline-addressed merges with zero later comments" merged
+
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Verified locally.
+- Summary bullet
+
+Notes:
+1. Retry backoff limit (verified safe: bounded to 3 in unit test)
+2. Follow up on error copy wording" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES with 1 inline-addressed and 1 unaddressed note refuses with 1" refused 'PASS+NOTES has 1 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: copy matches spec" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES with 1 remaining unaddressed note merges after 1 later comment" merged
+
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Notes:
+1. Confirm retry limit
+2. Confirm error wording" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES with 2 unaddressed notes and 0 later comments still refuses" refused 'PASS+NOTES has 2 note(s), only 0 addressed'
+
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Notes:
+- Empty evidence: verified safe:   " >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES with bare inline verified safe: without evidence still refuses" refused 'PASS+NOTES has 1 note(s), only 0 addressed'
+
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+- Retry limit: verified safe: bounded to 3 in unit test
+- Error wording tracked in #1234" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES fallback lines all inline-addressed merge with zero later comments" merged
+
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+- Retry limit: verified safe: bounded to 3 in unit test
+- Follow up on error wording" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES fallback with 1 inline-addressed and 1 unaddressed line refuses with 1" refused 'PASS+NOTES has 1 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "tracked in #1235" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES fallback merges after 1 later comment for remaining line" merged
+
 rm -rf "$so_dir"
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

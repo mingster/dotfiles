@@ -1,0 +1,1 @@
+- `script/ship.sh`: `check_pass_notes_addressed` treats `PASS+NOTES` note items and fallback lines already containing inline `verified safe: <evidence>` or `#<issue>` as addressed, requiring later comments only for remaining unaddressed notes (#3303).

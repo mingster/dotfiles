@@ -704,10 +704,11 @@ load_newest_verdict() {
     | to_entries | reverse[] | .key, .value.f, .value.l, .value.tag' <<<"$info")
 }
 
-# R19: when a Verdict is PASS+NOTES and carries notes, every note must be addressed in non-minimized,
+# R19: when a Verdict is PASS+NOTES and carries notes, every unaddressed note must be answered in non-minimized,
 # non-receipt PR comment(s) posted after that Verdict, each with "verified safe: <evidence>" or "#<issue>".
-# With a notes header, count only items in the notes section(s) up to the next markdown heading or end;
-# fall back to counting all non-empty non-metadata lines when no notes header exists or its section is empty (#3236).
+# Note items (or fallback lines) that already carry inline "verified safe: <evidence>" or "#<issue>" count as
+# addressed (#3303). With a notes header, count only items in the notes section(s) up to the next markdown heading
+# or end; fall back to counting non-empty non-metadata lines when no notes header exists or its section is empty (#3236).
 check_pass_notes_addressed() { # <comment_idx> <label>
   local idx=$1 label=$2 reason=""
   [ -n "$idx" ] || return 0
@@ -739,6 +740,17 @@ notes_heading_re = re.compile(
 item_re = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])\s+\S")
 hr_re = re.compile(r"^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$")
 fence_re = re.compile(r"^(`{3,}|~{3,})")
+receipt_re = re.compile(r"^(Checks:|Review:|Verdict:|Countersign:)")
+verified_re = re.compile(r"\bverified safe:\s*\S", re.I)
+issue_re = re.compile(r"(?:^|[\s(,:;\[])#[1-9][0-9]*\b")
+
+
+def is_line_addressed(s):
+    return bool(s and (verified_re.search(s) or issue_re.search(s)))
+
+
+def is_item_addressed(item_lines):
+    return any(is_line_addressed(s) for s in item_lines)
 
 
 def is_notes_header(stripped):
@@ -767,19 +779,23 @@ def iter_with_fences(seq):
         yield raw, "text"
 
 
-def count_section(sec_lines):
+def extract_section_items(sec_lines):
     tagged = list(iter_with_fences(sec_lines))
     has_bullet = any(
         kind == "text" and raw.strip() and not hr_re.match(raw.strip()) and item_re.match(raw)
         for raw, kind in tagged
     )
     if not has_bullet:
-        return sum(
-            1 for raw, kind in tagged
-            if kind == "open"
-            or (kind == "text" and raw.strip() and not section_meta_re.match(raw.strip()) and not hr_re.match(raw.strip()))
-        )
-    count = 0
+        items = []
+        for raw, kind in tagged:
+            if kind == "open":
+                items.append([])
+            elif kind == "text":
+                s = raw.strip()
+                if s and not section_meta_re.match(s) and not hr_re.match(s):
+                    items.append([s])
+        return items
+    items = []
     top_indent = None
     in_item = False
     saw_blank = False
@@ -792,7 +808,7 @@ def count_section(sec_lines):
             continue
         if kind == "open":
             if not in_item or saw_blank:
-                count += 1
+                items.append([])
                 in_item = True
             saw_blank = False
             continue
@@ -803,15 +819,19 @@ def count_section(sec_lines):
             indent = len(mi.group(1).expandtabs(4))
             if top_indent is None or indent <= top_indent:
                 top_indent = indent
-                count += 1
+                items.append([s])
+            elif items:
+                items[-1].append(s)
             in_item = True
             saw_blank = False
             continue
         if not in_item or saw_blank:
-            count += 1
+            items.append([s])
             in_item = True
+        elif items:
+            items[-1].append(s)
         saw_blank = False
-    return count
+    return items
 
 
 sections = []
@@ -835,14 +855,16 @@ for raw, kind in iter_with_fences(lines):
 if cur is not None:
     sections.append(cur)
 
-note_count = sum(count_section(sec) for sec in sections)
-if note_count == 0:
-    note_count = sum(1 for raw in lines if raw.strip() and not meta_re.match(raw.strip()))
+section_items = [item for sec in sections for item in extract_section_items(sec)]
+if section_items:
+    note_count = sum(1 for item in section_items if not is_item_addressed(item))
+else:
+    note_count = sum(
+        1 for raw in lines
+        if raw.strip() and not meta_re.match(raw.strip()) and not is_line_addressed(raw.strip())
+    )
 if note_count == 0:
     sys.exit(0)
-receipt_re = re.compile(r"^(Checks:|Review:|Verdict:|Countersign:)")
-verified_re = re.compile(r"\bverified safe:\s*\S", re.I)
-issue_re = re.compile(r"(?:^|[\s(,:;\[])#[1-9][0-9]*\b")
 addressed = 0
 for c in comments[idx + 1:]:
     if c.get("isMinimized"):
@@ -852,8 +874,7 @@ for c in comments[idx + 1:]:
     if receipt_re.match(first):
         continue
     for raw in cbody.split("\n"):
-        s = raw.strip()
-        if s and (verified_re.search(s) or issue_re.search(s)):
+        if is_line_addressed(raw.strip()):
             addressed += 1
 if addressed < note_count:
     print(
