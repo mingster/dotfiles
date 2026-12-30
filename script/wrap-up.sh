@@ -4009,7 +4009,7 @@ sweep_browsers() {
       outside=''
       while IFS=$'\t' read -r _ cppid _ _ cmdl; do
         [ "$cppid" = "$pid" ] && is_any_browser "$cmdl" || continue
-        profile=$(browser_profile "$cmdl") || continue
+        profile=$(browser_profile "$cmdl") || { outside=1; continue; }
         is_temp_path "$profile" || outside=1
       done < "$tmp/procs"
       case "$cmd" in *--cdp*) [ -z "$run_active" ] || outside=1 ;; esac
@@ -4051,24 +4051,26 @@ terminal_host_hash() {
 is_orca_terminal_host() {
   local prefix
   case "$1" in
-    /*/daemon-host/macos/terminal-host-*/Contents/MacOS/orca-terminal-host|\
-    /*/daemon-host/macos/terminal-host-*/Contents/MacOS/orca-terminal-host\ *) ;;
-    *) return 1 ;;
+    /*/Library/Application\ Support/orca/daemon-host/macos/terminal-host-*/app.noindex/Orca\ Agents.app/Contents/MacOS/orca-terminal-host|\
+    /*/Library/Application\ Support/orca/daemon-host/macos/terminal-host-*/app.noindex/Orca\ Agents.app/Contents/MacOS/orca-terminal-host\ *|\
+    /*/Library/Application\ Support/orca/daemon-host/macos/terminal-host-*/app.noindex/Orca\ Agents.app/Contents/Resources/daemon/bin/orca-terminal-host|\
+    /*/Library/Application\ Support/orca/daemon-host/macos/terminal-host-*/app.noindex/Orca\ Agents.app/Contents/Resources/daemon/bin/orca-terminal-host\ *)
+      prefix=${1%%/Library/Application\ Support/orca/daemon-host/macos/terminal-host-*}
+      case "$prefix" in ''|*' '*|*$'\t'*) return 1 ;; esac
+      return 0 ;;
   esac
-  prefix=${1%%/daemon-host/macos/terminal-host-*}
-  case "$prefix" in /bin/*|/usr/bin/*|/sbin/*|/usr/sbin/*) return 1 ;; esac
-  return 0
+  return 1
 }
 is_orca_agents_daemon() {
   local prefix
   case "$1" in
-    /*/daemon-host/macos/terminal-host-*/Contents/MacOS/Orca\ Agents|\
-    /*/daemon-host/macos/terminal-host-*/Contents/MacOS/Orca\ Agents\ *) ;;
-    *) return 1 ;;
+    /*/Library/Application\ Support/orca/daemon-host/macos/terminal-host-*/app.noindex/Orca\ Agents.app/Contents/MacOS/Orca\ Agents|\
+    /*/Library/Application\ Support/orca/daemon-host/macos/terminal-host-*/app.noindex/Orca\ Agents.app/Contents/MacOS/Orca\ Agents\ *)
+      prefix=${1%%/Library/Application\ Support/orca/daemon-host/macos/terminal-host-*}
+      case "$prefix" in ''|*' '*|*$'\t'*) return 1 ;; esac
+      return 0 ;;
   esac
-  prefix=${1%%/daemon-host/macos/terminal-host-*}
-  case "$prefix" in /bin/*|/usr/bin/*|/sbin/*|/usr/sbin/*) return 1 ;; esac
-  return 0
+  return 1
 }
 sweep_terminal_hosts() {
   local pid ppid age started cmd host_hash newest_hash newest_age newest_is_agent is_agent now_line n_started n_cmd
@@ -4085,7 +4087,7 @@ sweep_terminal_hosts() {
     elif is_orca_terminal_host "$cmd"; then is_agent=0
     else continue; fi
     host_hash=$(terminal_host_hash "$cmd") || continue
-    case "$age" in ''|*[!0-9]*) return 0 ;; esac
+    case "$age" in ''|*[!0-9]*) echo 'Warning: unreadable age on Orca daemon-host process; skipping stale terminal-host sweep.' >&2; return 0 ;; esac
     if [ "$is_agent" -gt "$newest_is_agent" ] || { [ "$is_agent" -eq "$newest_is_agent" ] && { [ -z "$newest_age" ] || [ "$age" -lt "$newest_age" ]; }; }; then
       newest_is_agent=$is_agent; newest_age=$age; newest_hash=$host_hash
     fi

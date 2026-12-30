@@ -671,7 +671,8 @@ chmod +x "$tmp/bin/orca-3275" "$tmp/ps-3275" "$tmp/kill-3275"
 export FAKE_PS="$tmp/ps-3275-table" FAKE_CWDS="$fake/cwd" FAKE_KILLS="$tmp/kills-3275"
 DEV3275='/Applications/Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev'
 ORCA_NEW='/Users/someone/Library/Application Support/orca/daemon-host/macos/terminal-host-ba643312a9b58d17e74225ed42721d4cd86fd205/app.noindex/Orca Agents.app/Contents/MacOS'
-ORCA_OLD='/Users/someone/Library/Application Support/orca/daemon-host/macos/terminal-host-ab14416900000000000000000000000000000000/app.noindex/Orca Agents.app/Contents/MacOS'
+ORCA_OLD='/Users/someone/Library/Application Support/orca/daemon-host/macos/terminal-host-ab14416900000000000000000000000000000000/app.noindex/Orca Agents.app/Contents/Resources/daemon/bin'
+ORCA_OLD_MACOS='/Users/someone/Library/Application Support/orca/daemon-host/macos/terminal-host-ab14416900000000000000000000000000000000/app.noindex/Orca Agents.app/Contents/MacOS'
 p3275() { printf '%s\t%s\t%s\tstart-%s\t%s\n' "$1" "$2" "$3" "$1" "$4" >> "$FAKE_PS"; }
 c3275() { printf '%s\n' "$2" > "$FAKE_CWDS/$1"; }
 r3275() { (ORCA_CLI_COMMAND="$tmp/bin/orca-3275" WRAP_UP_PS_CMD="$tmp/ps-3275" WRAP_UP_KILL_CMD="$tmp/kill-3275" bash "$here/wrap-up.sh" --worktrees-only "$@" > "$tmp/output" 2>&1) || true; }
@@ -712,18 +713,21 @@ echo 'ok #3275 idle --cdp daemon reaped when no run or dispatch is active'
 p3275 9101 1 26800 "$ORCA_NEW/Orca Agents --max-semi-space-size=4 daemon-entry.js"
 p3275 9102 9101 26800 "$ORCA_NEW/orca-terminal-host --listen /tmp/pty-host-v2.sock"
 p3275 9103 1 345600 "$ORCA_OLD/orca-terminal-host --listen /tmp/pty-host-old.sock"
+p3275 9107 1 345600 "$ORCA_OLD_MACOS/orca-terminal-host --listen /tmp/pty-host-old-macos.sock"
+p3275 9108 1 345600 "/usr/bin/grep $ORCA_OLD/orca-terminal-host"
 p3275 9104 1 345600 "$ORCA_OLD/orca-terminal-host --listen /tmp/pty-host-busy.sock"
 p3275 9105 9104 345600 "/bin/zsh -l"
 p3275 9106 1 3600 "$ORCA_OLD/orca-terminal-host --listen /tmp/pty-host-young.sock"
 r3275 --dry-run
 [ ! -s "$FAKE_KILLS" ] || { echo 'FAIL dry-run killed a terminal-host'; cat "$FAKE_KILLS"; exit 1; }
 grep -Fxq 'Close stale orca-terminal-host 9103 (hash ab14416900000000000000000000000000000000)' "$tmp/output" || { echo 'FAIL dry-run missed stale terminal-host 9103'; cat "$tmp/output"; exit 1; }
+grep -Fxq 'Close stale orca-terminal-host 9107 (hash ab14416900000000000000000000000000000000)' "$tmp/output" || { echo 'FAIL dry-run missed stale macOS terminal-host 9107'; cat "$tmp/output"; exit 1; }
 r3275 --apply
-[ "$(cat "$FAKE_KILLS")" = '9103' ] || { echo "FAIL expected only 9103 killed, got: $(cat "$FAKE_KILLS")"; cat "$tmp/output"; exit 1; }
+[ "$(sort "$FAKE_KILLS" | tr '\n' ' ')" = '9103 9107 ' ] || { echo "FAIL expected 9103 and 9107 killed, got: $(cat "$FAKE_KILLS")"; cat "$tmp/output"; exit 1; }
 grep -Fxq 'Kept stale orca-terminal-host 9104 (has child processes)' "$tmp/output" || { echo 'FAIL old terminal-host 9104 with child not spared'; cat "$tmp/output"; exit 1; }
 grep -Fxq 'Kept stale orca-terminal-host 9106 (younger than 2 hours)' "$tmp/output" || { echo 'FAIL young old-hash terminal-host 9106 not spared'; cat "$tmp/output"; exit 1; }
-! grep -Eq 'orca-terminal-host 910[12]' "$tmp/output" || { echo 'FAIL active Orca Agents or terminal-host became a candidate'; cat "$tmp/output"; exit 1; }
-grep -Fxq 'terminal-hosts closed=1 kept=2' "$tmp/output" || { echo 'FAIL unexpected terminal-hosts count'; cat "$tmp/output"; exit 1; }
+! grep -Eq 'orca-terminal-host 910[128]' "$tmp/output" || { echo 'FAIL active Orca Agents, active host, or grep command became a candidate'; cat "$tmp/output"; exit 1; }
+grep -Fxq 'terminal-hosts closed=2 kept=2' "$tmp/output" || { echo 'FAIL unexpected terminal-hosts count'; cat "$tmp/output"; exit 1; }
 echo 'ok #3275 stale old-hash orca-terminal-host with zero children reaped while active and busy hosts stay'
 
 # Negative path: when only a single hash is running, old orca-terminal-host with zero children is spared.
