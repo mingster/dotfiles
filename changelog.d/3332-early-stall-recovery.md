@@ -1,0 +1,1 @@
+- Run `open_handoffs` and `stall` right after `sweep` and before `babysit` in `script/fleet-watch.py` under a shared 30 s budget (`EARLY_RECOVERY_SECONDS`) with cursor rotation so slow starts cannot starve stall recovery (#3332).
