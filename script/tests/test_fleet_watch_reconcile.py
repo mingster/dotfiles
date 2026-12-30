@@ -331,6 +331,88 @@ class OrphanRequeueTests(unittest.TestCase):
             self.assertEqual(acts92, [])
             self.assertIn('reconcile_skip=92:unpushed', bits92)
 
+    def test_started_orphan_runs_reconcile_then_issue_scan_with_unpushed_and_return_count(self):
+        """Two-phase integration test: an issue in issue_scan_started past the grace period must obey
+        reconcile's unpushed-work guard, two-inventory rule, and second-return-to-needs-triage rule
+        even when issue_scan_pass runs right after reconcile_pass in the same pass."""
+        cfg = make_config()
+        stale_started_at = NOW - fw.ISSUE_RESTART_GRACE_SECONDS - 60
+
+        def run_both(state, row, now, unpushed):
+            rec_acts, scan_acts, starts = [], [], []
+            rec_bits, _ = fw.reconcile_pass(
+                cfg, state, now, [],
+                list_open=lambda _r: [row],
+                list_prs=lambda _r: [],
+                act=lambda c: rec_acts.append(c) or 0,
+                inventory_ok=True,
+                has_unpushed_work=lambda *_a: unpushed,
+            )
+            # If reconcile moved the issue out of status:進行中, issue_scan sees the updated claimed list.
+            still_claimed = [] if any(b.startswith('reconcile=%d:' % row['number']) for b in rec_bits) else [row]
+            scan_notices, scan_bits = fw.issue_scan_pass(
+                cfg, state, now, [],
+                list_issues=lambda _r: [],
+                list_claimed=lambda _r: still_claimed,
+                pr_fetch=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=lambda *_a: {'admitted': True, 'occupied': 0},
+                start_worker=lambda c: starts.append(c) or 0,
+                act=lambda c: scan_acts.append(c) or 0,
+                inventory_ok=True,
+                pick_fn=lambda role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus'}},
+            )
+            return rec_bits, rec_acts, scan_bits, scan_acts, scan_notices, starts
+
+        # 1. Started orphan with unpushed work: neither reconcile nor issue_scan requeues it.
+        row_u = issue(95, [fw.ISSUE_CLAIM_LABEL, 'P1'], BRIEF)
+        state_u = {
+            'issue_scan_backlog_sweep_at': NOW,
+            'issue_scan_started': {REPO: [95]},
+            'issue_scan_started_at': {REPO: {'95': stale_started_at}},
+        }
+        for step in range(3):
+            r_bits, r_acts, s_bits, s_acts, s_notices, starts = run_both(state_u, row_u, NOW + step * 300, unpushed=True)
+            self.assertIn('reconcile_skip=95:unpushed', r_bits)
+            self.assertEqual((r_acts, s_acts, starts), ([], [], []))
+            self.assertFalse(any('restarted' in str(n) for n in s_notices), s_notices)
+            self.assertFalse(any(b.startswith('issue_restart=95') for b in s_bits), s_bits)
+
+        # 2. Started orphan without unpushed work: Pass 1 records absent=1 (0 edits across both phases),
+        # Pass 2 moves to ready-for-agent and records return count=1; Passes 3+4 on same body move to needs-triage.
+        row_r = issue(96, [fw.ISSUE_CLAIM_LABEL, 'P1'], BRIEF)
+        state_r = {
+            'issue_scan_backlog_sweep_at': NOW,
+            'issue_scan_started': {REPO: [96]},
+            'issue_scan_started_at': {REPO: {'96': stale_started_at}},
+        }
+        r_bits1, r_acts1, _sb1, s_acts1, _sn1, _st1 = run_both(state_r, row_r, NOW, unpushed=False)
+        self.assertEqual((r_bits1, r_acts1, s_acts1), ([], [], []))
+        self.assertEqual(state_r['reconcile_orphan_absent'][REPO]['96'], 1)
+
+        r_bits2, r_acts2, _sb2, s_acts2, _sn2, _st2 = run_both(state_r, row_r, NOW + 300, unpushed=False)
+        self.assertIn('reconcile=96:%s:ready-for-agent' % fw.ISSUE_CLAIM_LABEL, r_bits2)
+        self.assertEqual(apply_edits([fw.ISSUE_CLAIM_LABEL, 'P1'], r_acts2, 96), {'ready-for-agent', 'P1'})
+        self.assertEqual(s_acts2, [])
+        self.assertEqual(state_r['reconcile_orphan_returns'][REPO]['96']['count'], 1)
+        self.assertEqual(state_r['issue_scan_started'][REPO], [])
+
+        # Re-started on the SAME body, then orphaned again past grace period.
+        state_r['issue_scan_started'][REPO] = [96]
+        state_r['issue_scan_started_at'][REPO]['96'] = NOW + 300
+        r_bits3, r_acts3, _sb3, s_acts3, _sn3, _st3 = run_both(
+            state_r, row_r, NOW + 300 + fw.ISSUE_RESTART_GRACE_SECONDS + 60, unpushed=False,
+        )
+        self.assertEqual((r_bits3, r_acts3, s_acts3), ([], [], []))
+
+        r_bits4, r_acts4, _sb4, s_acts4, _sn4, _st4 = run_both(
+            state_r, row_r, NOW + 600 + fw.ISSUE_RESTART_GRACE_SECONDS + 60, unpushed=False,
+        )
+        self.assertIn('reconcile=96:%s:needs-triage' % fw.ISSUE_CLAIM_LABEL, r_bits4)
+        self.assertEqual(apply_edits([fw.ISSUE_CLAIM_LABEL, 'P1'], r_acts4, 96), {'needs-triage', 'P1'})
+        self.assertEqual(s_acts4, [])
+        self.assertEqual(state_r['reconcile_orphan_returns'][REPO]['96']['count'], 2)
+
 
 class UnreadableListSafetyTests(unittest.TestCase):
     def setUp(self):

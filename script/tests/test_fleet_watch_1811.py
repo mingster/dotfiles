@@ -103,13 +103,35 @@ class StartedRestart(unittest.TestCase):
         self.assertEqual(edits, [])
         self.assertEqual(state['issue_scan_started'][REPO], [5])
 
-    def test_orphaned_claimed_issue_is_relabelled_then_started_next_pass(self):
+    def test_orphaned_claimed_issue_is_relabelled_by_reconcile_then_started_next_pass(self):
+        """#3338: reconcile_pass owns orphan status:進行中 requeuing (two good inventories),
+        clears issue_scan_started, and issue_scan_pass does not prematurely requeue in one pass."""
         state = base_state(issue_scan_started={REPO: [5]})
-        starts, edits, bits, _n = run_pass([], state, claimed=[5])
-        self.assertEqual(starts, [])
+        claimed_row = row(5, labels=(fw.ISSUE_CLAIM_LABEL,))
+        edits = []
+        cfg = scan_config('/work/app')
+
+        # Pass 1: reconcile records 1st absent inventory; issue_scan leaves the orphan alone.
+        bits_r1, _ = fw.reconcile_pass(
+            cfg, state, 1, [],
+            list_open=lambda _r: [claimed_row], list_prs=lambda _r: [],
+            act=lambda c: edits.append(c) or 0, inventory_ok=True,
+            has_unpushed_work=lambda *_a: False,
+        )
+        starts1, scan_edits1, _b1, _n1 = run_pass([], state, claimed=[5])
+        self.assertEqual((starts1, edits, scan_edits1, bits_r1), ([], [], [], []))
+        self.assertEqual(state['issue_scan_started'][REPO], [5])
+
+        # Pass 2: 2nd good inventory -> reconcile requeues to ready-for-agent and clears started.
+        bits_r2, _ = fw.reconcile_pass(
+            cfg, state, 2, [],
+            list_open=lambda _r: [claimed_row], list_prs=lambda _r: [],
+            act=lambda c: edits.append(c) or 0, inventory_ok=True,
+            has_unpushed_work=lambda *_a: False,
+        )
         self.assertIn(['gh', 'issue', 'edit', '5', '--repo', REPO,
                        '--add-label', 'ready-for-agent', '--remove-label', 'status:進行中'], edits)
-        self.assertIn('issue_restart=5:orphaned', bits)
+        self.assertIn('reconcile=5:%s:ready-for-agent' % fw.ISSUE_CLAIM_LABEL, bits_r2)
         self.assertEqual(state['issue_scan_started'][REPO], [])
         starts2, *_ = run_pass([row(5)], state, now=2)
         self.assertEqual(len(starts2), 1)
@@ -119,16 +141,29 @@ class StartedRestart(unittest.TestCase):
         starts, edits, bits, _n = run_pass([row(5)], state, prs=None)
         self.assertEqual(starts, [])
         self.assertIn('issue_restart_skipped=5:pr_list', bits)
-        _s, edits, bits, _n = run_pass([], state, claimed=[5], prs=None)
-        self.assertEqual(edits, [])
-        self.assertIn('issue_restart_skipped=5:pr_list', bits)
+        rec_edits = []
+        bits_r, _ = fw.reconcile_pass(
+            scan_config('/work/app'), state, 1, [],
+            list_open=lambda _r: [row(5, labels=(fw.ISSUE_CLAIM_LABEL,))],
+            list_prs=lambda _r: None,
+            act=lambda c: rec_edits.append(c) or 0, inventory_ok=True,
+        )
+        self.assertEqual(rec_edits, [])
+        self.assertIn('reconcile_skip=%s:pr_list' % REPO, bits_r)
         self.assertEqual(state['issue_scan_started'][REPO], [5])
 
     def test_failed_relabel_keeps_the_issue_in_started(self):
         state = base_state(issue_scan_started={REPO: [5]})
-        _s, _e, bits, _n = run_pass([], state, claimed=[5], act_code=1)
+        claimed_row = row(5, labels=(fw.ISSUE_CLAIM_LABEL,))
+        cfg = scan_config('/work/app')
+        for now in (1, 2):
+            bits_r, _ = fw.reconcile_pass(
+                cfg, state, now, [],
+                list_open=lambda _r: [claimed_row], list_prs=lambda _r: [],
+                act=lambda _c: 1, inventory_ok=True, has_unpushed_work=lambda *_a: False,
+            )
         self.assertEqual(state['issue_scan_started'][REPO], [5])
-        self.assertNotIn('issue_restart=5:orphaned', bits)
+        self.assertIn('reconcile_fail=5:%s:ready-for-agent' % fw.ISSUE_CLAIM_LABEL, bits_r)
 
     def test_blocked_started_issue_is_not_restarted(self):
         state = base_state(issue_scan_started={REPO: [5]})
@@ -139,11 +174,16 @@ class StartedRestart(unittest.TestCase):
         self.assertFalse(any('restarted' in str(n) for n in notices), notices)
         self.assertEqual(state['issue_scan_started'][REPO], [5])
 
-    def test_orphan_with_open_pr_or_not_started_is_left_alone(self):
+    def test_orphan_with_open_pr_is_left_alone(self):
         state = base_state(issue_scan_started={REPO: [5]})
-        _s, edits, _b, _n = run_pass([], state, claimed=[5], prs=[OPEN_PR])
-        self.assertEqual(edits, [])
-        _s, edits, _b, _n = run_pass([], base_state(issue_scan_started={REPO: [6]}), claimed=[5])
+        claimed_row = row(5, labels=(fw.ISSUE_CLAIM_LABEL,))
+        edits = []
+        for now in (1, 2):
+            fw.reconcile_pass(
+                scan_config('/work/app'), state, now, [],
+                list_open=lambda _r: [claimed_row], list_prs=lambda _r: [OPEN_PR],
+                act=lambda c: edits.append(c) or 0, inventory_ok=True, has_unpushed_work=lambda *_a: False,
+            )
         self.assertEqual(edits, [])
 
 

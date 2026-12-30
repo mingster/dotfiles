@@ -8463,6 +8463,7 @@ def _fetch_all_open(kind, repo, fields, run):
                     {
                         'title': str(row.get('title') or ''),
                         'body': str(row.get('body') or ''),
+                        'state': str(row.get('state') or 'open').upper(),
                         'headRefName': str((row.get('head') or {}).get('ref') or '')
                         if isinstance(row.get('head'), dict) else '',
                     }
@@ -8541,7 +8542,7 @@ def fetch_open_issue_rows(repo, run=subprocess.run):
 
 
 def fetch_tracking_prs(repo, run=subprocess.run):
-    return _fetch_all_open('pr', repo, 'title,body,headRefName', run)
+    return _fetch_all_open('pr', repo, 'title,body,headRefName,state', run)
 
 
 def tracking_epic_pass(config, state, now, workers, list_issues=fetch_open_issue_rows, list_prs=fetch_tracking_prs):
@@ -18581,6 +18582,7 @@ def reconcile_pass(
     list_open=None, list_prs=None, issue_state=None, act=None,
     inventory_ok=True, terminal_titles=None, deadline=None,
     lint_fn=None, has_unpushed_work=None, fetch_deploy_sha=None, is_ancestor=None,
+    changed_out=None,
 ):
     """Early-recovery issue state reconciliation (#3338):
     1. Heal open issues with 0 or 2+ state labels (skipping old holds).
@@ -18593,7 +18595,7 @@ def reconcile_pass(
     Capped at RECONCILE_MAX_MOVES_PER_REPO (10) moves per repo per pass.
     """
     log_bits = []
-    changed_repos = set()
+    changed_repos = changed_out if isinstance(changed_out, set) else set()
     if not inventory_ok or workers is None:
         log_bits.append('reconcile_skipped=inventory')
         return log_bits, changed_repos
@@ -18607,7 +18609,7 @@ def reconcile_pass(
     mod = _issue_state()
     old_holds = set(mod.OLD_HOLD_LABELS)
     open_fetcher = fetch_open_issue_rows if list_open is None else list_open
-    pr_fetcher = fetch_open_prs if list_prs is None else list_prs
+    pr_fetcher = fetch_tracking_prs if list_prs is None else list_prs
     ref_state_fn = fetch_ref_state if issue_state is None else issue_state
     runner = act or run_gh
     blocker_states = {}
@@ -18708,6 +18710,9 @@ def reconcile_pass(
                 has_pr = open_pr_for_issue(open_prs, number) is not None
                 in_progress_live = has_live or has_pr
                 winner = mod.heal_target(labels, in_progress_live=in_progress_live)
+                if ISSUE_CLAIM_LABEL in states and winner == 'ready-for-agent' and _check_unpushed(number):
+                    log_bits.append('reconcile_skip=%d:unpushed' % number)
+                    continue
                 from_label = '+'.join(states)
                 if winner and move_issue_state(
                     repo, number, winner, 'reconcile: heal duplicate state labels',
@@ -19830,30 +19835,7 @@ def _issue_scan_pass(
                 if persist_state:
                     persist_state()
             candidates.append((repo, row))
-        listed_numbers = ready_numbers[repo] = {r['number'] for r in issues}
-        restarted_orphans = set()
-        if started.get(repo):
-            for claimed in claimed_by_repo[repo]:
-                number = claimed.get('number')
-                if number not in started[repo] or number in listed_numbers or not started_is_stale(repo, number):
-                    continue
-                if issue_has_live_dispatch(workers, number) or number in issue_pending.get(repo, []):
-                    continue
-                if repo not in listed:
-                    listed[repo] = pr_fetch(repo)
-                if listed[repo] is None:
-                    log_bits.append('issue_restart_skipped=%d:pr_list' % number)
-                    continue
-                if open_pr_for_issue(listed[repo], number):
-                    continue
-                # The claim took ready-for-agent off, so put it back: the next pass lists and starts the issue (#1811).
-                # A failed edit keeps the issue in started, so a later pass tries again.
-                if move_issue_state(
-                    repo, number, 'ready-for-agent', 'orphaned started issue requeued',
-                    act=act, current_labels=_issue_label_names(claimed) or (ISSUE_CLAIM_LABEL,),
-                ):
-                    restart_started(repo, number, 'orphaned')
-                    restarted_orphans.add(number)
+        ready_numbers[repo] = {r['number'] for r in issues}
 
     # Lint sweep (#2310): a queued body fix whose issue was not linted at ready time this pass (relabeled, held or claimed)
     # is fetched once, so a body fixed or closed outside ready-for-agent still leaves the queue.
@@ -23972,6 +23954,7 @@ def _main():
 
     open_prs_cache = {}
     open_issues_cache = {}
+    open_pr_rows_cache = {}
 
     def fetch_open_once(repo):
         if gh_read_only:
@@ -23986,6 +23969,13 @@ def _main():
         if repo not in open_issues_cache:
             open_issues_cache[repo] = fetch_open_issue_rows(repo)
         return open_issues_cache[repo]
+
+    def fetch_open_pr_rows_once(repo):
+        if gh_read_only:
+            return None
+        if repo not in open_pr_rows_cache:
+            open_pr_rows_cache[repo] = fetch_tracking_prs(repo)
+        return open_pr_rows_cache[repo]
 
     def handoff_pr(repo, number):
         row = next((r for r in (fetch_once(repo) or []) if isinstance(r, dict) and r.get('number') == number), None)
@@ -24005,21 +23995,24 @@ def _main():
     handoff_log = []
     if inventory_ok and not gh_read_only:
         def reconcile_phase():
+            changed = set()
             try:
-                bits, changed_repos = reconcile_pass(
+                bits, _ = reconcile_pass(
                     config, state, now, workers,
                     list_open=fetch_open_issues_once,
-                    list_prs=fetch_open_once,
+                    list_prs=fetch_open_pr_rows_once,
                     inventory_ok=inventory_ok,
                     terminal_titles=term_titles,
                     deadline=early_recovery_deadline,
+                    changed_out=changed,
                 )
-                for changed_repo in changed_repos:
-                    open_issues_cache.pop(changed_repo, None)
                 return bits
             except Exception as error:
                 print('fleet-watch: reconcile skipped: %s' % (repr(error),), file=sys.stderr)
                 return []
+            finally:
+                for changed_repo in changed:
+                    open_issues_cache.pop(changed_repo, None)
 
         reconcile_log = run_phase('reconcile', reconcile_phase, [])
 
@@ -24153,7 +24146,11 @@ def _main():
     if inventory_ok and not gh_read_only:
         def tracking_epics():
             try:
-                return tracking_epic_pass(config, state, now, workers, list_issues=fetch_open_issues_once)
+                return tracking_epic_pass(
+                    config, state, now, workers,
+                    list_issues=fetch_open_issues_once,
+                    list_prs=fetch_open_pr_rows_once,
+                )
             except Exception as error:
                 print('fleet-watch: tracking epic check skipped: %s' % (repr(error),), file=sys.stderr)
                 return []
