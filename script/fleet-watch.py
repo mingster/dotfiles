@@ -13,7 +13,7 @@ leaves notices queued, and exits 0. When a Run whose coordinator terminal is gon
 once per Run and exits 1 (#2997).
 The same pass dispatches one verifier when head-checks succeeded and the head has no Verdict, and no other Run of the
 coordinator terminal has a live verifier on that PR (#2359),
-once per head (babysit.per_pass_cap, default 2). Fix workers and shipping runs stay in issue_scan.
+once per head (babysit.per_pass_cap, default 8). Fix workers and shipping runs stay in issue_scan.
 --babysit-dry-run lists those actions and starts nothing. --state FILE persists missing-waiter timers and alerts.
 Counts every active Dispatch, including descendants. Restarts a stalled worker only when this pass started it.
 """
