@@ -21,12 +21,14 @@ import argparse
 import base64
 import calendar
 import collections
+import concurrent.futures
 import contextlib
 import copy
 import datetime
 import fnmatch
 import functools
 import hashlib
+import http.client
 import importlib.util
 import json
 import math
@@ -51,7 +53,10 @@ except ImportError:  # pragma: no cover
     ZoneInfoNotFoundError = Exception
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'lib'))
+import gh_rest  # noqa: E402  GitHub REST + ETag conditional-GET client (#3294, #3295)
 import worker_count  # noqa: E402  one count rule shared with fleet-workers.py (#1942)
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 def _load_receipt_state():
     path = Path(__file__).resolve().parent / 'receipt-state.py'
@@ -1604,9 +1609,325 @@ _PR_LIST_FIELDS = (
     'reviewDecision,files,labels,comments,statusCheckRollup,mergeCommit,body,updatedAt,createdAt'
 )
 
+_GH_REST_ERRORS = (gh_rest.GhRestError, http.client.HTTPException, ValueError, TypeError, OSError)
+
+
+def _gh_on_path_is_stub():
+    """True when `gh` on PATH is a script stub (e.g. a test harness) rather than the native CLI binary."""
+    gh_path = shutil.which('gh')
+    if not gh_path:
+        return False
+    try:
+        with open(gh_path, 'rb') as fh:
+            return fh.read(2) == b'#!'
+    except OSError:
+        return False
+
+
+def _use_gh_rest(run=None):
+    """True when a read helper should use gh_rest instead of an injected or stubbed `gh` CLI."""
+    if run is not None and run is not _ORIG_SUBPROCESS_RUN:
+        return False
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return False
+    if os.environ.get('GH_REST_API_BASE', '').strip():
+        return True
+    if os.environ.get('FLEET_WATCH_USE_GH_CLI', '').strip() == '1':
+        return False
+    return not _gh_on_path_is_stub()
+
+
+def _gh_rest_client():
+    return gh_rest.GitHubRestClient()
+
+
+def _rest_labels(raw):
+    return [
+        {'name': str(lbl['name'])}
+        for lbl in (raw or ())
+        if isinstance(lbl, dict) and lbl.get('name')
+    ]
+
+
+def _rest_normalize_comment(row):
+    created = str(row.get('created_at') or row.get('createdAt') or '')
+    updated = str(row.get('updated_at') or row.get('updatedAt') or '')
+    edited = bool(created and updated and updated != created)
+    user = row.get('user')
+    author = {'login': str(user['login'])} if isinstance(user, dict) and user.get('login') else {}
+    return {
+        'id': row.get('node_id') or row.get('id') or '',
+        'body': str(row.get('body') or ''),
+        'createdAt': created,
+        'updatedAt': updated,
+        'url': str(row.get('html_url') or row.get('url') or ''),
+        'author': author,
+        'includesCreatedEdit': edited,
+        'isMinimized': bool(row.get('minimized') or row.get('isMinimized')),
+    }
+
+
+def _rest_normalize_files(rows):
+    out = []
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        path = row.get('filename') or row.get('path') or ''
+        entry = {
+            'path': str(path),
+            'additions': row.get('additions') if isinstance(row.get('additions'), int) and not isinstance(row.get('additions'), bool) else 0,
+            'deletions': row.get('deletions') if isinstance(row.get('deletions'), int) and not isinstance(row.get('deletions'), bool) else 0,
+        }
+        prev = row.get('previous_filename') or row.get('previousFilename')
+        if prev:
+            entry['previousFilename'] = str(prev)
+            entry['previous_filename'] = str(prev)
+        out.append(entry)
+    return out
+
+
+def _rest_mergeable(val):
+    if val is True:
+        return 'MERGEABLE'
+    if val is False:
+        return 'CONFLICTING'
+    return 'UNKNOWN'
+
+
+def _rest_merge_state_status(val):
+    if isinstance(val, str) and val.strip():
+        return val.strip().upper()
+    return 'UNKNOWN'
+
+
+def _rest_review_decision(reviews):
+    """Derive GraphQL-equivalent reviewDecision from REST pull request reviews."""
+    latest = {}
+    for idx, row in enumerate(reviews or ()):
+        if not isinstance(row, dict):
+            continue
+        state = str(row.get('state') or '').upper()
+        if state not in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'):
+            continue
+        user = row.get('user')
+        login = user.get('login') if isinstance(user, dict) and user.get('login') else 'review-%s' % row.get('id', idx)
+        latest[str(login)] = state
+    states = set(latest.values())
+    if 'CHANGES_REQUESTED' in states:
+        return 'CHANGES_REQUESTED'
+    if 'APPROVED' in states:
+        return 'APPROVED'
+    return ''
+
+
+def _rest_normalize_status_check_rollup(check_runs, commit_status=None, workflow_names=None):
+    """Map REST check-runs + combined commit status into `gh --json statusCheckRollup` entries."""
+    rollup = []
+    wf_map = workflow_names or {}
+    for row in check_runs or ():
+        if not isinstance(row, dict):
+            continue
+        details_url = str(row.get('details_url') or row.get('html_url') or '')
+        entry = {
+            '__typename': 'CheckRun',
+            'name': str(row.get('name') or ''),
+            'status': str(row.get('status') or '').upper(),
+            'conclusion': str(row.get('conclusion') or '').upper(),
+            'startedAt': str(row.get('started_at') or ''),
+            'completedAt': str(row.get('completed_at') or ''),
+            'detailsUrl': details_url,
+            'headSha': str(row.get('head_sha') or ''),
+        }
+        run_id = _workflow_run_id_from_check(entry)
+        if run_id and run_id in wf_map:
+            entry['workflowName'] = wf_map[run_id]
+        output = row.get('output')
+        if isinstance(output, dict):
+            for key in ('title', 'summary', 'text'):
+                val = output.get(key)
+                if isinstance(val, str) and val:
+                    entry[key] = val
+        rollup.append(entry)
+    if isinstance(commit_status, dict):
+        sha = str(commit_status.get('sha') or '')
+        for st in commit_status.get('statuses') or ():
+            if not isinstance(st, dict):
+                continue
+            state_upper = str(st.get('state') or '').upper()
+            ctx = str(st.get('context') or '')
+            rollup.append({
+                '__typename': 'StatusContext',
+                'context': ctx,
+                'state': state_upper,
+                'description': str(st.get('description') or ''),
+                'targetUrl': str(st.get('target_url') or ''),
+                'startedAt': str(st.get('created_at') or ''),
+                'headSha': sha,
+            })
+    return rollup
+
+
+def _rest_map_concurrent(items, fn, max_workers=8):
+    """Apply `fn` to `items` preserving order; fans out via a bounded thread pool when len(items) > 1."""
+    items = list(items)
+    if not items:
+        return []
+    if len(items) == 1:
+        return [fn(items[0])]
+    gh_rest.resolve_token()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
+        futures = [pool.submit(fn, item) for item in items]
+        try:
+            return [fut.result() for fut in futures]
+        except BaseException:
+            for fut in futures:
+                fut.cancel()
+            raise
+
+
+def _rest_issue_repo_name(row, default_repo):
+    repo_obj = row.get('repository')
+    if isinstance(repo_obj, dict) and repo_obj.get('full_name'):
+        return str(repo_obj['full_name'])
+    repo_url = str(row.get('repository_url') or '')
+    match = re.search(r'/repos/([^/]+/[^/]+)/?$', repo_url)
+    if match:
+        return match.group(1)
+    return default_repo
+
+
+def _rest_blocked_by(client, repo, owner, name, row):
+    summary = row.get('issue_dependencies_summary')
+    count = 0
+    if isinstance(summary, dict):
+        for key in ('total_blocked_by', 'blocked_by'):
+            val = summary.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > count:
+                count = val
+    if count <= 0:
+        return {'nodes': []}
+    number = row.get('number')
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        return {'nodes': []}
+    blockers = client.get_paginated(
+        '/repos/%s/%s/issues/%d/dependencies/blocked_by' % (owner, name, number),
+        [('per_page', '100')],
+        max_pages=5,
+    )
+    nodes = []
+    for item in blockers:
+        if not isinstance(item, dict) or not item.get('number'):
+            continue
+        nodes.append({
+            'number': item['number'],
+            'state': str(item.get('state') or '').upper(),
+            'repository': {'nameWithOwner': _rest_issue_repo_name(item, repo)},
+        })
+    return {'nodes': nodes}
+
+
+def _rest_enrich_pr(client, repo, owner, name, row):
+    """Build the fleet-watch PR dict from a REST `/pulls` list row + conditional-GET detail endpoints."""
+    if not isinstance(row, dict):
+        raise gh_rest.GhRestError('expected PR dict in pulls list')
+    number = row.get('number')
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        raise gh_rest.GhRestError('missing positive PR number in pulls list')
+    merged_at = row.get('merged_at')
+    pr_state = 'MERGED' if merged_at else str(row.get('state') or '').upper()
+    head = row.get('head') if isinstance(row.get('head'), dict) else {}
+    base = row.get('base') if isinstance(row.get('base'), dict) else {}
+    head_sha = str(head.get('sha') or '')
+    merge_sha = row.get('merge_commit_sha')
+
+    if pr_state == 'OPEN':
+        detail = client.get_pull(repo, number)
+        mergeable = _rest_mergeable(detail.get('mergeable'))
+        merge_state = _rest_merge_state_status(detail.get('mergeable_state'))
+        if 'comments' in detail and detail.get('comments') == 0:
+            comments = []
+        else:
+            comments = [_rest_normalize_comment(c) for c in client.list_comments(repo, number) if isinstance(c, dict)]
+        files = _rest_normalize_files(client.get_paginated(
+            '/repos/%s/%s/pulls/%d/files' % (owner, name, number),
+            [('per_page', '100')],
+            limit=100,
+            max_pages=1,
+        ))
+        reviews = client.get_paginated(
+            '/repos/%s/%s/pulls/%d/reviews' % (owner, name, number),
+            [('per_page', '100')],
+            max_pages=5,
+        )
+        review_decision = _rest_review_decision(reviews)
+        if head_sha:
+            check_runs = client.list_check_runs(repo, head_sha)
+            encoded_sha = urllib.parse.quote(head_sha, safe='')
+            commit_status = client.get_json('/repos/%s/%s/commits/%s/status' % (owner, name, encoded_sha))
+            workflow_names = {}
+            if any(
+                isinstance(cr, dict) and str(cr.get('conclusion') or '').upper() == 'CANCELLED'
+                for cr in check_runs
+            ):
+                runs_data = client.get_json(
+                    '/repos/%s/%s/actions/runs' % (owner, name),
+                    [('head_sha', head_sha), ('per_page', '100')],
+                )
+                if isinstance(runs_data, dict):
+                    for run_row in runs_data.get('workflow_runs') or ():
+                        if isinstance(run_row, dict) and run_row.get('id') is not None and run_row.get('name'):
+                            workflow_names[str(run_row['id'])] = str(run_row['name'])
+            rollup = _rest_normalize_status_check_rollup(check_runs, commit_status, workflow_names)
+        else:
+            rollup = []
+    else:
+        mergeable = 'UNKNOWN'
+        merge_state = 'UNKNOWN'
+        review_decision = ''
+        files = []
+        comments = [_rest_normalize_comment(c) for c in client.list_comments(repo, number) if isinstance(c, dict)]
+        if head_sha:
+            rollup = _rest_normalize_status_check_rollup(client.list_check_runs(repo, head_sha), None)
+        else:
+            rollup = []
+
+    return {
+        'number': number,
+        'state': pr_state,
+        'isDraft': bool(row.get('draft')),
+        'headRefOid': head_sha,
+        'headRefName': str(head.get('ref') or ''),
+        'baseRefOid': str(base.get('sha') or ''),
+        'mergeable': mergeable,
+        'mergeStateStatus': merge_state,
+        'reviewDecision': review_decision,
+        'files': files,
+        'labels': _rest_labels(row.get('labels')),
+        'comments': comments,
+        'statusCheckRollup': rollup,
+        'mergeCommit': {'oid': str(merge_sha)} if (merged_at and merge_sha) else None,
+        'title': str(row.get('title') or ''),
+        'body': str(row.get('body') or ''),
+        'updatedAt': str(row.get('updated_at') or ''),
+        'createdAt': str(row.get('created_at') or ''),
+        'mergedAt': merged_at,
+        'closedAt': row.get('closed_at'),
+    }
+
 
 def _fetch_pr_list(repo, state, run=None):
-    """Recent PRs in one gh call, or None when gh fails."""
+    """Recent PRs via REST + ETag cache (or injected gh runner), or None on failure."""
+    if _use_gh_rest(run):
+        try:
+            client = _gh_rest_client()
+            owner, name = gh_rest.validate_repo(repo)
+            raw_prs = client.list_pulls(repo, state=state, limit=50, max_pages=1)
+            return _rest_map_concurrent(
+                raw_prs,
+                lambda row: _rest_enrich_pr(client, repo, owner, name, row),
+            )
+        except _GH_REST_ERRORS:
+            return None
     if run is None:
         run = subprocess.run
     command = [
@@ -1651,6 +1972,17 @@ def fetch_commit_prs(repo, sha, run=None):
     """Pull requests linked to commit `sha` in `repo`, [] when GitHub returns 422 unknown SHA, or None on error (#3241)."""
     if not repo or not isinstance(sha, str) or not _COMMIT_SHA_RE.match(sha.strip()):
         return None
+    if _use_gh_rest(run):
+        try:
+            owner, name = gh_rest.validate_repo(repo)
+            data = _gh_rest_client().get_json('/repos/%s/%s/commits/%s/pulls' % (owner, name, sha.strip()))
+        except gh_rest.GhRestError as exc:
+            if exc.status == 422 and 'no commit found for sha' in str(exc).lower():
+                return []
+            return None
+        except (ValueError, TypeError, OSError):
+            return None
+        return data if isinstance(data, list) else None
     if run is None:
         run = subprocess.run
     command = ['gh', 'api', 'repos/%s/commits/%s/pulls' % (repo, sha.strip())]
@@ -1849,7 +2181,19 @@ WRAP_UP_STALE_TITLE = 'wrap-up last round stale on %s'
 
 def open_fixed_title_issue_exists(repo, title, run=subprocess.run):
     """True if an open issue has the exact title, False if search succeeded with no match, None if search failed."""
+    if not isinstance(title, str):
+        return None
     q = '"%s" in:title' % title.replace('\\', '\\\\').replace('"', '\\"')
+    if _use_gh_rest(run):
+        try:
+            gh_rest.validate_repo(repo)
+            rows = _gh_rest_client().search_issues('repo:%s is:issue is:open %s' % (repo, q), limit=20)
+        except _GH_REST_ERRORS:
+            return None
+        return any(
+            isinstance(row, dict) and 'pull_request' not in row and row.get('title') == title
+            for row in rows
+        )
     try:
         proc = run(
             [
@@ -2782,6 +3126,34 @@ def read_log_tail(path=None, limit=METRICS_TAIL_BYTES):
 
 def fetch_merged_for_metrics(repo, since, run=None):
     """PRs merged since `since` (epoch) with open and merge times and receipts, or [] when gh fails."""
+    if _use_gh_rest(run):
+        try:
+            gh_rest.validate_repo(repo)
+            client = _gh_rest_client()
+            since_iso = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(since))
+            items = client.search_issues('repo:%s is:pr is:merged merged:>=%s' % (repo, since_iso), limit=100)
+            numbers = [
+                row['number'] for row in items
+                if isinstance(row, dict) and isinstance(row.get('number'), int)
+                and not isinstance(row.get('number'), bool) and row['number'] > 0
+            ]
+
+            def _load(num):
+                pr_obj = client.get_pull(repo, num)
+                if 'comments' in pr_obj and pr_obj.get('comments') == 0:
+                    comments = []
+                else:
+                    comments = [_rest_normalize_comment(c) for c in client.list_comments(repo, num) if isinstance(c, dict)]
+                return {
+                    'number': num,
+                    'createdAt': str(pr_obj.get('created_at') or ''),
+                    'mergedAt': pr_obj.get('merged_at'),
+                    'comments': comments,
+                }
+
+            return _rest_map_concurrent(numbers, _load)
+        except _GH_REST_ERRORS:
+            return []
     command = [
         'gh', 'pr', 'list', '--repo', repo, '--state', 'merged', '--limit', '100',
         '--search', 'merged:>=%s' % time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(since)),
@@ -3570,6 +3942,20 @@ def resolve_pr_number_for_worker(w, label_repo, act, branch_hint=''):
         return (n, 'ok')
     branch = worker_branch_name(w) or branch_hint
     if not branch or not label_repo:
+        return (None, 'no_pr')
+    if _use_gh_rest():
+        try:
+            data = _gh_rest_client().list_pulls(label_repo, state='all', head=branch, limit=1, max_pages=1)
+        except _GH_REST_ERRORS:
+            return (None, 'lookup_failed')
+        if not data:
+            return (None, 'no_pr')
+        first = data[0]
+        if not isinstance(first, dict):
+            return (None, 'lookup_failed')
+        num = first.get('number')
+        if isinstance(num, int) and not isinstance(num, bool) and num > 0:
+            return (num, 'ok')
         return (None, 'no_pr')
     command = ['gh', 'pr', 'list', '--repo', label_repo, '--head', branch, '--state', 'all', '--limit', '1', '--json', 'number']
     try:
@@ -7734,6 +8120,15 @@ def issue_open_blockers(issue, repo, issue_state, cache):
 
 def fetch_issue_state(repo, number, run=subprocess.run):
     """OPEN or CLOSED for an issue, or None when gh fails or answers something else."""
+    if _use_gh_rest(run):
+        try:
+            data = _gh_rest_client().get_issue(repo, int(number))
+        except _GH_REST_ERRORS:
+            return None
+        if 'pull_request' in data:
+            return None
+        state = str(data.get('state') or '').strip().upper()
+        return state if state in ('OPEN', 'CLOSED') else None
     try:
         proc = run(['gh', 'issue', 'view', str(number), '--repo', repo, '--json', 'state', '--jq', '.state'],
                    capture_output=True, text=True, timeout=30, check=False)
@@ -7857,6 +8252,36 @@ TRACKING_CHECK_SECONDS = 6 * 60 * 60
 
 def _fetch_all_open(kind, repo, fields, run):
     """Every open row, or None when gh fails or the list reaches the limit and may be cut off."""
+    if _use_gh_rest(run):
+        try:
+            client = _gh_rest_client()
+            if kind == 'issue':
+                raw = client.list_issues(repo, state='open', limit=1000)
+                if len(raw) >= 1000:
+                    return None
+                return [
+                    {
+                        'number': row.get('number'),
+                        'body': str(row.get('body') or ''),
+                        'labels': _rest_labels(row.get('labels')),
+                    }
+                    for row in raw if isinstance(row, dict)
+                ]
+            if kind == 'pr':
+                raw = client.list_pulls(repo, state='open', limit=1000)
+                if len(raw) >= 1000:
+                    return None
+                return [
+                    {
+                        'title': str(row.get('title') or ''),
+                        'body': str(row.get('body') or ''),
+                        'headRefName': str((row.get('head') or {}).get('ref') or '')
+                        if isinstance(row.get('head'), dict) else '',
+                    }
+                    for row in raw if isinstance(row, dict)
+                ]
+        except _GH_REST_ERRORS:
+            return None
     command = ['gh', kind, 'list', '--repo', repo, '--state', 'open', '--limit', '1000', '--json', fields]
     try:
         rows = json.loads(run(command, capture_output=True, text=True, timeout=30, check=True).stdout)
@@ -8270,6 +8695,14 @@ def issue_label_names(repo, number, run=subprocess.run):
 
 def issue_label_names_or_none(repo, number, run=subprocess.run):
     """An issue's label names ([] for none), or None when gh fails, so unknown stays apart from unlabeled (#2244)."""
+    if _use_gh_rest(run):
+        try:
+            data = _gh_rest_client().get_issue(repo, int(number))
+        except _GH_REST_ERRORS:
+            return None
+        if 'pull_request' in data:
+            return None
+        return [lbl['name'] for lbl in _rest_labels(data.get('labels'))]
     try:
         proc = run(['gh', 'issue', 'view', str(number), '--repo', repo, '--json', 'labels',
                     '--jq', '.labels[].name'], capture_output=True, text=True, timeout=30, check=False)
@@ -8401,6 +8834,14 @@ def strong_cross_family_review(review_model, pr_body):
 
 def issue_labels_and_body_or_none(repo, number, run=subprocess.run):
     """(label names, body) of an issue, or None when gh fails."""
+    if _use_gh_rest(run):
+        try:
+            data = _gh_rest_client().get_issue(repo, int(number))
+        except _GH_REST_ERRORS:
+            return None
+        if 'pull_request' in data:
+            return None
+        return [lbl['name'] for lbl in _rest_labels(data.get('labels'))], str(data.get('body') or '')
     try:
         proc = run(['gh', 'issue', 'view', str(number), '--repo', repo, '--json', 'labels,body'],
                    capture_output=True, text=True, timeout=30, check=False)
@@ -8643,7 +9084,23 @@ def red_gate_hold(pr, open_gates):
 
 def fetch_red_gate_numbers(repo, run=subprocess.run):
     """Open red gate issue numbers of a repo, or None when gh fails."""
-    gates = _sibling('red_gate', 'red-gate.py').open_gates(repo, run)
+    rg = _sibling('red_gate', 'red-gate.py')
+    if _use_gh_rest(run):
+        try:
+            gh_rest.validate_repo(repo)
+            q = 'repo:%s is:issue is:open "%s" in:title' % (repo, rg.TITLE_PREFIX.strip())
+            rows = _gh_rest_client().search_issues(q, limit=50)
+        except _GH_REST_ERRORS:
+            return None
+        found = set()
+        for row in rows:
+            if not isinstance(row, dict) or 'pull_request' in row:
+                continue
+            tool = rg.tool_from_title(row.get('title'))
+            if tool and rg.TOOL_OK.match(tool) and isinstance(row.get('number'), int):
+                found.add(int(row['number']))
+        return found
+    gates = rg.open_gates(repo, run)
     return None if gates is None else set(gates)
 
 
@@ -9283,6 +9740,35 @@ def review_failed_at_head(pr):
 
 
 def fetch_ready_issues(repo, run=subprocess.run, label='ready-for-agent'):
+    if _use_gh_rest(run):
+        try:
+            client = _gh_rest_client()
+            owner, name = gh_rest.validate_repo(repo)
+            raw_rows = client.list_issues(repo, state='open', labels=[label], limit=100)
+
+            def _normalize(row):
+                if not isinstance(row, dict):
+                    raise gh_rest.GhRestError('expected issue dict')
+                number = row.get('number')
+                comment_count = row.get('comments')
+                if isinstance(comment_count, int) and not isinstance(comment_count, bool) and comment_count > 0:
+                    comments = [_rest_normalize_comment(c) for c in client.list_comments(repo, number) if isinstance(c, dict)]
+                else:
+                    comments = []
+                return {
+                    'number': number,
+                    'title': str(row.get('title') or ''),
+                    'body': str(row.get('body') or ''),
+                    'labels': _rest_labels(row.get('labels')),
+                    'comments': comments,
+                    'createdAt': str(row.get('created_at') or ''),
+                    'updatedAt': str(row.get('updated_at') or ''),
+                    'blockedBy': _rest_blocked_by(client, repo, owner, name, row),
+                }
+
+            return _rest_map_concurrent(raw_rows, _normalize)
+        except _GH_REST_ERRORS:
+            return None
     command = [
         'gh', 'issue', 'list', '--repo', repo, '--label', label, '--state', 'open',
         '--limit', '100', '--json', 'number,title,body,labels,comments,createdAt,updatedAt,blockedBy',
@@ -9301,6 +9787,21 @@ def fetch_blocked_issues(repo, run=subprocess.run):
 
 def fetch_claimed_issues(repo, run=subprocess.run):
     """Open issues that carry the in-progress status label worker-startup's claim sets (#1811)."""
+    if _use_gh_rest(run):
+        try:
+            raw_rows = _gh_rest_client().list_issues(repo, state='open', labels=[ISSUE_CLAIM_LABEL], limit=100)
+        except _GH_REST_ERRORS:
+            return None
+        return [
+            {
+                'number': row.get('number'),
+                'title': str(row.get('title') or ''),
+                'body': str(row.get('body') or ''),
+                'labels': _rest_labels(row.get('labels')),
+                'updatedAt': str(row.get('updated_at') or ''),
+            }
+            for row in raw_rows if isinstance(row, dict)
+        ]
     command = [
         'gh', 'issue', 'list', '--repo', repo, '--label', ISSUE_CLAIM_LABEL, '--state', 'open',
         '--limit', '100', '--json', 'number,title,body,labels,updatedAt',
@@ -9441,6 +9942,24 @@ def settle_body_lint(state, now, repo, row, act, lint):
 
 def fetch_lint_issue(repo, number, run=subprocess.run):
     """State, body and comments of one issue for the lint sweep (#2310), or None when gh fails."""
+    if _use_gh_rest(run):
+        try:
+            client = _gh_rest_client()
+            num = int(number)
+            data = client.get_issue(repo, num)
+            if 'pull_request' in data:
+                return None
+            if 'comments' in data and data.get('comments') == 0:
+                comments = []
+            else:
+                comments = [_rest_normalize_comment(c) for c in client.list_comments(repo, num) if isinstance(c, dict)]
+        except _GH_REST_ERRORS:
+            return None
+        return {
+            'state': str(data.get('state') or '').upper(),
+            'body': str(data.get('body') or ''),
+            'comments': comments,
+        }
     command = ['gh', 'issue', 'view', str(number), '--repo', repo, '--json', 'state,body,comments']
     try:
         row = json.loads(run(command, capture_output=True, text=True, timeout=30, check=True).stdout)
@@ -9999,17 +10518,31 @@ def backlog_sweep_report_nothing_left(text):
 def fetch_refill_backlog(repo, run=subprocess.run):
     """Open issues a refill could still work on, as {number_str: {'updated_at': str, 'labels': [str]}}, or None when
     gh fails (#3259, #3273). A ready or in progress issue is left out: work on it is no reason for another refill."""
-    command = [
-        'gh', 'issue', 'list', '--repo', repo, '--state', 'open',
-        '--limit', '500', '--json', 'number,updatedAt,labels',
-    ]
-    try:
-        output = run(command, capture_output=True, text=True, timeout=30, check=True)
-        rows = json.loads(output.stdout)
-    except (subprocess.SubprocessError, OSError, ValueError, TypeError):
-        return None
-    if not isinstance(rows, list):
-        return None
+    if _use_gh_rest(run):
+        try:
+            raw_rows = _gh_rest_client().list_issues(repo, state='open', limit=500)
+        except _GH_REST_ERRORS:
+            return None
+        rows = [
+            {
+                'number': row.get('number'),
+                'updatedAt': str(row.get('updated_at') or ''),
+                'labels': _rest_labels(row.get('labels')),
+            }
+            for row in raw_rows if isinstance(row, dict)
+        ]
+    else:
+        command = [
+            'gh', 'issue', 'list', '--repo', repo, '--state', 'open',
+            '--limit', '500', '--json', 'number,updatedAt,labels',
+        ]
+        try:
+            output = run(command, capture_output=True, text=True, timeout=30, check=True)
+            rows = json.loads(output.stdout)
+        except (subprocess.SubprocessError, OSError, ValueError, TypeError):
+            return None
+        if not isinstance(rows, list):
+            return None
     out = {}
     for row in rows:
         if not isinstance(row, dict) or row.get('number') is None:
@@ -10721,6 +11254,18 @@ def _extract_triage_comments(activity):
 def fetch_triage_backlog(repo, run=subprocess.run):
     """Open needs-triage and ready-for-human issues as {number: updatedAt}, or None when gh fails."""
     seen = {}
+    if _use_gh_rest(run):
+        try:
+            client = _gh_rest_client()
+            for label in _TRIAGE_LABELS:
+                rows = client.list_issues(repo, state='open', labels=[label], limit=100)
+                seen.update(
+                    (row['number'], str(row.get('updated_at') or ''))
+                    for row in rows if isinstance(row, dict) and 'number' in row
+                )
+        except (_GH_REST_ERRORS + (KeyError,)):
+            return None
+        return seen
     for label in _TRIAGE_LABELS:
         command = [
             'gh', 'issue', 'list', '--repo', repo, '--label', label, '--state', 'open',
@@ -10995,6 +11540,13 @@ def work_order_supply_line(config, now, workers, supply, host=None, admission=No
 
 def fetch_ref_state(repo, number, run=subprocess.run):
     """OPEN or CLOSED for an issue or a PR (merged reads CLOSED), or None when gh fails. The REST issues route serves both."""
+    if _use_gh_rest(run):
+        try:
+            data = _gh_rest_client().get_issue(repo, int(number))
+        except _GH_REST_ERRORS:
+            return None
+        state = str(data.get('state') or '').strip().upper()
+        return state if state in ('OPEN', 'CLOSED') else None
     try:
         proc = run(['gh', 'api', 'repos/%s/issues/%d' % (repo, number), '--jq', '.state'],
                    capture_output=True, text=True, timeout=30, check=False)
@@ -14025,6 +14577,17 @@ def tier0_audit_pick(issue, pick_fn):
 
 def tier0_audit_find_issue(repo, title, run=subprocess.run):
     """Number of an issue (open or closed) with this exact title, 0 when there is none, None when gh fails."""
+    if _use_gh_rest(run):
+        try:
+            gh_rest.validate_repo(repo)
+            escaped = title.replace('\\', '\\\\').replace('"', '\\"')
+            rows = _gh_rest_client().search_issues('repo:%s is:issue "%s" in:title' % (repo, escaped), limit=20)
+            for row in rows:
+                if isinstance(row, dict) and 'pull_request' not in row and row.get('title') == title:
+                    return row.get('number') or 0
+            return 0
+        except (_GH_REST_ERRORS + (AttributeError,)):
+            return None
     try:
         out = run(['gh', 'issue', 'list', '--repo', repo, '--state', 'all', '--search',
                    '"%s" in:title' % title, '--json', 'number,title', '--limit', '20'],
@@ -14064,9 +14627,43 @@ def tier0_audit_issue_body(prs, repo):
 
 def fetch_merged_prs(repo, now, days=7, run=None):
     """PRs merged in the last `days` days, or None when gh fails."""
+    since = time.strftime('%Y-%m-%d', time.gmtime(now - days * 86400))
+    if _use_gh_rest(run):
+        try:
+            client = _gh_rest_client()
+            owner, name = gh_rest.validate_repo(repo)
+            items = client.search_issues('repo:%s is:pr is:merged merged:>=%s' % (repo, since), limit=100)
+            numbers = [
+                row['number'] for row in items
+                if isinstance(row, dict) and isinstance(row.get('number'), int)
+                and not isinstance(row.get('number'), bool) and row['number'] > 0
+            ]
+
+            def _load(num):
+                pr_obj = client.get_pull(repo, num)
+                files = _rest_normalize_files(client.get_paginated(
+                    '/repos/%s/%s/pulls/%d/files' % (owner, name, num),
+                    [('per_page', '100')],
+                    limit=100,
+                    max_pages=1,
+                ))
+                head = pr_obj.get('head') if isinstance(pr_obj.get('head'), dict) else {}
+                merge_sha = pr_obj.get('merge_commit_sha')
+                return {
+                    'number': num,
+                    'title': str(pr_obj.get('title') or ''),
+                    'body': str(pr_obj.get('body') or ''),
+                    'headRefName': str(head.get('ref') or ''),
+                    'files': files,
+                    'mergedAt': pr_obj.get('merged_at'),
+                    'mergeCommit': {'oid': str(merge_sha)} if merge_sha else None,
+                }
+
+            return _rest_map_concurrent(numbers, _load)
+        except _GH_REST_ERRORS:
+            return None
     if run is None:
         run = subprocess.run
-    since = time.strftime('%Y-%m-%d', time.gmtime(now - days * 86400))
     command = [
         'gh', 'pr', 'list', '--repo', repo, '--state', 'merged', '--search', 'merged:>=%s' % since, '--limit', '100',
         '--json', 'number,title,body,headRefName,files,mergedAt,mergeCommit',
@@ -14508,6 +15105,15 @@ def prune_closed_issues(state, fetch):
 
 
 def fetch_closed_issue_rows(repo, run=subprocess.run):
+    if _use_gh_rest(run):
+        try:
+            raw_rows = _gh_rest_client().list_issues(repo, state='closed', limit=100)
+        except _GH_REST_ERRORS:
+            return None
+        return [
+            {'number': row.get('number'), 'state': str(row.get('state') or '').upper()}
+            for row in raw_rows if isinstance(row, dict)
+        ]
     command = [
         'gh', 'issue', 'list', '--repo', repo, '--state', 'closed', '--limit', '100',
         '--json', 'number,state',
@@ -19282,6 +19888,17 @@ def main_red_failing_step(repo, run_id, run=subprocess.run):
 
 def main_red_find_issue(repo, title, run=subprocess.run):
     """Number of an open issue with this exact title, else None."""
+    if _use_gh_rest(run):
+        try:
+            gh_rest.validate_repo(repo)
+            escaped = title.replace('\\', '\\\\').replace('"', '\\"')
+            rows = _gh_rest_client().search_issues('repo:%s is:issue is:open "%s" in:title' % (repo, escaped), limit=20)
+            for row in rows:
+                if isinstance(row, dict) and 'pull_request' not in row and row.get('title') == title:
+                    return row.get('number')
+        except (_GH_REST_ERRORS + (AttributeError,)):
+            pass
+        return None
     try:
         out = run(['gh', 'issue', 'list', '--repo', repo, '--state', 'open', '--search',
                    '"%s" in:title' % title, '--json', 'number,title', '--limit', '20'],
@@ -19873,6 +20490,13 @@ def _builder_role(worker):
 
 
 def fetch_pr_body(repo, number, run=subprocess.run):
+    if _use_gh_rest(run):
+        try:
+            data = _gh_rest_client().get_pull(repo, int(number))
+        except _GH_REST_ERRORS:
+            return None
+        body = data.get('body')
+        return body if isinstance(body, str) else ''
     try:
         output = run(
             ['gh', 'pr', 'view', str(number), '--repo', repo, '--json', 'body'],

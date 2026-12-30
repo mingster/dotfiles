@@ -1,0 +1,1 @@
+fleet-watch: switch hot GitHub read paths (PR listing, branch lookup, issue listing, and single issue/PR views) from `gh` GraphQL calls onto `script/lib/gh_rest.py` with ETag 304 conditional-GET caching and fail-closed error handling, keeping write mutations and test injection points unchanged (#3295).
