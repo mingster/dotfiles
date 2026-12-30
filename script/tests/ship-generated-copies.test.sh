@@ -445,6 +445,58 @@ fp_start=$SECONDS
 fleet_case 1404 mingster/dotfiles called hang
 if [ "$SHIP_RC" -eq 0 ] && [ $((SECONDS - fp_start)) -lt 20 ] && grep -q 'pr=1404 .*exit=124' <<<"$FP_LOG"; then ok "a hanging fleet-pull is cut off by the timeout"
 else bad "a hanging fleet-pull is cut off by the timeout" "rc=$SHIP_RC log=$FP_LOG"; fi
+
+# Guard test 2c (#3279): after a pull is cut off by the timeout, the lock is freed and the next merge still pulls.
+fleet_case 1409 mingster/dotfiles called
+if [ "$SHIP_RC" -eq 0 ] && grep -q 'pr=1409 .*exit=0' <<<"$FP_LOG"; then ok "after a timed-out fleet-pull the next merge still pulls"
+else bad "after a timed-out fleet-pull the next merge still pulls" "rc=$SHIP_RC log=$FP_LOG"; fi
+
+# Fail-first test 2a (#3279): two dotfiles merges while fleet-pull sleeps never overlap, and one run starts after merge 2.
+rm -f "$fp_dir/calls" "$fp_dir/log" "$fp_dir/fail" "$fp_dir/hang" "$fp_dir/spans" "$fp_dir/log.lock.pending"
+rm -rf "$fp_dir/log.lock"
+cat > "$fp_dir/fake-fleet-pull-span" <<EOF
+#!/usr/bin/env bash
+s=\$(python3 -c 'import time; print(int(time.time()*1000))')
+sleep 2.5
+e=\$(python3 -c 'import time; print(int(time.time()*1000))')
+printf '%s %s\n' "\$s" "\$e" >> "$fp_dir/spans"
+echo "ok   hostA ~/dotfiles abc1234"
+EOF
+chmod +x "$fp_dir/fake-fleet-pull-span"
+mf_pr_add 1405 "feat-fleet-1405" "Body"
+h5=$(jq -r .headRefOid "$MF_GH_DIR/pr-1405.json")
+mf_self_review 1405 "$h5"; set_checks 1405 "$green_checks"; post_verdict 1405 PASS "$h5"
+mf_pr_add 1406 "feat-fleet-1406" "Body"
+h6=$(jq -r .headRefOid "$MF_GH_DIR/pr-1406.json")
+mf_self_review 1406 "$h6"; set_checks 1406 "$green_checks"; post_verdict 1406 PASS "$h6"
+SHIP_FLEET_PULL="$fp_dir/fake-fleet-pull-span" SHIP_FLEET_PULL_TIMEOUT=15 run_ship --repo mingster/dotfiles --pr 1405
+rc5=$SHIP_RC
+SHIP_FLEET_PULL="$fp_dir/fake-fleet-pull-span" SHIP_FLEET_PULL_TIMEOUT=15 run_ship --repo mingster/dotfiles --pr 1406
+rc6=$SHIP_RC
+m2_ms=$(python3 -c 'import time; print(int(time.time()*1000))')
+for _ in $(seq 1 150); do
+  [ -f "$fp_dir/spans" ] && [ "$(wc -l < "$fp_dir/spans" | tr -d ' ')" -ge 2 ] && [ ! -d "$fp_dir/log.lock" ] && break
+  sleep 0.1
+done
+if [ "$rc5" -eq 0 ] && [ "$rc6" -eq 0 ] && python3 - "$fp_dir/spans" "$m2_ms" <<'PY'
+import sys
+rows = [tuple(map(int, line.split())) for line in open(sys.argv[1]) if line.strip()]
+m2 = int(sys.argv[2])
+assert len(rows) >= 2, f"expected >=2 sequential runs, got {rows}"
+for i in range(1, len(rows)):
+    assert rows[i][0] >= rows[i - 1][1], f"overlapping fleet-pull runs: {rows}"
+assert any(s >= m2 - 150 for s, _e in rows[1:]), f"no pull started after merge 2 ({m2}): {rows}"
+PY
+then ok "two concurrent dotfiles merges serialize fleet-pull with a follow-up run after merge 2"
+else bad "two concurrent dotfiles merges serialize fleet-pull with a follow-up run after merge 2" "rc5=$rc5 rc6=$rc6 spans=$(cat "$fp_dir/spans" 2>/dev/null || true)"; fi
+
+# Guard test 2b (#3279): a lock left by a dead PID is taken over and does not stop the next pull.
+rm -rf "$fp_dir/log.lock"
+mkdir -p "$fp_dir/log.lock"
+echo 999999 > "$fp_dir/log.lock/pid"
+fleet_case 1407 mingster/dotfiles called
+if [ "$SHIP_RC" -eq 0 ] && grep -q 'pr=1407 .*exit=0' <<<"$FP_LOG" && [ ! -d "$fp_dir/log.lock" ]; then ok "a stale fleet-pull lock from a dead PID is taken over"
+else bad "a stale fleet-pull lock from a dead PID is taken over" "rc=$SHIP_RC log=$FP_LOG"; fi
 # A dotfiles merge that touched the team template also starts template-sync-pr.sh in the background (#1247).
 cat > "$fp_dir/fake-template-sync" <<EOF
 #!/usr/bin/env bash

@@ -101,33 +101,108 @@ board_environment_for_branch() { # <branch>
 # shellcheck disable=SC1091
 . "$ship_dir/lib/board-status.sh"
 
-# After a dotfiles merge, pull latest dotfiles to every fleet host (#1173). Runs detached, so the merge never waits
-# on it and a failure never reaches ship's exit code. One block per run lands in the log fleet-watch reads:
-# "fleet-pull <utc> pr=<n> sha=<sha> exit=<rc> duration_s=<n>" then the ok/fail line per host. exit=124 means the
-# timeout cut it off. team-audit.sh --report reads duration_s.
+# After a dotfiles merge, pull latest dotfiles to every fleet host (#1173, #3279). Runs detached under a mkdir
+# coalescing lockfile so the merge never waits on it, a failure never reaches ship's exit code, and concurrent merges
+# never race on the same checkouts (arriving merges coalesce into one follow-up pull). One block per run lands in the
+# log fleet-watch reads: "fleet-pull <utc> pr=<n> sha=<sha> exit=<rc> duration_s=<n>" then the ok/fail line per host.
+# exit=124 means the timeout cut it off. team-audit.sh --report reads duration_s.
 # fleet-pull.sh pulls every host and repo in the fleet config, so only a dotfiles merge triggers it, not a project repo.
 fleet_pull_after_merge() { # <pr> <merge sha>
   local pr_n=$1 sha=$2
   local log=${SHIP_FLEET_PULL_LOG:-$HOME/.claude/state/fleet-pull-after-ship.log}
   local cmd=${SHIP_FLEET_PULL:-$ship_dir/fleet-pull.sh} limit=${SHIP_FLEET_PULL_TIMEOUT:-300}
+  local lock_dir=${SHIP_FLEET_PULL_LOCK:-${log}.lock}
   [[ "$limit" =~ ^[0-9]+$ ]] || limit=300
-  mkdir -p "$(dirname "$log")" 2>/dev/null || return 0
-  (
-    trap - EXIT
-    tmp=$(mktemp) || exit 0
-    began=$SECONDS
-    bash "$cmd" >"$tmp" 2>&1 &
-    pid=$!
-    # Take the children first: killing only a child lets fleet-pull carry on to the next host.
-    ( sleep "$limit"; kids=$(pgrep -P "$pid" 2>/dev/null || true); kill "$pid" $kids 2>/dev/null ) >/dev/null 2>&1 &
-    dog=$!
-    rc=0
-    wait "$pid" || rc=$?
-    kill "$dog" 2>/dev/null || true
-    [ "$rc" -lt 128 ] || rc=124
-    { printf 'fleet-pull %s pr=%s sha=%s exit=%s duration_s=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$pr_n" "$sha" "$rc" "$((SECONDS - began))"; cat "$tmp"; } >>"$log" 2>/dev/null || true
-    rm -f "$tmp"
-  ) >/dev/null 2>&1 &
+  mkdir -p "$(dirname "$log")" "$(dirname "$lock_dir")" 2>/dev/null || return 0
+  # Run in a fresh bash process so $$ is the detached worker's own OS PID (macOS bash 3.2 lacks BASHPID).
+  # shellcheck disable=SC2016
+  bash -c '
+    pr_n=$1 sha=$2 log=$3 cmd=$4 limit=$5 lock_dir=$6
+    pending_file="${lock_dir}.pending"
+    acquire_lock() {
+      local tries=0 holder=""
+      while [ "$tries" -lt 2 ]; do
+        if mkdir "$lock_dir" 2>/dev/null; then
+          printf "%s\n" "$$" >"$lock_dir/pid" 2>/dev/null || true
+          return 0
+        fi
+        holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
+        if [[ "$holder" =~ ^[0-9]+$ ]] && ! kill -0 "$holder" 2>/dev/null; then
+          rm -rf "$lock_dir" 2>/dev/null || true
+          tries=$((tries + 1))
+          continue
+        fi
+        return 1
+      done
+      return 1
+    }
+    record_pending() {
+      local stage="${pending_file}.$$"
+      printf "%s %s\n" "$1" "$2" >"$stage" 2>/dev/null || return 1
+      mv -f "$stage" "$pending_file" 2>/dev/null || { rm -f "$stage" 2>/dev/null || true; return 1; }
+    }
+    if ! acquire_lock; then
+      record_pending "$pr_n" "$sha" || true
+      acquire_lock || exit 0
+    fi
+    lock_held=1
+    cleanup_lock() {
+      [ "${lock_held:-0}" = 1 ] && rm -rf "$lock_dir" 2>/dev/null || true
+    }
+    trap cleanup_lock EXIT
+    cur_pr=$pr_n
+    cur_sha=$sha
+    while :; do
+      claimed="${pending_file}.claimed.$$"
+      if mv "$pending_file" "$claimed" 2>/dev/null; then
+        next_line=$(cat "$claimed" 2>/dev/null || true)
+        rm -f "$claimed" 2>/dev/null || true
+        if [ -n "$next_line" ]; then
+          cur_pr=${next_line%% *}
+          cur_sha=${next_line#* }
+        fi
+      fi
+      tmp=$(mktemp) || exit 0
+      began=$SECONDS
+      bash "$cmd" >"$tmp" 2>&1 &
+      pid=$!
+      # Take the children first: killing only a child lets fleet-pull carry on to the next host.
+      ( sleep "$limit"; kids=$(pgrep -P "$pid" 2>/dev/null || true); kill "$pid" $kids 2>/dev/null ) >/dev/null 2>&1 &
+      dog=$!
+      rc=0
+      wait "$pid" || rc=$?
+      kill "$dog" 2>/dev/null || true
+      [ "$rc" -lt 128 ] || rc=124
+      { printf "fleet-pull %s pr=%s sha=%s exit=%s duration_s=%s\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$cur_pr" "$cur_sha" "$rc" "$((SECONDS - began))"; cat "$tmp"; } >>"$log" 2>/dev/null || true
+      rm -f "$tmp"
+      if mv "$pending_file" "$claimed" 2>/dev/null; then
+        next_line=$(cat "$claimed" 2>/dev/null || true)
+        rm -f "$claimed" 2>/dev/null || true
+        if [ -n "$next_line" ]; then
+          cur_pr=${next_line%% *}
+          cur_sha=${next_line#* }
+          continue
+        fi
+      fi
+      rm -rf "$lock_dir" 2>/dev/null || true
+      lock_held=0
+      if [ -f "$pending_file" ] && acquire_lock; then
+        lock_held=1
+        if mv "$pending_file" "$claimed" 2>/dev/null; then
+          next_line=$(cat "$claimed" 2>/dev/null || true)
+          rm -f "$claimed" 2>/dev/null || true
+          if [ -n "$next_line" ]; then
+            cur_pr=${next_line%% *}
+            cur_sha=${next_line#* }
+            continue
+          fi
+        fi
+        rm -rf "$lock_dir" 2>/dev/null || true
+        lock_held=0
+      fi
+      break
+    done
+  ' _ "$pr_n" "$sha" "$log" "$cmd" "$limit" "$lock_dir" >/dev/null 2>&1 &
   disown 2>/dev/null || true
 }
 

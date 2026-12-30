@@ -1188,8 +1188,8 @@ class IssueLabelGateOverlap(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn('#55', r.stderr)
-        self.assertIn('blocked', r.stderr)
-        self.assertIn('Blocked by: #55', r.stderr)
+        self.assertNotIn('Blocked by:', r.stderr)
+        self.assertIn("do not use 'blocked' for file overlap alone", r.stderr)
 
     def test_refuses_overlap_with_ready_for_agent_issue_and_names_blocker(self):
         body = '## Allowed files\n- src/queue.ts\n'
@@ -1201,8 +1201,8 @@ class IssueLabelGateOverlap(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn('#66', r.stderr)
-        self.assertIn('blocked', r.stderr)
-        self.assertIn('Blocked by: #66', r.stderr)
+        self.assertNotIn('Blocked by:', r.stderr)
+        self.assertIn("do not use 'blocked' for file overlap alone", r.stderr)
 
     def test_fails_closed_when_ready_list_fails(self):
         body = '## Allowed files\n- src/unique.ts\n'

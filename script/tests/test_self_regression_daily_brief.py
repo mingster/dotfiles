@@ -387,6 +387,41 @@ class DailyBriefTest(unittest.TestCase):
         self.assertEqual(summary, "clean: findings=0 filed=0 escalated=0 digest=0 warns=0")
         self.assertIn("brief=missing", log)
 
+    def test_reports_open_prs_over_60m_and_median_p90_close_times(self):
+        mins_ago = lambda m: (NOW - dt.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.github({
+            "mingster/dotfiles": {
+                "pr open": [
+                    {"number": 501, "title": "stale pr", "url": "https://example.test/pull/501",
+                     "headRefName": "dev/501", "mergeable": "MERGEABLE", "createdAt": mins_ago(125), "isDraft": False},
+                    {"number": 502, "title": "draft stale pr", "url": "https://example.test/pull/502",
+                     "headRefName": "dev/502", "mergeable": "MERGEABLE", "createdAt": mins_ago(180), "isDraft": True},
+                    {"number": 503, "title": "fresh pr", "url": "https://example.test/pull/503",
+                     "headRefName": "dev/503", "mergeable": "MERGEABLE", "createdAt": mins_ago(30), "isDraft": False},
+                ],
+                "pr merged": [
+                    {"number": 601, "title": "m1", "url": "https://example.test/pull/601",
+                     "createdAt": mins_ago(100), "mergedAt": mins_ago(80), "closingIssuesReferences": []},
+                    {"number": 602, "title": "m2", "url": "https://example.test/pull/602",
+                     "createdAt": mins_ago(100), "mergedAt": mins_ago(60), "closingIssuesReferences": []},
+                    {"number": 603, "title": "m3", "url": "https://example.test/pull/603",
+                     "createdAt": mins_ago(200), "mergedAt": mins_ago(100), "closingIssuesReferences": []},
+                ],
+            },
+        })
+        cap = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
+        self.assertIn("PR time-to-close (24h): median 40m, P90 100m (n=3).", cap)
+        self.assertIn("Open PRs > 60m: 1.", cap)
+        self.assertIn("[mingster/dotfiles#501](https://example.test/pull/501) stale pr (125m open)", cap)
+        self.assertNotIn("#502", cap)
+        self.assertNotIn("#503", cap)
+
+    def test_pr_close_time_metrics_degrade_when_gh_fails(self):
+        self.github({"fail": ["mingster/dotfiles", "example-org/app"]})
+        cap = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
+        self.assertIn("PR time-to-close (24h): unknown, gh could not be read.", cap)
+        self.assertIn("Open PRs > 60m: unknown, open PRs could not be read.", cap)
+
 
 if __name__ == "__main__":
     unittest.main()

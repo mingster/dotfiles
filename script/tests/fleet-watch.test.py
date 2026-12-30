@@ -1,4 +1,4 @@
-"""#2524: one fleet-watch pass ships up to SHIP_PER_PASS (3) ready PRs. The first ship keeps the start line
+"""#2524, #3279: one fleet-watch pass ships up to SHIP_PER_PASS (8) ready PRs. The first ship keeps the start line
 (START_FINISH_BY); the next ships in the same pass need only fit the hard end (start_fits_pass). A ready PR past
 the cap, or one that does not fit, stays held (ship_budget) and is not marked shipped, so a later pass ships it.
 
@@ -55,29 +55,29 @@ class ShipCap(unittest.TestCase):
     def tearDown(self):
         fw.end_pass_clock()
 
-    def test_the_cap_is_three(self):
-        self.assertEqual(fw.SHIP_PER_PASS, 3)
+    def test_the_cap_is_eight(self):
+        self.assertEqual(fw.SHIP_PER_PASS, 8)
 
-    def test_three_ready_prs_ship_in_one_pass(self):
+    def test_eight_ready_prs_ship_in_one_pass(self):
         state = {'issue_scan_backlog_sweep_at': NOW}
-        shipped, _n, bits = ship_pass(state, [tier_pr(n, TEST_FILES) for n in (1, 2, 3)])
-        self.assertEqual(len(shipped), 3, bits)
-        self.assertEqual(len([b for b in bits if b.startswith('ship_start=')]), 3, bits)
+        shipped, _n, bits = ship_pass(state, [tier_pr(n, TEST_FILES) for n in range(1, 9)], ship_seconds=10.0)
+        self.assertEqual(len(shipped), 8, bits)
+        self.assertEqual(len([b for b in bits if b.startswith('ship_start=')]), 8, bits)
         self.assertFalse([b for b in bits if b.startswith('ship_budget=')], bits)
 
-    def test_a_fourth_ready_pr_is_held_and_not_marked_shipped(self):
+    def test_a_ninth_ready_pr_is_held_and_not_marked_shipped(self):
         state = {'issue_scan_backlog_sweep_at': NOW}
-        prs = [tier_pr(n, TEST_FILES) for n in (1, 2, 3, 4)]
+        prs = [tier_pr(n, TEST_FILES) for n in range(1, 10)]
         shipped, _n, bits = ship_pass(state, prs, ship_seconds=1.0)
-        self.assertEqual(len(shipped), 3, bits)
+        self.assertEqual(len(shipped), 8, bits)
         held = [b for b in bits if b.startswith('ship_budget=')]
         self.assertEqual(len(held), 1, bits)
-        fourth = [p for p in prs if 'ship_budget=%d' % p['number'] in bits][0]
-        self.assertNotIn(fourth['headRefOid'], shipped_heads(state))
+        ninth = [p for p in prs if 'ship_budget=%d' % p['number'] in bits][0]
+        self.assertNotIn(ninth['headRefOid'], shipped_heads(state))
         # Next pass the held PR ships.
         shipped, _n, bits = ship_pass(state, prs, ship_seconds=1.0)
         self.assertEqual(len(shipped), 1, bits)
-        self.assertIn('ship_start=%s' % fourth['headRefOid'][:8], bits)
+        self.assertIn('ship_start=%s' % ninth['headRefOid'][:8], bits)
 
     def test_a_second_ship_past_the_hard_end_stays_held(self):
         state = {'issue_scan_backlog_sweep_at': NOW}

@@ -128,6 +128,8 @@ class Base(unittest.TestCase):
 
     def scan(self, cfg, state, issues, workers=None, now=NOW, prs=None):
         starts = []
+        state = dict(state)
+        state.setdefault('issue_scan_backlog_sweep_at', now)
 
         def start_worker(command):
             starts.append(command)
@@ -186,6 +188,8 @@ class UnderFloorNotice(unittest.TestCase):
 
     def scan(self, cfg, state, issues, workers=None, now=NOW, prs=None):
         starts = []
+        state = dict(state)
+        state.setdefault('issue_scan_backlog_sweep_at', now)
 
         def start_worker(command):
             starts.append(command)

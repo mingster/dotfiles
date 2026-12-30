@@ -10,7 +10,8 @@
 #   status:進行中 beats a leftover ready-for-agent                              -> remove ready-for-agent
 #   ready-for-agent without a hold label  <-> status:接下來; owner <-> status:等你決定
 #   --issue N --add-label ready-for-agent checks overlap against open status:進行中, ready-for-agent issues, and open PRs
-#   (plus brief-lint.sh) and fails closed (exit 1) naming the exact blocker #<N> so the caller uses blocked + Blocked by: #<N>.
+#   (plus brief-lint.sh) and fails closed (exit 1) naming the overlapping #<N> so the caller narrows Allowed files, folds
+#   the work, or leaves needs-triage until #<N> lands (never adding blocked / Blocked by for file overlap alone, #3273).
 # One line per changed issue on stdout. In repo sweep mode a failed gh call warns and exits 0; in --issue mode failures exit 1.
 set -uo pipefail
 apply=0 repo=${DOTFILES_REPO:-} issue="" repo_dir=""
@@ -118,7 +119,7 @@ if [ -n "$issue" ]; then
       cat "$overlap_err" >&2
       blocker=$(grep -oE '#[0-9]+' "$overlap_err" | head -n1 || true)
       if [ -n "$blocker" ]; then
-        echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check-issue-overlap.sh failed (overlaps $blocker. Use label 'blocked' and add 'Blocked by: $blocker' to the issue body instead.)" >&2
+        echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check-issue-overlap.sh failed (overlaps $blocker. Narrow Allowed files to disjoint paths, fold into $blocker, or leave needs-triage until $blocker lands; do not use 'blocked' for file overlap alone.)" >&2
       else
         echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check-issue-overlap.sh failed" >&2
       fi
@@ -183,7 +184,7 @@ if [ -n "$issue" ]; then
             ready_is_shared "$b" && continue
             if ready_covers "$a" "$b"; then
               echo "overlap: $a is also in the Allowed files of ready-for-agent issue #$other_num" >&2
-              echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: overlaps #$other_num. Use label 'blocked' and add 'Blocked by: #$other_num' to the issue body instead." >&2
+              echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: overlaps #$other_num. Narrow Allowed files to disjoint paths, fold into #$other_num, or leave needs-triage until #$other_num lands; do not use 'blocked' for file overlap alone." >&2
               exit 1
             fi
           done <<<"$theirs_files"

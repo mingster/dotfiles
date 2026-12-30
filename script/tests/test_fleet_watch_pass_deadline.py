@@ -52,7 +52,9 @@ class PassDeadline(unittest.TestCase):
                 self.assertEqual(fw.pass_deadline_reached(), want)
 
     def test_a_slow_babysit_step_ends_the_row_loop_and_the_start_it_began_finishes(self):
-        clock = Clock(100.0)
+        # At 175s elapsed, one 45s cursor start fits (175+45+25=245<=250), but a 2nd wave item (175+45+15+25=260>250)
+        # triggers a flush of PR #2 first; once that slow start finishes past PASS_HARD_END, PR #3 stops the loop.
+        clock = Clock(175.0)
         starts = []
 
         def slow_start(command):
@@ -66,13 +68,13 @@ class PassDeadline(unittest.TestCase):
                 patch.object(fw.time, 'time', clock), patch.object(fw, 'start_allowed', return_value=True):
             fw.begin_pass_clock(now=T0)
             _n, lines, bits = fw.babysit_pass(
-                tier_config(root), state, [], pr_fetch=lambda _r: [tier_pr(2, BIG_CODE), tier_pr(3, BIG_CODE)],
+                tier_config(root), state, [], pr_fetch=lambda _r: [tier_pr(2, BIG_CODE), tier_pr(3, BIG_CODE), tier_pr(4, BIG_CODE)],
                 start_worker=slow_start, pick=PICK, owner_check=lambda _pr, **_kw: None,
                 release_worker=lambda *_a, **_k: None, notify_worker=lambda *_a: None,
                 now=10_000.0, term_times={}, standing_io=FakeIO(),
             )
         self.assertEqual(len(starts), 1, bits)
-        self.assertIn('babysit_deadline=3', bits)
+        self.assertIn('babysit_deadline=4', bits)
 
     def babysit_at(self, elapsed):
         starts = []
@@ -100,19 +102,28 @@ class PassDeadline(unittest.TestCase):
         self.assertEqual(len(starts), 1, bits)
 
     def test_slow_starts_never_carry_the_pass_past_the_hard_end(self):
-        # #1820 live check: antigravity starts took 97 to 101 s and the work after the last one took up to 22 s, so
-        # passes ended at 252 and 258 s. Fake that: three rows, 100 s a start, 22 s of work after the loop.
+        # #1820, #3279: antigravity verifiers run in parallel waves capped by start_fits_pass so the pass stays within
+        # PASS_HARD_END. Model parallel wave duration: a single wave advances wall clock by 100s (max of its threads).
         clock = Clock(30.0)
         starts = []
+        wave_end = [clock.now]
 
         def slow_start(command):
             starts.append(command)
-            clock.now += 100.0
+            wave_end[0] = max(wave_end[0], clock.now + 100.0)
             return fw.BabysitStartResult(0, '', 'ctx_%d' % len(starts), 'term_x')
+
+        orig_wave = fw.run_start_wave
+
+        def timed_wave(fn, cmds):
+            res = orig_wave(fn, cmds)
+            clock.now = wave_end[0]
+            return res
 
         with tempfile.TemporaryDirectory() as root, \
                 patch.dict(os.environ, {'STANDING_VERIFIER_TRIAL_LOG': os.path.join(root, 't.tsv')}), \
-                patch.object(fw.time, 'time', clock), patch.object(fw, 'start_allowed', return_value=True):
+                patch.object(fw.time, 'time', clock), patch.object(fw, 'start_allowed', return_value=True), \
+                patch.object(fw, 'run_start_wave', side_effect=timed_wave):
             fw.begin_pass_clock(now=T0)
             fw.babysit_pass(
                 tier_config(root), {}, [], pr_fetch=lambda _r: [tier_pr(n, BIG_CODE) for n in (2, 3, 4)],
@@ -122,7 +133,7 @@ class PassDeadline(unittest.TestCase):
             )
             clock.now += 22.0  # audit, issue scan, deliver, save
             self.assertLessEqual(clock.now - T0, fw.PASS_HARD_END)
-        self.assertEqual(len(starts), 1)
+        self.assertEqual(len(starts), 2)
 
     def test_issue_scan_stops_at_the_deadline_before_any_pr_row(self):
         starts = []

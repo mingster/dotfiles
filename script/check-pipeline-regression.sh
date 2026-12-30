@@ -9,6 +9,9 @@
 #   6. issue-scan-no-budget-death-spiral: a late pass starts workers instead of spending its time on placement.
 #   7. backlog-sweep-pending-self-heal: a stale refill pending flag with no live worker clears itself.
 #   8. auto-scale-and-starvation-alarm: "auto" follows host load, and the second starved pass sends URGENT.
+#   9. pr-close-priority-and-caps: babysit+issue_scan beat worktree_sweep, SHIP/BABYSIT caps>=8, 10m pending self-heal.
+#  10. agy-wave-fit-and-babysit-traps: 150-180s window, conflict-skipping packing, fix-round overlap, 3 babysit traps.
+#  11. daily-brief-pr-close-metrics: daily brief reports open PRs > 60m and median/P90 PR time-to-close.
 # Usage: check-pipeline-regression.sh [-h | --help] [--root DIR]
 set -euo pipefail
 
@@ -16,7 +19,7 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 default_root=$(cd "$script_dir/.." && pwd)
 target_root="$default_root"
 
-usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit "${1:-2}"; }
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit "${1:-2}"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -44,6 +47,7 @@ export FLEET_WATCH_LOG_PATH="$tmp/fleet-watch.log"
 
 # Run all synthetic invariant checks in Python for speed, determinism, and zero network access.
 if ! python3 - "$target_root" "$tmp" <<'PY'
+import contextlib
 import importlib.util
 import json
 import os
@@ -628,6 +632,7 @@ def scan_pass(fw, state, now, issues=(), work_order=None, host_caps=None, elapse
             patch.object(fw, "local_repo_selector", return_value="id:local"), \
             patch.object(fw, "_host_maps_repo", return_value=True), \
             patch.dict(os.environ, {"FLEET_WATCH_TEST_LOAD_PER_CORE": "0.1", "FLEET_WATCH_TEST_FREE_GB": "64"}):
+        fw.begin_pass_counts()
         fw.begin_pass_clock(now=now)
         try:
             notices, bits = fw.issue_scan_pass(
@@ -727,6 +732,324 @@ def check_auto_scale_and_starvation_alarm():
     record(name, True, f"auto target {idle[0]} idle and {busy[0]} busy, URGENT on starved pass 2 and not on pass 1")
 
 
+# ---------------------------------------------------------------------------
+# Invariant 9: PR close priority, raised caps (>=8), and 10m pending self-heal (#3279)
+# ---------------------------------------------------------------------------
+def check_pr_close_priority_and_caps():
+    name = "pr-close-priority-and-caps"
+    fw = fleet_watch_module()
+    if getattr(fw, "SHIP_PER_PASS", 0) < 8:
+        return record(name, False, f"SHIP_PER_PASS={getattr(fw, 'SHIP_PER_PASS', None)} < 8")
+    if getattr(fw, "BABYSIT_PASS_CAP", 0) < 8:
+        return record(name, False, f"BABYSIT_PASS_CAP={getattr(fw, 'BABYSIT_PASS_CAP', None)} < 8")
+
+    # Verify phase priority in main(): babysit and issue_scan run BEFORE finished_worktree_sweep.
+    work = tmp / "prio"
+    work.mkdir(parents=True, exist_ok=True)
+    cfg_path = work / "cfg.json"
+    state_path = work / "state.json"
+    cfg_path.write_text(json.dumps({
+        "runs": [{"id": "run_1", "terminal": "term_1", "waiter_pattern": "w1"}],
+        "pr_watch": {"repos": [SCAN_REPO]},
+        "issue_scan": {"enabled": True, "repos": [SCAN_REPO], "repo_roots": {SCAN_REPO: str(work)}},
+        "host_caps": {"local": 4},
+    }), encoding="utf-8")
+    order = []
+
+    def fake_rpc(*args):
+        if args[:2] == ("orchestration", "inbox"):
+            return {"messages": []}
+        if args[:2] == ("orchestration", "worker-list"):
+            return {"workers": [], "page": {"hasMore": False}}
+        if args[:2] == ("terminal", "list"):
+            return {"terminals": []}
+        return {}
+
+    with contextlib.ExitStack() as stack:
+        for cm in (
+            patch.dict(os.environ, {
+                "SHIP_FLEET_PULL_LOG": str(work / "pull.log"),
+                "TEMPLATE_SYNC_STATE": str(work / "template-sync.json"),
+            }),
+            patch("sys.argv", ["fleet-watch", "--config", str(cfg_path), "--state", str(state_path)]),
+            patch.object(fw, "bind_pass_config", return_value="ok"),
+            patch.object(fw, "coordinator_stage", return_value=([], False)),
+            patch.object(fw, "rpc", side_effect=fake_rpc),
+            patch.object(fw, "github_rate_limit_remaining", return_value=4500),
+            patch.object(fw, "fetch_prs", return_value=[]),
+            patch.object(fw, "fetch_open_prs", return_value=[]),
+            patch.object(fw, "babysit_pass", side_effect=lambda *a, **k: (order.append("babysit"), ([], [], []))[1]),
+            patch.object(fw, "issue_scan_pass", side_effect=lambda *a, **k: (order.append("issue_scan"), ([], []))[1]),
+            patch.object(fw, "finished_worktree_sweep", side_effect=lambda *a, **k: (order.append("worktree_sweep"), [])[1]),
+            patch.object(fw, "pr_notices", return_value=[]),
+            patch.object(fw, "usage_notices", return_value=[]),
+            patch.object(fw, "cancelled_checks_pass", return_value=([], [])),
+            patch.object(fw, "workflow_notices", return_value=[]),
+            patch.object(fw, "main_red_notices", return_value=[]),
+            patch.object(fw, "stale_board_notices", return_value=[]),
+            patch.object(fw, "template_pin_notices", return_value=[]),
+            patch.object(fw, "template_sync_reconcile", return_value=[]),
+            patch.object(fw, "stale_worktree_notices", return_value=[]),
+            patch.object(fw, "orphan_reaper_notices", return_value=[]),
+            patch.object(fw, "mailbox_alert_pass", return_value=[]),
+            patch.object(fw, "tier0_audit_pass", return_value=([], [])),
+            patch.object(fw, "parked_unread_pass", return_value=[]),
+            patch.object(fw, "heavy_jobs_pass", return_value=None),
+            patch.object(fw, "deliver_notices"),
+        ):
+            stack.enter_context(cm)
+        rc = fw.main()
+    if rc != 0 or not {"babysit", "issue_scan", "worktree_sweep"} <= set(order):
+        return record(name, False, f"main() failed or missed phases: rc={rc} order={order}")
+    if not (order.index("babysit") < order.index("worktree_sweep") and order.index("issue_scan") < order.index("worktree_sweep")):
+        return record(name, False, f"worktree_sweep ran before babysit/issue_scan: {order}")
+
+    # Verify 10m TTL self-heal on stale rework_pending and ship_pending marks.
+    rw_head = "6" * 40
+    sh_head = "7" * 40
+    rw_pr = {
+        "number": 61, "state": "OPEN", "isDraft": False, "headRefOid": rw_head, "headRefName": "dev/61",
+        "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "labels": [],
+        "files": [{"path": "src/a.py"}],
+        "comments": [{"body": f"Checks: FAIL head={rw_head}\nsrc/a.py failed", "createdAt": "2026-12-30T10:00:00Z"}],
+        "statusCheckRollup": [],
+    }
+    sh_pr = {
+        "number": 62, "state": "OPEN", "isDraft": False, "headRefOid": sh_head, "headRefName": "dev/62",
+        "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "labels": [],
+        "files": [{"path": "docs/a.md", "additions": 2, "deletions": 0}],
+        "comments": [
+            {"body": f"Checks: PASS head={sh_head}", "createdAt": "2026-12-30T09:00:00Z"},
+            {"body": f"Review: PASS head={sh_head} model=gemini-4-neon-high", "createdAt": "2026-12-30T09:05:00Z"},
+        ],
+        "statusCheckRollup": [{"name": "Checks", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+    }
+    sh_gate = fw.ship_gate_fingerprint(sh_pr)
+    stale_state = {
+        "issue_scan_backlog_sweep_at": SCAN_T0,
+        "issue_scan_rework_pending": {SCAN_REPO: {rw_head: True}},
+        "issue_scan_rework_pending_at": {SCAN_REPO: {rw_head: SCAN_T0 - 601}},
+        "issue_scan_ship": {SCAN_REPO: {sh_head: sh_gate}},
+        "issue_scan_ship_pending": {SCAN_REPO: {sh_head: SCAN_T0 - 601}},
+    }
+    heal_starts = []
+    cfg = {
+        "issue_scan": {"enabled": True, "repos": [SCAN_REPO], "run": "run_x", "from_terminal": "term",
+                       "host": "local", "agent": "cursor", "model": "m", "repo_roots": {SCAN_REPO: str(work)}},
+        "host_caps": {"local": 4}, "work_order": None,
+    }
+    with patch.object(fw, "run_gh", return_value=0):
+        _n, bits = fw.issue_scan_pass(
+            cfg, stale_state, SCAN_T0, [], list_issues=lambda _r: [], pr_fetch=lambda _r: [rw_pr, sh_pr],
+            gate_check=lambda _c: True, admit_fn=lambda *_a: {"admitted": True, "occupied": 0, "cap": 4},
+            start_worker=lambda cmd: (heal_starts.append(cmd), 0)[1], act=lambda _c: 0,
+        )
+    if "rework_pending_cleared=61" not in bits or "ship_pending_cleared=62" not in bits or len(heal_starts) != 2:
+        return record(name, False, f"10m rework/ship pending self-heal failed: starts={len(heal_starts)} bits={bits}")
+
+    record(name, True, f"babysit+issue_scan before worktree_sweep, SHIP={fw.SHIP_PER_PASS} BABYSIT={fw.BABYSIT_PASS_CAP}, 10m pending heal ok")
+
+
+# ---------------------------------------------------------------------------
+# Invariant 10: 150-180s floor window, conflict-skipping packing, fix-round overlap, 3 babysit traps (#3279)
+# ---------------------------------------------------------------------------
+def check_agy_wave_fit_and_babysit_traps():
+    name = "agy-wave-fit-and-babysit-traps"
+    fw = fleet_watch_module()
+
+    # 1. Floor wave with unknown agent starts at 145s (145+105+25=275<=280), holds at 155s (285>280),
+    #    and pr_close_start_fits reserves START_COST_AGY against PASS_KILL_LIMIT (holds 45s wave at 110s, allows at 100s).
+    order = {"min_active": 12, "target_workers": 18, "max_workers": 18}
+    caps = {"local": 1, "host-a": 18}
+    issues = [ready_issue(n) for n in range(1, 20)]
+    _n, bits_145, calls_145 = scan_pass(fw, {"issue_scan_backlog_sweep_at": SCAN_T0}, SCAN_T0, issues, order, caps,
+                                        elapsed=145.0, step=1.0)
+    if not calls_145["starts"]:
+        return record(name, False, f"floor wave at 145s dropped all issues with started=0: {bits_145}")
+    _n, bits_155, calls_155 = scan_pass(fw, {"issue_scan_backlog_sweep_at": SCAN_T0}, SCAN_T0, issues, order, caps,
+                                        elapsed=155.0, step=1.0)
+    if calls_155["starts"]:
+        return record(name, False, f"floor wave with unknown agent wrongly started at 155s (risks 280s kill): {bits_155}")
+    with patch.object(fw.time, "time", return_value=SCAN_T0 + 110.0):
+        fw.begin_pass_clock(now=SCAN_T0)
+        if fw.pr_close_start_fits(45.0, {"work_order": order}, [], waves_done=1):
+            return record(name, False, "pr_close_start_fits failed to reserve START_COST_AGY at 110s under min_active")
+    with patch.object(fw.time, "time", return_value=SCAN_T0 + 100.0):
+        fw.begin_pass_clock(now=SCAN_T0)
+        if not fw.pr_close_start_fits(45.0, {"work_order": order}, [], waves_done=1):
+            return record(name, False, "pr_close_start_fits wrongly blocked 45s wave at 100s under min_active")
+
+    # 2. Conflict-skipping wave packing: issue #2 conflicts with #1 on src/shared.py, #3..#7 are disjoint -> Wave 1 packs 6!
+    packed_issues = [
+        {**ready_issue(1), "body": "## Acceptance\n- [ ] ok\n\n## Allowed files\n- src/shared.py\n"},
+        {**ready_issue(2), "body": "## Acceptance\n- [ ] ok\n\n## Allowed files\n- src/shared.py\n"},
+        *[ready_issue(n) for n in range(3, 8)],
+    ]
+    wave_sizes = []
+    orig_wave = fw.run_start_wave
+
+    def spy_wave(fn, cmds):
+        wave_sizes.append(len(cmds))
+        return orig_wave(fn, cmds)
+
+    with patch.object(fw, "run_start_wave", side_effect=spy_wave):
+        _n, pbits, _pcalls = scan_pass(fw, {"issue_scan_backlog_sweep_at": SCAN_T0}, SCAN_T0, packed_issues, order, caps,
+                                       elapsed=10.0, step=0.0)
+    if not wave_sizes or wave_sizes[0] != 6:
+        return record(name, False, f"conflict terminated wave early instead of skipping and packing 6: wave_sizes={wave_sizes} bits={pbits}")
+
+    # 3. Stale Checks: FAIL superseded by newer GitHub Checks SUCCESS clears needs_fix (negative: older SUCCESS stays needs_fix).
+    head = "c" * 40
+    superseded_pr = {
+        "number": 18467, "state": "OPEN", "isDraft": False, "headRefOid": head, "headRefName": "dev/18467",
+        "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+        "body": "Closes #1\nBuilder: agent=grok model=grok-4.7\n## Self-check\nexit 0\n",
+        "files": [{"path": "src/app.py", "additions": 200, "deletions": 10}], "labels": [],
+        "comments": [
+            {"body": f"Checks: FAIL head={head}\nsrc/app.py failed", "createdAt": "2026-12-30T10:00:00Z"},
+            {"body": f"Review: PASS head={head} model=gemini-4-neon-high", "createdAt": "2026-12-30T10:16:00Z"},
+        ],
+        "statusCheckRollup": [
+            {"name": "Checks", "status": "COMPLETED", "conclusion": "SUCCESS",
+             "completedAt": "2026-12-30T10:15:00Z", "headSha": head},
+        ],
+    }
+    if fw.checks_fail_at_head(superseded_pr) or fw.classify_open_pr(superseded_pr) == "needs_fix":
+        return record(name, False, "stale Checks: FAIL was not cleared by newer Checks SUCCESS")
+
+    still_red_pr = dict(superseded_pr, statusCheckRollup=[
+        {"name": "Checks", "status": "COMPLETED", "conclusion": "SUCCESS",
+         "completedAt": "2026-12-30T09:50:00Z", "headSha": head},
+    ])
+    if not fw.checks_fail_at_head(still_red_pr) or fw.classify_open_pr(still_red_pr) != "needs_fix":
+        return record(name, False, "older SUCCESS wrongly cleared newer Checks: FAIL")
+
+    # 4. Dual-verdict: secops-finops PASS never blocks launching qa-sdet.
+    money_pr = dict(superseded_pr, number=18484, files=[{"path": "src/payments/charge.py", "additions": 200, "deletions": 5}],
+                    comments=[
+                        {"body": f"Review: PASS head={head} model=gemini-4-neon-high", "createdAt": "2026-12-30T10:05:00Z"},
+                        {"body": f"Verdict: PASS head={head} verifier=ctx_s author=ctx_b agent=antigravity model=gemini-4-neon-high role=secops-finops",
+                         "createdAt": "2026-12-30T10:10:00Z"},
+                    ])
+    dual_state = {
+        "babysit": {SCAN_REPO: {"18484": {"head": head, "action": "verifier"}}},
+        "own_dispatches": {"ctx_s": {"kind": "secops", "repo": SCAN_REPO, "pr": 18484, "head": head}},
+    }
+    qa_starts = []
+    cfg = {
+        "issue_scan": {"run": "run_x", "from_terminal": "term_x", "repo_roots": {SCAN_REPO: str(tmp)}},
+        "babysit": {"repos": [SCAN_REPO], "startup": "/bin/true"},
+    }
+    with patch.object(fw, "pr_base_ref", return_value="main"), patch.object(fw, "run_gh", return_value=0):
+        _n, _lines, _b = fw.babysit_pass(
+            cfg, dual_state, [{"dispatchId": "ctx_s", "dispatchStatus": "completed", "workerState": "succeeded"}],
+            pr_fetch=lambda _r: [money_pr],
+            start_worker=lambda cmd: (qa_starts.append(cmd), fw.BabysitStartResult(0, "", "ctx_qa", "term_qa"))[1],
+            pick=lambda _role, **_kw: {"selected": {"provider": "antigravity", "model": "gemini-4-neon-high", "eligible": True}},
+            owner_check=lambda _pr, **_kw: None, release_worker=lambda *_a, **_k: None, notify_worker=lambda *_a: None,
+            now=SCAN_T0, term_times={},
+        )
+    if len(qa_starts) != 1 or "#18484|qa-sdet" not in qa_starts[0]:
+        return record(name, False, f"dual-verdict PR did not start qa-sdet after secops PASS: {qa_starts}")
+
+    # 5. Parked verifier with settled dispatch auto-unparks after one cooldown pass (negative: running dispatch stays parked).
+    park_key = fw.park_id("verifier", SCAN_REPO, 18441, head)
+    park_state = {"parked": {park_key: {"reason": "operation_unknown ctx_dead1", "config_mtime": 1, "dispatch_id": "ctx_dead1"}}}
+    cfg["config_mtime"] = 1
+    p_pr = dict(superseded_pr, number=18441, comments=[{"body": f"Review: PASS head={head} model=gemini-4-neon-high", "createdAt": "2026-12-30T10:16:00Z"}])
+    unpark_starts = []
+    running_row = {"dispatchId": "ctx_dead1", "dispatchStatus": "running", "terminalState": "active", "projection": {"liveness": {"verdict": "live"}}}
+    settled_row = {"dispatchId": "ctx_dead1", "dispatchStatus": "failed", "workerState": "failed", "terminalState": "released"}
+    with patch.object(fw, "pr_base_ref", return_value="main"), patch.object(fw, "run_gh", return_value=0):
+        def run_park(w):
+            return fw.babysit_pass(
+                cfg, park_state, w, pr_fetch=lambda _r: [p_pr],
+                start_worker=lambda cmd: (unpark_starts.append(cmd), fw.BabysitStartResult(0, "", "ctx_new", "term_new"))[1],
+                pick=lambda _role, **_kw: {"selected": {"provider": "antigravity", "model": "gemini-4-neon-high", "eligible": True}},
+                owner_check=lambda _pr, **_kw: None, release_worker=lambda *_a, **_k: None, notify_worker=lambda *_a: None,
+                now=SCAN_T0, term_times={},
+            )
+        run_park([running_row])
+        run_park([running_row])
+        if unpark_starts:
+            return record(name, False, "running parked verifier dispatch was wrongly unparked")
+        run_park([settled_row])
+        if unpark_starts:
+            return record(name, False, "parked verifier skipped cooldown pass")
+        run_park([settled_row])
+        if len(unpark_starts) != 1:
+            return record(name, False, "settled parked verifier did not auto-unpark after cooldown")
+
+    record(name, True, "145s floor wave ok, 155s held, 110s reserve ok, conflict-skipping packed 6, stale Checks FAIL cleared, dual-verdict qa-sdet ok, settled park unparked")
+
+
+# ---------------------------------------------------------------------------
+# Invariant 11: daily brief reports open PRs > 60m and median/P90 PR time-to-close (#3279)
+# ---------------------------------------------------------------------------
+def check_daily_brief_pr_close_metrics():
+    name = "daily-brief-pr-close-metrics"
+    brief_script = scripts / "self-regression-daily-brief.py"
+    if not brief_script.is_file():
+        return record(name, False, "missing script/self-regression-daily-brief.py")
+
+    import datetime as dt
+    work = tmp / "brief"
+    binpath = work / "bin"
+    binpath.mkdir(parents=True, exist_ok=True)
+    now = dt.datetime.now(dt.timezone.utc)
+    fmt = lambda delta_m: (now - dt.timedelta(minutes=delta_m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    gh_data = {
+        "mingster/dotfiles": {
+            "issue open": [],
+            "issue closed": [],
+            "pr open": [
+                {"number": 901, "title": "old open pr", "url": "https://example.test/pull/901",
+                 "headRefName": "dev/901", "mergeable": "MERGEABLE", "createdAt": fmt(95), "isDraft": False},
+                {"number": 902, "title": "fresh open pr", "url": "https://example.test/pull/902",
+                 "headRefName": "dev/902", "mergeable": "MERGEABLE", "createdAt": fmt(20), "isDraft": False},
+            ],
+            "pr merged": [
+                {"number": 801, "title": "pr 1", "url": "https://example.test/pull/801",
+                 "createdAt": fmt(120), "mergedAt": fmt(90), "closingIssuesReferences": []},
+                {"number": 802, "title": "pr 2", "url": "https://example.test/pull/802",
+                 "createdAt": fmt(120), "mergedAt": fmt(60), "closingIssuesReferences": []},
+                {"number": 803, "title": "pr 3", "url": "https://example.test/pull/803",
+                 "createdAt": fmt(200), "mergedAt": fmt(80), "closingIssuesReferences": []},
+            ],
+        }
+    }
+    (work / "gh.json").write_text(json.dumps(gh_data), encoding="utf-8")
+    (work / "fleet.json").write_text(json.dumps({"runs": [], "pr_watch": {"repos": ["mingster/dotfiles"]}}), encoding="utf-8")
+    fake_gh = binpath / "gh"
+    fake_gh.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "a = sys.argv[1:]\n"
+        'repo = a[a.index("--repo") + 1]\n'
+        'st = a[a.index("--state") + 1]\n'
+        'data = json.load(open(os.environ["BRIEF_GH_DATA"]))\n'
+        'print(json.dumps(data.get(repo, {}).get(a[0] + " " + st, [])))\n',
+        encoding="utf-8",
+    )
+    fake_gh.chmod(0o755)
+    env = dict(os.environ, HOME=str(work), PATH=str(binpath) + os.pathsep + os.environ["PATH"],
+               BRIEF_GH_DATA=str(work / "gh.json"), FLEET_WATCH_CONFIG=str(work / "fleet.json"))
+    clean_audit = "team-audit: clean\n## Auto-file summary (x, repo=o/r, dry_run=no)\nAUTO-FILE CLEAN: no actionable findings\n"
+    res = subprocess.run([sys.executable, str(brief_script)], input=clean_audit, env=env,
+                         text=True, capture_output=True, timeout=30, check=False)
+    if res.returncode != 0:
+        return record(name, False, f"brief exited {res.returncode}: {res.stderr.strip()[:160]}")
+    brief_path = work / ".local/state/agent-team/self-regression-daily.md"
+    if not brief_path.is_file():
+        return record(name, False, "brief file was not written")
+    text = brief_path.read_text(encoding="utf-8")
+    if "Open PRs > 60m: 1." not in text or "#901" not in text or "#902" in text:
+        return record(name, False, f"missing or wrong Open PRs > 60m output in brief")
+    if "PR time-to-close (24h): median 60m, P90 120m (n=3)." not in text:
+        return record(name, False, f"missing or wrong PR time-to-close median/P90 in brief")
+    record(name, True, "reports Open PRs > 60m and median/P90 PR time-to-close")
+
+
 check_pr_body_gate()
 check_checks_pass_triggers_review()
 check_cross_family_strong_review()
@@ -736,6 +1059,9 @@ for new_name, check in (
     ("issue-scan-no-budget-death-spiral", check_issue_scan_no_budget_death_spiral),
     ("backlog-sweep-pending-self-heal", check_backlog_sweep_pending_self_heal),
     ("auto-scale-and-starvation-alarm", check_auto_scale_and_starvation_alarm),
+    ("pr-close-priority-and-caps", check_pr_close_priority_and_caps),
+    ("agy-wave-fit-and-babysit-traps", check_agy_wave_fit_and_babysit_traps),
+    ("daily-brief-pr-close-metrics", check_daily_brief_pr_close_metrics),
 ):
     try:
         check()

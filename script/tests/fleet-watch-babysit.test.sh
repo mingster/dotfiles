@@ -528,33 +528,32 @@ else
   bad "the pass logs that the builder came from the dispatch"
 fi
 
-# --- default cap is 2 dispatches per pass, across both watched repos ---
+# --- default cap is 8 dispatches per pass, across both watched repos (#3279) ---
 empty_repos
 : > "$BABYSIT_STARTS"
-H10=$(python3 -c 'print("1"*40)')
-H11=$(python3 -c 'print("2"*40)')
-H12=$(python3 -c 'print("3"*40)')
-green 10 "$H10" owner/app
-green 11 "$H11" owner/app
-green 12 "$H12" owner/lib
+for n in 10 11 12 13 14 15 16; do
+  green "$n" "$(python3 -c "print(f'{$n % 10}'*40)")" owner/app
+done
+green 17 "$(python3 -c 'print("a"*40)')" owner/lib
+green 18 "$(python3 -c 'print("b"*40)')" owner/lib
 echo '{}' > "$tmp/state-cap.json"
 if run_pass "$tmp/state-cap.json" only "" "$tmp/cap1.out"; then
   ok "cap pass exits 0"
 else
   bad "cap pass exits 0"
 fi
-if [ "$(starts)" = 2 ]; then ok "cap allows two dispatches"; else bad "cap allows two dispatches (got $(starts))"; fi
-if grep -q 'owner/lib#12' "$tmp/cap1.out" && grep -q 'action=skip cap' "$tmp/cap1.out"; then
-  ok "third PR waits for the next pass"
+if [ "$(starts)" = 8 ]; then ok "cap allows eight dispatches"; else bad "cap allows eight dispatches (got $(starts))"; fi
+if grep -q 'owner/lib#18' "$tmp/cap1.out" && grep -q 'action=skip cap' "$tmp/cap1.out"; then
+  ok "ninth PR waits for the next pass"
 else
-  bad "third PR waits for the next pass ($(cat "$tmp/cap1.out"))"
+  bad "ninth PR waits for the next pass ($(cat "$tmp/cap1.out"))"
 fi
 if run_pass "$tmp/state-cap.json" only "" "$tmp/cap2.out"; then
   ok "cap second pass exits 0"
 else
   bad "cap second pass exits 0"
 fi
-if [ "$(starts)" = 3 ] && grep -q -- '--title #12|qa-sdet .*--repo path:/tmp/lib' "$BABYSIT_STARTS"; then
+if [ "$(starts)" = 9 ] && grep -q -- '--title #18|qa-sdet .*--repo path:/tmp/lib' "$BABYSIT_STARTS"; then
   ok "next pass dispatches the capped PR"
 else
   bad "next pass dispatches the capped PR (starts $(starts))"

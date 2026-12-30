@@ -104,11 +104,12 @@ def triage(held):
 
 
 def rework(held):
+    # Rework is exempt from START_FINISH_BY (#3279) and holds on the pass hard end (start_fits_pass) like issue starts.
     starts, state = [], {'issue_scan_backlog_sweep_at': 1_700_000_000.0}
     before = copy.deepcopy(state)
     head = 'a' * 40
     prs = [plain_pr(1, head=head, comments=[{'body': 'Checks: FAIL head=%s' % head}])]
-    with spent() if held else patch.object(fw, 'start_allowed', return_value=True):
+    with patch.object(fw, 'start_fits_pass', return_value=not held):
         _n, bits = fw.issue_scan_pass(
             park_config('/tmp/app'), state, 1_700_000_000.0, [], list_issues=lambda _r: [],
             pr_fetch=lambda _r: prs, gate_check=lambda _c: True,
@@ -202,8 +203,8 @@ START_SITES = {
     'issue_scan_try_triage': 1,
     'standing_route': 1,  # a verifier start: no budget check (#1841), see VERIFIER_SITES
     'babysit_pass.start_worker': 1,  # the wrapper, which calls with_coordinator_handle's result: no budget check here
-    'babysit_pass': 3,  # the one shot verifier start and its one startup retry: no budget check (#1841); the secops lane start (#2449)
-    '_issue_scan_pass': 3,  # auto ship, rework, issue start
+    'babysit_pass': 2,  # parallel run_start_wave for one-shot/secops verifiers + its startup retry wave (#3279)
+    '_issue_scan_pass': 3,  # auto ship, parallel rework wave, parallel issue wave
     'start_fail_pm': 1,  # architect-pm for a Review or Verdict FAIL (#2506)
 }
 
