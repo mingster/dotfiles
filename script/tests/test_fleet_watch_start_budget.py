@@ -37,7 +37,7 @@ def norm(value):
     """State without its empty containers: a pass creates empty maps with setdefault, which is not a state change."""
     if isinstance(value, dict):
         # A status notice marker, the budget hold record (#2108), the recorded skip reasons (#2260) and the body lint cache (#2310) are not starts.
-        out = {k: norm(v) for k, v in value.items() if k not in ('work_order_no_work_day', 'budget_skips', 'issue_scan_skips', 'issue_scan_body_lint')}
+        out = {k: norm(v) for k, v in value.items() if k not in ('work_order_no_work_day', 'budget_skips', 'issue_scan_skips', 'issue_scan_body_lint', 'issue_scan_starved_passes')}
         return {k: v for k, v in out.items() if v not in ({}, [], None)}
     if isinstance(value, list):
         return [norm(v) for v in value]

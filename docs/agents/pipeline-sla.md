@@ -6,13 +6,16 @@ This guide describes how the agent team pipeline guards itself against regressio
 
 `script/check-pipeline-regression.sh` is a fast, deterministic, offline synthetic suite that runs inside `.agents/head-checks.conf` on every dotfiles PR. It uses temporary git repos and stubbed `gh` commands so it never hits the network or modifies live state.
 
-It verifies five invariants together:
+It verifies eight invariants together:
 
 1. `pr-body-gate`: rejects malformed PR bodies (missing `## Self-check`, missing `Builder:` line, unchecked Acceptance box, missing issue link, missing `Readers:` on changed definitions) and accepts valid bodies. Also confirms `script/pr-review.sh` still calls `pr-body-gate.py`.
 2. `checks-pass-triggers-review`: confirms `script/head-checks.sh` launches detached `script/pr-review.sh <pr> <head>` after `Checks: PASS` posts on an open PR, and skips launching a duplicate when a cold `Review: PASS` receipt already exists at that head.
 3. `cross-family-strong-review`: confirms `script/usage-gate.py` `VERIFIERS` has no self-family mappings, `script/fleet-watch.py` `strong_cross_family_review` accepts only Strong reviews from another model family than the builder, `script/receipt-state.py` `cold_review_passed` rejects `model=none`, and `script/pr-review.sh` keeps its `head already reviewed` short-circuit.
 4. `fleet-watch-wake-and-unpark`: confirms `classify_open_pr` routes `Checks: FAIL` and `Review: FAIL` to `needs_fix`, `pr_has_live_fix_worker` deduplicates active fix workers while ignoring verifiers, `overlap_hold` auto-clears when open PR heads change or `OVERLAP_HOLD_PASSES` is reached, `builder_dispatch_for_pr` locates the existing builder dispatch, and `transient_overlap_refusal` identifies transient overlap and live-worker contention refusals (`#2742`).
-5. `backlog-supply-floor`: confirms `script/check-backlog-floor.sh` exits 1 with `UNDER FLOOR` when unassigned `ready-for-agent` supply is below the floor (`work_order.backlog_floor`, default 12), and exits 0 with `STATUS: OK` at or above it. The fixture runs at the default floor with supply 3 and supply 12.
+5. `backlog-supply-floor`: confirms `script/check-backlog-floor.sh` exits 1 with `UNDER FLOOR` when unassigned `ready-for-agent` supply is below the floor (`work_order.backlog_floor`, default 15), and exits 0 with `STATUS: OK` at or above it. The fixture runs at the default floor with supply 14 and supply 15.
+6. `issue-scan-no-budget-death-spiral`: confirms a pass that is already 130 seconds old, with 16 ready issues and free remote hosts, still starts workers and asks each host for admission once. At 211 seconds it asks no host, because no start can fit the pass (`#3272`).
+7. `backlog-sweep-pending-self-heal`: confirms `issue_scan_backlog_sweep_pending` clears and the refill starts when the flag is 10 minutes old and no refill worker is live. A younger flag, or one with a live worker, stays (`#3273`).
+8. `auto-scale-and-starvation-alarm`: confirms `target_workers` and `max_workers` set to `"auto"` rise and fall with host load, and that the second starved pass in a row sends one `URGENT` line with the cause while a single one sends none (`#3273`).
 
 Run locally:
 
@@ -34,7 +37,7 @@ The test suite mutates isolated copies of the scripts and verifies that breaking
 | `pr_cycle_time` | `size:S` <= 25m, `size:M` <= 45m without progress | `P0` | Open non-draft PR whose latest activity (`createdAt`, `updatedAt`, or head receipt) exceeds the size budget, unless it waits only on the owner's merge (see below) |
 | `cold_review` | <= 10m and cross-family single run | `P0` | Missing or slow cold `Review:` after the first `Checks: PASS`, two or more same-family `Review:` runs at one head, or same-family reviewer vs builder without a fallback tag |
 | `body_gate_and_parked` | 0% bounce rate, 0 parked rework | `P0` | Any open non-draft PR carrying a `PR body gate: FAIL` comment not cleared by a newer counted cold `Review:` receipt at the current head, or any active non-expired parked rework entry in fleet-watch state whose PR is still open (see below) |
-| `backlog_floor` | Supply >= 12 when merged `tickets.md` exist | `P1` | Unassigned `ready-for-agent` supply below `floor` (`work_order.backlog_floor`, default 12, `0` turns it off, the same setting `script/fleet-watch.py` uses for `backlog_floor_low`; the worker count `work_order.min_active` does not affect it) while merged `docs/intent/*/tickets.md` files exist |
+| `backlog_floor` | Supply >= 15 when merged `tickets.md` exist | `P1` | Unassigned `ready-for-agent` supply below `floor` (`work_order.backlog_floor`, default 15, `0` turns it off, the same setting `script/fleet-watch.py` uses for `backlog_floor_low`; the worker count `work_order.min_active` does not affect it) while merged `docs/intent/*/tickets.md` files exist |
 
 Three states are not breaches:
 

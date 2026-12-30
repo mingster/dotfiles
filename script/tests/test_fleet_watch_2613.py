@@ -90,9 +90,17 @@ class BacklogSweep(unittest.TestCase):
     def test_the_brief_names_the_four_holds_and_leaves_held_issues_alone(self):
         self.run_pass()
         for part in ('`blocked`', '`deferred`', '`tracking`', '`owner`', 'Refs #0', 'Setup: none',
-                     '## Allowed files\nNone', 'No issue that was open before this run was changed, except the `needs-triage` issues of Job 1a',
+                     '## Allowed files\nNone', 'No other issue that was open before this run was changed',
                      'Do not answer an owner decision'):
             self.assertIn(part, self.brief())
+
+    def test_the_brief_has_the_pm_group_relabel_and_close_finished_parents(self):  # #3273
+        self.run_pass()
+        text = self.brief()
+        for part in ('gh issue list --state open', 'issue-label-gate.sh --apply', 'Fold small fixes that touch the same files into one issue',
+                     'Never add `Blocked by` or `blocked` for a file overlap alone', 'at least 15 `ready-for-agent` issues that can run side by side',
+                     'Close a `tracking` parent epic when every child is closed'):
+            self.assertIn(part, text)
 
     def test_the_brief_refills_from_two_sources_up_to_the_target_behind_both_checks(self):  # #2943, #3037
         self.run_pass()

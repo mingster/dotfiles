@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Fast, deterministic synthetic end-to-end regression suite for the agent pipeline (#2751).
-# Verifies five core invariants together against a repo checkout (offline, temp fixtures only):
+# Verifies eight core invariants together against a repo checkout (offline, temp fixtures only):
 #   1. pr-body-gate: rejects malformed PR bodies before PR open and accepts valid ones.
 #   2. checks-pass-triggers-review: Checks: PASS launches detached pr-review.sh once per head.
 #   3. cross-family-strong-review: enforces cross-family Strong review and blocks duplicate runs.
 #   4. fleet-watch-wake-and-unpark: routes FAIL to needs_fix, dedupes live fix workers, clears overlap holds.
-#   5. backlog-supply-floor: flags unassigned ready-for-agent supply < 12 and passes >= 12.
+#   5. backlog-supply-floor: flags unassigned ready-for-agent supply < 15 and passes >= 15.
+#   6. issue-scan-no-budget-death-spiral: a late pass starts workers instead of spending its time on placement.
+#   7. backlog-sweep-pending-self-heal: a stale refill pending flag with no live worker clears itself.
+#   8. auto-scale-and-starvation-alarm: "auto" follows host load, and the second starved pass sends URGENT.
 # Usage: check-pipeline-regression.sh [-h | --help] [--root DIR]
 set -euo pipefail
 
@@ -13,7 +16,7 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 default_root=$(cd "$script_dir/.." && pwd)
 target_root="$default_root"
 
-usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit "${1:-2}"; }
+usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit "${1:-2}"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -49,6 +52,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 root = pathlib.Path(sys.argv[1])
 tmp = pathlib.Path(sys.argv[2])
@@ -488,7 +492,7 @@ def check_fleet_watch_wake_and_unpark():
 
 
 # ---------------------------------------------------------------------------
-# Invariant 5: check-backlog-floor flags supply < 12 and passes >= 12
+# Invariant 5: check-backlog-floor flags supply < 15 and passes >= 15
 # ---------------------------------------------------------------------------
 def check_backlog_supply_floor():
     name = "backlog-supply-floor"
@@ -544,15 +548,183 @@ def check_backlog_supply_floor():
             check=False,
         )
 
-    under = run_floor(3)
+    under = run_floor(14)
     if under.returncode != 1 or "UNDER FLOOR" not in under.stdout:
-        return record(name, False, f"supply=3 expected exit 1 UNDER FLOOR, got rc={under.returncode}")
+        return record(name, False, f"supply=14 expected exit 1 UNDER FLOOR, got rc={under.returncode}")
 
-    ok = run_floor(12)
+    ok = run_floor(15)
     if ok.returncode != 0 or "STATUS: OK" not in ok.stdout:
-        return record(name, False, f"supply=12 expected exit 0 STATUS: OK, got rc={ok.returncode}")
+        return record(name, False, f"supply=15 expected exit 0 STATUS: OK, got rc={ok.returncode}")
 
-    record(name, True, "flagged supply=3 (< 12) and passed supply=12")
+    record(name, True, "flagged supply=14 (< 15) and passed supply=15")
+
+
+# ---------------------------------------------------------------------------
+# Shared fixture for invariants 6 to 8: one fleet-watch issue scan pass, every outside call replaced
+# ---------------------------------------------------------------------------
+SCAN_REPO = "owner/app"
+SCAN_T0 = 1_800_000_000.0
+
+
+class FakeClock:
+    """time.time() for fleet-watch; a step moves it forward."""
+
+    def __init__(self, elapsed):
+        self.now = SCAN_T0 + elapsed
+
+    def __call__(self):
+        return self.now
+
+
+def fleet_watch_module():
+    return sys.modules.get("reg_fleet_watch") or load_mod("reg_fleet_watch", scripts / "fleet-watch.py")
+
+
+def ready_issue(number):
+    return {
+        "number": number,
+        "title": f"feat: item {number}",
+        "body": f"## Acceptance\n- [ ] ok\n\n## Allowed files\n- src/f{number}.py\n",
+        "comments": [],
+        "labels": [{"name": "ready-for-agent"}, {"name": "P1"}],
+        "createdAt": "2026-01-01T00:00:00Z",
+        "updatedAt": "2026-01-01T00:00:00Z",
+    }
+
+
+def scan_pass(fw, state, now, issues=(), work_order=None, host_caps=None, elapsed=0.0, workers=(), start_rc=0,
+              step=0.0):
+    """Run one pass. ``step`` is the seconds each remote admission, repo lookup and start takes."""
+    clock = FakeClock(now - SCAN_T0 + elapsed)
+    calls = {"admits": [], "starts": []}
+
+    def admit(host, _config, _workers):
+        if host == "local" and host_caps:
+            return {"admitted": False, "occupied": 1, "cap": 1, "reason": "host_cap"}
+        if host != "local":
+            clock.now += step
+            calls["admits"].append(host)
+        return {"admitted": True, "occupied": 0, "cap": 10}
+
+    def lookup(_host, _repo):
+        clock.now += step
+        return "repo-id"
+
+    def start(command):
+        clock.now += step
+        calls["starts"].append(command)
+        return start_rc
+
+    config = {
+        "issue_scan": {"enabled": True, "repos": [SCAN_REPO], "run": "run_x", "from_terminal": "term", "host": "local",
+                       "agent": "cursor", "model": "m", "repo_roots": {SCAN_REPO: str(tmp)}},
+        "host_caps": host_caps or {"local": 4},
+        "work_order": work_order or {"min_active": 1, "target_workers": 4, "max_workers": 4},
+    }
+    with patch.object(fw.time, "time", clock), \
+            patch.object(fw, "run_gh", return_value=0), \
+            patch.object(fw, "lint_issue_body", return_value=("clean", [])), \
+            patch.object(fw, "brief_lint_missing", return_value=[]), \
+            patch.object(fw, "local_repo_selector", return_value="id:local"), \
+            patch.object(fw, "_host_maps_repo", return_value=True), \
+            patch.dict(os.environ, {"FLEET_WATCH_TEST_LOAD_PER_CORE": "0.1", "FLEET_WATCH_TEST_FREE_GB": "64"}):
+        fw.begin_pass_clock(now=now)
+        try:
+            notices, bits = fw.issue_scan_pass(
+                config, state, now, list(workers), list_issues=lambda _r: list(issues), pr_fetch=lambda _r: [],
+                list_claimed=lambda _r: [], list_backlog=lambda _r: 0, gate_check=lambda _c: True, admit_fn=admit,
+                repo_id_lookup=lookup, start_worker=start, act=lambda _c: 0,
+                pick_fn=lambda _role, **_kw: {"selected": {"provider": "claude", "model": "m"}},
+            )
+        finally:
+            fw.end_pass_clock()
+    return notices, bits, calls
+
+
+# ---------------------------------------------------------------------------
+# Invariant 6: a late pass with a large backlog still starts workers (#3272)
+# ---------------------------------------------------------------------------
+def check_issue_scan_no_budget_death_spiral():
+    name = "issue-scan-no-budget-death-spiral"
+    fw = fleet_watch_module()
+    order = {"min_active": 12, "target_workers": 18, "max_workers": 18}
+    caps = {"local": 1, "host-a": 10, "host-b": 10}
+    issues = [ready_issue(n) for n in range(1, 17)]
+
+    _n, bits, calls = scan_pass(fw, {"issue_scan_backlog_sweep_at": SCAN_T0}, SCAN_T0, issues, order, caps,
+                                elapsed=130.0, step=4.0)
+    if not calls["starts"]:
+        return record(name, False, f"started=0 with 16 ready issues and free remote hosts: {bits}")
+    if len(calls["admits"]) != len(set(calls["admits"])):
+        return record(name, False, f"remote admission repeated in one pass: {len(calls['admits'])} calls")
+    started = len(calls["starts"])
+
+    _n, bits, calls = scan_pass(fw, {"issue_scan_backlog_sweep_at": SCAN_T0}, SCAN_T0, issues, order, caps,
+                                elapsed=211.0, step=4.0)
+    if calls["admits"]:
+        return record(name, False, f"spent {len(calls['admits'])} remote admissions on starts that cannot fit the pass")
+
+    record(name, True, f"started {started} of 16 at 130s with one admission per host, none tried at 211s")
+
+
+# ---------------------------------------------------------------------------
+# Invariant 7: a refill pending flag with no live worker clears itself (#3273)
+# ---------------------------------------------------------------------------
+def check_backlog_sweep_pending_self_heal():
+    name = "backlog-sweep-pending-self-heal"
+    fw = fleet_watch_module()
+    live_pm = {"dispatchId": "d1", "dispatchStatus": "running", "terminalState": "active",
+               "_task_title": "#0|architect-pm",
+               "projection": {"liveness": {"verdict": "live"}, "host": {"id": "local"}}}
+    cleared = "backlog_sweep_pending_cleared"
+    for label, age, workers, want in (
+        ("stale flag, no live worker", 601, (), True),
+        ("flag younger than 10 minutes", 300, (), False),
+        ("stale flag, live refill worker", 601, (live_pm,), False),
+    ):
+        state = {"issue_scan_backlog_sweep_pending": True, "issue_scan_backlog_sweep_pending_at": SCAN_T0 - age}
+        _n, bits, calls = scan_pass(fw, state, SCAN_T0, workers=workers)
+        if (cleared in bits) != want:
+            return record(name, False, f"{label}: cleared={cleared in bits}, expected {want}: {bits}")
+        if want and not any("backlog-architect-pm" in str(c) for c in calls["starts"]):
+            return record(name, False, f"{label}: no refill started after the flag cleared: {bits}")
+
+    record(name, True, "stale flag cleared and refill started, young flag and live worker kept")
+
+
+# ---------------------------------------------------------------------------
+# Invariant 8: "auto" follows host load, and the second starved pass sends URGENT (#3273)
+# ---------------------------------------------------------------------------
+def check_auto_scale_and_starvation_alarm():
+    name = "auto-scale-and-starvation-alarm"
+    fw = fleet_watch_module()
+    config = {"work_order": {"min_active": 1, "target_workers": "auto", "max_workers": "auto"}}
+
+    def limits(load):
+        loads = {"host-a": {"load_1m": load, "cores": 20, "free_gb": 64}}
+        return fw.work_order_limits(config, host_loads=loads, workers=[])[1:]
+
+    idle, busy = limits(1.0), limits(11.0)
+    if not (idle[0] > busy[0] and idle[1] > busy[1]):
+        return record(name, False, f"auto target and max do not follow host load: idle={idle} busy={busy}")
+
+    def urgent(notices):
+        return [n for n in notices if isinstance(n, fw.Urgent) and "fleet starved" in n]
+
+    for label, issues, order, cause in (
+        ("ready work, no start", [ready_issue(1)], {"min_active": 3, "target_workers": 8, "backlog_floor": 0},
+         "0 of 3 active"),
+        ("low supply, no architect-pm", [], {"min_active": 1, "target_workers": 8}, "backlog_sweep_skip_recent"),
+    ):
+        state = {"issue_scan_backlog_sweep_at": SCAN_T0}
+        first, _b, _c = scan_pass(fw, state, SCAN_T0, issues, order, start_rc=1)
+        if urgent(first):
+            return record(name, False, f"{label}: URGENT after a single starved pass")
+        second, bits, _c = scan_pass(fw, state, SCAN_T0 + 300, issues, order, start_rc=1)
+        if len(urgent(second)) != 1 or cause not in urgent(second)[0]:
+            return record(name, False, f"{label}: second starved pass sent no URGENT naming {cause}: {second} {bits}")
+
+    record(name, True, f"auto target {idle[0]} idle and {busy[0]} busy, URGENT on starved pass 2 and not on pass 1")
 
 
 check_pr_body_gate()
@@ -560,6 +732,15 @@ check_checks_pass_triggers_review()
 check_cross_family_strong_review()
 check_fleet_watch_wake_and_unpark()
 check_backlog_supply_floor()
+for new_name, check in (
+    ("issue-scan-no-budget-death-spiral", check_issue_scan_no_budget_death_spiral),
+    ("backlog-sweep-pending-self-heal", check_backlog_sweep_pending_self_heal),
+    ("auto-scale-and-starvation-alarm", check_auto_scale_and_starvation_alarm),
+):
+    try:
+        check()
+    except Exception as exc:
+        record(new_name, False, f"{type(exc).__name__}: {exc}")
 
 failed = 0
 for inv_name, ok, detail in results:

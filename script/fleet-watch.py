@@ -9775,7 +9775,7 @@ def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=
 
 
 _BACKLOG_SWEEP_TITLE = '#0|architect-pm'  # a sweep has no issue, so it uses #0, the title triage starts with too
-_BACKLOG_SWEEP_BRIEF = """Role: architect-pm. Refill and backlog sweep: promote clear `needs-triage` issues, file the missing tickets of accepted specs, and report held issues. No code.
+_BACKLOG_SWEEP_BRIEF = """Role: architect-pm. Refill and backlog sweep: take stock of every open issue, fix its labels, batch small fixes, promote clear `needs-triage` issues, file the missing tickets of accepted specs, and close finished parents. No code.
 
 Refs #0
 Setup: none
@@ -9783,7 +9783,13 @@ Grill approved: owner 2026-12-25 (#2940, #2943), 2026-12-26 (#3037)
 
 Ready supply is {supply}, under the floor. The target is {target}, so make at most {room} tickets ready.
 
-Jobs 1a and 1b share that one limit of {room}. Do 1a first, then fill what is left from 1b. Spread the tickets of both over 5 to 6 groups whose Allowed files do not overlap, so many builders can work at once.
+Jobs 1a and 1b share that one limit of {room}. Do 1a first, then fill what is left from 1b. Spread the tickets of both over 5 to 6 groups whose Allowed files do not overlap, so many builders can work at once. Keep at least 15 `ready-for-agent` issues that can run side by side, and stop only when no work is left.
+
+## Before Job 1: inventory, labels and groups
+1. List every open issue in this repo (`gh issue list --state open --limit 500 --json number,title,labels,body`), unlabeled ones too.
+2. Run `bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo>`. It gives an issue with no state label `needs-triage`, so Job 1a can read it.
+3. Group the candidates by the files they change. Fold small fixes that touch the same files into one issue: move each one's facts, Acceptance and Allowed files into the issue you keep, then close the others with a comment that names it. Two ready issues on one file cannot run side by side (`overlap_held`), so they do not fill the floor.
+4. Never add `Blocked by` or `blocked` for a file overlap alone. Batch the issues, or leave the later one on `needs-triage`. `Blocked by` is only for work that needs the other issue's result.
 
 ## Job 1a: promote clear `needs-triage` issues
 Read every open issue in this repo labeled `needs-triage`. Skip one that also carries `ready-for-human`, `blocked`, `deferred`, `tracking`, `owner`, `needs-elon` or `needs-redesign`.
@@ -9801,11 +9807,11 @@ For each ticket, until the limit is reached:
 1. Write the body to a file. It must pass `bash ~/dotfiles/script/brief-lint.sh --issue-body --labels ready-for-agent,<its other labels> <file>`.
 2. Create the issue with the label `needs-triage`, so nothing starts it yet.
 3. Run `bash ~/dotfiles/script/check-issue-overlap.sh --repo <owner/repo> <issue>`. When it exits 0, swap `needs-triage` for `ready-for-agent`. Otherwise leave `needs-triage` on and report the overlap.
-A ticket that waits for another one gets a `Blocked by: #<n>` line and the label `blocked` in place of `ready-for-agent`.
+A ticket that waits for another one gets a `Blocked by: #<n>` line and the label `blocked` in place of `ready-for-agent`. Sharing a file is not waiting.
 
 When no accepted spec has a ticket without an issue, say so and file nothing. Never invent work to reach the target.
 
-## Job 2: report held issues
+## Job 2: held issues and finished parents
 Read the rest of the held backlog: every open issue in this repo labeled `blocked`, `deferred`, `tracking` or `owner`. Find the ones whose hold looks finished.
 
 For each issue, read the body and the comments, then check the hold against the facts:
@@ -9814,19 +9820,22 @@ For each issue, read the body and the comments, then check the hold against the 
 3. `tracking`: every child slice is closed.
 4. `owner`: the owner already answered. `~/dotfiles/script/owner-decisions.sh <owner/repo> <issue>` exits 0 and prints the decision. Exit 2 means the check failed: say so.
 
-Job 2 only reads. Do not change a label on, comment on, edit or close an issue it reads. Do not answer an owner decision, in any job.
+Close a `tracking` parent epic when every child is closed and its own Acceptance is met, with a comment that lists the children. Leave it open when a child or an Acceptance box is still open. For the other holds Job 2 only reports: do not change their labels, edit or close them. Do not answer an owner decision, in any job.
 
 ## Acceptance
+- [ ] Every open issue has a state label, and small fixes on the same files are one issue.
+- [ ] No issue got `Blocked by` or `blocked` for a file overlap alone.
 - [ ] Each issue promoted from `needs-triage` has a concrete cause or a clear fix, needed no owner decision, and passed both checks before it got `ready-for-agent`.
 - [ ] Each ticket filed comes from a spec whose status is Accepted, had no issue before, and passed both checks before it got `ready-for-agent`.
 - [ ] `worker_done` lists each promoted issue with its file group, each `needs-triage` issue left alone with the reason, and each filed issue with its spec and file group, or says that no accepted spec has an unfiled ticket.
 - [ ] When no unblocked `needs-triage` issue can be promoted and no accepted spec has an unfiled ticket, `worker_done` includes the exact line `Refill: nothing left`.
 - [ ] Every open issue labeled `blocked`, `deferred`, `tracking` or `owner` in this repo was read.
 - [ ] `worker_done` has one line per issue whose hold looks finished: number, label, and the evidence (a closed issue, a merged PR, a commit or a comment link). When there are none, it says so.
-- [ ] No issue that was open before this run was changed, except the `needs-triage` issues of Job 1a, and no file was changed.
+- [ ] Each closed issue is a parent whose children are all closed, or a small fix whose facts and Acceptance moved to the issue named in its closing comment.
+- [ ] No other issue that was open before this run was changed, except for its missing labels and the `needs-triage` issues of Job 1a, and no file was changed.
 
 ## Out of scope
-- Changes to other issues than those Job 1a promotes and Job 1b files, closing issues, code changes, builds, new or edited specs, and issues labeled `ready-for-human`.
+- Changes to issues beyond the inventory, Job 1a, Job 1b and finished parents, any issue labeled `status:進行中` or `ready-for-human`, code changes, builds, and new or edited specs.
 
 ## Allowed files
 None (issues only, no file edits)
@@ -9836,7 +9845,7 @@ None (issues only, no file edits)
 
 ## Finish
 Run `orca worktree set --worktree active --workspace-status completed` before worker_done.
-Send worker_done with the lines above. If no unblocked `needs-triage` issue can be promoted and no accepted spec has an unfiled ticket, include the exact line `Refill: nothing left`. The coordinator decides each label change on a held issue.
+Send worker_done with the lines above. If no unblocked `needs-triage` issue can be promoted and no accepted spec has an unfiled ticket, include the exact line `Refill: nothing left`. The coordinator decides each label change on a `blocked`, `deferred` or `owner` issue.
 """
 _BACKLOG_SWEEP_INTERVAL = 1800
 _BACKLOG_SWEEP_QUEUE_MAX = 3  # the trigger with work_order null or false, which has no floor
@@ -9864,11 +9873,12 @@ def backlog_sweep_report_nothing_left(text):
     return bool(_REFILL_NO_TRIAGE_RE.search(body) and _REFILL_NO_SPECS_RE.search(body))
 
 
-def fetch_needs_triage_backlog(repo, run=subprocess.run):
-    """Open needs-triage issues as {number_str: {'updated_at': str, 'labels': [str]}}, or None when gh fails (#3259)."""
+def fetch_refill_backlog(repo, run=subprocess.run):
+    """Open issues a refill could still work on, as {number_str: {'updated_at': str, 'labels': [str]}}, or None when
+    gh fails (#3259, #3273). A ready or in progress issue is left out: work on it is no reason for another refill."""
     command = [
-        'gh', 'issue', 'list', '--repo', repo, '--label', 'needs-triage', '--state', 'open',
-        '--limit', '100', '--json', 'number,updatedAt,labels',
+        'gh', 'issue', 'list', '--repo', repo, '--state', 'open',
+        '--limit', '500', '--json', 'number,updatedAt,labels',
     ]
     try:
         output = run(command, capture_output=True, text=True, timeout=30, check=True)
@@ -9885,6 +9895,8 @@ def fetch_needs_triage_backlog(repo, run=subprocess.run):
             str(item.get('name')) for item in (row.get('labels') or [])
             if isinstance(item, dict) and item.get('name')
         )
+        if 'ready-for-agent' in labels or ISSUE_CLAIM_LABEL in labels:
+            continue
         out[str(row['number'])] = {'updated_at': str(row.get('updatedAt') or ''), 'labels': labels}
     return out
 
@@ -9943,7 +9955,7 @@ def backlog_refill_specs_snapshot(config, repos):
 
 
 def capture_refill_inputs_snapshot(config, repos, list_needs_triage=None, list_backlog=None):
-    """Snapshot open needs-triage issues and local intent specs across repos, or None when unreadable (#3259)."""
+    """Snapshot open issues a refill could work on and local intent specs, or None when unreadable (#3259, #3273)."""
     issues_snap = {}
     for repo in repos or ():
         if list_needs_triage is not None:
@@ -9951,7 +9963,7 @@ def capture_refill_inputs_snapshot(config, repos, list_needs_triage=None, list_b
         elif list_backlog is not None:
             raw = list_backlog(repo)
         else:
-            raw = fetch_needs_triage_backlog(repo)
+            raw = fetch_refill_backlog(repo)
         norm = _normalize_refill_issue_snapshot(raw)
         if norm is None:
             return None
@@ -9963,7 +9975,7 @@ def capture_refill_inputs_snapshot(config, repos, list_needs_triage=None, list_b
 
 
 def refill_inputs_have_new_or_changed(baseline, current):
-    """True when current contains any new or changed needs-triage issue or spec compared to baseline (#3259)."""
+    """True when current contains any new or changed issue or spec compared to baseline (#3259)."""
     if not isinstance(baseline, dict) or not isinstance(current, dict):
         return True
     for section in ('issues', 'specs'):
@@ -9989,6 +10001,23 @@ def _backlog_sweep_worker_matches(worker, dispatch_id):
     title = str(worker.get('_task_title') or worker.get('title') or '')
     name = str(worker.get('name') or '')
     return title.startswith(_BACKLOG_SWEEP_TITLE) or name == 'backlog-architect-pm'
+
+
+def heal_backlog_sweep_pending(state, now, workers):
+    """Clear a refill's pending flag that outlived its start, and return its log bits (#3273).
+
+    A pass killed between the flag and the start result leaves the flag on, and every later refill then skips."""
+    if not state.get('issue_scan_backlog_sweep_pending'):
+        state.pop('issue_scan_backlog_sweep_pending_at', None)
+        return []
+    # A flag with no time ages from the pass that first sees it.
+    if now - float(state.setdefault('issue_scan_backlog_sweep_pending_at', now)) < ISSUE_PENDING_STALE_SECONDS:
+        return []
+    if any(_backlog_sweep_worker_matches(w, '') and worker_row_is_live(w) for w in workers or ()):
+        return []
+    state.pop('issue_scan_backlog_sweep_pending')
+    state.pop('issue_scan_backlog_sweep_pending_at')
+    return ['backlog_sweep_pending_cleared']
 
 
 def reconcile_backlog_sweep_result(
@@ -10323,6 +10352,7 @@ def settle_backlog_sweep(
         count_failed()
         log_bits = ['backlog_sweep_fail=architect-pm']
     state.pop('issue_scan_backlog_sweep_pending', None)
+    state.pop('issue_scan_backlog_sweep_pending_at', None)
     if persist_state:
         persist_state()
     return log_bits, succeeded
@@ -10353,6 +10383,7 @@ def issue_scan_try_backlog_sweep(
     if not start_fits_pass(plan.cost):
         return ['backlog_sweep_budget=%s' % plan.repo]
     state['issue_scan_backlog_sweep_pending'] = True
+    state['issue_scan_backlog_sweep_pending_at'] = now
     if persist_state:
         persist_state()
     result = start_worker(plan.command)
@@ -10991,7 +11022,7 @@ def issue_starts_per_pass(config):
     return raw
 
 
-BACKLOG_FLOOR = 12
+BACKLOG_FLOOR = 15
 
 
 def backlog_floor(config):
@@ -16357,6 +16388,11 @@ def stage_budget_nudger(rpc_call=None):
     return nudge
 
 
+# Log bits of a ready issue this pass left unstarted.
+_READY_LEFT_BITS = ('issue_start_fail=', 'issue_start_budget=', 'issue_start_deferred=', 'issue_start_agy_signin=',
+                    'issue_route_blocked=', 'issue_scan_deadline_ready', 'issue_parked=')
+
+
 def under_floor_notice(config, workers, log_bits, deferred, now=None, host_loads=None):
     """`under floor: N of M active (min_active)` when live workers are below min_active while ready work existed (#2454)."""
     order = work_order_settings(config, now=now, host_loads=host_loads, workers=workers)
@@ -16369,11 +16405,8 @@ def under_floor_notice(config, workers, log_bits, deferred, now=None, host_loads
     if live >= min_active:
         return None
     has_work = bool(deferred) or any(
-        bit.startswith(('issue_start=', 'rework_start=', 'issue_start_fail=',
-                        'rework_fail_builder=', 'rework_fail_digest=',
-                        'rework_fail=', 'rework_deferred=', 'issue_scan_deadline_ready',
-                        'issue_start_budget=', 'issue_start_agy_signin=',
-                        'issue_route_blocked=', 'issue_start_deferred='))
+        bit.startswith(('issue_start=', 'rework_start=', 'rework_fail_builder=', 'rework_fail_digest=',
+                        'rework_fail=', 'rework_deferred=') + _READY_LEFT_BITS)
         for bit in log_bits
     )
     if not has_work:
@@ -16523,8 +16556,51 @@ def free_slots_line(config, workers, log_bits, host_loads=None):
         total, order[1], ', '.join('%s %d' % pair for pair in free.items()), started)
 
 
+# Log bits of a pass that could not read the queue. It proves neither health nor starvation.
+_SCAN_BLIND_BITS = ('issue_scan_off', 'github_budget_read_only', 'issue_scan_inventory_failed', 'issue_scan_gate=',
+                    'issue_scan_list_failed', 'issue_scan_deadline')
+
+
+def _starvation_causes(log_bits, prefixes, deferred):
+    """The matching log bits without their issue numbers, plus the deferral reasons, each with its count."""
+    bits = [re.sub(r'=\d+', '', bit) for bit in log_bits if bit.startswith(prefixes)]
+    return _deferred_reasons(bits + list(deferred)) or 'no start was tried'
+
+
+def starvation_notice(config, state, workers, log_bits, deferred, floor, slots, host_loads=None):
+    """One URGENT line from the second starved pass in a row on, naming what blocks the fleet, else None (#3273).
+
+    floor and slots are the under-floor and free-slots lines of this pass. Starved means ready issues wait while the
+    fleet is under min_active with free slots, or ready supply is under backlog_floor, a repo still has work to refill
+    from, and no architect-pm is live. A fleet at target_workers has no seat for a refill and is not starved."""
+    faults = []
+    if floor and slots and (deferred or any(bit.startswith(_READY_LEFT_BITS) for bit in log_bits)):
+        faults.append('%s with free slots and ready issues waiting, blocked by: %s' % (
+            floor, _starvation_causes(log_bits, _READY_LEFT_BITS, deferred)))
+    supply = next((bit.partition('=')[2] for bit in log_bits if bit.startswith('backlog_floor_low=')), None)
+    exhausted = state.get('issue_scan_backlog_sweep_exhausted') or {}
+    refillable = any(_issue_scan_repo_root(config, repo) and repo not in exhausted
+                     for repo in (config.get('issue_scan') or {}).get('repos') or ())
+    pm_working = any(bit.startswith(('backlog_sweep_start=', 'triage_start=')) for bit in log_bits) or any(
+        isinstance(w, dict) and str(w.get('_task_title') or w.get('title') or '').endswith('|architect-pm')
+        and worker_row_is_live(w) for w in workers or ())
+    order = work_order_settings(config, host_loads=host_loads, workers=workers)
+    full = order is not None and fleet_live_count(workers) >= order[1]
+    if supply is not None and refillable and not pm_working and not full:
+        faults.append('ready supply %s of %d and no architect-pm live, refill blocked by: %s' % (
+            supply, backlog_floor(config), _starvation_causes(log_bits, ('backlog_sweep_',), ())))
+    if faults:
+        state['issue_scan_starved_passes'] = int(state.get('issue_scan_starved_passes') or 0) + 1
+    elif not any(bit.startswith(_SCAN_BLIND_BITS) for bit in log_bits):
+        state.pop('issue_scan_starved_passes', None)
+    if not faults or state['issue_scan_starved_passes'] < 2:
+        return None
+    return Urgent('URGENT fleet starved, 2 or more passes in a row: %s' % '; '.join(faults))
+
+
 def issue_scan_pass(config, state, now, workers, *args, **kwargs):
-    """The pass of `_issue_scan_pass`, plus fill-gap, under-floor and free-slot lines when starts fell short (#1778, #2454, #2920)."""
+    """The pass of `_issue_scan_pass`, plus fill-gap, under-floor and free-slot lines when starts fell short (#1778, #2454, #2920),
+    and an URGENT line when it stays starved (#3273)."""
     deferred = []
     effective_loads = pass_host_loads(kwargs.get('host_loads'))
     if effective_loads is not None:
@@ -16539,6 +16615,11 @@ def issue_scan_pass(config, state, now, workers, *args, **kwargs):
     slots = free_slots_line(config, workers, log_bits, host_loads=effective_loads)
     if slots:
         notices.append(slots)
+    starved = starvation_notice(config, state, workers, log_bits, deferred, floor, slots, host_loads=effective_loads)
+    if starved:
+        notices.append(starved)
+    if kwargs.get('persist_state'):
+        kwargs['persist_state']()
     return notices, log_bits
 
 
@@ -17294,7 +17375,12 @@ def _issue_scan_pass(
                 numbers.remove(number)
                 stamps.pop(str(number))
                 log_bits.append('issue_pending_drop=%d' % number)
-    if any(issue_pending.values()) or any(bit.startswith('issue_pending_drop=') for bit in log_bits):
+                if not issue_has_live_dispatch(workers, number):
+                    log_bits.append('issue_pending_cleared=%d' % number)
+    sweep_heal_bits = heal_backlog_sweep_pending(state, now, workers)
+    log_bits.extend(sweep_heal_bits)
+    if (any(issue_pending.values()) or state.get('issue_scan_backlog_sweep_pending') or sweep_heal_bits
+            or any(bit.startswith('issue_pending_drop=') for bit in log_bits)):
         if persist_state:
             persist_state()
 
@@ -17889,6 +17975,7 @@ def _issue_scan_pass(
         for item in ready:
             if item.kind == 'refill':
                 state['issue_scan_backlog_sweep_pending'] = True
+                state['issue_scan_backlog_sweep_pending_at'] = now
             else:
                 issue_pending.setdefault(item.repo, []).append(item.row['number'])
                 pending_at.setdefault(item.repo, {})[str(item.row['number'])] = now
@@ -17917,6 +18004,7 @@ def _issue_scan_pass(
                 if error is not None:
                     if item.kind == 'refill':
                         state.pop('issue_scan_backlog_sweep_pending', None)
+                        state.pop('issue_scan_backlog_sweep_pending_at', None)
                     errors.append(error)
                     continue
                 if item.kind == 'refill':

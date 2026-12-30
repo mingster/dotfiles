@@ -54,10 +54,11 @@ FILED_TITLE_RE = re.compile(r"^(?:team-audit(?: escalate)?|pipeline-sla):", re.I
 SCOPE_RE = re.compile(r"\b(?:audit(?![-_ ]?(?:logs?|trail)\b)|guards?|ratchets?|sla|slo|self-regression)\b", re.I)
 PHRASE_RE = re.compile(r"\b(?:self-regression|team-audit|ratchets?|(?:regression|perf) guards?)\b", re.I)
 
-# Standing full-capacity target (owner 2026-12-25, #2938).
-CAPACITY_TARGET = ("11 to 13 concurrent workers whenever ready work allows: 2 to 3 builders per remote host, "
-                   "2 warm cross-family verifiers on the coordinator, and one release or walk lane.")
-READY_FLOOR = 6
+# Standing full-capacity target (owner 2026-12-25, #2938; sized by load since #3273).
+CAPACITY_TARGET = ("fill every free fleet slot whenever ready work allows, sized to each host's real workload "
+                   "(`target_workers: \"auto\"`, `max_workers: \"auto\"`): builders up to each host's CPU and memory "
+                   "headroom, warm cross-family verifiers on the coordinator, and one release or walk lane.")
+READY_FLOOR = 15
 READY_LABEL = "ready-for-agent"
 # Audit findings and warnings that hold the fleet under capacity, each with the fix to dispatch.
 BOTTLENECKS = (

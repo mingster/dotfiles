@@ -7,6 +7,7 @@
     "min_active": 12,
     "target_workers": "auto",
     "max_workers": "auto",
+    "backlog_floor": 15,
     "max_starts_per_pass": 10,
     "keep_target_until_go_live": false,
     "queue_groups": [
