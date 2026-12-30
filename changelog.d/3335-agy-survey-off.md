@@ -1,0 +1,1 @@
+- Set `"showFeedbackSurvey": false` in `.gemini/antigravity-cli/settings.json` so `agy` workers do not pause at the feedback survey and hold a seat (#3335).
