@@ -115,7 +115,36 @@ class BacklogFloor(unittest.TestCase):
         self.assertEqual(self.low(ready(14) + [issue(15, blockedBy=link)]), 14)
 
     def test_an_unreadable_list_is_no_alert(self):
-        self.assertIsNone(self.low({REPO: ready(1), OTHER: None}))
+        result = scan({REPO: ready(1), OTHER: None})
+        self.assertEqual(lines(result, 'backlog_floor_low'), [])
+        self.assertIn('ready_supply_partial=1', result[1])
+        self.assertIn('issue_scan_list_failed_repo=%s' % OTHER, result[1])
+        self.assertTrue(any('supply_degraded' in str(n) for n in result[0]), result[0])
+
+    def test_open_pr_and_claimed_overlap_reduce_ready_supply_below_floor(self):
+        prs = [{'number': 501, 'state': 'OPEN', 'isDraft': False, 'headRefOid': '1' * 40,
+                'headRefName': 'dev/501', 'body': '', 'files': [{'path': 'src/file_1.sh'}], 'comments': [], 'statusCheckRollup': []}]
+        claimed = [issue(99, fw.ISSUE_CLAIM_LABEL, body='## Acceptance\n- [ ] ok\n\n## Allowed files\n- src/file_2.sh\n')]
+        config = scan_config('/work/app')
+        config['work_order'] = {}
+        config['host_caps'] = {'local': 4}
+        config['issue_scan'].update({'repos': [REPO], 'pr_repos': [REPO], 'repo_roots': {REPO: '/work/app'}})
+        with patch.object(fw, 'rpc', side_effect=fake_rpc):
+            fw.begin_pass_counts()
+            result = fw.issue_scan_pass(
+                config, {'issue_scan_backlog_sweep_at': NOW}, NOW, [],
+                pr_fetch=lambda _r: prs, list_issues=lambda _r: ready(15), list_claimed=lambda _r: claimed,
+                issue_state=lambda _r, _n: 'CLOSED', gate_check=lambda _c: True,
+                admit_fn=lambda *_a: {'admitted': True, 'occupied': 0}, start_worker=lambda _c: 0,
+                act=lambda _c: 0, repo_id_lookup=lambda _h, _r: 'repo-id', pick_fn=triage.pick,
+                list_backlog=lambda _r: 0,
+            )
+        self.assertIn('backlog_floor_low=13', result[1])
+
+    def test_shared_changelog_path_does_not_collapse_ready_supply(self):
+        rows = [issue(n, body='## Acceptance\n- [ ] ok\n\n## Allowed files\n- src/file_%d.sh\n- changelog.d/\n' % n)
+                for n in range(1, 16)]
+        self.assertIsNone(self.low(rows))
 
     def test_a_list_cut_off_by_the_deadline_is_no_alert(self):
         with patch.object(fw, 'pass_deadline_reached', return_value=True):

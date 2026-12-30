@@ -60,11 +60,13 @@ elif [ -r "$HOME/.config/fleet-watch/config.json" ]; then
 fi
 
 # Pass repeated flags safely as JSON arrays via python3.
-CFG_PATH="$cfg" FLOOR_ARG="$floor" TARGET_ARG="$target" \
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$SCRIPT_DIR" CFG_PATH="$cfg" FLOOR_ARG="$floor" TARGET_ARG="$target" \
   REPOS_LINES="$(printf '%s\n' ${repos[@]+"${repos[@]}"})" \
   ROOTS_LINES="$(printf '%s\n' ${roots[@]+"${roots[@]}"})" \
   python3 - <<'PY'
 import glob
+import importlib.util
 import json
 import os
 import re
@@ -351,6 +353,23 @@ else:
     floor = raw_floor if isinstance(raw_floor, int) and not isinstance(raw_floor, bool) and raw_floor >= 0 else 15
 target = int(os.environ.get("TARGET_ARG") or "24")
 
+def load_fleet_watch():
+    script_dir = os.environ.get("SCRIPT_DIR") or ""
+    if not script_dir:
+        return None
+    fw_path = os.path.join(script_dir, "fleet-watch.py")
+    if not os.path.isfile(fw_path):
+        return None
+    spec = importlib.util.spec_from_file_location("_cbf_fleet_watch", fw_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_cbf_fleet_watch"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+fw = load_fleet_watch()
 total_ready = 0
 repo_blocks = []
 ticket_entries = []
@@ -362,26 +381,45 @@ for repo in repos:
             "--state", "open",
             "--label", "ready-for-agent",
             "--limit", str(GH_LIMIT),
-            "--json", "number,title,labels,assignees",
+            "--json", "number,title,body,labels,assignees",
         ],
         f"issues in {repo}",
     )
+    claimed_raw = run_gh_json_list(
+        [
+            "issue", "list", "-R", repo,
+            "--state", "open",
+            "--label", CLAIM_LABEL,
+            "--limit", str(GH_LIMIT),
+            "--json", "number,title,body,labels",
+        ],
+        f"claimed issues in {repo}",
+    )
+    claimed = [
+        row for row in claimed_raw
+        if isinstance(row, dict) and CLAIM_LABEL in {
+            entry.get("name")
+            for entry in (row.get("labels") or [])
+            if isinstance(entry, dict) and entry.get("name")
+        }
+    ]
     prs = run_gh_json_list(
         [
             "pr", "list", "-R", repo,
             "--state", "open",
             "--limit", str(GH_LIMIT),
-            "--json", "number,title,body,headRefName",
+            "--json", "number,title,body,headRefName,files,state",
         ],
         f"PRs in {repo}",
     )
     pr_nums = open_pr_issue_numbers(prs, repo)
 
-    eligible = []
+    eligible_rows = []
     excluded_in_progress = 0
     excluded_assigned = 0
     excluded_open_pr = 0
     excluded_hold = 0
+    excluded_overlap = 0
 
     for issue in issues:
         if not isinstance(issue, dict):
@@ -392,6 +430,8 @@ for repo in repos:
             for entry in (issue.get("labels") or [])
             if isinstance(entry, dict) and entry.get("name")
         }
+        if "ready-for-agent" not in labels:
+            continue
         assignees = issue.get("assignees") or []
         if CLAIM_LABEL in labels:
             excluded_in_progress += 1
@@ -405,17 +445,36 @@ for repo in repos:
         if isinstance(num, int) and num in pr_nums:
             excluded_open_pr += 1
             continue
-        eligible.append((num, issue.get("title") or ""))
+        if fw is not None and (claimed or prs):
+            is_fix = fw.fix_round_ready_issue(issue)
+            if fw.cross_pass_overlap_blocker(
+                repo, issue, claimed_issues=claimed, pr_rows=prs, config=cfg, is_fix_round=is_fix,
+            ) is not None:
+                excluded_overlap += 1
+                continue
+        eligible_rows.append(issue)
 
-    total_ready += len(eligible)
+    if fw is not None:
+        disjoint_ready = fw.ready_supply(
+            [(repo, row) for row in eligible_rows],
+            lambda _r, _i: False,
+            claimed_by_repo={repo: claimed},
+            prs_by_repo={repo: prs},
+            config=cfg,
+        )
+    else:
+        disjoint_ready = len(eligible_rows)
+    collapsed = max(0, len(eligible_rows) - disjoint_ready)
+    total_ready += disjoint_ready
+    overlap_note = f", {excluded_overlap} active-overlap, {collapsed} pairwise-overlap" if (excluded_overlap or collapsed) else ""
     summary = (
-        f"  {repo}: {len(eligible)} ready "
+        f"  {repo}: {disjoint_ready} ready "
         f"(excluded: {excluded_in_progress} in-progress, {excluded_assigned} assigned, "
-        f"{excluded_open_pr} open-pr, {excluded_hold} hold)"
+        f"{excluded_open_pr} open-pr, {excluded_hold} hold{overlap_note})"
     )
     lines = [summary]
-    for num, title in eligible:
-        lines.append(f"    #{num} {title}")
+    for row in eligible_rows:
+        lines.append(f"    #{row.get('number')} {row.get('title') or ''}")
     repo_blocks.append("\n".join(lines))
 
     for path in merged_tickets_files(repo, roots.get(repo, "")):

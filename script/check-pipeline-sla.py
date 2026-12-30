@@ -543,8 +543,9 @@ def collect_snapshot(
     state_file: str = "",
     now: dt.datetime | None = None,
     run=subprocess.run,
+    config: dict | None = None,
 ) -> dict:
-    """Gather live PRs, comments, parked rework count, and backlog supply across repos."""
+    """Gather live PRs, comments, parked rework count, and disjoint startable backlog supply across repos."""
     now_dt = now or dt.datetime.now(dt.timezone.utc)
     open_prs: list[dict] = []
     merged_prs: list[dict] = []
@@ -554,24 +555,30 @@ def collect_snapshot(
     total_ready = 0
 
     pr_fields = "number,title,state,isDraft,headRefOid,headRefName,labels,body,createdAt,updatedAt,mergedAt,comments"
+    open_pr_fields = pr_fields + ",files"
     fetches: list[tuple] = []
     for repo in repos:
         fetches += [
-            (_run_gh_json_list, ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", str(GH_LIMIT), "--json", pr_fields]),
+            (_run_gh_json_list, ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", str(GH_LIMIT), "--json", open_pr_fields]),
             (_run_gh_json_list, ["gh", "pr", "list", "--repo", repo, "--state", "merged", "--limit", "100", "--json", pr_fields]),
             (_run_gh_json_list, [
                 "gh", "issue", "list", "--repo", repo, "--state", "open",
                 "--label", "ready-for-agent", "--limit", str(GH_LIMIT),
-                "--json", "number,title,labels,assignees",
+                "--json", "number,title,body,labels,assignees",
+            ]),
+            (_run_gh_json_list, [
+                "gh", "issue", "list", "--repo", repo, "--state", "open",
+                "--label", CLAIM_LABEL, "--limit", str(GH_LIMIT),
+                "--json", "number,title,body,labels",
             ]),
             (_fetch_checks_runs, repo),
             (_fetch_pr_commits, repo),
         ]
     fetched = _fetch_all(lambda item: item[0](item[1], run=run), fetches)
-    lists_by_repo = list(zip(repos, fetched[0::5], fetched[1::5], fetched[2::5]))
-    checks_runs = [row for rows in fetched[3::5] for row in rows]
+    lists_by_repo = list(zip(repos, fetched[0::6], fetched[1::6], fetched[2::6], fetched[3::6]))
+    checks_runs = [row for rows in fetched[4::6] for row in rows]
 
-    for (repo, repo_open, repo_merged, issues), repo_runs, commits in zip(lists_by_repo, fetched[3::5], fetched[4::5]):
+    for (repo, repo_open, repo_merged, issues, _claimed), repo_runs, commits in zip(lists_by_repo, fetched[4::6], fetched[5::6]):
         for pr in repo_open + repo_merged:
             pr.setdefault("repo", repo)
             pr["checks_runs"] = _runs_of_pr(pr, repo_runs)
@@ -583,14 +590,16 @@ def collect_snapshot(
     # A dict, not a set, so each issue is read once and in a stable order.
     missing = list(dict.fromkeys(
         (repo, num)
-        for repo, repo_open, repo_merged, _ in lists_by_repo
+        for repo, repo_open, repo_merged, _, _ in lists_by_repo
         for pr in repo_open + repo_merged
         for num in sorted(_closing_issue_numbers(pr, include_branch=False))
         if (repo, num) not in issue_label_cache
     ))
     issue_label_cache.update(zip(missing, _fetch_all(lambda key: _fetch_issue_labels(*key, run=run), missing)))
 
-    for repo, repo_open, repo_merged, issues in lists_by_repo:
+    fw = _load_sibling("_sla_fleet_watch", "fleet-watch.py")
+
+    for repo, repo_open, repo_merged, issues, claimed_raw in lists_by_repo:
         open_prs.extend(repo_open)
         merged_prs.extend(repo_merged)
         # A list cut off at the limit does not prove that a missing PR is closed.
@@ -614,16 +623,29 @@ def collect_snapshot(
         for pr in repo_open:
             pr_nums.update(_closing_issue_numbers(pr, include_branch=True))
 
+        claimed = [row for row in claimed_raw if CLAIM_LABEL in _label_names(row)]
+        eligible: list[dict] = []
         for issue in issues:
             labels = _label_names(issue)
-            if CLAIM_LABEL in labels or (labels & HOLD_LABELS):
+            if "ready-for-agent" not in labels or CLAIM_LABEL in labels or (labels & HOLD_LABELS):
                 continue
             if issue.get("assignees"):
                 continue
             num = issue.get("number")
             if isinstance(num, int) and num in pr_nums:
                 continue
-            total_ready += 1
+            eligible.append(issue)
+
+        if fw is not None and hasattr(fw, "ready_supply"):
+            total_ready += fw.ready_supply(
+                [(repo, row) for row in eligible],
+                lambda _r, _i: False,
+                claimed_by_repo={repo: claimed},
+                prs_by_repo={repo: repo_open},
+                config=config,
+            )
+        else:
+            total_ready += len(eligible)
 
         for path in _merged_tickets_files(roots.get(repo, "")):
             merged_tickets.append(f"{repo}: {path}")
@@ -1568,7 +1590,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.floor is None and isinstance(cfg_floor, int) and not isinstance(cfg_floor, bool) and cfg_floor >= 0:
                 resolved_floor = cfg_floor
             state_file = args.state_file or default_fleet_state_path()
-            snapshot = collect_snapshot(repos, roots, floor=resolved_floor, state_file=state_file, now=now)
+            snapshot = collect_snapshot(repos, roots, floor=resolved_floor, state_file=state_file, now=now, config=cfg)
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         print(f"check-pipeline-sla: {exc}", file=sys.stderr)
         return 2

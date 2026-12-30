@@ -12,6 +12,8 @@
 #   9. pr-close-priority-and-caps: babysit+issue_scan beat worktree_sweep, SHIP/BABYSIT caps>=8, 10m pending self-heal.
 #  10. agy-wave-fit-and-babysit-traps: 150-180s window, conflict-skipping packing, fix-round overlap, 3 babysit traps.
 #  11. daily-brief-pr-close-metrics: daily brief reports open PRs > 60m and median/P90 PR time-to-close.
+#  12. supply-fairness-and-unlabeled-guard: disjoint startable ready_supply, changelog.d/ shared path, refill fairness,
+#      non-refill audit PM alarm, unlabeled_issues alert, and heavy-job-alone placement.
 # Usage: check-pipeline-regression.sh [-h | --help] [--root DIR]
 set -euo pipefail
 
@@ -19,7 +21,7 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 default_root=$(cd "$script_dir/.." && pwd)
 target_root="$default_root"
 
-usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit "${1:-2}"; }
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' >&2; exit "${1:-2}"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -524,7 +526,8 @@ def check_backlog_supply_floor():
         "import json, os, sys\n"
         'if sys.argv[1:3] == ["issue", "list"]:\n'
         '    n = int(os.environ["FAKE_ISSUE_COUNT"])\n'
-        '    rows = [{"number": i, "title": f"Item {i}", "labels": [{"name": "ready-for-agent"}], "assignees": []} for i in range(1, n + 1)]\n'
+        '    shared = os.environ.get("FAKE_SHARED_FILE", "")\n'
+        '    rows = [{"number": i, "title": f"Item {i}", "body": f"## Allowed files\\n- {shared or f\'src/f{i}.py\'}\\n- changelog.d/\\n", "labels": [{"name": "ready-for-agent"}], "assignees": []} for i in range(1, n + 1)]\n'
         "    print(json.dumps(rows))\n"
         'elif sys.argv[1:3] == ["pr", "list"]:\n'
         '    print("[]")\n'
@@ -540,8 +543,9 @@ def check_backlog_supply_floor():
         encoding="utf-8",
     )
 
-    def run_floor(count):
-        env = dict(os.environ, PATH=str(binpath) + os.pathsep + os.environ["PATH"], FAKE_ISSUE_COUNT=str(count))
+    def run_floor(count, shared=""):
+        env = dict(os.environ, PATH=str(binpath) + os.pathsep + os.environ["PATH"],
+                   FAKE_ISSUE_COUNT=str(count), FAKE_SHARED_FILE=shared)
         return subprocess.run(
             ["bash", str(floor_script), "--config", str(cfg)],
             env=env,
@@ -560,7 +564,11 @@ def check_backlog_supply_floor():
     if ok.returncode != 0 or "STATUS: OK" not in ok.stdout:
         return record(name, False, f"supply=15 expected exit 0 STATUS: OK, got rc={ok.returncode}")
 
-    record(name, True, "flagged supply=14 (< 15) and passed supply=15")
+    collapsed = run_floor(15, shared="src/shared.py")
+    if collapsed.returncode != 1 or "supply 1 < floor 15" not in collapsed.stdout:
+        return record(name, False, f"15 overlapping issues should collapse to 1 UNDER FLOOR, got rc={collapsed.returncode}: {collapsed.stdout.strip()[:160]}")
+
+    record(name, True, "flagged supply=14 (< 15), passed disjoint supply=15 (with changelog.d/), collapsed 15 overlapping to 1")
 
 
 # ---------------------------------------------------------------------------
@@ -1050,6 +1058,93 @@ def check_daily_brief_pr_close_metrics():
     record(name, True, "reports Open PRs > 60m and median/P90 PR time-to-close")
 
 
+# ---------------------------------------------------------------------------
+# Invariant 12: disjoint startable ready_supply, changelog.d/ shared path, refill fairness,
+# non-refill audit PM alarm, unlabeled_issues alert, and heavy-job-alone placement (#3280)
+# ---------------------------------------------------------------------------
+def check_supply_fairness_and_unlabeled_guard():
+    name = "supply-fairness-and-unlabeled-guard"
+    fw = fleet_watch_module()
+
+    # 1. ready_supply subtracts open PR files and claimed status:進行中 issues.
+    issues = [(SCAN_REPO, ready_issue(n)) for n in range(1, 17)]
+    open_prs = {SCAN_REPO: [{"number": 401, "state": "OPEN", "body": "", "headRefName": "dev/401",
+                             "files": [{"path": "src/f1.py"}, {"path": "src/f2.py"}, {"path": "src/f3.py"}]}]}
+    claimed = {SCAN_REPO: [{"number": 501, "title": "claimed",
+                            "body": "## Allowed files\n- src/f4.py\n- src/f5.py\n- src/f6.py\n",
+                            "labels": [{"name": fw.ISSUE_CLAIM_LABEL}]}]}
+    startable = fw.ready_supply(issues, lambda _r, _i: False, claimed_by_repo=claimed, prs_by_repo=open_prs)
+    if startable != 10:
+        return record(name, False, f"ready_supply expected 10 after open PR & claimed subtraction, got {startable}")
+
+    # 2. changelog.d/ shared path never collapses 40 disjoint issues to 1 in ready_supply or wave packing.
+    forty = [(SCAN_REPO, {**ready_issue(n), "body": f"## Acceptance\n- [ ] ok\n\n## Allowed files\n- src/f{n}.py\n- changelog.d/\n"})
+             for n in range(1, 41)]
+    if fw.ready_supply(forty, lambda _r, _i: False) != 40:
+        return record(name, False, "changelog.d/ collapsed 40 disjoint issues in ready_supply")
+    if fw.issue_starts_conflict(SCAN_REPO, forty[0][1], SCAN_REPO, forty[1][1]):
+        return record(name, False, "changelog.d/ falsely conflicted in issue_starts_conflict")
+
+    # 3. Refill repo fairness: lower supply first, and rotation when equal supply so repo[0] never starves repo[1].
+    ordered_by_supply = fw.order_refill_repos(
+        ["owner/dotfiles", "owner/app"], state={}, supply_by_repo={"owner/dotfiles": 9, "owner/app": 2},
+    )
+    if ordered_by_supply != ["owner/app", "owner/dotfiles"]:
+        return record(name, False, f"refill repo order ignored lower supply: {ordered_by_supply}")
+    ordered_rotated = fw.order_refill_repos(
+        ["owner/dotfiles", "owner/app"],
+        state={"issue_scan_backlog_sweep_repo_at": {"owner/dotfiles": SCAN_T0}},
+        supply_by_repo={"owner/dotfiles": 0, "owner/app": 0},
+    )
+    if ordered_rotated != ["owner/app", "owner/dotfiles"]:
+        return record(name, False, f"refill repo order starved secondary repo on tie: {ordered_rotated}")
+
+    # 4. Unrelated non-refill audit PM does NOT suppress low-supply URGENT; live refill PM does.
+    audit_pm = {"dispatchId": "d_audit", "dispatchStatus": "running", "terminalState": "active",
+                "_task_title": "#3273|architect-pm", "name": "audit-pm",
+                "projection": {"liveness": {"verdict": "live"}, "host": {"id": "local"}}}
+    refill_pm = {"dispatchId": "d_refill", "dispatchStatus": "running", "terminalState": "active",
+                 "_task_title": "#0|architect-pm", "name": "backlog-architect-pm",
+                 "projection": {"liveness": {"verdict": "live"}, "host": {"id": "local"}}}
+    st_audit = {"issue_scan_backlog_sweep_at": SCAN_T0}
+    scan_pass(fw, st_audit, SCAN_T0, [], {"min_active": 1, "target_workers": 8}, workers=(audit_pm,))
+    n2_audit, _b2, _c2 = scan_pass(fw, st_audit, SCAN_T0 + 300, [], {"min_active": 1, "target_workers": 8}, workers=(audit_pm,))
+    if not any(isinstance(n, fw.Urgent) and "fleet starved" in n for n in n2_audit):
+        return record(name, False, f"unrelated audit PM suppressed low-supply URGENT: {n2_audit}")
+    st_refill = {"issue_scan_backlog_sweep_at": SCAN_T0}
+    scan_pass(fw, st_refill, SCAN_T0, [], {"min_active": 1, "target_workers": 8}, workers=(refill_pm,))
+    n2_refill, _b3, _c3 = scan_pass(fw, st_refill, SCAN_T0 + 300, [], {"min_active": 1, "target_workers": 8}, workers=(refill_pm,))
+    if any(isinstance(n, fw.Urgent) and "fleet starved" in n for n in n2_refill):
+        return record(name, False, f"live backlog-refill PM failed to suppress low-supply URGENT: {n2_refill}")
+
+    # 5. unlabeled_issues alert flags open issues missing workflow state labels and skips labeled ones.
+    open_mix = [
+        {"number": 18079, "title": "no state", "labels": [{"name": "P0"}]},
+        {"number": 201, "title": "tracking", "labels": [{"name": "tracking"}]},
+        {"number": 202, "title": "blocked", "labels": [{"name": "blocked"}]},
+        {"number": 203, "title": "triage", "labels": [{"name": "needs-triage"}]},
+        {"number": 204, "title": "human", "labels": [{"name": "ready-for-human"}]},
+        {"number": 205, "title": "ready", "labels": [{"name": "ready-for-agent"}]},
+        {"number": 206, "title": "claimed", "labels": [{"name": fw.ISSUE_CLAIM_LABEL}]},
+    ]
+    flagged = fw.unlabeled_open_issues(open_mix)
+    if [r["number"] for r in flagged] != [18079]:
+        return record(name, False, f"unlabeled_open_issues mismatch: {[r['number'] for r in flagged]}")
+
+    # 6. Heavy-job-alone placement skips a host busy with a heavy job.
+    heavy_state = {
+        "issue_scan_backlog_sweep_at": SCAN_T0,
+        "heavy_jobs": {"at": SCAN_T0 - 30, "hosts": {"host-a": {"env": "host-a", "jobs": [{"worker": "ctx_h", "kind": "xcodebuild", "minutes": 3}], "orphans": []}}},
+    }
+    _nh, bh, ch = scan_pass(fw, heavy_state, SCAN_T0, [ready_issue(1)],
+                            {"min_active": 1, "target_workers": 4, "max_workers": 4},
+                            {"local": 1, "host-a": 4, "host-b": 4})
+    if not ch["starts"] or "--on" not in ch["starts"][0] or ch["starts"][0][ch["starts"][0].index("--on") + 1] != "host-b":
+        return record(name, False, f"heavy-job-alone failed to skip busy host-a: starts={ch['starts']} bits={bh}")
+
+    record(name, True, "disjoint supply=10, changelog.d/=40, fair refill order, non-refill PM alarm, unlabeled guard, heavy-job skip ok")
+
+
 check_pr_body_gate()
 check_checks_pass_triggers_review()
 check_cross_family_strong_review()
@@ -1062,6 +1157,7 @@ for new_name, check in (
     ("pr-close-priority-and-caps", check_pr_close_priority_and_caps),
     ("agy-wave-fit-and-babysit-traps", check_agy_wave_fit_and_babysit_traps),
     ("daily-brief-pr-close-metrics", check_daily_brief_pr_close_metrics),
+    ("supply-fairness-and-unlabeled-guard", check_supply_fairness_and_unlabeled_guard),
 ):
     try:
         check()
