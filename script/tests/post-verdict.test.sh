@@ -44,9 +44,9 @@ grep -Fq "gh api -X POST repos/example/repo/statuses/$h -f state=success -f cont
 out=$(merge 41 "$h"); code=$?
 [ "$code" -eq 0 ] && grep -q '^shipped' <<<"$out" && ok "PASS: ship accepts it" || bad "PASS merge: $out"
 
-# PASS+NOTES with a Command line and free text below the first line
+# PASS+NOTES with a Command line and ## Notes bullet
 h=$(new_pr 42); post_checks 42 "$h"
-verdict 42 --result PASS+NOTES --head "$h" --verifier ctx_verify --author ctx_author --agent claude --model opus --command "bun test a.test.ts" --notes "Unchecked paths covered by hand." >/dev/null
+verdict 42 --result PASS+NOTES --head "$h" --verifier ctx_verify --author ctx_author --agent claude --model opus --command "bun test a.test.ts" --notes $'## Notes\n- Unchecked paths covered by hand.' >/dev/null
 [ "$(first_line 42)" = "Verdict: PASS+NOTES head=$h verifier=ctx_verify author=ctx_author agent=claude model=opus" ] && ok "PASS+NOTES: first line parsed form" || bad "NOTES line: $(first_line 42)"
 jq -r '.comments[-1].body' "$MF_GH_DIR/pr-42.json" | grep -qx 'Command: bun test a.test.ts' && ok "PASS+NOTES: Command line present" || bad "no Command line"
 out=$(merge 42 "$h"); code=$?
@@ -54,6 +54,25 @@ out=$(merge 42 "$h"); code=$?
 gh pr comment 42 --repo example/repo --body "verified safe: unchecked paths checked by hand" >/dev/null
 out=$(merge 42 "$h"); code=$?
 [ "$code" -eq 0 ] && grep -q '^shipped' <<<"$out" && ok "PASS+NOTES: ship accepts it once addressed" || bad "NOTES merge: $out"
+
+# #3333: PASS+NOTES without ## Notes and a top-level "- " bullet exits non-zero, prints the form, and posts nothing
+h=$(new_pr 67); post_checks 67 "$h"; before=$(jq '.comments|length' "$MF_GH_DIR/pr-67.json")
+for bad_notes in "" \
+                 "Unchecked paths covered by hand." \
+                 $'## Notes\n' \
+                 $'## Notes\n  - indented bullet' \
+                 $'## Notes\n* star bullet' \
+                 $'## Notes\n- ' \
+                 $'## Notes\n\n## Evidence\n- bullet under other heading' \
+                 $'## Notes\n\nUnchecked paths:\n- script/alpha.sh'; do
+  out=$(verdict 67 --result PASS+NOTES --head "$h" --verifier ctx_verify --author ctx_author --agent claude --model opus --notes "$bad_notes"); code=$?
+  [ "$code" -ne 0 ] && [[ "$out" == *"## Notes"* ]] && [[ "$out" == *"- "* ]] && [ "$(jq '.comments|length' "$MF_GH_DIR/pr-67.json")" = "$before" ] \
+    && ok "PASS+NOTES refuses invalid notes (${bad_notes//$'\n'/\\n})" \
+    || bad "PASS+NOTES invalid notes (${bad_notes//$'\n'/\\n}): rc=$code out=$out"
+done
+out=$(verdict 67 --result PASS+NOTES --head "$h" --verifier ctx_verify --author ctx_author --agent claude --model opus --notes $'Checked locally.\n\n## Notes\n\n- Confirm retry limit'); code=$?
+say "$code" "PASS+NOTES with ## Notes and one top-level - bullet posts" "$out"
+[ "$(jq '.comments|length' "$MF_GH_DIR/pr-67.json")" = "$((before + 1))" ] && ok "PASS+NOTES valid form adds one comment" || bad "PASS+NOTES comment count mismatch"
 
 # FAIL is read as a FAIL: alone it blocks, and a newer PASS decides
 h=$(new_pr 43); post_checks 43 "$h"
