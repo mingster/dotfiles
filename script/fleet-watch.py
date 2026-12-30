@@ -4446,6 +4446,8 @@ def _record_stall_restart(state, old_dispatch, result, now, log_bits, pending):
         _own_row(state, new_id).update(
             {name: row[name] for name in ('repo', 'pr', 'head', 'avoid_family', 'builder_agent', 'builder_model')
              if row and name in row})
+        if _PASS is not None:
+            _PASS.restarted_dispatches.add(new_id)
     _drop_pending_dispatch(pending, old_dispatch)
     log_bits.append('stall_restart=%s' % old_dispatch)
 
@@ -6989,7 +6991,7 @@ def stall_holds_work(worker):
 
 def worker_stall_pass(config, state, now, workers, term_times, rpc_call, act=None, terminal_list_ok=True,
                      terminal_branches=None, inventory_ok=True, head_of=None, holds_work=None, pr_list=None,
-                     waiting=(), reaper=()):
+                     waiting=(), reaper=(), deadline=None):
     """Restart our own silent workers once; report every other stalled worker once and do not stop it.
 
     `waiting` keeps a worker off the nudge ladder; `reaper` (the start_unknown reaper's dispatches) is left alone.
@@ -7052,9 +7054,21 @@ def worker_stall_pass(config, state, now, workers, term_times, rpc_call, act=Non
         log_bits.append('stall_skipped_empty_workers')
         return notices, log_bits
 
-    for skey, pend in list(pending.items()):
+    hit_deadline = False
+    pending_items = _order_early_recovery(
+        list(pending.items()), lambda item: item[0], _early_recovery_cursor(state, 'stall_pending'),
+    )
+    last_pending_key = ''
+    for skey, pend in pending_items:
         if not isinstance(pend, dict) or pend.get('started') or pend.get('gave_up'):
             continue
+        if _early_recovery_expired(deadline):
+            hit_deadline = True
+            _set_early_recovery_cursor(state, 'stall_pending', skey, last_pending_key)
+            if 'early_recovery_deadline=stall' not in log_bits:
+                log_bits.append('early_recovery_deadline=stall')
+            break
+        last_pending_key = skey
         row_snapshot = pend.get('row_snapshot')
         old_dispatch = pend.get('old_dispatch')
         if not row_snapshot or not old_dispatch:
@@ -7094,6 +7108,8 @@ def worker_stall_pass(config, state, now, workers, term_times, rpc_call, act=Non
             pending.pop(skey, None)
             continue
         _record_stall_restart(state, old_dispatch, result, now, log_bits, pending)
+    if not hit_deadline:
+        _clear_early_recovery_cursor(state, 'stall_pending')
 
     def grok_verifier_row(did):
         row = _own_row(state, did) or {}
@@ -7314,80 +7330,96 @@ def worker_stall_pass(config, state, now, workers, term_times, rpc_call, act=Non
             % (did, STALL_RELEASE_WINDOWS, '; issue #%d is back in ready-for-agent' % number if number else '')))
 
     local_handles = set(term_times.keys())
-    for w in workers:
-        did = w.get('dispatchId')
-        if not isinstance(did, str) or not did:
-            continue
-        if not worker_row_is_live(w):
-            if worker_startup_failed(w):
-                retry_startup_failed(w, did)
-            continue
-        # A held dispatch is never nudged, stopped or restarted; the hold notice reports it instead (#1849).
-        # Nor is one the start_unknown reaper owns: it resends and releases it (#1962).
-        if release_held(state, did) or did in reaper:
-            continue
-        # The coordinator's row can still say ready after the worker's own host says it finished: the output
-        # time its terminal left behind is not a stall (#2996).
-        if not holds_pass_terminal(w):
-            continue
-        term = worker_terminal_handle(w)
-        host_id = worker_execution_host_id(w)
-        if not term:
-            if host_id == 'local':
+    if not hit_deadline:
+        ordered_workers = _order_early_recovery(
+            workers,
+            lambda w: (w.get('dispatchId') or '') if isinstance(w, dict) else '',
+            _early_recovery_cursor(state, 'stall'),
+        )
+        last_worker_did = ''
+        for w in ordered_workers:
+            did = w.get('dispatchId') if isinstance(w, dict) else None
+            if not isinstance(did, str) or not did:
                 continue
-            last_s = _server_as_of_epoch_seconds(w)
-        else:
-            last_s = _normalize_terminal_time_ms(term_times.get(term))
-        is_stalled = worker_should_restart_for_terminal_stall(w, now, last_s, stall_limit)
-        own = _own_row(state, did)
-        # Verifier and rework workers are restarted on the same worktree; issue builders and
-        # foreign workers climb the nudge, stop and release ladder.
-        use_ladder = own is None or own.get('kind') == 'issue'
-        if host_id != 'local':
-            on_ladder = use_ladder and did in ladder
-            if '_host_last_output' in w:
-                # Its own host's terminal list was read this pass: its own output there is the clock (#2996).
-                newest = remote_own_output(state, w)
-                if on_ladder and newest is not None and newest > float(ladder[did]['since']):
-                    # It printed after the output this stall counts from: that stall is over.
-                    ladder.pop(did)
-                    on_ladder = False
-                activity = 'unknown' if newest is None else 'silent' if now - newest >= stall_limit else 'active'
-                if activity == 'active' and not on_ladder:
+            if _early_recovery_expired(deadline):
+                hit_deadline = True
+                _set_early_recovery_cursor(state, 'stall', did, last_worker_did)
+                if 'early_recovery_deadline=stall' not in log_bits:
+                    log_bits.append('early_recovery_deadline=stall')
+                break
+            last_worker_did = did
+            if not worker_row_is_live(w):
+                if worker_startup_failed(w):
+                    retry_startup_failed(w, did)
+                continue
+            # A held dispatch is never nudged, stopped or restarted; the hold notice reports it instead (#1849).
+            # Nor is one the start_unknown reaper owns: it resends and releases it (#1962).
+            if release_held(state, did) or did in reaper:
+                continue
+            # The coordinator's row can still say ready after the worker's own host says it finished: the output
+            # time its terminal left behind is not a stall (#2996).
+            if not holds_pass_terminal(w):
+                continue
+            term = worker_terminal_handle(w)
+            host_id = worker_execution_host_id(w)
+            if not term:
+                if host_id == 'local':
                     continue
+                last_s = _server_as_of_epoch_seconds(w)
             else:
-                # No output time from its host: its transcript decides, and the ladder counts from its last
-                # tool activity.
-                if not is_stalled and not on_ladder:
+                last_s = _normalize_terminal_time_ms(term_times.get(term))
+            is_stalled = worker_should_restart_for_terminal_stall(w, now, last_s, stall_limit)
+            own = _own_row(state, did)
+            # Verifier and rework workers are restarted on the same worktree; issue builders and
+            # foreign workers climb the nudge, stop and release ladder.
+            use_ladder = own is None or own.get('kind') == 'issue'
+            if host_id != 'local':
+                on_ladder = use_ladder and did in ladder
+                if '_host_last_output' in w:
+                    # Its own host's terminal list was read this pass: its own output there is the clock (#2996).
+                    newest = remote_own_output(state, w)
+                    if on_ladder and newest is not None and newest > float(ladder[did]['since']):
+                        # It printed after the output this stall counts from: that stall is over.
+                        ladder.pop(did)
+                        on_ladder = False
+                    activity = 'unknown' if newest is None else 'silent' if now - newest >= stall_limit else 'active'
+                    if activity == 'active' and not on_ladder:
+                        continue
+                else:
+                    # No output time from its host: its transcript decides, and the ladder counts from its last
+                    # tool activity.
+                    if not is_stalled and not on_ladder:
+                        continue
+                    activity, newest = remote_last_activity(rpc_call, did, remote_environment(w), now, stall_limit)
+                log_bits.append('remote_stall_check=%s:%s' % (did, activity))
+                if activity == 'unknown' and on_ladder:
+                    laddered.add(did)
+                if activity != 'silent':
                     continue
-                activity, newest = remote_last_activity(rpc_call, did, remote_environment(w), now, stall_limit)
-            log_bits.append('remote_stall_check=%s:%s' % (did, activity))
-            if activity == 'unknown' and on_ladder:
-                laddered.add(did)
-            if activity != 'silent':
+                is_stalled = True
+                if newest is not None:
+                    last_s = newest
+            elif term not in local_handles:
                 continue
-            is_stalled = True
-            if newest is not None:
-                last_s = newest
-        elif term not in local_handles:
-            continue
-        if not use_ladder:
-            if is_stalled and host_id != 'local':
-                # A restart stops the worker first. Its checkout is on another host and cannot be read here, so
-                # it may hold unpushed work: report it and stop nothing (#2996).
-                _report_remote_own_stall(state, did, notices, log_bits)
-            elif is_stalled:
-                restart_own(w, did)
-            continue
-        if is_stalled and own is None:
-            _report_foreign_stall(state, did, notices, log_bits)
-        climb_ladder(w, did, last_s, is_stalled)
+            if not use_ladder:
+                if is_stalled and host_id != 'local':
+                    # A restart stops the worker first. Its checkout is on another host and cannot be read here, so
+                    # it may hold unpushed work: report it and stop nothing (#2996).
+                    _report_remote_own_stall(state, did, notices, log_bits)
+                elif is_stalled:
+                    restart_own(w, did)
+                continue
+            if is_stalled and own is None:
+                _report_foreign_stall(state, did, notices, log_bits)
+            climb_ladder(w, did, last_s, is_stalled)
 
-    for did in list(ladder):
-        if did not in laddered:
-            ladder.pop(did, None)
+        if not hit_deadline:
+            _clear_early_recovery_cursor(state, 'stall')
+            for did in list(ladder):
+                if did not in laddered:
+                    ladder.pop(did, None)
     typed = state.get('remote_typed') or {}
-    for did in set(typed) - {w.get('dispatchId') for w in workers}:
+    for did in set(typed) - {w.get('dispatchId') for w in workers if isinstance(w, dict)}:
         typed.pop(did)
     return notices, log_bits
 
@@ -13402,7 +13434,59 @@ def pr_close_start_fits(cost, config, workers, host_loads=None, waves_done=0):
 
 PASS_HARD_END = 250.0  # the pass stops new work here, ahead of the automation's 280 s precheck timeout (#1838)
 PASS_KILL_LIMIT = 280.0  # automation precheck timeout that kills a running pass (#3184)
+EARLY_RECOVERY_SECONDS = 30.0  # shared budget for early open_handoffs and stall recovery before babysit (#3332)
 _DEADLINE_SKIPPED = []
+
+
+def _early_recovery_expired(deadline):
+    """True once the shared early recovery deadline has passed; False when no deadline is set."""
+    return deadline is not None and time.time() >= deadline
+
+
+def _early_recovery_cursor(state, phase):
+    cursors = state.get('early_recovery_cursor') if isinstance(state, dict) else None
+    entry = cursors.get(phase) if isinstance(cursors, dict) else None
+    return entry if isinstance(entry, dict) else None
+
+
+def _set_early_recovery_cursor(state, phase, next_key, last_key):
+    if not isinstance(state, dict):
+        return
+    cursors = state.get('early_recovery_cursor')
+    if not isinstance(cursors, dict):
+        cursors = {}
+        state['early_recovery_cursor'] = cursors
+    prev = cursors.get(phase) if isinstance(cursors.get(phase), dict) else {}
+    cursors[phase] = {
+        'next': next_key,
+        'last': last_key or prev.get('last') or '',
+    }
+
+
+def _clear_early_recovery_cursor(state, phase):
+    if not isinstance(state, dict):
+        return
+    cursors = state.get('early_recovery_cursor')
+    if isinstance(cursors, dict):
+        cursors.pop(phase, None)
+        if not cursors:
+            state.pop('early_recovery_cursor', None)
+
+
+def _order_early_recovery(items, key_fn, cursor):
+    """Rotate `items` so the next unvisited item after a prior early-recovery deadline runs first (#3332)."""
+    if not items or not isinstance(cursor, dict):
+        return list(items)
+    keys = [key_fn(item) for item in items]
+    next_key = cursor.get('next')
+    if next_key and next_key in keys:
+        idx = keys.index(next_key)
+        return list(items[idx:]) + list(items[:idx])
+    last_key = cursor.get('last')
+    if last_key and last_key in keys:
+        idx = (keys.index(last_key) + 1) % len(items)
+        return list(items[idx:]) + list(items[:idx])
+    return list(items)
 
 
 def pass_deadline_reached():
@@ -17655,7 +17739,7 @@ def _handoff_settled(entry, workers, state, pr_row, closed_issues):
     return pr_has_owner_worker(workers, pr_row)
 
 
-def open_handoff_pass(state, now, workers, pr_of, closed_issues_of, escalate):
+def open_handoff_pass(state, now, workers, pr_of, closed_issues_of, escalate, deadline=None, log_bits=None):
     """Each open handoff with no matching worker: a digest line with its age every pass, one escalation at
     15 minutes, then one every 30 minutes (#2242). A settled handoff leaves the book.
 
@@ -17667,11 +17751,21 @@ def open_handoff_pass(state, now, workers, pr_of, closed_issues_of, escalate):
         return []
     notices = []
     closed = {}
-    for key in list(book):
+    keys = _order_early_recovery(list(book), lambda k: k, _early_recovery_cursor(state, 'open_handoffs'))
+    last_key = ''
+    hit_deadline = False
+    for key in keys:
+        if _early_recovery_expired(deadline):
+            hit_deadline = True
+            _set_early_recovery_cursor(state, 'open_handoffs', key, last_key)
+            if log_bits is not None and 'early_recovery_deadline=open_handoffs' not in log_bits:
+                log_bits.append('early_recovery_deadline=open_handoffs')
+            break
         entry = book[key]
         if not isinstance(entry, dict) or not entry.get('repo'):
             book.pop(key)
             continue
+        last_key = key
         repo = entry['repo']
         pr_row = None
         if entry.get('kind') == 'issue':
@@ -17694,6 +17788,8 @@ def open_handoff_pass(state, now, workers, pr_of, closed_issues_of, escalate):
             entry['escalated_at'] = now
             if not escalate(line):
                 notices.append(Urgent(line))
+    if not hit_deadline:
+        _clear_early_recovery_cursor(state, 'open_handoffs')
     return notices
 
 
@@ -23401,6 +23497,42 @@ def _main():
             open_issues_cache[repo] = fetch_open_issue_rows(repo)
         return open_issues_cache[repo]
 
+    def handoff_pr(repo, number):
+        row = next((r for r in (fetch_once(repo) or []) if isinstance(r, dict) and r.get('number') == number), None)
+        if row is not None:
+            return row
+        listed_open = fetch_open_once(repo)
+        if not isinstance(listed_open, list):
+            return None
+        return next((r for r in listed_open if isinstance(r, dict) and r.get('number') == number), False)
+
+    def handoff_closed_issues(repo):
+        return {r.get('number') for r in fetch_closed_issue_rows(repo) or [] if isinstance(r, dict)}
+
+    # Early recovery (open_handoffs + stall) runs right after sweep under a shared 30 s budget so slow starts never starve it (#3332).
+    early_recovery_deadline = time.time() + EARLY_RECOVERY_SECONDS
+    handoff_log = []
+    if inventory_ok and not gh_read_only:
+        def open_handoffs():
+            try:
+                return open_handoff_pass(
+                    state, now, workers, handoff_pr, handoff_closed_issues,
+                    handoff_escalation_sender(config),
+                    deadline=early_recovery_deadline, log_bits=handoff_log,
+                )
+            except Exception as error:
+                print('fleet-watch: open handoff check skipped: %s' % (repr(error),), file=sys.stderr)
+                return []
+
+        notices += run_phase('open_handoffs', open_handoffs, [])
+    stall_extra, stall_log = run_phase('stall', lambda: worker_stall_pass(
+        config, state, now, workers, term_times, rpc,
+        terminal_list_ok=terminal_list_ok, terminal_branches=term_branches,
+        inventory_ok=inventory_ok, pr_list=fetch_once,
+        waiting=waiting_on_coordinator(state, workers), reaper=reaper_owned(state),
+        deadline=early_recovery_deadline), ([], []))
+    notices += stall_extra
+
     # PR close pipeline (babysit verifiers + issue_scan ship/rework/builders) runs BEFORE slow housekeeping (#3279).
     workflow_watch_prior = copy.deepcopy(state.get('workflow_watch') or {})
     pass_phase('babysit')
@@ -23518,28 +23650,6 @@ def _main():
 
         notices += run_phase('tracking_epics', tracking_epics, [])
 
-        def handoff_pr(repo, number):
-            row = next((r for r in (fetch_once(repo) or []) if isinstance(r, dict) and r.get('number') == number), None)
-            if row is not None:
-                return row
-            listed_open = fetch_open_once(repo)
-            if not isinstance(listed_open, list):
-                return None
-            return next((r for r in listed_open if isinstance(r, dict) and r.get('number') == number), False)
-
-        def handoff_closed_issues(repo):
-            return {r.get('number') for r in fetch_closed_issue_rows(repo) or [] if isinstance(r, dict)}
-
-        def open_handoffs():
-            try:
-                return open_handoff_pass(state, now, workers, handoff_pr, handoff_closed_issues,
-                                         handoff_escalation_sender(config))
-            except Exception as error:
-                print('fleet-watch: open handoff check skipped: %s' % (repr(error),), file=sys.stderr)
-                return []
-
-        notices += run_phase('open_handoffs', open_handoffs, [])
-
         def stage_budgets():
             out = []
             try:
@@ -23573,12 +23683,6 @@ def _main():
             grok_weekly_limit_watch(config, workers, now=now, state=state)
         except Exception as error:
             print('fleet-watch: grok weekly limit check skipped: %s' % (repr(error),), file=sys.stderr)
-    stall_extra, stall_log = run_phase('stall', lambda: worker_stall_pass(
-        config, state, now, workers, term_times, rpc,
-        terminal_list_ok=terminal_list_ok, terminal_branches=term_branches,
-        inventory_ok=inventory_ok, pr_list=fetch_once,
-        waiting=waiting_on_coordinator(state, workers), reaper=reaper_owned(state)), ([], []))
-    notices += stall_extra
 
     def budget_phase():
         if not (inventory_ok and terminal_list_ok):
@@ -23663,6 +23767,8 @@ def _main():
     if wrap_log:
         parts.extend(wrap_log)
     parts.extend(mailbox_log)
+    if handoff_log:
+        parts.append('open_handoffs ' + ','.join(handoff_log))
     if stall_log:
         parts.append('stall ' + ','.join(stall_log))
     if budget_log:
