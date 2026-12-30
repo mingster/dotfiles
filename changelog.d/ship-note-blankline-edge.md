@@ -1,0 +1,1 @@
+- Fixed `check_pass_notes_addressed` in `script/ship.sh` to keep a bare `Note:` line open across blank lines until its first text so it is still counted when another note exists, without false positives before EOF or a following heading. (#3353)
