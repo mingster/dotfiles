@@ -35,6 +35,24 @@ CALL_TIMEOUT = 20  # seconds per gh or orca call
 GH_BUDGET = 90  # seconds for all gh calls: Orca kills the whole precheck at 600
 LIST_LIMIT = 500
 TOP_BACKLOG = 5
+STAGE_SAMPLE_LIMIT = 20
+WORKER_STARTUP_SLOW_S = 90
+WORKER_STARTUP_MIN_SAMPLES = 5
+MERGE_TAIL_SLOW_MINUTES = 5.0
+MERGE_TAIL_MIN_SAMPLES = 3
+VERDICT_BOUNCE_RATE = 0.30
+AWAITING_CLOSE_MINUTES = 10.0
+
+DURATION_RE = re.compile(r"\bduration_s=(\d+)\b")
+HEAD_RE = re.compile(r"\bhead=([0-9a-f]{7,40})\b", re.I)
+REVIEW_PASS_RE = re.compile(r"^Review:\s*PASS\b")
+REVIEW_FAIL_RE = re.compile(r"^Review:\s*FAIL\b")
+CHECKS_PASS_RE = re.compile(r"^Checks:\s*PASS\b")
+CHECKS_FAIL_RE = re.compile(r"^Checks:\s*FAIL\b")
+VERDICT_PASS_NOTES_RE = re.compile(r"^Verdict:\s*PASS\+NOTES\b")
+VERDICT_PASS_RE = re.compile(r"^Verdict:\s*PASS(?:\+NOTES)?\b")
+VERDICT_FAIL_RE = re.compile(r"^Verdict:\s*FAIL\b")
+SHIP_REFUSED_RE = re.compile(r"\bSHIP REFUSED\b")
 
 AUTO_FILE_RE = re.compile(r"^AUTO-FILE ([A-Z][A-Z-]*)[ :]+(.*)$")
 SEVERITY_RE = re.compile(r"\((P[0-3])\)")
@@ -122,6 +140,13 @@ class Audit:
 
 
 @dataclass
+class WorkerStartup:
+    durations: list = field(default_factory=list)
+    status: str = "ok"  # ok, missing, unreadable, empty
+    error: str = ""
+
+
+@dataclass
 class GitHub:
     filed: list = field(default_factory=list)
     merged: list = field(default_factory=list)
@@ -134,6 +159,19 @@ class GitHub:
     conflicts_read: int = 0
     open_prs_over_60m: list = field(default_factory=list)  # open non-draft PRs older than 60 minutes
     pr_close_minutes: list = field(default_factory=list)  # close time in minutes for PRs merged in the 24h window
+    stage_sampled: int = 0
+    stage_skipped: int = 0
+    stage_error: str = ""
+    stage_open_to_review: list = field(default_factory=list)
+    stage_open_to_checks: list = field(default_factory=list)
+    stage_open_to_verdict: list = field(default_factory=list)
+    stage_last_gate_to_merge: list = field(default_factory=list)
+    checks_fail_prs: int = 0
+    verdict_prs: int = 0
+    verdict_bounce_prs: int = 0
+    open_prs_awaiting_close: list = field(default_factory=list)
+    awaiting_close_checked: int = 0
+    awaiting_close_skipped: int = 0
 
 
 def parse_audit(text, exit_code):
@@ -187,10 +225,26 @@ def load_config(notes):
     return config, repos
 
 
-def gh_list(args, deadline):
+class _BudgetExhausted(RuntimeError):
+    pass
+
+
+def _gh_budget():
+    raw = os.environ.get("SELF_REGRESSION_GH_BUDGET", "").strip()
+    if raw:
+        try:
+            value = float(raw)
+            if value >= 0:
+                return value
+        except ValueError:
+            pass
+    return GH_BUDGET
+
+
+def gh_list(args, deadline, budget=GH_BUDGET):
     timeout = min(CALL_TIMEOUT, deadline - time.monotonic())
     if timeout <= 0:
-        raise RuntimeError(f"skipped, the {GH_BUDGET}s limit for gh was used up")
+        raise RuntimeError(f"skipped, the {budget:g}s limit for gh was used up")
     try:
         proc = subprocess.run(["gh", *args, "--limit", str(LIST_LIMIT)], capture_output=True, text=True,
                               timeout=timeout, check=False)
@@ -204,11 +258,164 @@ def gh_list(args, deadline):
     return rows
 
 
+def gh_api_comments(repo, number, deadline, budget=GH_BUDGET):
+    timeout = min(CALL_TIMEOUT, deadline - time.monotonic())
+    if timeout <= 0:
+        raise _BudgetExhausted(f"skipped, the {budget:g}s limit for gh was used up")
+    try:
+        proc = subprocess.run(
+            ["gh", "api", f"repos/{repo}/issues/{number}/comments?per_page=100"],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(((proc.stderr or proc.stdout).strip().splitlines() or [f"exit {proc.returncode}"])[-1])
+        rows = json.loads(proc.stdout)
+    except subprocess.TimeoutExpired as exc:
+        if deadline - time.monotonic() <= 0:
+            raise _BudgetExhausted(f"skipped, the {budget:g}s limit for gh was used up") from exc
+        raise RuntimeError(str(exc)) from exc
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise RuntimeError(str(exc)) from exc
+    if not isinstance(rows, list):
+        raise RuntimeError("gh api did not return a list")
+    return rows
+
+
 def parse_time(value):
     try:
-        return dt.datetime.fromisoformat((value or "").replace("Z", "+00:00"))
+        parsed = dt.datetime.fromisoformat((value or "").replace("Z", "+00:00"))
     except ValueError:
         return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed
+
+
+def read_worker_startup(now):
+    override = os.environ.get("WORKER_STARTUP_DURATIONS_LOG", "").strip()
+    path = pathlib.Path(override) if override else pathlib.Path.home() / ".local/state/worker-startup/durations.log"
+    if not path.exists():
+        return WorkerStartup(status="missing")
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return WorkerStartup(status="unreadable", error=str(exc))
+    since = now - WINDOW
+    durations = []
+    for line in text.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        ts = parse_time(parts[0])
+        if ts is None or ts < since:
+            continue
+        match = DURATION_RE.search(parts[1])
+        if match:
+            durations.append(int(match.group(1)))
+    if not durations:
+        return WorkerStartup(status="empty")
+    return WorkerStartup(durations=durations, status="ok")
+
+
+def _sorted_comments(comments):
+    parsed = []
+    epoch_min = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+    for item in comments or []:
+        if not isinstance(item, dict):
+            continue
+        ts = parse_time(item.get("created_at") or item.get("createdAt"))
+        body = item.get("body") or ""
+        first_line = (body.splitlines() or [""])[0].strip()
+        head_match = HEAD_RE.search(first_line)
+        parsed.append((ts, first_line, body, head_match.group(1) if head_match else ""))
+    parsed.sort(key=lambda row: (row[0] is None, row[0] or epoch_min))
+    return parsed
+
+
+def _analyze_merged_pr_comments(pr, comments):
+    created = parse_time(pr.get("createdAt"))
+    merged_at = parse_time(pr.get("mergedAt"))
+    review_ts = None
+    checks_ts = None
+    verdict_ts = None
+    had_checks_fail = False
+    had_verdict = False
+    had_verdict_bounce = False
+    for ts, first_line, body, _head in _sorted_comments(comments):
+        if CHECKS_FAIL_RE.match(first_line):
+            had_checks_fail = True
+        if VERDICT_PASS_NOTES_RE.match(first_line):
+            had_verdict = True
+            had_verdict_bounce = True
+        elif VERDICT_PASS_RE.match(first_line) or VERDICT_FAIL_RE.match(first_line):
+            had_verdict = True
+        if SHIP_REFUSED_RE.search(body):
+            had_verdict_bounce = True
+        if ts is None:
+            continue
+        if merged_at is not None and ts > merged_at:
+            continue
+        if REVIEW_PASS_RE.match(first_line) and not re.search(r"\bmodel=none\b", first_line):
+            review_ts = ts
+        elif CHECKS_PASS_RE.match(first_line):
+            checks_ts = ts
+        elif VERDICT_PASS_RE.match(first_line):
+            verdict_ts = ts
+    stages = {}
+    if created is not None:
+        if review_ts is not None and review_ts >= created:
+            stages["open_to_review"] = (review_ts - created).total_seconds() / 60.0
+        if checks_ts is not None and checks_ts >= created:
+            stages["open_to_checks"] = (checks_ts - created).total_seconds() / 60.0
+        if verdict_ts is not None and verdict_ts >= created:
+            stages["open_to_verdict"] = (verdict_ts - created).total_seconds() / 60.0
+    gate_times = [t for t in (review_ts, checks_ts, verdict_ts) if t is not None]
+    if gate_times and merged_at is not None:
+        last_gate = max(gate_times)
+        if merged_at >= last_gate:
+            stages["last_gate_to_merge"] = (merged_at - last_gate).total_seconds() / 60.0
+    return stages, had_checks_fail, (had_verdict or had_verdict_bounce), had_verdict_bounce
+
+
+def _open_pr_awaiting_close(pr, comments, now):
+    pr_head = (pr.get("headRefOid") or "").strip()
+    review_state, review_ts = None, None
+    checks_state, checks_ts = None, None
+    verdict_state, verdict_ts = None, None
+    for ts, first_line, _body, comment_head in _sorted_comments(comments):
+        if pr_head and comment_head and comment_head != pr_head:
+            continue
+        if REVIEW_PASS_RE.match(first_line) and not re.search(r"\bmodel=none\b", first_line):
+            review_state, review_ts = "PASS", ts
+        elif REVIEW_FAIL_RE.match(first_line):
+            review_state, review_ts = "FAIL", ts
+        elif CHECKS_PASS_RE.match(first_line):
+            checks_state, checks_ts = "PASS", ts
+        elif CHECKS_FAIL_RE.match(first_line):
+            checks_state, checks_ts = "FAIL", ts
+        elif VERDICT_PASS_RE.match(first_line):
+            verdict_state, verdict_ts = ("PASS+NOTES" if VERDICT_PASS_NOTES_RE.match(first_line) else "PASS"), ts
+        elif VERDICT_FAIL_RE.match(first_line):
+            verdict_state, verdict_ts = "FAIL", ts
+    if "FAIL" in (review_state, checks_state, verdict_state):
+        return None
+    passed_verdict = verdict_state in ("PASS", "PASS+NOTES") and verdict_ts is not None
+    passed_review_and_checks = (
+        review_state == "PASS" and review_ts is not None
+        and checks_state == "PASS" and checks_ts is not None
+    )
+    if not (passed_verdict or passed_review_and_checks):
+        return None
+    gate_times = [t for s, t in ((review_state, review_ts), (checks_state, checks_ts), (verdict_state, verdict_ts))
+                  if s in ("PASS", "PASS+NOTES") and t is not None]
+    last_gate = max(gate_times)
+    idle_minutes = (now - last_gate).total_seconds() / 60.0
+    if idle_minutes <= AWAITING_CLOSE_MINUTES:
+        return None
+    created = parse_time(pr.get("createdAt"))
+    if created is not None and (now - created).total_seconds() / 60.0 <= AWAITING_CLOSE_MINUTES:
+        return None
+    return idle_minutes
 
 
 def priority(row):
@@ -216,22 +423,25 @@ def priority(row):
     return min((name for name in names if re.fullmatch(r"P[0-3]", name)), default="no priority")
 
 
-def read_github(repos, now, config=None):
+def read_github(repos, now, config=None, gh_budget=None):
     result = GitHub()
     since = now - WINDOW
     stamp = since.strftime("%Y-%m-%dT%H:%M:%SZ")
-    deadline = time.monotonic() + GH_BUDGET
+    budget = _gh_budget() if gh_budget is None else gh_budget
+    deadline = time.monotonic() + budget
     issue_fields = "number,title,url,createdAt,labels,body,assignees"
     issues, pulls = {}, []
+    open_candidates = []
+    merged_by_repo = {}
     fw = _load_fleet_watch()
     state_labels = getattr(fw, "WORKFLOW_STATE_LABELS", WORKFLOW_STATE_LABELS) if fw is not None else WORKFLOW_STATE_LABELS
     for repo in repos:
         try:
-            opened = gh_list(["issue", "list", "--repo", repo, "--state", "open", "--json", issue_fields], deadline)
+            opened = gh_list(["issue", "list", "--repo", repo, "--state", "open", "--json", issue_fields], deadline, budget)
             closed = gh_list(["issue", "list", "--repo", repo, "--state", "closed", "--search", f"closed:>={stamp}",
-                              "--json", issue_fields], deadline)
+                              "--json", issue_fields], deadline, budget)
             merged = gh_list(["pr", "list", "--repo", repo, "--state", "merged", "--search", f"merged:>={stamp}",
-                              "--json", "number,title,url,createdAt,mergedAt,closingIssuesReferences"], deadline)
+                              "--json", "number,title,url,createdAt,mergedAt,closingIssuesReferences"], deadline, budget)
         except RuntimeError as exc:
             result.notes.append(f"gh: {repo} was not read ({exc}).")
             continue
@@ -239,7 +449,7 @@ def read_github(repos, now, config=None):
         repo_prs = []
         try:
             prs = gh_list(["pr", "list", "--repo", repo, "--state", "open", "--json",
-                           "number,title,url,headRefName,mergeable,createdAt,isDraft,body,files"], deadline)
+                           "number,title,url,headRefName,headRefOid,mergeable,createdAt,isDraft,body,files"], deadline, budget)
         except RuntimeError as exc:
             result.notes.append(f"gh: open PRs in {repo} were not read for conflicts or overlap-adjusted supply ({exc}).")
         else:
@@ -250,11 +460,14 @@ def read_github(repos, now, config=None):
                 if row.get("isDraft"):
                     continue
                 created = parse_time(row.get("createdAt"))
-                if created is None:
-                    continue
-                age_minutes = (now - created).total_seconds() / 60.0
-                if age_minutes > 60.0:
+                age_minutes = (now - created).total_seconds() / 60.0 if created is not None else None
+                if age_minutes is not None and age_minutes > 60.0:
                     result.open_prs_over_60m.append({**row, "repo": repo, "age_minutes": age_minutes})
+                if row.get("mergeable") != "CONFLICTING":
+                    if age_minutes is not None and age_minutes <= AWAITING_CLOSE_MINUTES:
+                        result.awaiting_close_checked += 1
+                    else:
+                        open_candidates.append({**row, "repo": repo, "_age_minutes": age_minutes})
 
         ready_rows = []
         claimed_rows = []
@@ -282,7 +495,9 @@ def read_github(repos, now, config=None):
             if is_self_regression(row["title"]):
                 issues[row["url"]] = {**row, "repo": repo}
         result.backlog += [issues[row["url"]] for row in opened if row["url"] in issues]
-        pulls += [{**row, "repo": repo} for row in merged]
+        repo_merged = [{**row, "repo": repo} for row in merged]
+        pulls += repo_merged
+        merged_by_repo[repo] = repo_merged
 
     def in_window(value):
         moment = parse_time(value)
@@ -297,6 +512,81 @@ def read_github(repos, now, config=None):
             result.pr_close_minutes.append((merged_at - created).total_seconds() / 60.0)
     result.open_prs_over_60m.sort(key=lambda row: -row["age_minutes"])
     result.unlabeled_issues.sort(key=lambda row: (priority(row) == "no priority", priority(row), row.get("number") or 0))
+
+    # Second pass: read PR comments via REST within the remaining GH_BUDGET deadline.
+    epoch_min = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+    per_repo_samples = []
+    for repo in repos:
+        in_win = [row for row in merged_by_repo.get(repo, []) if in_window(row.get("mergedAt"))]
+        in_win.sort(key=lambda row: parse_time(row.get("mergedAt")) or epoch_min, reverse=True)
+        if in_win:
+            per_repo_samples.append(in_win[:STAGE_SAMPLE_LIMIT])
+    merged_candidates = []
+    for idx in range(STAGE_SAMPLE_LIMIT):
+        for bucket in per_repo_samples:
+            if idx < len(bucket):
+                merged_candidates.append(bucket[idx])
+    open_candidates.sort(key=lambda row: -(row["_age_minutes"] if row["_age_minutes"] is not None else -1.0))
+
+    comment_error = ""
+    budget_hit = False
+    for idx, row in enumerate(merged_candidates):
+        if budget_hit:
+            result.stage_skipped += len(merged_candidates) - idx
+            break
+        try:
+            comments = gh_api_comments(row["repo"], row["number"], deadline, budget)
+        except _BudgetExhausted as exc:
+            comment_error = str(exc)
+            budget_hit = True
+            result.stage_skipped += len(merged_candidates) - idx
+            break
+        except RuntimeError as exc:
+            comment_error = str(exc)
+            result.stage_skipped += 1
+            continue
+        result.stage_sampled += 1
+        stages, had_checks_fail, had_verdict, had_verdict_bounce = _analyze_merged_pr_comments(row, comments)
+        if "open_to_review" in stages:
+            result.stage_open_to_review.append(stages["open_to_review"])
+        if "open_to_checks" in stages:
+            result.stage_open_to_checks.append(stages["open_to_checks"])
+        if "open_to_verdict" in stages:
+            result.stage_open_to_verdict.append(stages["open_to_verdict"])
+        if "last_gate_to_merge" in stages:
+            result.stage_last_gate_to_merge.append(stages["last_gate_to_merge"])
+        if had_checks_fail:
+            result.checks_fail_prs += 1
+        if had_verdict:
+            result.verdict_prs += 1
+        if had_verdict_bounce:
+            result.verdict_bounce_prs += 1
+
+    for idx, row in enumerate(open_candidates):
+        if budget_hit:
+            result.awaiting_close_skipped += len(open_candidates) - idx
+            break
+        try:
+            comments = gh_api_comments(row["repo"], row["number"], deadline, budget)
+        except _BudgetExhausted as exc:
+            comment_error = str(exc)
+            budget_hit = True
+            result.awaiting_close_skipped += len(open_candidates) - idx
+            break
+        except RuntimeError as exc:
+            comment_error = str(exc)
+            result.awaiting_close_skipped += 1
+            continue
+        result.awaiting_close_checked += 1
+        idle_minutes = _open_pr_awaiting_close(row, comments, now)
+        if idle_minutes is not None:
+            result.open_prs_awaiting_close.append({**row, "idle_minutes": idle_minutes})
+
+    result.open_prs_awaiting_close.sort(key=lambda row: -row["idle_minutes"])
+    total_comment_skipped = result.stage_skipped + result.awaiting_close_skipped
+    if total_comment_skipped:
+        result.stage_error = comment_error
+        result.notes.append(f"gh: PR comments were not read for {total_comment_skipped} PR(s) ({comment_error}).")
 
     result.filed = [row for row in issues.values()
                     if FILED_TITLE_RE.match(row["title"]) and in_window(row.get("createdAt"))]
@@ -338,7 +628,7 @@ def filed_count(filed, github, repos):
     return f"at least {len(filed)}" if filed and github.read == 0 else github_count(filed, github, repos)
 
 
-def bottlenecks(audit, github, repos):
+def bottlenecks(audit, github, repos, worker_startup=None):
     """(name, evidence, remedy) for each bottleneck seen today, in BOTTLENECKS order."""
     texts = [f"{check}: {detail}" for check, _, detail in audit.findings] + audit.warnings
     found = []
@@ -362,7 +652,111 @@ def bottlenecks(audit, github, repos):
     for row in github.conflicts:
         found.append(("conflicting_pr", f"{link(row)} on `{row.get('headRefName') or '?'}`",
                       "tell its builder to merge origin/main now; CI does not run on a conflicting PR"))
+    if (worker_startup is not None and len(worker_startup.durations) >= WORKER_STARTUP_MIN_SAMPLES
+            and percentile(worker_startup.durations, 90) >= WORKER_STARTUP_SLOW_S):
+        ds = worker_startup.durations
+        slow = sum(1 for value in ds if value >= WORKER_STARTUP_SLOW_S)
+        found.append((
+            "worker_startup_slow",
+            f"median {round(percentile(ds, 50))}s, P90 {round(percentile(ds, 90))}s, >=90s: {slow}/{len(ds)} in last 24h",
+            "inspect ~/.local/state/worker-startup/durations.log and worker-startup.sh slow phases to eliminate >=90s launches",
+        ))
+    tail_reasons = []
+    if (len(github.stage_last_gate_to_merge) >= MERGE_TAIL_MIN_SAMPLES
+            and percentile(github.stage_last_gate_to_merge, 50) > MERGE_TAIL_SLOW_MINUTES):
+        tail_med = round(percentile(github.stage_last_gate_to_merge, 50))
+        tail_p90 = round(percentile(github.stage_last_gate_to_merge, 90))
+        tail_reasons.append(f"LastGate->Merge median {tail_med}m, P90 {tail_p90}m (n={len(github.stage_last_gate_to_merge)})")
+    if github.verdict_prs > 0 and (github.verdict_bounce_prs / github.verdict_prs) >= VERDICT_BOUNCE_RATE:
+        pct = round(100 * github.verdict_bounce_prs / github.verdict_prs)
+        tail_reasons.append(
+            f"PASS+NOTES/SHIP REFUSED bounces on {github.verdict_bounce_prs}/{github.verdict_prs} Verdict PRs ({pct}%)"
+        )
+    if tail_reasons:
+        found.append((
+            "pr_merge_tail_slow",
+            "; ".join(tail_reasons),
+            "inspect fleet-watch ship queue, post-verdict.sh --ship refusals, and PASS+NOTES follow-up loops so green PRs merge within 5m",
+        ))
+    if github.open_prs_awaiting_close:
+        shown = ", ".join(
+            f"{link(row)} ({int(row['idle_minutes'])}m)" for row in github.open_prs_awaiting_close[:TOP_BACKLOG]
+        )
+        more = (f" (+{len(github.open_prs_awaiting_close) - TOP_BACKLOG} more)"
+                if len(github.open_prs_awaiting_close) > TOP_BACKLOG else "")
+        found.append((
+            "prs_awaiting_close",
+            f"{len(github.open_prs_awaiting_close)} open PR(s) passed gates and idle >10m: {shown}{more}",
+            "inspect fleet-watch merge/verdict dispatch and run ship.sh or post-verdict.sh on the ready PRs",
+        ))
     return found
+
+
+def worker_startup_lines(worker_startup):
+    if worker_startup is None or worker_startup.status == "missing":
+        return ["Worker startup (24h): unknown, durations.log not found."]
+    if worker_startup.status == "unreadable":
+        return [f"Worker startup (24h): unknown, could not read durations.log ({worker_startup.error})."]
+    if not worker_startup.durations:
+        return ["Worker startup (24h): no entries in the last 24 hours."]
+    ds = worker_startup.durations
+    median_s = round(percentile(ds, 50))
+    p90_s = round(percentile(ds, 90))
+    slow_90s = sum(1 for value in ds if value >= WORKER_STARTUP_SLOW_S)
+    return [f"Worker startup (24h): median {median_s}s, P90 {p90_s}s, >=90s: {slow_90s}/{len(ds)}."]
+
+
+def pr_stage_lines(github):
+    out = []
+    if github.read == 0:
+        out.append("PR stage latency (24h): unknown, gh could not be read.")
+    elif not github.pr_close_minutes and github.stage_sampled == 0 and github.stage_skipped == 0:
+        out.append("PR stage latency (24h): no merged PRs in the last 24 hours.")
+    elif github.stage_sampled == 0:
+        detail = f" ({github.stage_error})" if github.stage_error else ""
+        out.append(f"PR stage latency (24h): unknown, PR comments could not be read{detail}.")
+    else:
+        fmt_med = lambda values: f"{round(percentile(values, 50))}m" if values else "n/a"
+        open_review = fmt_med(github.stage_open_to_review)
+        open_checks = fmt_med(github.stage_open_to_checks)
+        open_verdict = fmt_med(github.stage_open_to_verdict)
+        if github.stage_last_gate_to_merge:
+            tail_med = round(percentile(github.stage_last_gate_to_merge, 50))
+            tail_p90 = round(percentile(github.stage_last_gate_to_merge, 90))
+            tail = f"median {tail_med}m / P90 {tail_p90}m (n={len(github.stage_last_gate_to_merge)})"
+        else:
+            tail = "n/a"
+        partial = f", partial: {github.stage_skipped} unread" if github.stage_skipped else ""
+        out.append(
+            f"PR stage latency (24h, n={github.stage_sampled}{partial}): "
+            f"Open->Review {open_review}, Open->Checks {open_checks}, Open->Verdict {open_verdict}, "
+            f"LastGate->Merge {tail}."
+        )
+        out.append(
+            f"PR bounces (24h): Checks: FAIL {github.checks_fail_prs}/{github.stage_sampled} PRs, "
+            f"PASS+NOTES/SHIP REFUSED {github.verdict_bounce_prs}/{github.verdict_prs} Verdict PRs."
+        )
+    if github.conflicts_read == 0:
+        out.append("Open PRs awaiting close (>10m): unknown, open PRs could not be read.")
+    elif github.awaiting_close_checked == 0 and github.awaiting_close_skipped > 0:
+        out.append(
+            f"Open PRs awaiting close (>10m): unknown, PR comments could not be read "
+            f"({github.awaiting_close_skipped} open PRs unread)."
+        )
+    elif github.awaiting_close_skipped > 0:
+        out.append(
+            f"Open PRs awaiting close (>10m): at least {len(github.open_prs_awaiting_close)} "
+            f"(partial, {github.awaiting_close_skipped} open PRs unread)."
+        )
+        for row in github.open_prs_awaiting_close[:TOP_BACKLOG]:
+            out.append(f"- {link(row)} ({int(row['idle_minutes'])}m since last gate)")
+    elif not github.open_prs_awaiting_close:
+        out.append("Open PRs awaiting close (>10m): 0.")
+    else:
+        out.append(f"Open PRs awaiting close (>10m): {len(github.open_prs_awaiting_close)}.")
+        for row in github.open_prs_awaiting_close[:TOP_BACKLOG]:
+            out.append(f"- {link(row)} ({int(row['idle_minutes'])}m since last gate)")
+    return out
 
 
 def percentile(values, pct):
@@ -400,7 +794,7 @@ def pr_close_time_lines(github):
     return out
 
 
-def capacity_lines(audit, github, repos):
+def capacity_lines(audit, github, repos, worker_startup=None):
     out = [f"Target: {CAPACITY_TARGET} Full capacity needs {READY_LABEL} at {READY_FLOOR} or more.", ""]
     if github.read == 0:
         out.append("Ready work: unknown, gh could not be read.")
@@ -427,8 +821,10 @@ def capacity_lines(audit, github, repos):
         out.append(f"Unlabeled open issues: {len(github.unlabeled_issues)}.")
         for row in github.unlabeled_issues[:TOP_BACKLOG]:
             out.append(f"- {priority(row)}: {link(row)}")
+    out += worker_startup_lines(worker_startup)
     out += pr_close_time_lines(github)
-    found = bottlenecks(audit, github, repos)
+    out += pr_stage_lines(github)
+    found = bottlenecks(audit, github, repos, worker_startup=worker_startup)
     out += ["", f"Bottlenecks: {len(found)}", ""]
     out += bullets([f"`{name}` {evidence}. Fix: {remedy}." for name, evidence, remedy in found],
                    "None seen." if audit.finished else "None seen, but the audit did not finish.")
@@ -436,7 +832,7 @@ def capacity_lines(audit, github, repos):
     return out
 
 
-def render(audit, github, repos, notes, delivery, now):
+def render(audit, github, repos, notes, delivery, now, worker_startup=None):
     filed = filed_lines(audit, github)
     unread = "Unknown, gh could not be read." if github.read == 0 else None
     out = [f"# Self-regression brief {now.astimezone():%Y-%m-%d}", "",
@@ -465,12 +861,12 @@ def render(audit, github, repos, notes, delivery, now):
 
     out += [f"## Open self-regression backlog: {github_count(github.backlog, github, repos)}", ""]
     out += bullets([f"{priority(row)}: {link(row)}" for row in github.backlog[:TOP_BACKLOG]], unread or "None.")
-    out += ["", "## Fleet capacity and bottlenecks", "", *capacity_lines(audit, github, repos)]
+    out += ["", "## Fleet capacity and bottlenecks", "", *capacity_lines(audit, github, repos, worker_startup=worker_startup)]
     out += ["", f"Coordinator notice: {delivery}", ""]
     return "\n".join(out)
 
 
-def notice(audit, github, repos, notes, path):
+def notice(audit, github, repos, notes, path, worker_startup=None):
     reasons = Counter(reason for reason, _ in audit.suppressed)
     held = ", ".join(f"{reason} {count}" for reason, count in reasons.items()) or "none"
     lines = [
@@ -480,7 +876,7 @@ def notice(audit, github, repos, notes, path):
         f"PRs merged: {github_count(github.merged, github, repos)}.",
         f"Suppressed: {held}.",
         f"Open backlog: {github_count(github.backlog, github, repos)}.",
-        f"Fleet bottlenecks: {len(bottlenecks(audit, github, repos))}.",
+        f"Fleet bottlenecks: {len(bottlenecks(audit, github, repos, worker_startup=worker_startup))}.",
     ]
     if notes:
         lines.append(f"Degraded: {len(notes)} notes, see the brief.")
@@ -533,16 +929,19 @@ def main(argv=None):
     if not audit.finished:
         notes.append(f"audit: team-audit.sh did not finish (exit {args.audit_exit}), so findings may be missing.")
     config, repos = load_config(notes)
+    worker_startup = read_worker_startup(now)
+    if worker_startup.status == "unreadable":
+        notes.append(f"worker-startup: could not read durations.log ({worker_startup.error}).")
     github = read_github(repos, now, config=config)
     notes += github.notes
 
     try:
         # Saved before sending, so the path in the notice is always readable.
-        save(render(audit, github, repos, notes, "pending.", now), paths)
-        status, delivery = send_notice(config, notice(audit, github, repos, notes, latest))
+        save(render(audit, github, repos, notes, "pending.", now, worker_startup=worker_startup), paths)
+        status, delivery = send_notice(config, notice(audit, github, repos, notes, latest, worker_startup=worker_startup))
         if status != "sent":
             notes.append(f"orca: {delivery}")
-        save(render(audit, github, repos, notes, delivery, now), paths)
+        save(render(audit, github, repos, notes, delivery, now, worker_startup=worker_startup), paths)
     except OSError as exc:
         print(f"self-regression-daily-brief: cannot save the brief: {exc}", file=sys.stderr)
         print("brief=unsaved")

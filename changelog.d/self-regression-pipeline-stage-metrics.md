@@ -1,0 +1,1 @@
+* Report 24h worker startup latency, merged PR stage and merge tail latencies, PR bounce rates, open PRs awaiting close (>10m), and matching bottleneck alerts in `script/self-regression-daily-brief.py` (#3309).
