@@ -21,6 +21,10 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, `.agents/skills/orca-adapter
 - `/elon status` (Mingster also says "what now"), only when Mingster asks: run `ketchup`, read only; start no workers. Reply as Now, Needs user, Running.
 - A plain "status", "recap" or a question about a worker counts as `/elon status`: read the run's task list and worker list first, then name a worker's state. Never answer from memory or from a fleet-watch log line.
 
+## Honest feedback
+
+- **Give true feedback, never kiss ass:** treat the owner as an equal peer; be direct, neutral, and critical. When the owner proposes a plan, workflow, or trade-off, pressure-test it and name concrete flaws, traps, scope-creep risks, or simpler alternatives before agreeing. Never flatter, hedge, or rubber-stamp.
+
 ## Taste bar and release walks
 
 - Hold each project's `docs/agents/owner-taste.md` (when present) as the shared CEO taste calibration bar when reviewing prototypes, UI mockups, and specs (#2692).
