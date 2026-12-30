@@ -130,6 +130,26 @@ flowchart TD
 
 The full flowchart, with every role, status and stop rule, is in [Pipeline gates](docs/agents/pipeline-gates.md#testing-process-gate-walk-audit).
 
+## How the team checks itself
+
+The team also tests its own machinery, so a broken rule is caught before it slows the work.
+
+* **Self-regression suite:** `script/check-pipeline-regression.sh` runs on every change to this repo, offline, and stops the change if any of eight rules breaks:
+  1. A change with an incomplete description is sent back.
+  2. Passing checks start one review, never two.
+  3. The strong review comes from a different AI model family than the builder.
+  4. A failed change goes back to its builder, and a hold ends when the reason is gone.
+  5. A task queue below 15 is reported.
+  6. A long queue never uses up the time needed to start workers.
+  7. A refill that got stuck clears itself after 10 minutes.
+  8. The team size follows the real load of each computer, and two starved rounds in a row send an urgent alert.
+* **Daily brief:** `script/self-regression-daily-brief.py` reports each day how full the team is, how many tasks are ready, and what slows the work.
+* **Auto scaling:** The goal is to fill every free seat. With `"auto"`, the number of workers follows the free processor and memory room on each computer, so a quiet computer takes more work and a busy one takes less.
+* **Task supply:** At least 15 tasks that touch different files should be ready at any time (`ready-for-agent`). Below that, the product manager agent sorts the open tasks, joins small ones on the same files, and refills the queue up to 24.
+* **Cross-model verification:** One AI model family builds and a different one reviews and verifies, so no model approves its own work.
+
+Details are in [Pipeline SLA and self-regression](docs/agents/pipeline-sla.md).
+
 ## Get started
 
 On a brand new Mac, `git` does not work until the Command Line Tools are installed. Install them first, then clone:

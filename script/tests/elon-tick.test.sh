@@ -459,7 +459,7 @@ tick
 [[ $out != *'[W3]'* ]] || fail 'W3 work_order null prints no underfill'
 tests=$((tests + 1))
 
-# #2920: fewer than twelve (#3037) unblocked ready issues across the repos prints backlog_floor_low, even with every seat filled.
+# #2920: fewer than fifteen (#3037, #3273) unblocked ready issues across the repos prints backlog_floor_low, even with every seat filled.
 floor_on() { reset; sed -i.bak 's/,"backlog_floor":0//' "$FX/config.json"; }
 supply() { # <repo file> <count> <extra labels json> [body] [first number]: append ready-for-agent issues to a repo's list
   python3 - "$FX/gh-issue-$1.json" "$2" "$3" "${4:-}" "${5:-100}" <<'PY'
@@ -472,23 +472,23 @@ for n in range(first, first + count):
 json.dump(rows, open(path, 'w'))
 PY
 }
-floor_on; supply o_proj 7 '[]'; supply o_dot 5 '[]'
+floor_on; supply o_proj 8 '[]'; supply o_dot 7 '[]'
 tick
-[[ $out == "OK nothing to do" ]] || fail 'W3 twelve ready issues across two repos meet the floor'
+[[ $out == "OK nothing to do" ]] || fail 'W3 fifteen ready issues across two repos meet the floor'
 tests=$((tests + 1))
-# #3259: twelve ready issues sharing one allowed file count as 1 non-overlapping issue.
-floor_on; supply o_proj 12 '[]' $'## Allowed files\n- src/shared.sh\n'
-expect 'W3 twelve overlapping ready issues count as one' '[W3] backlog_floor_low: ready_supply=1 floor=12'
-floor_on; supply o_proj 7 '[]'; supply o_dot 4 '[]'
-expect 'W3 eleven ready issues are under the floor' '[W3] backlog_floor_low: ready_supply=11 floor=12'
+# #3259: fifteen ready issues sharing one allowed file count as 1 non-overlapping issue.
+floor_on; supply o_proj 15 '[]' $'## Allowed files\n- src/shared.sh\n'
+expect 'W3 fifteen overlapping ready issues count as one' '[W3] backlog_floor_low: ready_supply=1 floor=15'
+floor_on; supply o_proj 7 '[]'; supply o_dot 7 '[]'
+expect 'W3 fourteen ready issues are under the floor' '[W3] backlog_floor_low: ready_supply=14 floor=15'
 for label in blocked ready-for-human needs-triage status:進行中; do
-  floor_on; supply o_proj 2 '[]'; supply o_proj 12 "[\"$label\"]" '' 200
-  expect "W3 twelve $label issues do not count" '[W3] backlog_floor_low: ready_supply=2 floor=12'
+  floor_on; supply o_proj 2 '[]'; supply o_proj 15 "[\"$label\"]" '' 200
+  expect "W3 fifteen $label issues do not count" '[W3] backlog_floor_low: ready_supply=2 floor=15'
 done
 # Issue 40 is open, 999 is not, so only the first blocker holds.
-floor_on; supply o_proj 2 '[]'; supply o_proj 12 '[]' 'Blocked by #40' 200
-expect 'W3 an open blocker does not count' '[W3] backlog_floor_low: ready_supply=2 floor=12'
-floor_on; supply o_proj 12 '[]' 'Blocked by #999'
+floor_on; supply o_proj 2 '[]'; supply o_proj 15 '[]' 'Blocked by #40' 200
+expect 'W3 an open blocker does not count' '[W3] backlog_floor_low: ready_supply=2 floor=15'
+floor_on; supply o_proj 15 '[]' 'Blocked by #999'
 tick
 [[ $out == "OK nothing to do" ]] || fail 'W3 a closed blocker counts as ready'
 tests=$((tests + 1))

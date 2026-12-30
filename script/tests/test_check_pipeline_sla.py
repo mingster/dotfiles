@@ -417,8 +417,8 @@ class TestPipelineSla(unittest.TestCase):
         floor_with_tickets = {s["id"]: s for s in report_with_tickets["slos"]}["backlog_floor"]
         self.assertEqual(floor_with_tickets["status"], "BREACH")
 
-    def test_cli_default_backlog_floor_is_twelve(self):
-        cases = ((12, 0, "PASS"), (11, 1, "BREACH"))
+    def test_cli_default_backlog_floor_is_fifteen(self):
+        cases = ((15, 0, "PASS"), (14, 1, "BREACH"))
         for supply, want_rc, want_status in cases:
             with self.subTest(supply=supply), tempfile.TemporaryDirectory() as td:
                 snap = self._healthy_snapshot()
@@ -434,18 +434,18 @@ class TestPipelineSla(unittest.TestCase):
                 slo = {s["id"]: s for s in json.loads(buf.getvalue())["slos"]}["backlog_floor"]
                 self.assertEqual(rc, want_rc)
                 self.assertEqual(slo["status"], want_status)
-                self.assertEqual(slo["metrics"]["floor"], 12)
+                self.assertEqual(slo["metrics"]["floor"], 15)
 
     def test_cli_floor_comes_from_backlog_floor_not_min_active(self):
         from unittest.mock import patch
 
         cases = (
-            ({"min_active": 3}, [], 12),
-            ({"min_active": 20}, [], 12),
+            ({"min_active": 3}, [], 15),
+            ({"min_active": 20}, [], 15),
             ({"min_active": 3, "backlog_floor": 9}, [], 9),
             ({"backlog_floor": 0}, [], 0),
-            ({"backlog_floor": True}, [], 12),
-            ({"backlog_floor": -1}, [], 12),
+            ({"backlog_floor": True}, [], 15),
+            ({"backlog_floor": -1}, [], 15),
             ({"backlog_floor": 9}, ["--floor", "6"], 6),
         )
         for work_order, extra, want in cases:

@@ -1,5 +1,6 @@
 """Idle seats with no ready issue start one triage worker per repo. It starts when unseen needs-triage issues appear, else once per interval."""
 import importlib.util
+import json
 import subprocess
 import unittest
 from pathlib import Path
@@ -415,6 +416,159 @@ class TriageAlertsAndStaleInProgress(unittest.TestCase):
         self.assertFalse(any('#410' in str(n) for n in notices1), notices1)
         self.assertIn('issue_stale_in_progress=410', bits2)
         self.assertTrue(any('status:進行中' in str(n) and '#410' in str(n) for n in notices2), notices2)
+
+
+def sweep_bits(bits):
+    return [bit for bit in bits if bit.startswith('backlog_sweep_')]
+
+
+class BacklogSweepPendingSelfHeals(unittest.TestCase):
+    """A pass killed between the pending flag and the start result must not stop refills for good (#3273)."""
+    REPO = scan_config('/w')['issue_scan']['repos'][0]
+
+    def flagged(self, age):
+        return {'issue_scan_backlog_sweep_pending': True, 'issue_scan_backlog_sweep_pending_at': NOW - age}
+
+    def test_a_stale_flag_with_no_live_worker_clears_and_the_refill_starts(self):
+        _triage, bits, state = run([], backlog=0, state=self.flagged(600))
+        self.assertIn('backlog_sweep_pending_cleared', bits)
+        self.assertIn('backlog_sweep_start=architect-pm', bits)
+        self.assertNotIn('issue_scan_backlog_sweep_pending', state)
+        self.assertNotIn('issue_scan_backlog_sweep_pending_at', state)
+
+    def test_a_flag_under_ten_minutes_old_is_kept(self):
+        _triage, bits, state = run([], backlog=0, state=self.flagged(599))
+        self.assertEqual(sweep_bits(bits), ['backlog_sweep_skip_pending'])
+        self.assertTrue(state['issue_scan_backlog_sweep_pending'])
+
+    def test_a_stale_flag_with_a_live_sweep_worker_is_kept(self):
+        _triage, bits, state = run([], backlog=0, state=self.flagged(7200),
+                                   workers=TriageWorker.live(self, 1, title='#0|architect-pm'))
+        self.assertNotIn('backlog_sweep_pending_cleared', bits)
+        self.assertNotIn('backlog_sweep_start=architect-pm', bits)
+        self.assertTrue(state['issue_scan_backlog_sweep_pending'])
+
+    def test_a_flag_with_no_time_ages_from_the_pass_that_first_sees_it(self):
+        state = {'issue_scan_backlog_sweep_pending': True}
+        _triage, bits, state = run([], backlog=0, state=state)
+        self.assertEqual(sweep_bits(bits), ['backlog_sweep_skip_pending'])
+        _triage, bits, state = run([], backlog=0, state=state, now=NOW + 600)
+        self.assertIn('backlog_sweep_pending_cleared', bits)
+
+    def test_a_stale_issue_entry_is_reported_cleared_only_with_no_live_worker(self):
+        for workers, cleared in (([], True), (TriageWorker.live(self, 1, title='#8|fullstack-dev'), False)):
+            with self.subTest(cleared=cleared):
+                state = {'issue_scan_backlog_sweep_at': NOW, 'issue_scan_pending': {self.REPO: [8]},
+                         'issue_scan_pending_at': {self.REPO: {'8': NOW - 600}}}
+                _triage, bits, state = run([], backlog=0, state=state, workers=workers)
+                self.assertEqual('issue_pending_cleared=8' in bits, cleared)
+                self.assertEqual(state['issue_scan_pending'][self.REPO], [])
+
+
+class ExhaustedRefillRearms(unittest.TestCase):
+    """`nothing left` ends on any new or edited open issue, not only on a needs-triage one (#3273)."""
+    REPO = scan_config('/w')['issue_scan']['repos'][0]
+    OLD = (1, '2026-01-01T00:00:00Z', ['deferred'])
+
+    def gh_rows(self, rows, calls):
+        def fake(command, **_kw):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0, json.dumps(
+                [{'number': n, 'updatedAt': at, 'labels': [{'name': x} for x in labels]} for n, at, labels in rows]), '')
+        return fake
+
+    def eligible(self, after):
+        calls = []
+        baseline = fw.fetch_refill_backlog(self.REPO, run=self.gh_rows([self.OLD], calls))
+        self.assertNotIn('--label', calls[0])
+        state = {'issue_scan_backlog_sweep_exhausted': {self.REPO: {'at': NOW, 'dispatch_id': 'd', 'snapshot': {
+            'issues': {self.REPO: baseline}, 'specs': {self.REPO: {}}}}}}
+        fake = self.gh_rows(after, calls)
+        return fw.backlog_sweep_unexhausted_repos(
+            scan_config('/work/app'), state, [self.REPO],
+            list_needs_triage=lambda repo: fw.fetch_refill_backlog(repo, run=fake))
+
+    def test_unlabeled_edited_and_reopened_issues_rearm(self):
+        for name, after in (('unlabeled', [self.OLD, (2, '2026-01-02T00:00:00Z', [])]),
+                            ('edited', [(1, '2026-01-02T00:00:00Z', ['deferred'])]),
+                            ('reopened', [self.OLD, (3, '2026-01-02T00:00:00Z', ['bug'])])):
+            with self.subTest(name):
+                self.assertEqual(self.eligible(after), [self.REPO])
+
+    def test_unchanged_ready_and_in_progress_issues_do_not_rearm(self):
+        after = [self.OLD, (4, '2026-01-02T00:00:00Z', ['ready-for-agent']), (5, '2026-01-02T00:00:00Z', ['status:進行中'])]
+        self.assertEqual(self.eligible(after), [])
+
+
+class StarvationAlarm(unittest.TestCase):
+    """Two passes in a row with idle seats, or a low queue nobody refills, send one URGENT line with the cause (#3273)."""
+    ORDER = {'min_active': 3, 'target_workers': 8, 'backlog_floor': 0}
+    REPO = scan_config('/w')['issue_scan']['repos'][0]
+
+    def setUp(self):  # a busy test machine must not read as a host with no free slot
+        load = patch.dict('os.environ', {'FLEET_WATCH_TEST_LOAD_PER_CORE': '0.1', 'FLEET_WATCH_TEST_FREE_GB': '64'})
+        load.start()
+        self.addCleanup(load.stop)
+
+    def urgent(self, notices):
+        return [n for n in notices if isinstance(n, fw.Urgent) and n.startswith('URGENT fleet starved')]
+
+    def starved_start(self, state, now):
+        notices = []
+        run([row(1)], backlog=0, state=state, order=self.ORDER, now=now, notices_out=notices, start_rc=1)
+        return self.urgent(notices)
+
+    def test_ready_work_with_free_slots_alarms_on_the_second_pass_only(self):
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        self.assertEqual(self.starved_start(state, NOW), [])
+        second = self.starved_start(state, NOW + 300)
+        self.assertEqual(len(second), 1)
+        self.assertIn('0 of 3 active', second[0])
+        self.assertIn('issue_parked x1', second[0])
+        self.assertEqual(len(self.starved_start(state, NOW + 600)), 1)
+
+    def test_a_healthy_pass_resets_the_count(self):
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        self.starved_start(state, NOW)
+        run([], backlog=0, state=state, order=self.ORDER, now=NOW + 300)
+        self.assertEqual(self.starved_start(state, NOW + 600), [])
+
+    def test_a_pass_that_could_not_look_keeps_the_count(self):
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        self.starved_start(state, NOW)
+        with patch.object(fw, 'rpc', side_effect=fake_rpc):
+            fw.issue_scan_pass(scan_config('/work/app'), state, NOW + 300, [], inventory_ok=False)
+        self.assertEqual(len(self.starved_start(state, NOW + 600)), 1)
+
+    def low_supply(self, state, now, workers=None, target=8):
+        notices = []
+        run([], backlog=0, state=state, order={'min_active': 1, 'target_workers': target}, now=now,
+            notices_out=notices, workers=workers, start_rc=1)
+        return self.urgent(notices)
+
+    def test_low_supply_with_no_pm_names_why_the_refill_did_not_start(self):
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        self.assertEqual(self.low_supply(state, NOW), [])
+        second = self.low_supply(state, NOW + 300)
+        self.assertEqual(len(second), 1)
+        self.assertIn('ready supply 0 of 15', second[0])
+        self.assertIn('backlog_sweep_skip_recent', second[0])
+
+    def test_low_supply_is_no_alarm_when_the_fleet_is_full(self):
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        live = TriageWorker.live(self, 2, title='#9|fullstack-dev')
+        self.low_supply(state, NOW, live, target=2)
+        self.assertEqual(self.low_supply(state, NOW + 300, live, target=2), [])
+
+    def test_low_supply_is_no_alarm_with_a_live_pm_or_nothing_left(self):
+        pm = TriageWorker.live(self, 1, title='#0|architect-pm')
+        snapshot = {'issues': {self.REPO: {}}, 'specs': {self.REPO: {}}}
+        exhausted = {self.REPO: {'at': NOW, 'dispatch_id': 'd', 'snapshot': snapshot}}
+        for workers, extra in ((pm, {}), (None, {'issue_scan_backlog_sweep_exhausted': exhausted})):
+            with self.subTest(live=bool(workers)):
+                state = {'issue_scan_backlog_sweep_at': NOW, **extra}
+                self.low_supply(state, NOW, workers)
+                self.assertEqual(self.low_supply(state, NOW + 300, workers), [])
 
 
 if __name__ == '__main__':

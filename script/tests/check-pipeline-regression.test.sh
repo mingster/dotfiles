@@ -21,12 +21,13 @@ if ! out=$(bash "$runner" --help 2>&1); then
 fi
 grep -qF "check-pipeline-regression.sh" <<<"$out" || bad "--help missing script name"
 
-# 2. Clean repo passes all 5 invariants.
+# 2. Clean repo passes all 8 invariants.
 if ! out=$(bash "$runner" --root "$repo" 2>&1); then
   bad "clean repo failed: $out"
 else
   grep -qF "pipeline-regression: PASS" <<<"$out" || bad "missing PASS summary: $out"
-  for inv in pr-body-gate checks-pass-triggers-review cross-family-strong-review fleet-watch-wake-and-unpark backlog-supply-floor; do
+  for inv in pr-body-gate checks-pass-triggers-review cross-family-strong-review fleet-watch-wake-and-unpark backlog-supply-floor \
+    issue-scan-no-budget-death-spiral backlog-sweep-pending-self-heal auto-scale-and-starvation-alarm; do
     grep -qF "PASS: $inv" <<<"$out" || bad "missing PASS line for $inv: $out"
   done
 fi
@@ -146,6 +147,41 @@ fi
 if bash "$runner" --root "$tmp/does-not-exist" >/dev/null 2>&1; then
   bad "missing --root directory should exit non-zero"
 fi
+
+# Helper: apply one text swap to a copied script, run the suite, and expect it to name the broken invariant.
+expect_break() {
+  local copy="$tmp/break-$1" script=$2 old=$3 new=$4 inv=$5 out
+  make_copy "$copy"
+  python3 - "$copy/script/$script" "$old" "$new" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text()
+assert sys.argv[2] in text, "mutation target is gone: " + sys.argv[2]
+p.write_text(text.replace(sys.argv[2], sys.argv[3]))
+PY
+  if out=$(bash "$runner" --root "$copy" 2>&1); then
+    echo "FAIL: $1 should fail the regression suite" >&2
+    return 1
+  fi
+  grep -qF "FAIL: $inv" <<<"$out" || { echo "FAIL: $1 did not name $inv: $out" >&2; return 1; }
+}
+
+# 10. Each half of invariants 6 to 8 fails on its own. The copies are independent, so they run at the same time.
+pids=()
+expect_break admit-cache fleet-watch.py "if candidate not in remote_admit_cache:" "if True:" \
+  issue-scan-no-budget-death-spiral & pids+=($!)
+expect_break pending-never-clears fleet-watch.py "return ['backlog_sweep_pending_cleared']" "return []" \
+  backlog-sweep-pending-self-heal & pids+=($!)
+expect_break pending-ignores-live-worker fleet-watch.py \
+  "if any(_backlog_sweep_worker_matches(w, '') and worker_row_is_live(w) for w in workers or ()):" "if False:" \
+  backlog-sweep-pending-self-heal & pids+=($!)
+expect_break alarm-on-first-pass fleet-watch.py "state['issue_scan_starved_passes'] < 2" \
+  "state['issue_scan_starved_passes'] < 1" auto-scale-and-starvation-alarm & pids+=($!)
+expect_break auto-is-static fleet-watch.py "    return total if seen_data else None" "    return None" \
+  auto-scale-and-starvation-alarm & pids+=($!)
+expect_break floor-back-to-12 check-backlog-floor.sh "raw_floor >= 0 else 15" "raw_floor >= 0 else 12" \
+  backlog-supply-floor & pids+=($!)
+for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
 
 [ "$fail" -eq 0 ] && echo "check-pipeline-regression.test: PASS"
 exit "$fail"

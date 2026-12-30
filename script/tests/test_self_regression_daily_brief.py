@@ -249,12 +249,13 @@ class DailyBriefTest(unittest.TestCase):
                 self.assertIn(f"did not finish (exit {code})", self.section(text, "Degraded mode"))
 
     def test_capacity_section_states_the_target_and_ready_work(self):
-        ready = [{**issue(40 + n, f"feat: unit {n}"), "labels": [{"name": "ready-for-agent"}]} for n in range(6)]
+        ready = [{**issue(40 + n, f"feat: unit {n}"), "labels": [{"name": "ready-for-agent"}]} for n in range(15)]
         self.github({"mingster/dotfiles": {"issue open": ready}})
         cap = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
-        self.assertIn("11 to 13 concurrent workers", cap)
-        self.assertIn("2 warm cross-family verifiers", cap)
-        self.assertIn("Ready work: 6 open ready-for-agent issues, which meets the floor.", cap)
+        self.assertIn("fill every free fleet slot", cap)
+        self.assertIn('`target_workers: "auto"`, `max_workers: "auto"`', cap)
+        self.assertNotRegex(cap, r"\d+ to \d+ (?:concurrent workers|builders)")
+        self.assertIn("Ready work: 15 open ready-for-agent issues, which meets the floor.", cap)
         self.assertIn("Bottlenecks: 0\n\nNone seen.", cap)
         self.assertIn("dispatches a fix for each bottleneck", cap)
 
@@ -274,7 +275,7 @@ class DailyBriefTest(unittest.TestCase):
         self.assertIn("[example-org/app#41](https://example.test/pull/41) feat: x on `dev/41`", cap)
         self.assertNotIn("#42", cap)
         self.assertIn("Fix: tell its builder to merge origin/main", cap)
-        self.assertIn("0 open ready-for-agent issues, floor 6", cap)
+        self.assertIn("0 open ready-for-agent issues, floor 15", cap)
         self.assertIn("Fleet bottlenecks: 6.", self.call.read_text())
 
     def test_partial_read_never_claims_the_backlog_floor_was_missed(self):

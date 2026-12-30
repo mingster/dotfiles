@@ -6,7 +6,7 @@ repos (via repo_roots in fleet-watch config) and enforces seven hard SLOs:
   1. PR cycle time (size:S > 25m, size:M > 45m without progress)
   2. Cold review duration and duplicate same-family review detection
   3. Body-gate bounce rate (target 0%) and parked rework count (target 0)
-  4. Backlog supply floor (unassigned ready-for-agent < 6 when merged tickets.md exist)
+  4. Backlog supply floor (unassigned ready-for-agent < 15 when merged tickets.md exist)
   5. size:S review trigger (end to end > 30m asks for a structured review) (#3012)
   6. Checks latency (push to Checks: PASS, median > 6m or p95 > 12m) (#3012)
   7. CI churn (runs per merged PR, pushes after a full PASS, cancelled runs) (#3012)
@@ -65,7 +65,7 @@ DEFAULT_ISSUE_REPO = "mingster/dotfiles"
 DEFAULT_SIZE_S_MINUTES = 25.0
 DEFAULT_SIZE_M_MINUTES = 45.0
 DEFAULT_REVIEW_SLA_MINUTES = 10.0
-DEFAULT_FLOOR = 12
+DEFAULT_FLOOR = 15
 DEFAULT_REPEAT_THRESHOLD = 2
 GH_LIMIT = 200
 FETCH_WORKERS = 8  # gh calls in flight at once
@@ -1527,7 +1527,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-file", default="", help="Fleet-watch state JSON path for parked rework.")
     parser.add_argument("--sla-state-file", default="", help="Local streak state JSON for --file-regressions.")
     parser.add_argument("--issue-repo", default=DEFAULT_ISSUE_REPO, help="Target repo for regression issues.")
-    parser.add_argument("--floor", type=int, default=None, help="Backlog supply floor (default work_order.backlog_floor, else 6).")
+    parser.add_argument("--floor", type=int, default=None, help="Backlog supply floor (default work_order.backlog_floor, else 15).")
     parser.add_argument("--size-s-minutes", type=float, default=DEFAULT_SIZE_S_MINUTES)
     parser.add_argument("--size-m-minutes", type=float, default=DEFAULT_SIZE_M_MINUTES)
     parser.add_argument("--review-sla-minutes", type=float, default=DEFAULT_REVIEW_SLA_MINUTES)
