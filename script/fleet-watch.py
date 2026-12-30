@@ -28,6 +28,7 @@ import datetime
 import fnmatch
 import functools
 import hashlib
+import http.client
 import importlib.util
 import json
 import math
@@ -1608,7 +1609,7 @@ _PR_LIST_FIELDS = (
     'reviewDecision,files,labels,comments,statusCheckRollup,mergeCommit,body,updatedAt,createdAt'
 )
 
-_GH_REST_ERRORS = (gh_rest.GhRestError, ValueError, TypeError, OSError)
+_GH_REST_ERRORS = (gh_rest.GhRestError, http.client.HTTPException, ValueError, TypeError, OSError)
 
 
 def _gh_on_path_is_stub():
@@ -1662,7 +1663,7 @@ def _rest_normalize_comment(row):
         'url': str(row.get('html_url') or row.get('url') or ''),
         'author': author,
         'includesCreatedEdit': edited,
-        'isMinimized': False,
+        'isMinimized': bool(row.get('minimized') or row.get('isMinimized')),
     }
 
 
@@ -1757,14 +1758,10 @@ def _rest_normalize_status_check_rollup(check_runs, commit_status=None, workflow
             rollup.append({
                 '__typename': 'StatusContext',
                 'context': ctx,
-                'name': ctx,
                 'state': state_upper,
-                'status': 'COMPLETED' if state_upper in ('SUCCESS', 'FAILURE', 'ERROR') else 'IN_PROGRESS',
-                'conclusion': state_upper if state_upper in ('SUCCESS', 'FAILURE', 'ERROR') else '',
                 'description': str(st.get('description') or ''),
-                'detailsUrl': str(st.get('target_url') or ''),
+                'targetUrl': str(st.get('target_url') or ''),
                 'startedAt': str(st.get('created_at') or ''),
-                'completedAt': str(st.get('updated_at') or st.get('created_at') or ''),
                 'headSha': sha,
             })
     return rollup
@@ -1908,7 +1905,7 @@ def _rest_enrich_pr(client, repo, owner, name, row):
         'labels': _rest_labels(row.get('labels')),
         'comments': comments,
         'statusCheckRollup': rollup,
-        'mergeCommit': {'oid': str(merge_sha)} if merge_sha else None,
+        'mergeCommit': {'oid': str(merge_sha)} if (merged_at and merge_sha) else None,
         'title': str(row.get('title') or ''),
         'body': str(row.get('body') or ''),
         'updatedAt': str(row.get('updated_at') or ''),

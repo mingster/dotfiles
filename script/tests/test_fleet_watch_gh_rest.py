@@ -2,6 +2,7 @@
 """Unit tests for fleet-watch.py GitHub REST + ETag conditional-GET reads (#3295)."""
 from __future__ import annotations
 
+import http.client
 import http.server
 import importlib.util
 import json
@@ -166,7 +167,7 @@ class FleetWatchGhRestTest(unittest.TestCase):
                 'head': {'sha': HEAD_A, 'ref': 'mingster/issue-10'},
                 'base': {'sha': BASE_SHA, 'ref': 'main'},
                 'labels': [{'name': 'ready'}, {'name': 'size:M'}],
-                'merge_commit_sha': None,
+                'merge_commit_sha': MERGE_SHA,
                 'created_at': '2026-12-30T08:00:00Z',
                 'updated_at': '2026-12-30T09:00:00Z',
                 'merged_at': None,
@@ -285,6 +286,8 @@ class FleetWatchGhRestTest(unittest.TestCase):
         self.assertEqual(pr['statusCheckRollup'][0]['conclusion'], 'SUCCESS')
         self.assertEqual(pr['statusCheckRollup'][1]['context'], 'head-checks')
         self.assertEqual(pr['statusCheckRollup'][1]['state'], 'SUCCESS')
+        self.assertNotIn('conclusion', pr['statusCheckRollup'][1])
+        self.assertIsNone(pr['mergeCommit'])
 
         # Downstream fleet-watch classifiers accept the normalized REST payload directly.
         self.assertTrue(fw.pr_checks_all_success(pr))
@@ -358,6 +361,109 @@ class FleetWatchGhRestTest(unittest.TestCase):
         # Zero comments on detail skipped the /issues/15/comments HTTP call.
         paths = [r['path'] for r in self.stub.snapshot_requests()]
         self.assertNotIn(f'/repos/{REPO}/issues/15/comments?per_page=100', paths)
+
+    def test_minimized_pass_comment_is_not_counted_and_review_status_fail_not_stuck(self) -> None:
+        self.stub.set_route(
+            f'/repos/{REPO}/pulls?state=open&per_page=50',
+            body=[{
+                'number': 18,
+                'state': 'open',
+                'draft': False,
+                'head': {'sha': HEAD_A, 'ref': 'feat-18'},
+                'base': {'sha': BASE_SHA, 'ref': 'main'},
+                'labels': [],
+                'merge_commit_sha': MERGE_SHA,
+                'created_at': '2026-12-30T08:00:00Z',
+                'updated_at': '2026-12-30T09:00:00Z',
+            }],
+        )
+        self.stub.set_route(
+            f'/repos/{REPO}/pulls/18',
+            body={'number': 18, 'mergeable': True, 'mergeable_state': 'clean', 'comments': 3},
+        )
+        self.stub.set_route(
+            f'/repos/{REPO}/issues/18/comments?per_page=100',
+            body=[
+                {
+                    'id': 601,
+                    'node_id': 'IC_601',
+                    'body': f'Checks: PASS head={HEAD_A}',
+                    'created_at': '2026-12-30T08:05:00Z',
+                    'updated_at': '2026-12-30T08:05:00Z',
+                    'minimized': None,
+                },
+                {
+                    'id': 602,
+                    'node_id': 'IC_602',
+                    'body': f'Review: PASS head={HEAD_A} model=opus',
+                    'created_at': '2026-12-30T08:10:00Z',
+                    'updated_at': '2026-12-30T08:10:00Z',
+                    'minimized': {'reason': 'OUTDATED'},
+                },
+                {
+                    'id': 603,
+                    'node_id': 'IC_603',
+                    'body': f'Verdict: PASS head={HEAD_A} verifier=ctx_v author=ctx_a',
+                    'created_at': '2026-12-30T08:15:00Z',
+                    'updated_at': '2026-12-30T08:15:00Z',
+                    'minimized': {'reason': 'OUTDATED'},
+                },
+            ],
+        )
+        self.stub.set_route(
+            f'/repos/{REPO}/pulls/18/files?per_page=100',
+            body=[{'filename': 'docs/note.md', 'additions': 2, 'deletions': 0}],
+        )
+        self.stub.set_route(f'/repos/{REPO}/pulls/18/reviews?per_page=100', body=[])
+        self.stub.set_route(
+            f'/repos/{REPO}/commits/{HEAD_A}/check-runs?per_page=100',
+            body={'check_runs': [{
+                'name': 'script-tests',
+                'status': 'completed',
+                'conclusion': 'success',
+                'started_at': '2026-12-30T08:01:00Z',
+                'completed_at': '2026-12-30T08:04:00Z',
+                'head_sha': HEAD_A,
+            }]},
+        )
+        self.stub.set_route(
+            f'/repos/{REPO}/commits/{HEAD_A}/status',
+            body={
+                'sha': HEAD_A,
+                'state': 'failure',
+                'statuses': [{
+                    'context': 'review',
+                    'state': 'failure',
+                    'description': 'Review FAIL',
+                    'target_url': 'https://github.com/acme/demo/pull/18',
+                    'created_at': '2026-12-30T08:20:00Z',
+                    'updated_at': '2026-12-30T08:20:00Z',
+                }],
+            },
+        )
+
+        prs = fw.fetch_open_prs(REPO)
+        self.assertIsNotNone(prs)
+        pr = prs[0]
+        self.assertIsNone(pr['mergeCommit'])
+        self.assertFalse(pr['comments'][0]['isMinimized'])
+        self.assertTrue(pr['comments'][1]['isMinimized'])
+        self.assertTrue(pr['comments'][2]['isMinimized'])
+        self.assertFalse(fw.review_passed_at_head(pr))
+        self.assertFalse(fw.cold_review_passed_at_head(pr))
+        self.assertFalse(fw.pr_verdict_valid_for_head(pr))
+        self.assertNotEqual(fw.classify_open_pr(pr), 'ready')
+        # Review commit status failure must not trigger false checks-stuck alerts when Checks passed.
+        self.assertFalse(fw.failing(pr))
+        self.assertFalse(fw.pr_checks_all_success(pr))
+
+    def test_incomplete_read_fails_closed(self) -> None:
+        with patch.object(
+            fw.gh_rest.GitHubRestClient,
+            'get_issue',
+            side_effect=http.client.IncompleteRead(b'partial'),
+        ):
+            self.assertIsNone(fw.fetch_issue_state(REPO, 50))
 
     def test_fetch_prs_all_normalizes_merged_and_closed_without_open_only_calls(self) -> None:
         self.stub.set_route(
