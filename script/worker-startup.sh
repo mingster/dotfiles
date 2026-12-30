@@ -3816,6 +3816,35 @@ print(json.dumps(keep))
   printf '%s' "$out"
 }
 
+# A ready dotfiles issue that already has an open PR is skipped by fleet-watch (unless a fix round is due), so it must not
+# hold other repos back even when the local fleet-watch state file is absent or on another host (#3281). Uses fleet-watch's
+# own open_pr_for_issue matcher. Any failure returns the list unchanged.
+drop_open_pr_issues() { # <repo> <issues_json>
+  local repo=$1 issues_json=$2 prs_json out
+  [ -n "$issues_json" ] && [ "$issues_json" != "[]" ] || { printf '%s' "$issues_json"; return 0; }
+  prs_json=$(gh pr list --repo "$repo" --state open --limit 100 --json number,body,headRefName,state,mergedAt,closedAt --jq . 2>/dev/null) || { printf '%s' "$issues_json"; return 0; }
+  [ -n "$prs_json" ] && [ "$prs_json" != "[]" ] || { printf '%s' "$issues_json"; return 0; }
+  out=$("$python3" - "$here/fleet-watch.py" 3<<<"$issues_json" 4<<<"$prs_json" <<'PY' 2>/dev/null
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("fleet_watch_open_prs", sys.argv[1])
+fw = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = fw
+spec.loader.exec_module(fw)
+with os.fdopen(3) as f:
+    issues = json.load(f)
+with os.fdopen(4) as f:
+    prs = json.load(f)
+if not isinstance(issues, list) or not isinstance(prs, list):
+    print(json.dumps(issues))
+    raise SystemExit(0)
+norm_prs = [dict(pr, state=pr.get("state") or "OPEN") for pr in prs if isinstance(pr, dict)]
+keep = [issue for issue in issues if fw.open_pr_for_issue(norm_prs, int(issue["number"])) is None]
+print(json.dumps(keep))
+PY
+) || { printf '%s' "$issues_json"; return 0; }
+  [ -n "$out" ] && printf '%s' "$out" || printf '%s' "$issues_json"
+}
+
 # Returns a non-empty descriptor when at least one live worker for <dot_repo> is active in the fleet/run (#3185).
 live_dotfiles_worker() { # <dot_repo> [run]
   local dot=$1 run=${2:-} tasks='{"ok":true,"result":{"tasks":[]}}' workers='{"ok":true,"result":{"workers":[]}}' fleet_workers='{"ok":true,"result":{"workers":[]}}'
@@ -3944,11 +3973,31 @@ refuse_before_dotfiles() { # <spec_file> <title> <skip_reason> [<run>]
   [ -n "$dot" ] && [ "$dot" != off ] || return 0
   [ "$repo" != "$dot" ] || return 0
   command -v gh >/dev/null 2>&1 || return 0
-  # A dotfiles issue fleet-watch could not start in its last 15 minutes (placement, host cap) cannot go first, so it does not
-  # hold back other repos (#1778). fleet-watch records it in its state file under dotfiles_deferred.
-  local state_file=${FLEET_WATCH_STATE:-$HOME/.local/state/agent-team/fleet-watch.state.json} cant_start='[]' ready_json startable dot_tier ref_tier
-  cant_start=$(jq -c --argjson now "$(date +%s)" '(.dotfiles_deferred // {}) | with_entries(select(.value > $now - 900)) | keys' "$state_file" 2>/dev/null) || cant_start='[]'
+  # A dotfiles issue fleet-watch could not start in its last 15 minutes (placement, host cap, open PR, active fix round,
+  # pass budget, overlap) cannot go first, so it does not hold back other repos (#1778, #3281). fleet-watch records it in
+  # its state file under dotfiles_deferred and passes FLEET_WATCH_DOTFILES_DEFERRED for cross-host / custom-state starts.
+  local state_file=${FLEET_WATCH_STATE:-} cant_start='[]' env_cant='[]' merged_cant='' ready_json startable dot_tier ref_tier cand_state
+  if [ -z "$state_file" ]; then
+    for cand_state in \
+      "$HOME/.local/state/agent-team/fleet-watch.state.json" \
+      "$HOME/.claude/state/fleet-watch-elon.state.json" \
+      "$HOME/.local/state/fleet-watch/state.json"; do
+      if [ -f "$cand_state" ]; then
+        state_file=$cand_state
+        break
+      fi
+    done
+    [ -n "$state_file" ] || state_file="$HOME/.local/state/agent-team/fleet-watch.state.json"
+  fi
+  if [ -f "$state_file" ]; then
+    cant_start=$(jq -c --argjson now "$(date +%s)" '(.dotfiles_deferred // {}) | with_entries(select((.value | type == "number") and .value > $now - 900)) | keys' "$state_file" 2>/dev/null) || cant_start='[]'
+  fi
   [ -n "$cant_start" ] || cant_start='[]'
+  if [ -n "${FLEET_WATCH_DOTFILES_DEFERRED:-}" ]; then
+    env_cant=$(jq -cn --arg raw "$FLEET_WATCH_DOTFILES_DEFERRED" '[($raw | scan("[0-9]+"))]' 2>/dev/null) || env_cant='[]'
+    merged_cant=$(jq -cn --argjson a "$cant_start" --argjson b "${env_cant:-[]}" '($a + $b) | unique' 2>/dev/null) || merged_cant=
+    [ -n "$merged_cant" ] && cant_start=$merged_cant
+  fi
   # The three tiers of issue_scan_queue_key in fleet-watch.py (#1791): 0 a main red or red gate fixer, 1 a P0 or bug issue,
   # 2 the rest. A lower tier in any repo starts first; within a tier dotfiles goes first.
   local tier_def='def tier: if ((.title // "") | startswith("main red: ") or startswith("red gate: ")) then 0 elif ([.labels[].name] | index("P0") != null or index("bug") != null) then 1 else 2 end; '
@@ -3956,6 +4005,7 @@ refuse_before_dotfiles() { # <spec_file> <title> <skip_reason> [<run>]
   ready_json=$(drop_unaccepted_issues "$ready_json")
   ready_json=$(drop_blocked_issues "$dot" "$ready_json")
   startable=$(printf '%s' "$ready_json" | jq -c --argjson cant "$cant_start" "$tier_def"'[.[] | select(((.number | tostring) as $n | $cant | index($n)) == null) | select((.labels | map(.name)) as $l | ($l | index("ready-for-agent") != null) and (["blocked","owner","deferred","tracking","needs-redesign","needs-elon","status:進行中"] | map(. as $h | $l | index($h) != null) | any | not)) | {number, tier: tier}]' 2>/dev/null) || startable=
+  startable=$(drop_open_pr_issues "$dot" "$startable")
   waiting=$(printf '%s' "$startable" | jq -r 'map("#\(.number)") | join(", ")' 2>/dev/null) || waiting=
   [ -n "$waiting" ] || return 0
   dot_tier=$(printf '%s' "$startable" | jq -r 'map(.tier) | min' 2>/dev/null) || dot_tier=0

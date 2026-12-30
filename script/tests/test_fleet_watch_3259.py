@@ -1,6 +1,8 @@
 """#3259: mixed local/remote waves, dotfiles wave sharing, non-overlapping ready_supply, and refill scheduling."""
 import importlib.util
+import json
 import os
+import time
 from pathlib import Path
 import subprocess
 import sys
@@ -93,6 +95,8 @@ def run_wave(
     act=None,
     host_maps_repo=None,
     repo_id_lookup=None,
+    pr_fetch=None,
+    persist_state=None,
     now=NOW,
 ):
     cfg = config or fleet_config(repos=tuple(issues_by_repo))
@@ -114,6 +118,7 @@ def run_wave(
             rec['envs'].append({
                 'FLEET_WATCH': os.environ.get('FLEET_WATCH'),
                 'FLEET_WATCH_DOTFILES_LANE': os.environ.get('FLEET_WATCH_DOTFILES_LANE'),
+                'FLEET_WATCH_DOTFILES_DEFERRED': os.environ.get('FLEET_WATCH_DOTFILES_DEFERRED'),
             })
             rec['running'] += 1
             rec['peak'] = max(rec['peak'], rec['running'])
@@ -144,7 +149,7 @@ def run_wave(
         try:
             notices, bits = fw.issue_scan_pass(
                 cfg, st, now, list(workers),
-                pr_fetch=lambda _r: [],
+                pr_fetch=pr_fetch or (lambda _r: []),
                 list_issues=lambda r: issues_by_repo.get(r),
                 gate_check=gate_check or (lambda _c: True),
                 admit_fn=admit_fn or default_admit,
@@ -157,6 +162,7 @@ def run_wave(
                 messages=messages,
                 read_full=read_full,
                 list_needs_triage=list_needs_triage,
+                persist_state=persist_state,
             )
         finally:
             fw.end_pass_clock()
@@ -727,6 +733,204 @@ class RefillSchedulingHostSupplyAndStop(unittest.TestCase):
         )
         self.assertEqual(len(rec_cap['commands']), 2)
         self.assertEqual([c for c in rec_cap['commands'] if flag(c, '--name') == 'backlog-architect-pm'], [])
+
+
+class DotfilesFirstExemptionCompleteness(unittest.TestCase):
+    """#3281: dotfiles-first exemptions on open-PR, fix-round, and pass-budget skips plus cross-host visibility."""
+
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+        fw.end_pass_clock()
+
+    def _run_refuse_before_dotfiles(self, ready_issues, open_prs=(), state_data=None, extra_env=None):
+        startup = ROOT / 'script/worker-startup.sh'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            issues_file = root / 'issues.json'
+            prs_file = root / 'prs.json'
+            issues_file.write_text(json.dumps(ready_issues), encoding='utf-8')
+            prs_file.write_text(json.dumps(list(open_prs)), encoding='utf-8')
+            (bin_dir / 'gh').write_text(
+                '#!/usr/bin/env bash\n'
+                'if [ "$1" = issue ] && [ "$2" = list ]; then\n'
+                '  cat "%s"\n'
+                '  exit 0\n'
+                'fi\n'
+                'if [ "$1" = pr ] && [ "$2" = list ]; then\n'
+                '  cat "%s"\n'
+                '  exit 0\n'
+                'fi\n'
+                'if [ "$1" = issue ] && [ "$2" = view ]; then\n'
+                '  echo \'{"labels":[{"name":"ready-for-agent"}],"title":"app"}\'\n'
+                '  exit 0\n'
+                'fi\n'
+                'exit 0\n' % (issues_file, prs_file),
+                encoding='utf-8',
+            )
+            (bin_dir / 'orca').write_text(
+                '#!/usr/bin/env bash\n'
+                'echo \'{"ok":true,"result":{"workers":[],"tasks":[]}}\'\n',
+                encoding='utf-8',
+            )
+            (bin_dir / 'gh').chmod(0o755)
+            (bin_dir / 'orca').chmod(0o755)
+            spec_file = root / 'spec.md'
+            spec_file.write_text('Refs acme/app#10\n\n## Acceptance\n- [ ] ok\n', encoding='utf-8')
+            startup_text = startup.read_text(encoding='utf-8')
+            liveness_start = startup_text.index("worker_liveness_py='")
+            liveness_end = startup_text.index("\n'\n", liveness_start) + 3
+            block_start = startup_text.index('drop_blocked_issues() {')
+            block_end = startup_text.index('\nrun_label_gate() {', block_start)
+            harness_file = root / 'harness.sh'
+            harness_file.write_text(
+                'set -euo pipefail\n'
+                'here="%s"\n'
+                '. "$here/lib/worker-role.sh"\n'
+                'orca=orca\n'
+                'python3=python3\n'
+                'role_class() { echo builder; }\n'
+                'die() { echo "worker-startup: $*" >&2; exit 1; }\n'
+                '%s\n%s\n'
+                'refuse_before_dotfiles "%s" "#10|fullstack-dev" "" "run_x"\n'
+                % (ROOT / 'script', startup_text[liveness_start:liveness_end], startup_text[block_start:block_end], spec_file),
+                encoding='utf-8',
+            )
+            state_path = root / 'state.json'
+            if state_data is not None:
+                state_path.write_text(json.dumps(state_data), encoding='utf-8')
+            env = {
+                **os.environ,
+                'PATH': '%s:%s' % (bin_dir, os.environ['PATH']),
+                'DOTFILES_REPO': DOTFILES,
+                'FLEET_WATCH_STATE': str(state_path),
+                'WORKER_STARTUP_LOCK_DIR': str(root / 'locks'),
+            }
+            for key in ('FLEET_WATCH_MULTILANE', 'FLEET_WATCH_DOTFILES_ACTIVE', 'FLEET_WATCH_DOTFILES_LANE',
+                        'FLEET_WATCH_DOTFILES_DEFERRED', 'FLEET_WATCH'):
+                env.pop(key, None)
+            if extra_env:
+                env.update(extra_env)
+            return subprocess.run(['bash', str(harness_file)], capture_output=True, text=True, env=env, check=False)
+
+    def test_open_pr_skip_writes_exemption_and_unblocks_other_repo(self):
+        cfg = fleet_config(repos=(DOTFILES, REPO), local_host='coord', host_caps={'coord': 2, 'host-a': 4})
+        real_now = time.time()
+        st = {'issue_scan_backlog_sweep_at': real_now}
+        persisted = []
+        open_pr = {
+            'number': 101, 'state': 'OPEN', 'isDraft': False,
+            'headRefName': 'issue-1', 'headRefOid': 'abc1234', 'body': 'Closes #1\n',
+        }
+        rec = run_wave(
+            {DOTFILES: [make_issue(1, 'docs/a.md')], REPO: [make_issue(10, 'src/x.sh')]},
+            config=cfg, state=st, now=real_now, elapsed=20.0, start_seconds=20.0,
+            pr_fetch=lambda r: [open_pr] if r == DOTFILES else [],
+            persist_state=lambda: persisted.append(dict(st.get('dotfiles_deferred') or {})),
+        )
+        self.assertIn('issue_open_pr=1', rec['bits'])
+        self.assertIn('issue_start=10', rec['bits'])
+        self.assertEqual(st.get('dotfiles_deferred'), {'1': real_now})
+        self.assertTrue(any(snap.get('1') == real_now for snap in persisted), persisted)
+        self.assertEqual(len(rec['envs']), 1)
+        self.assertIsNone(rec['envs'][0]['FLEET_WATCH_DOTFILES_LANE'])
+        self.assertEqual(rec['envs'][0]['FLEET_WATCH_DOTFILES_DEFERRED'], '1')
+
+        ready_dot = [{'number': 1, 'labels': [{'name': 'ready-for-agent'}], 'title': 'dot', 'body': '## Acceptance\n- x', 'comments': []}]
+        allowed = self._run_refuse_before_dotfiles(ready_dot, open_prs=[], state_data=st)
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_active_fix_round_skip_writes_exemption(self):
+        cfg = fleet_config(repos=(DOTFILES, REPO), local_host='coord', host_caps={'coord': 2, 'host-a': 4})
+        fix_issue = make_issue(2, 'docs/b.md', extra_body='## Fix round\n- Fix review finding')
+        head_sha = 'a' * 40
+        failed_review_pr = {
+            'number': 102, 'state': 'OPEN', 'isDraft': False,
+            'headRefName': 'issue-2', 'headRefOid': head_sha,
+            'body': 'Closes #2\n',
+            'labels': [],
+            'statusCheckRollup': [{'name': 'Review', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}],
+            'comments': [{'body': 'Review: FAIL\nHead: %s\nClass: mechanical\n' % head_sha}],
+        }
+        cases = (
+            ('fix_round_live', dict(failed_review_pr), [live_worker('#102|fullstack-dev')], {}, 'issue_fix_round_live=2'),
+            ('fix_round_held', dict(failed_review_pr, labels=[{'name': 'needs-elon'}]), [], {}, 'issue_fix_round_held=2'),
+            ('fix_round_seen', dict(failed_review_pr), [], {'issue_scan_rework': {DOTFILES: {head_sha: True}}}, 'issue_fix_round_seen=2'),
+            ('fix_round_cap', dict(failed_review_pr), [], {'issue_scan_rework_rounds': {DOTFILES: {'102': 2}}}, 'issue_fix_round_cap=2'),
+        )
+        for label, pr_row, workers, extra_state, expected_bit in cases:
+            with self.subTest(case=label):
+                st = {'issue_scan_backlog_sweep_at': NOW, **extra_state}
+                rec = run_wave(
+                    {DOTFILES: [fix_issue], REPO: [make_issue(10, 'src/x.sh')]},
+                    config=cfg, state=st, workers=workers, now=NOW, elapsed=20.0, start_seconds=20.0,
+                    pr_fetch=lambda r, row=pr_row: [row] if r == DOTFILES else [],
+                )
+                self.assertIn(expected_bit, rec['bits'], label)
+                self.assertIn('issue_start=10', rec['bits'], label)
+                self.assertEqual(st.get('dotfiles_deferred'), {'2': NOW}, label)
+                self.assertEqual(rec['envs'][0]['FLEET_WATCH_DOTFILES_DEFERRED'], '2', label)
+
+    def test_pass_budget_hold_writes_exemption(self):
+        cfg = fleet_config(repos=(DOTFILES, REPO), local_host='coord', host_caps={'coord': 2, 'host-a': 4})
+        real_now = time.time()
+        st = {'issue_scan_backlog_sweep_at': real_now}
+        persisted = []
+        rec = run_wave(
+            {DOTFILES: [make_issue(3, 'docs/c.md')], REPO: [make_issue(10, 'src/x.sh')]},
+            config=cfg, state=st, now=real_now, elapsed=230.0, start_seconds=45.0,
+            persist_state=lambda: persisted.append(dict(st.get('dotfiles_deferred') or {})),
+        )
+        self.assertIn('issue_start_budget=3', rec['bits'])
+        self.assertEqual(st.get('dotfiles_deferred'), {'3': real_now})
+        self.assertTrue(any(snap.get('3') == real_now for snap in persisted), persisted)
+
+        ready_dot = [{'number': 3, 'labels': [{'name': 'ready-for-agent'}], 'title': 'dot', 'body': '## Acceptance\n- x', 'comments': []}]
+        allowed = self._run_refuse_before_dotfiles(ready_dot, open_prs=[], state_data=st)
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_worker_startup_checks_open_prs_and_env_exemption_without_local_state_file(self):
+        ready_one = [{'number': 1, 'labels': [{'name': 'ready-for-agent'}], 'title': 'dot1', 'body': '## Acceptance\n- x', 'comments': []}]
+        ready_two = ready_one + [{'number': 2, 'labels': [{'name': 'ready-for-agent'}], 'title': 'dot2', 'body': '## Acceptance\n- y', 'comments': []}]
+
+        open_pr_body = [{'number': 101, 'state': 'OPEN', 'headRefName': 'feat-x', 'body': 'Closes #1\n'}]
+        res_open = self._run_refuse_before_dotfiles(ready_one, open_prs=open_pr_body, state_data=None)
+        self.assertEqual(res_open.returncode, 0, res_open.stderr)
+
+        open_pr_branch = [{'number': 102, 'state': 'OPEN', 'headRefName': 'mingster/issue-1', 'body': 'work\n'}]
+        res_branch = self._run_refuse_before_dotfiles(ready_one, open_prs=open_pr_branch, state_data=None)
+        self.assertEqual(res_branch.returncode, 0, res_branch.stderr)
+
+        closed_pr = [{'number': 103, 'state': 'CLOSED', 'headRefName': 'issue-1', 'body': 'Closes #1\n'}]
+        res_closed = self._run_refuse_before_dotfiles(ready_one, open_prs=closed_pr, state_data=None)
+        self.assertNotEqual(res_closed.returncode, 0, 'closed PR must not exempt runnable dotfiles issue')
+        self.assertIn('dotfiles issue #1 is ready and not started', res_closed.stderr)
+
+        res_env = self._run_refuse_before_dotfiles(
+            ready_one, open_prs=[], state_data=None, extra_env={'FLEET_WATCH_DOTFILES_DEFERRED': '1'},
+        )
+        self.assertEqual(res_env.returncode, 0, res_env.stderr)
+
+        res_mixed = self._run_refuse_before_dotfiles(ready_two, open_prs=open_pr_body, state_data=None)
+        self.assertNotEqual(res_mixed.returncode, 0, 'second runnable dotfiles issue without PR must still block')
+        self.assertIn('#2', res_mixed.stderr)
+        self.assertNotIn('#1', res_mixed.stderr)
+
+    def test_negative_path_runnable_dotfiles_issue_still_blocks_other_repo(self):
+        ready_one = [{'number': 1, 'labels': [{'name': 'ready-for-agent'}], 'title': 'dot1', 'body': '## Acceptance\n- x', 'comments': []}]
+        refused = self._run_refuse_before_dotfiles(ready_one, open_prs=[], state_data=None)
+        self.assertNotEqual(refused.returncode, 0, 'runnable dotfiles issue must still enforce dotfiles-first')
+        self.assertIn('dotfiles issue #1 is ready and not started', refused.stderr)
+
+        cfg = fleet_config(repos=(DOTFILES, REPO), local_host='coord', host_caps={'coord': 2, 'host-a': 4})
+        st = {'issue_scan_backlog_sweep_at': NOW}
+        rec = run_wave(
+            {DOTFILES: [make_issue(1, 'docs/a.md')], REPO: [make_issue(10, 'src/x.sh')]},
+            config=cfg, state=st, now=NOW, elapsed=20.0, start_seconds=20.0,
+        )
+        self.assertIn('issue_start=1', rec['bits'])
+        self.assertNotIn('1', st.get('dotfiles_deferred') or {})
 
 
 if __name__ == '__main__':

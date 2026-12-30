@@ -14173,27 +14173,56 @@ def agy_signin_exit_env():
             os.environ[AGY_SIGNIN_ENV] = previous
 
 
+DOTFILES_DEFERRED_TTL_SECONDS = 900  # matches worker-startup.sh refuse_before_dotfiles
+
+
+def active_dotfiles_deferred(state, now):
+    """Sorted dotfiles issue numbers with a fresh dotfiles-first exemption (#3281)."""
+    book = state.get('dotfiles_deferred') if isinstance(state, dict) else None
+    if not isinstance(book, dict):
+        return []
+    out = []
+    for key, at in book.items():
+        try:
+            if now - float(at) < DOTFILES_DEFERRED_TTL_SECONDS:
+                out.append(str(key))
+        except (TypeError, ValueError):
+            continue
+    return sorted(out, key=lambda k: (int(k) if k.isdigit() else 0, k))
+
+
 @contextlib.contextmanager
-def dotfiles_lane_env(scheduled):
-    """Set FLEET_WATCH=1 and FLEET_WATCH_DOTFILES_LANE=scheduled only when a dotfiles start is in the wave or already started (#3185, #3259)."""
-    if not scheduled:
+def dotfiles_lane_env(scheduled, deferred=()):
+    """Pass dotfiles-first wave scheduling and per-issue exemptions to worker-startup.sh (#3185, #3259, #3281)."""
+    deferred_csv = ','.join(str(x) for x in deferred if str(x).strip())
+    if not scheduled and not deferred_csv:
         yield
         return
     prev_fw = os.environ.get('FLEET_WATCH')
     prev_lane = os.environ.get('FLEET_WATCH_DOTFILES_LANE')
-    os.environ['FLEET_WATCH'] = '1'
-    os.environ['FLEET_WATCH_DOTFILES_LANE'] = 'scheduled'
+    prev_def = os.environ.get('FLEET_WATCH_DOTFILES_DEFERRED')
+    if scheduled:
+        os.environ['FLEET_WATCH'] = '1'
+        os.environ['FLEET_WATCH_DOTFILES_LANE'] = 'scheduled'
+    if deferred_csv:
+        os.environ['FLEET_WATCH_DOTFILES_DEFERRED'] = deferred_csv
     try:
         yield
     finally:
-        if prev_fw is None:
-            os.environ.pop('FLEET_WATCH', None)
-        else:
-            os.environ['FLEET_WATCH'] = prev_fw
-        if prev_lane is None:
-            os.environ.pop('FLEET_WATCH_DOTFILES_LANE', None)
-        else:
-            os.environ['FLEET_WATCH_DOTFILES_LANE'] = prev_lane
+        if scheduled:
+            if prev_fw is None:
+                os.environ.pop('FLEET_WATCH', None)
+            else:
+                os.environ['FLEET_WATCH'] = prev_fw
+            if prev_lane is None:
+                os.environ.pop('FLEET_WATCH_DOTFILES_LANE', None)
+            else:
+                os.environ['FLEET_WATCH_DOTFILES_LANE'] = prev_lane
+        if deferred_csv:
+            if prev_def is None:
+                os.environ.pop('FLEET_WATCH_DOTFILES_DEFERRED', None)
+            else:
+                os.environ['FLEET_WATCH_DOTFILES_DEFERRED'] = prev_def
 
 
 def agy_signin_held(reason):
@@ -16488,6 +16517,23 @@ def native_blocker_labels(issue, repo):
     return out
 
 
+def exempt_dotfiles_issue(state, now, repo, number, persist_state=None):
+    """Record a ready dotfiles issue as temporarily exempt from the dotfiles-first guard (#1778, #3281)."""
+    if not _is_dotfiles_repo(repo):
+        return
+    book = state.setdefault('dotfiles_deferred', {})
+    for key, at in list(book.items()):
+        try:
+            expired = now - float(at) > DOTFILES_DEFERRED_TTL_SECONDS
+        except (TypeError, ValueError):
+            expired = True
+        if expired:
+            book.pop(key, None)
+    book[str(number)] = now
+    if persist_state:
+        persist_state()
+
+
 def defer_issue(state, now, repo, number, reason, deferred, notices, log_bits, persist_state=None):
     """Record that a ready issue was not started this pass (#1778).
 
@@ -16514,8 +16560,7 @@ def defer_issue(state, now, repo, number, reason, deferred, notices, log_bits, p
         entry['notified'] = True
         notices.append(Urgent('%s #%d deferred %d passes in a row (%s): elon resolves it this wake' % (
             repo, number, entry['passes'], reason)))
-    if _is_dotfiles_repo(repo):
-        state.setdefault('dotfiles_deferred', {})[str(number)] = now
+    exempt_dotfiles_issue(state, now, repo, number)
     if persist_state:
         persist_state()
 
@@ -18077,9 +18122,8 @@ def _issue_scan_pass(
         number = row['number']
         log_bits.append('issue_hand_dispatch=%d' % number)
         note_issue_skip(state, now, repo, number, MANUAL_DISPATCH_SKIP)
-        if _is_dotfiles_repo(repo):
-            # worker-startup reads this, so the walk does not hold back other repos' starts.
-            state.setdefault('dotfiles_deferred', {})[str(number)] = now
+        # worker-startup reads this, so the walk does not hold back other repos' starts.
+        exempt_dotfiles_issue(state, now, repo, number, persist_state)
         if (issue_live_ref(workers, row) is not None or issue_scan_blocked(row)
                 or any(issue_open_blockers(row, repo, issue_state, blocker_states))):
             return
@@ -18096,8 +18140,7 @@ def _issue_scan_pass(
         target = issue_bot_handoff_target(row) or 'bot:sales-agent'
         log_bits.append('issue_bot_handoff=%d:%s' % (number, target))
         note_issue_skip(state, now, repo, number, BOT_HANDOFF_SKIP)
-        if _is_dotfiles_repo(repo):
-            state.setdefault('dotfiles_deferred', {})[str(number)] = now
+        exempt_dotfiles_issue(state, now, repo, number, persist_state)
         if (issue_live_ref(workers, row) is not None or issue_scan_blocked(row)
                 or any(issue_open_blockers(row, repo, issue_state, blocker_states))):
             return
@@ -18208,6 +18251,7 @@ def _issue_scan_pass(
                 if fix_round_pr is None:
                     log_bits.append('%s=%d' % (skip_token, row['number']))
                     note_issue_skip(state, now, repo, row['number'], skip_reason)
+                    exempt_dotfiles_issue(state, now, repo, row['number'], persist_state)
                     continue
             restart = (not fix_round_pr) and (row['number'] in started.get(repo, []))
             if restart and listed[repo] is None:
@@ -18507,6 +18551,7 @@ def _issue_scan_pass(
     def hold_for_budget(repo, row):
         log_bits.append('issue_start_budget=%d' % row['number'])
         note_issue_skip(state, now, repo, row['number'], 'start_budget')
+        exempt_dotfiles_issue(state, now, repo, row['number'], persist_state)
 
     def at_target():
         # target_workers is the issue-scan fill ceiling; stop before max_workers (#2454).
@@ -18735,7 +18780,9 @@ def _issue_scan_pass(
             dotfiles_scheduled = dotfiles_started_this_pass or any(
                 item.kind == 'issue' and _is_dotfiles_repo(item.repo) for item in batch
             )
-            with agy_signin_exit_env(), coordinator_handle_env(config), dotfiles_lane_env(dotfiles_scheduled):
+            with agy_signin_exit_env(), coordinator_handle_env(config), dotfiles_lane_env(
+                dotfiles_scheduled, active_dotfiles_deferred(state, now),
+            ):
                 results = run_start_wave(lambda command: start_worker(command), [item.command for item in batch])
             retry_batch = []
             errors = []
@@ -21933,10 +21980,15 @@ def format_seat_report(report):
 def main():
     # worker-startup.sh checks max_workers only on a hand start; this pass applies it itself (#1957).
     os.environ['FLEET_WATCH'] = '1'
+    prev_state_env = os.environ.get('FLEET_WATCH_STATE')
     begin_pass_clock()
     try:
         return _main()
     finally:
+        if prev_state_env is None:
+            os.environ.pop('FLEET_WATCH_STATE', None)
+        else:
+            os.environ['FLEET_WATCH_STATE'] = prev_state_env
         end_pass_clock()
 
 
@@ -22066,6 +22118,7 @@ def _main():
 
     if not args.state:
         parser.error('--state is required when --admit is not specified')
+    os.environ['FLEET_WATCH_STATE'] = str(args.state)
 
     if not args.babysit_dry_run:
         pass_lock = acquire_pass_lock(args.state)
