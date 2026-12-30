@@ -166,10 +166,11 @@ cat >"$close_gh/gh-rest" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
 case "$1" in
-  get-pull) printf '%s\n' '{"body":"Closes #1748\nFixes acme/other#13\nRefs #1700\nBuilder: x"}' ;;
+  get-pull) printf '%s\n' '{"body":"Closes #1748\nFixes acme/other#13\nResolves #1749\nRefs #1700\nBuilder: x"}' ;;
   get-issue)
     case " $* " in
       *"--number 1748"*) printf '%s\n' '{"number":1748,"state":"OPEN","labels":[{"name":"status:進行中"},{"name":"P2"}]}' ;;
+      *"--number 1749"*) printf '%s\n' '{"number":1749,"state":"OPEN","labels":[{"name":"status:進行中"},{"name":"needs-triage"},{"name":"P2"}]}' ;;
       *"--number 13"*) printf '%s\n' '{"number":13,"state":"OPEN","labels":[{"name":"status:進行中"},{"name":"ready-for-agent"},{"name":"status:接下來"},{"name":"P1"}]}' ;;
       *) printf '%s\n' '{"number":0,"state":"OPEN","labels":[]}' ;;
     esac ;;
@@ -184,6 +185,7 @@ close_out=$(PATH="$close_gh:$run_path" GH_REST_CLI="$close_gh/gh-rest" bash "$sc
 [ "$close_ec" = 0 ] && ok || bad "1839: close helper exits 0 ($close_ec) $close_out"
 grep -Fxq 'pr close 1760 -R acme/app --comment Two failed Reviews; redesign.' "$GH_STUB_LOG" && ok || bad "1839: close helper closes the PR with the lesson ($(cat "$GH_STUB_LOG"))"
 grep -Fxq 'issue edit 1748 --repo acme/app --add-label needs-triage --remove-label status:進行中' "$GH_STUB_LOG" && ok || bad "3334: closed issue gets only needs-triage and drops status:進行中 ($(cat "$GH_STUB_LOG"))"
+grep -Fxq 'issue edit 1749 --repo acme/app --remove-label status:進行中' "$GH_STUB_LOG" && ok || bad "3334: dual status:進行中 + needs-triage issue drops status:進行中 leaving only needs-triage ($(cat "$GH_STUB_LOG"))"
 grep -Fxq 'issue edit 13 --repo acme/other --add-label needs-triage --remove-label ready-for-agent,status:進行中,status:接下來' "$GH_STUB_LOG" && ok || bad "3334: Fixes issue in another repo drops all other states and retired labels ($(cat "$GH_STUB_LOG"))"
 grep -q '^issue edit 1700 ' "$GH_STUB_LOG" && bad "1839: a Refs parent is not relabeled ($(cat "$GH_STUB_LOG"))" || ok
 : >"$GH_STUB_LOG"

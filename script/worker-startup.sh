@@ -3824,14 +3824,13 @@ issue_state_script() {
 # A brief that says `Refs: #n` names no repo: the issue lives in the repo of the start (its --repo, or the worktree), not in the
 # directory this script runs from (#1778). <repo_sel> and <worktree> are the start's own values.
 claim_issue() { # <spec_file> <title> [<repo_sel> <worktree>]
-  local spec_file=$1 title=$2 start_repo=${3:-} start_wt=${4:-} role btype ref repo num prev_state state_script
+  local spec_file=$1 title=$2 start_repo=${3:-} start_wt=${4:-} role btype ref repo num prev_state state_script err
   claimed_ref=
   claimed_prev_state=
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
   btype=$(sed -n 's/^Type:[[:space:]]*//p' "$spec_file" | head -1)
   case "$btype" in rework|verify) return 0 ;; esac
-  [ -z "${PR_START_NUMBER:-}" ] || return 0
   ref=$(started_issue_ref "$spec_file" "$title")
   [ -n "$ref" ] || return 0
   command -v gh >/dev/null 2>&1 || return 0
@@ -3856,18 +3855,18 @@ claim_issue() { # <spec_file> <title> [<repo_sel> <worktree>]
     return 0
   fi
   state_script=$(issue_state_script)
-  if ISSUE_STATE_READER=rest "$python3" "$state_script" move --repo "$repo" --issue "$num" \
-      --to "status:進行中" --actor worker --reason "worker-startup claim ($role)" --apply >/dev/null 2>&1; then
+  if err=$(ISSUE_STATE_READER=rest "$python3" "$state_script" move --repo "$repo" --issue "$num" \
+      --to "status:進行中" --actor worker --reason "worker-startup claim ($role)" --apply 2>&1 >/dev/null); then
     claimed_ref="$repo#$num"
     claimed_prev_state=$prev_state
   else
-    echo "worker-startup: could not claim $repo#$num ($prev_state -> status:進行中)" >&2
+    echo "worker-startup: could not claim $repo#$num ($prev_state -> status:進行中)${err:+: $err}" >&2
   fi
   return 0
 }
 
 release_claim() { # a failed start: put back the state claim_issue changed
-  local num repo prev_state state_script
+  local num repo prev_state state_script err
   [ -n "$claimed_ref" ] || return 0
   num=${claimed_ref##*#}
   repo=${claimed_ref%%#*}
@@ -3876,9 +3875,10 @@ release_claim() { # a failed start: put back the state claim_issue changed
   claimed_prev_state=
   [ -n "$repo" ] || return 0
   state_script=$(issue_state_script)
-  ISSUE_STATE_READER=rest "$python3" "$state_script" move --repo "$repo" --issue "$num" \
-    --to "$prev_state" --actor cron --reason "worker-startup failed start" --apply >/dev/null 2>&1 \
-    || echo "worker-startup: could not restore $prev_state on $repo#$num after a failed start" >&2
+  if ! err=$(ISSUE_STATE_READER=rest "$python3" "$state_script" move --repo "$repo" --issue "$num" \
+      --to "$prev_state" --actor cron --reason "worker-startup failed start" --apply 2>&1 >/dev/null); then
+    echo "worker-startup: could not restore $prev_state on $repo#$num after a failed start${err:+: $err}" >&2
+  fi
   return 0
 }
 

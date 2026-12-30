@@ -41,21 +41,56 @@ def _apply_edit_to_labels(labels: list[str], cmd: list[str]) -> list[str]:
     return out
 
 
+# Independent expected transition table copied from docs/design/dispatch-decision-tree-redesign.md section 2.3
+# plus slice C1 claim_issue (needs-triage -> status:進行中 for worker) and gate hold moves (ready-for-agent -> blocked|owner for pm).
+# Not read from issue_state.TRANSITIONS, so any wrong or missing row in issue_state.py fails the test.
+EXPECTED_NON_OWNER_MOVES: dict[tuple[str | None, str], frozenset[str]] = {
+    (None, "needs-triage"): frozenset({"cron"}),
+    (None, "closed"): frozenset({"pm"}),
+    ("needs-triage", "ready-for-agent"): frozenset({"pm"}),
+    ("needs-triage", "status:進行中"): frozenset({"worker"}),
+    ("needs-triage", "blocked"): frozenset({"pm"}),
+    ("needs-triage", "owner"): frozenset({"pm"}),
+    ("needs-triage", "tracking"): frozenset({"pm"}),
+    ("needs-triage", "closed"): frozenset({"pm"}),
+    ("ready-for-agent", "status:進行中"): frozenset({"worker"}),
+    ("ready-for-agent", "needs-triage"): frozenset({"cron", "pm"}),
+    ("ready-for-agent", "blocked"): frozenset({"pm"}),
+    ("ready-for-agent", "owner"): frozenset({"pm"}),
+    ("ready-for-agent", "closed"): frozenset({"pm"}),
+    ("status:進行中", "ready-for-agent"): frozenset({"cron", "pm"}),
+    ("status:進行中", "needs-triage"): frozenset({"cron"}),
+    ("status:進行中", "blocked"): frozenset({"pm"}),
+    ("status:進行中", "owner"): frozenset({"pm"}),
+    ("status:進行中", "closed"): frozenset({"ship", "pm"}),
+    ("blocked", "ready-for-agent"): frozenset({"cron", "pm"}),
+    ("blocked", "needs-triage"): frozenset({"cron", "pm"}),
+    ("blocked", "owner"): frozenset({"pm"}),
+    ("blocked", "closed"): frozenset({"pm"}),
+    ("owner", "needs-triage"): frozenset({"cron", "pm"}),
+    ("owner", "closed"): frozenset({"pm"}),
+    ("tracking", "needs-triage"): frozenset({"pm"}),
+    ("tracking", "closed"): frozenset({"pm"}),
+}
+
+
 class TransitionTableExhaustiveTests(unittest.TestCase):
-    """Covers every (from_state, to_state, actor) triple against the data table."""
+    """Covers every (from_state, to_state, actor) triple against the independent expected table."""
 
     def test_every_allowed_and_refused_move_in_full_matrix(self):
-        all_from = (None, *issue_state.STATES)
+        all_from = (None, "needs-triage", "ready-for-agent", "status:進行中", "blocked", "owner", "tracking")
+        all_to = ("needs-triage", "ready-for-agent", "status:進行中", "blocked", "owner", "tracking", "closed")
+        all_actors = ("cron", "pm", "worker", "ship", "owner")
         for src in all_from:
-            for dst in issue_state.VALID_TARGETS:
-                for actor in issue_state.ACTORS:
+            for dst in all_to:
+                for actor in all_actors:
                     current = ["P2"] if src is None else [src, "P2"]
                     if src == dst:
                         allowed, _ = issue_state.check_transition(current, dst, actor)
                         self.assertTrue(allowed, f"same-state {src}->{dst} by {actor} should be allowed")
                         continue
 
-                    expected = actor in issue_state.TRANSITIONS[(src, dst)]
+                    expected = (actor == "owner") or (actor in EXPECTED_NON_OWNER_MOVES.get((src, dst), frozenset()))
                     calls: list[list[str]] = []
 
                     def fake_run(cmd, **_kw):
@@ -234,6 +269,42 @@ class OldHoldAndHealTests(unittest.TestCase):
         self.assertTrue(allowed)
         refused, _ = issue_state.check_transition(["status:進行中", "needs-triage"], "status:進行中", "worker")
         self.assertFalse(refused)
+
+    def test_cron_can_move_dual_in_progress_and_needs_triage_to_needs_triage(self):
+        # Regression for #3334 review blocker 2: close_after_fails on an issue carrying both
+        # status:進行中 and needs-triage must succeed and leave only needs-triage.
+        for current in (
+            ["status:進行中", "needs-triage", "P2"],
+            ["status:進行中", "ready-for-agent", "needs-triage", "status:接下來", "P2"],
+        ):
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **_kw):
+                calls.append(list(cmd))
+                if cmd[:3] == ["gh", "issue", "view"]:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps({"number": 55, "state": "OPEN", "labels": [{"name": l} for l in current]}),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            res = issue_state.move_issue(
+                REPO,
+                55,
+                "needs-triage",
+                "cron",
+                "PR closed after two FAILs",
+                apply=True,
+                run=fake_run,
+            )
+            self.assertEqual(res.exit_code, 0, f"expected allow for {current} -> needs-triage, got {res}")
+            edit_cmds = [c for c in calls if c[:3] == ["gh", "issue", "edit"]]
+            self.assertEqual(len(edit_cmds), 1)
+            final_labels = _apply_edit_to_labels(current, edit_cmds[0])
+            self.assertEqual(issue_state.current_states(final_labels), ["needs-triage"])
+            self.assertEqual(final_labels, ["needs-triage", "P2"])
 
 
 class FailurePathAndDryRunTests(unittest.TestCase):

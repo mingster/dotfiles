@@ -245,23 +245,30 @@ def check_transition(
         return False, f"actor {actor} may not move {src} -> {to_state}"
 
     # Multiple state labels currently present on the issue.
+    # Only cron, pm, and owner may reconcile duplicate state labels; workers and ship never touch a conflicting pair.
+    if actor not in ("cron", "pm", "owner"):
+        return (
+            False,
+            f"actor {actor} may not reconcile duplicate states ({', '.join(states)})",
+        )
+    # First check whether every other present state legally transitions to to_state for this actor
+    # (e.g. cron moving [status:進行中, needs-triage] -> needs-triage on close_after_fails).
+    other_states = [state for state in states if state != to_state]
+    if all(actor in TRANSITIONS.get((state, to_state), frozenset()) for state in other_states):
+        return True, "allowed"
+
     if to_state in states:
         if actor in ("pm", "owner"):
             return True, "allowed (heal duplicate states)"
-        if actor == "cron":
-            winner = heal_target(labels)
-            if to_state == winner:
-                return True, "allowed (cron heal)"
-            return (
-                False,
-                f"actor cron must heal duplicate states ({', '.join(states)}) to {winner}, not {to_state}",
-            )
+        winner = heal_target(labels)
+        if to_state == winner:
+            return True, "allowed (cron heal)"
         return (
             False,
-            f"actor {actor} may not heal duplicate states ({', '.join(states)})",
+            f"actor cron must heal duplicate states ({', '.join(states)}) to {winner}, not {to_state}",
         )
 
-    for state in states:
+    for state in other_states:
         if actor not in TRANSITIONS.get((state, to_state), frozenset()):
             return (
                 False,

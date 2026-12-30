@@ -58,6 +58,8 @@ case "$1" in
     else
       printf '%s\n' "${GH_LABELS:-}" | jq -Rsc 'split("\n") | map(select(length > 0) | {name: .}) | {number: 7900, state: "OPEN", labels: ., title: ""}'
     fi ;;
+  get-pull)
+    printf '%s\n' '{"number":7902,"state":"open","merged":false,"merged_at":null,"head":{"ref":"feat/fix-round-7902","sha":"aaaa1111","repo":{"full_name":"acme/app"}},"base":{"ref":"main","repo":{"full_name":"acme/app"}}}' ;;
   *) printf '[]\n' ;;
 esac
 exit 0
@@ -85,6 +87,46 @@ printf 'status:進行中\nP2\n' >"$GH_LABELS_FILE"
 PICK_STUB_MODE=sonnet route_run "#7900|qa-sdet" claude claude-sonnet-5-5-medium
 [ "$route_ec" = 0 ] && ok || bad "3334: verifier start on in-progress issue should succeed (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -q '^issue edit' "$GH_STUB_LOG" && bad "3334: verifier start on in-progress issue must make no label call ($(cat "$GH_STUB_LOG"))" || ok
+
+# #3334: a planned fix round (--pr N on a ready-for-agent issue) still claims status:進行中.
+pr_fix_bare="$tmp/pr-fix.git"
+pr_fix_co="$tmp/pr-fix-co"
+make_repo "$pr_fix_co" "$pr_fix_bare"
+git -C "$pr_fix_co" checkout -q -b feat/fix-round-7902
+echo fix >"$pr_fix_co/fix.txt"
+git -C "$pr_fix_co" add fix.txt
+git -C "$pr_fix_co" commit -qm fix-7902
+git -C "$pr_fix_co" push -q origin feat/fix-round-7902
+git -C "$pr_fix_co" checkout -q main
+git -C "$pr_fix_co" remote set-url origin git@github.com:acme/app.git
+git -C "$pr_fix_co" config url."$pr_fix_bare".insteadOf git@github.com:acme/app.git
+cat >"$tmp/orca-pr-fix" <<EOS
+#!/usr/bin/env bash
+case " \$* " in
+  *" worktree list "*) printf '%s\n' '{"ok":true,"result":{"worktrees":[]}}'; exit 0 ;;
+esac
+exec "$orca_stub" "\$@"
+EOS
+chmod +x "$tmp/orca-pr-fix"
+printf 'ready-for-agent\nP2\n' >"$GH_LABELS_FILE"
+: >"$GH_STUB_LOG"
+set +e
+env -u BASH_ENV \
+  PATH="$run_path" ORCA_CLI_COMMAND="$tmp/orca-pr-fix" ORCA_STUB_LOG="$tmp/orca-route.log" \
+  FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+  USAGE_GATE_PICK="$tmp/pick-stub.py" USAGE_GATE_PRESETS="$root/.orca/presets.json" \
+  PICK_STUB_MODE=sonnet PICK_STUB_LOG="$tmp/pick-stub.log" \
+  WORKER_STARTUP_STATE="$route_state" WORKER_STARTUP_AGY_WAIT=0 \
+  bash --noprofile --norc "$script" --run run_route --spec "$spec_file" --title "#7900|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \
+  --from term_coord --name nprfix --repo "path:$pr_fix_co" --pr 7902 \
+  >"$tmp/route.out" 2>"$tmp/route.err"
+pr_fix_ec=$?
+set -e
+[ "$pr_fix_ec" = 0 ] && ok || bad "3334: --pr fix round on ready-for-agent issue should succeed (ec=$pr_fix_ec) $(cat "$tmp/route.err")"
+grep -Fxq -- 'issue edit 7900 --repo acme/app --add-label status:進行中 --remove-label ready-for-agent' "$GH_STUB_LOG" \
+  && ok || bad "3334: --pr fix round on ready-for-agent issue must claim status:進行中 ($(cat "$GH_STUB_LOG"))"
+[ "$(sort "$GH_LABELS_FILE" | tr '\n' ',')" = "P2,status:進行中," ] \
+  && ok || bad "3334: --pr fix round leaves only status:進行中 ($(cat "$GH_LABELS_FILE"))"
 
 # #1692 / #3334: the claim lands before worker-start; a failed start puts back ready-for-agent for both builder and qa-sdet.
 prior_spec=$(cat "$spec_file")
