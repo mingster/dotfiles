@@ -1,0 +1,1 @@
+check-pipeline-sla: an open PR with a `PR body gate: FAIL` comment no longer breaches `body_gate_and_parked` in `--check` once a strictly newer counted cold `Review:` receipt exists at the current `headRefOid`, while `--weekly` keeps counting all historical bounces (#3267).

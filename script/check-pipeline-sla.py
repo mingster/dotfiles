@@ -887,6 +887,23 @@ def _evaluate_cold_review(
     }
 
 
+def _has_active_body_gate_bounce(pr: dict) -> bool:
+    """True when an open PR has a body-gate failure not cleared by a newer counted Review at head (#3267)."""
+    comments = [c for c in (pr.get("comments") or []) if isinstance(c, dict)]
+    fails = [c for c in comments if BODY_GATE_FAIL_RE.match(_first_line(c.get("body")))]
+    if not fails:
+        return False
+    fail_times = [_parse_ts(c.get("createdAt")) for c in fails]
+    if any(ts is None for ts in fail_times):
+        return True
+    latest_fail = max(fail_times)
+    head = str(pr.get("headRefOid") or "")
+    if not head:
+        return True
+    _checks, reviews = _receipt_events(pr, head)
+    return not any(ts > latest_fail for ts, _comment, _model in reviews)
+
+
 def _evaluate_body_gate_and_parked(open_prs: list[dict], parked_rework: list[dict]) -> dict:
     checked = 0
     bounced_prs: list[dict] = []
@@ -894,8 +911,7 @@ def _evaluate_body_gate_and_parked(open_prs: list[dict], parked_rework: list[dic
         if pr.get("state", "OPEN") != "OPEN" or pr.get("isDraft"):
             continue
         checked += 1
-        comments = pr.get("comments") or []
-        if any(BODY_GATE_FAIL_RE.match(_first_line(c.get("body"))) for c in comments if isinstance(c, dict)):
+        if _has_active_body_gate_bounce(pr):
             bounced_prs.append({"repo": pr.get("repo", ""), "pr": pr.get("number")})
 
     bounce_rate = (len(bounced_prs) / checked) if checked else 0.0
