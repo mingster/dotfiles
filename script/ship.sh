@@ -301,16 +301,73 @@ if [[ "$origin_url" =~ github\.com[:/]([^/]+/[^/]+)$ ]]; then
   [ "$origin_repo" = "$repo" ] || refuse "run from inside the ${repo##*/} checkout (cwd origin is $origin_repo)"
 fi
 
+gh_rest="$ship_dir/lib/gh-rest.sh"
+rest_comments_jq='map({
+  body: (.body // ""),
+  url: (.html_url // .url // ""),
+  includesCreatedEdit: (
+    (.includesCreatedEdit // .edited // false)
+    or (((.created_at // "") != "") and ((.updated_at // "") != "") and (.updated_at != .created_at))
+  ),
+  isMinimized: (.isMinimized // .minimized // false)
+})'
+rest_state_jq='if (($pr.merged // false) == true or ($pr.merged_at // null) != null) then "MERGED" else (($pr.state // "") | ascii_upcase) end'
+
 read_pr() {
-  info=$(gh pr view "$pr" --repo "$repo" --json state,title,isDraft,mergeable,headRefName,headRefOid,baseRefOid,baseRefName,body,comments,statusCheckRollup) \
-    || refuse "cannot read PR $pr"
+  local pr_raw comments_raw checks_raw pr_head
+  pr_raw=$(bash "$gh_rest" get-pull --repo "$repo" --number "$pr" 2>/dev/null) || refuse "cannot read PR $pr"
+  comments_raw=$(bash "$gh_rest" list-comments --repo "$repo" --number "$pr" 2>/dev/null) || refuse "cannot read PR $pr"
+  pr_head=$(jq -r '.head.sha // empty' <<<"$pr_raw" 2>/dev/null) || refuse "cannot read PR $pr"
+  if [ -n "$pr_head" ]; then
+    checks_raw=$(bash "$gh_rest" list-check-runs --repo "$repo" --ref "$pr_head" 2>/dev/null) || refuse "cannot read PR $pr"
+  else
+    checks_raw='[]'
+  fi
+  info=$(jq -n --argjson pr "$pr_raw" --argjson comments "$comments_raw" --argjson checks "$checks_raw" "
+    {
+      state: ($rest_state_jq),
+      title: (\$pr.title // \"\"),
+      isDraft: (\$pr.draft // false),
+      mergeable: (
+        if \$pr.mergeable == true then \"MERGEABLE\"
+        elif \$pr.mergeable == false then \"CONFLICTING\"
+        elif (\$pr.mergeable | type) == \"string\" then (\$pr.mergeable | ascii_upcase)
+        else \"UNKNOWN\"
+        end
+      ),
+      headRefName: (\$pr.head.ref // \"\"),
+      headRefOid: (\$pr.head.sha // \"\"),
+      baseRefOid: (\$pr.base.sha // \"\"),
+      baseRefName: (\$pr.base.ref // \"\"),
+      body: (\$pr.body // \"\"),
+      repoVisibility: (if (\$pr.base.repo.visibility // null) != null then (\$pr.base.repo.visibility | ascii_upcase) else null end),
+      repoDefaultBranch: (\$pr.base.repo.default_branch // \"\"),
+      comments: (\$comments | $rest_comments_jq),
+      statusCheckRollup: (\$checks | map(
+        (if has(\"name\") then {name: .name} else {} end)
+        + (if has(\"context\") then {context: .context} else {} end)
+        + (if (.status // null) != null then {status: (.status | ascii_upcase)} else {} end)
+        + (if (.conclusion // null) != null then {conclusion: (.conclusion | ascii_upcase)} elif has(\"conclusion\") then {conclusion: null} else {} end)
+        + (if (.state // null) != null then {state: (.state | ascii_upcase)} else {} end)
+        + {
+            startedAt: (.started_at // .startedAt // \"\"),
+            completedAt: (.completed_at // .completedAt // \"\")
+          }
+        + (if has(\"isRequired\") then {isRequired: .isRequired} else {} end)
+      ))
+    }
+  ") || refuse "cannot read PR $pr"
 }
 read_pr
 field() { jq -r "$1" <<<"$info"; }
 
 # Public repo only: a private project or host name in the PR title or body stays on GitHub after merge.
 # A private or internal repo may name its own project. Visibility is read once; unreadable refuses.
-visibility=$(gh repo view "$repo" --json visibility -q .visibility 2>/dev/null) || refuse "cannot read visibility of $repo"
+visibility=$(jq -r '.repoVisibility // empty' <<<"$info")
+if [ -z "$visibility" ]; then
+  visibility=$(gh api "repos/$repo" --jq '(.visibility // empty) | ascii_upcase' 2>/dev/null) || refuse "cannot read visibility of $repo"
+fi
+[ -n "$visibility" ] || refuse "cannot read visibility of $repo"
 case "$visibility" in
   PRIVATE|INTERNAL) ;;
   PUBLIC)
@@ -348,11 +405,14 @@ rm -rf "$trailer_dir"
 # 1b. A stacked PR (base is another branch) merges only while an open PR still has that base as its head (a live stack).
 # Once the base PR has merged, the change would land in a dead branch and never reach the default branch (#1952).
 base_ref=$(field .baseRefName)
-default_branch=$(gh repo view "$repo" --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null) \
-  || refuse "cannot read the default branch of $repo"
+default_branch=$(jq -r '.repoDefaultBranch // empty' <<<"$info")
+if [ -z "$default_branch" ]; then
+  default_branch=$(gh api "repos/$repo" --jq '.default_branch // empty' 2>/dev/null) \
+    || refuse "cannot read the default branch of $repo"
+fi
 [ -n "$default_branch" ] || refuse "cannot read the default branch of $repo"
 if [ "$base_ref" != "$default_branch" ]; then
-  open_on_base=$(gh pr list --repo "$repo" --state open --head "$base_ref" --json number) \
+  open_on_base=$(bash "$gh_rest" list-pulls --repo "$repo" --state open --head "$base_ref" 2>/dev/null) \
     || refuse "cannot list open PRs on base $base_ref"
   jq -e 'length > 0' <<<"$open_on_base" >/dev/null \
     || refuse "base $base_ref is merged; retarget to $default_branch and rebase"
@@ -1083,10 +1143,11 @@ fi
 # S, M or L from the PR's closing issues, the largest when it closes several (no size label is M, no closing issue is M),
 # or empty when an issue's labels cannot be read. Mirrors pr_budget_size in fleet-watch.py (#2244, #2259).
 closing_issue_size() {
-  local n names size best=''
+  local n issue_json names size best=''
   while IFS= read -r n; do
     [ -n "$n" ] || continue
-    names=$(gh issue view "$n" --repo "$repo" --json labels -q '.labels[].name' 2>/dev/null) || return 0
+    issue_json=$(bash "$gh_rest" get-issue --repo "$repo" --number "$n" 2>/dev/null) || return 0
+    names=$(jq -r '.labels[]?.name // empty' <<<"$issue_json" 2>/dev/null) || return 0
     size=M
     if grep -qx 'size:S' <<<"$names"; then size=S; fi
     if grep -qx 'size:L' <<<"$names"; then size=L; fi
@@ -1128,7 +1189,7 @@ size_m_backend_lane() {
   [ "$(jq 'length' <<<"$files")" -lt 100 ] || return 1
   while IFS= read -r n; do
     [ -n "$n" ] || continue
-    one=$(gh issue view "$n" --repo "$repo" --json labels,body 2>/dev/null) || return 1
+    one=$(bash "$gh_rest" get-issue --repo "$repo" --number "$n" 2>/dev/null) || return 1
     issues=$(jq -c --argjson o "$one" '. + [[[$o.labels[]?.name], ($o.body // "")]]' <<<"$issues" 2>/dev/null) || return 1
   done < <(perl -ne 'print "$1\n" while /\b(?:closes|fixes|resolves)\s+#(\d+)\b/gi' <<<"$pr_body" | sort -un)
   # The same newest Review at the head the docs|small lane reads below; an edited or minimized PASS does not count.
@@ -1159,7 +1220,8 @@ while IFS= read -r ref; do
   [ -n "$ref" ] || continue
   issue_repo=$repo issue_num=${ref##*#}
   [[ "$ref" != */* ]] || issue_repo=${ref%#*}
-  if ! issue_text=$(gh issue view "$issue_num" --repo "$issue_repo" --json body -q .body 2>/dev/null); then
+  if ! issue_json=$(bash "$gh_rest" get-issue --repo "$issue_repo" --number "$issue_num" 2>/dev/null) \
+    || ! issue_text=$(jq -r '.body // ""' <<<"$issue_json" 2>/dev/null); then
     unread_issue=${unread_issue:-$issue_num}
     continue
   fi
@@ -1310,7 +1372,16 @@ generated)
   git -C "$sync_dir" init -q 2>/dev/null || true
   (export DOTFILES="$dotfiles_root"; bash "$dotfiles_root/script/agent-team.sh" check --pinned "$sync_dir" >&2) \
     || refuse "agent-team.sh check fails at head $head"
-  src=$(gh pr view "$src_pr" --repo "$src_repo" --json state,headRefOid,body,comments) || refuse "cannot read $verdict_from"
+  src_pr_raw=$(bash "$gh_rest" get-pull --repo "$src_repo" --number "$src_pr" 2>/dev/null) || refuse "cannot read $verdict_from"
+  src_comments_raw=$(bash "$gh_rest" list-comments --repo "$src_repo" --number "$src_pr" 2>/dev/null) || refuse "cannot read $verdict_from"
+  src=$(jq -n --argjson pr "$src_pr_raw" --argjson comments "$src_comments_raw" "
+    {
+      state: ($rest_state_jq),
+      headRefOid: (\$pr.head.sha // \"\"),
+      body: (\$pr.body // \"\"),
+      comments: (\$comments | $rest_comments_jq)
+    }
+  ") || refuse "cannot read $verdict_from"
   [ "$(jq -r .state <<<"$src")" = MERGED ] || refuse "$verdict_from is not MERGED"
   src_head=$(jq -r .headRefOid <<<"$src")
   src_pass_agent="" src_pass_model="" src_pass_tag="" src_fail=false src_edited=0
@@ -1476,7 +1547,13 @@ fi
 
 merge_out=$(gh pr merge "$pr" --repo "$repo" --squash --match-head-commit "$head" 2>&1) \
   || refuse "gh pr merge failed for PR $pr: ${merge_out%%$'\n'*}"
-final=$(gh pr view "$pr" --repo "$repo" --json state,mergeCommit) || refuse "cannot read back PR $pr after merge"
+final_raw=$(bash "$gh_rest" get-pull --repo "$repo" --number "$pr" 2>/dev/null) || refuse "cannot read back PR $pr after merge"
+final=$(jq -n --argjson pr "$final_raw" "
+  {
+    state: ($rest_state_jq),
+    mergeCommit: (if (\$pr.merge_commit_sha // \"\") != \"\" then {oid: \$pr.merge_commit_sha} else null end)
+  }
+") || refuse "cannot read back PR $pr after merge"
 [ "$(jq -r .state <<<"$final")" = MERGED ] || refuse "PR $pr is not MERGED after merge"
 merge_sha=$(jq -r '.mergeCommit.oid // empty' <<<"$final")
 [ -n "$merge_sha" ] || refuse "MERGED read-back for PR $pr has no merge commit"

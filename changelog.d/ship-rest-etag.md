@@ -1,0 +1,1 @@
+- perf(ship): move GitHub PR, issue, and repo read calls in `script/ship.sh` onto `script/lib/gh-rest.sh` (REST + ETag conditional-GET cache) so merges do not stall on GraphQL rate limits (#3297).
