@@ -1,0 +1,1 @@
+- fix(dotfiles): ignore dated worker scratch notes (`.agents/claude/notes/20[0-9][0-9]-*.md`) and report notes (`.agents/claude/notes/*-report.md`) in `.gitignore` so ephemeral notes in `~/.claude/notes/` never dirty fleet host dotfiles checkouts (#3277).
