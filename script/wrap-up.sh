@@ -1657,7 +1657,7 @@ daily_scratch_prune() {
 # Sets extras_note and extras_fail; returns 1 when a package cache cleaner failed. <budget seconds left> <detail file>
 # The caches go first: they free the most, and the log search can take minutes on a full disk (#2864).
 daily_extras() {
-  local left=$1 f kb n=0 total=0 limit rc fail='' tool t0=$SECONDS late='' later=7 logs
+  local left=$1 f kb n=0 total=0 limit rc fail='' tool t0=$SECONDS late='' later=8 logs
   local state_ttl_n=0 state_ttl_kb=0 state_ttl_fail='' muggle_hidden=0 muggle_fail=''
   daily_detail=$2; extras_note=''; extras_fail=''
   for tool in 'brew cleanup -s' 'bun pm cache rm'; do
@@ -1676,7 +1676,7 @@ daily_extras() {
   done
   # Node versions outside the keep set (#2218, #3298): one line per version kept or uninstalled; skipped when asdf is missing.
   local node_args=() node_out node_rc=0 r r_real orca_rh_dir rh_entry rh_real node_seen=$'\n'
-  extras_limit 4
+  extras_limit 5
   for r in ${daily_repos[@]+"${daily_repos[@]}"}; do
     r_real=$(real "$r" 2>/dev/null) || r_real=$r
     case "$node_seen" in *$'\n'"$r_real"$'\n'*) continue ;; esac
@@ -1702,6 +1702,19 @@ daily_extras() {
     while IFS= read -r f; do [ -z "$f" ] || daily_say "node: $f"; done <<< "$node_out"
     if [ "$node_rc" -eq 124 ]; then round_defer 'node prune' 'timed out'
     elif [ "$node_rc" -ne 0 ]; then fail="${fail:+$fail, }prune-node-versions exit $node_rc"; fi
+  fi
+  # Daily Xcode DerivedData, bloated Shutdown simulators, and superseded runtimes (#3302).
+  local xcode_script xcode_args=() xcode_out xcode_rc=0
+  extras_limit 4
+  xcode_script=${WRAP_UP_XCODE_PRUNE:-$here/prune-xcode-daily.sh}
+  [ "${scheduled_dry:-0}" != 1 ] || xcode_args+=(--dry-run)
+  if [ ! -x "$xcode_script" ]; then :
+  elif [ "$limit" -lt 10 ]; then daily_say 'Skip xcode prune: round budget spent'; round_defer 'xcode prune' 'round budget spent'
+  else
+    xcode_out=$(run_limited "$limit" "$xcode_script" ${xcode_args[@]+"${xcode_args[@]}"} 2>&1) || xcode_rc=$?
+    while IFS= read -r f; do [ -z "$f" ] || daily_say "xcode: $f"; done <<< "$xcode_out"
+    if [ "$xcode_rc" -eq 124 ]; then round_defer 'xcode prune' 'timed out'
+    elif [ "$xcode_rc" -ne 0 ]; then fail="${fail:+$fail, }prune-xcode-daily exit $xcode_rc"; fi
   fi
   # Idle build and test output under the workspaces root (#2435), its check worktrees and the main checkouts under
   # ~/projects, and dead review locks (#2972). The script alone never touches ~/projects: the root is handed over here.

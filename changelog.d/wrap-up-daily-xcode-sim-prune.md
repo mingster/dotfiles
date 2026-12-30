@@ -1,0 +1,1 @@
+- Add `script/prune-xcode-daily.sh` and wire it into `script/wrap-up.sh --daily` to prune stale (>24h) or oversized (>10 GB) Xcode `DerivedData`, erase bloated `Shutdown` simulators (>5 GB regardless of `lastBootedAt`), and delete superseded `Ready` Simulator runtimes while preserving active Xcode runs, `Booted` devices, newest/sole runtimes, and symlinks (#3302).
