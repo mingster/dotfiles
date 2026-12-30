@@ -29,6 +29,12 @@ a CLI introduces one. Generated paths and merged files require private coverage
 unless they exactly match a tracked template. Template existence alone does not
 cover a modified live copy.
 
+`.gemini/antigravity-cli/settings.json` sets `"showFeedbackSurvey": false` so
+`agy` workers on fleet hosts do not stop at the CLI feedback survey and hold a
+seat until stopped by hand. `setup-antigravity.sh` merges any untracked
+`settings.local.json` over this file, so local overrides that omit the key keep
+the survey off.
+
 ## Private manifest contract
 
 Set `AGENT_PRIVATE_BACKUP_MANIFEST` to an external manifest. Each nonblank,
