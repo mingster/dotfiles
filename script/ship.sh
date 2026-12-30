@@ -707,8 +707,10 @@ load_newest_verdict() {
 # R19: when a Verdict is PASS+NOTES and carries notes, every unaddressed note must be answered in non-minimized,
 # non-receipt PR comment(s) posted after that Verdict, each with "verified safe: <evidence>" or "#<issue>".
 # Note items (or fallback lines) that already carry inline "verified safe: <evidence>" or "#<issue>" count as
-# addressed (#3303). With a notes header, count only items in the notes section(s) up to the next markdown heading
-# or end; fall back to counting non-empty non-metadata lines when no notes header exists or its section is empty (#3236).
+# addressed (#3303). With a notes header, count only items in the notes section(s) up to the next markdown heading,
+# a plain unindented evidence label line after a blank line, or end (#3333). Without a notes section, lines starting
+# with "Note:" or "Note (<text>):" (with wrapped lines) count as one note each; otherwise fall back to counting
+# non-empty non-metadata lines (#3236, #3333).
 check_pass_notes_addressed() { # <comment_idx> <label>
   local idx=$1 label=$2 reason=""
   [ -n "$idx" ] || return 0
@@ -735,6 +737,15 @@ notes_header_re = re.compile(
 )
 notes_heading_re = re.compile(
     r"^#{1,6}\s+(?:\*\*|__)?(?:notes|non-blocking\s+notes)\b",
+    re.I,
+)
+section_end_label_re = re.compile(
+    r"^(?:unchecked\s+paths|checked|evidence|commands?|live\s+checks?)\b.*:\s*$",
+    re.I,
+)
+_note_lbl = r"note(?:\s*\(\s*\S[^)\n]*\))?"
+single_note_re = re.compile(
+    rf"^(?:{_note_lbl}:|\*\*{_note_lbl}:\*\*|\*\*{_note_lbl}\*\*:|__{_note_lbl}:__|__{_note_lbl}__:)(?:\s*(.*))$",
     re.I,
 )
 item_re = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])\s+\S")
@@ -787,13 +798,27 @@ def extract_section_items(sec_lines):
     )
     if not has_bullet:
         items = []
+        in_single = False
         for raw, kind in tagged:
             if kind == "open":
                 items.append([])
+                in_single = False
             elif kind == "text":
                 s = raw.strip()
-                if s and not section_meta_re.match(s) and not hr_re.match(s):
+                if not s:
+                    in_single = False
+                    continue
+                if section_meta_re.match(s) or hr_re.match(s):
+                    in_single = False
+                    continue
+                if single_note_re.match(raw):
                     items.append([s])
+                    in_single = True
+                elif in_single and items:
+                    items[-1].append(s)
+                else:
+                    items.append([s])
+                    in_single = False
         return items
     items = []
     top_indent = None
@@ -813,6 +838,11 @@ def extract_section_items(sec_lines):
             saw_blank = False
             continue
         if section_meta_re.match(s) or hr_re.match(s):
+            continue
+        if single_note_re.match(raw):
+            items.append([s])
+            in_item = True
+            saw_blank = False
             continue
         mi = item_re.match(raw)
         if mi:
@@ -834,14 +864,69 @@ def extract_section_items(sec_lines):
     return items
 
 
+def extract_single_note_items(seq):
+    items = []
+    cur = None
+    cur_has_body = False
+    for raw, kind in iter_with_fences(seq):
+        if kind != "text":
+            if cur is not None:
+                if cur_has_body:
+                    items.append(cur)
+                cur = None
+                cur_has_body = False
+            continue
+        s = raw.strip()
+        if not s:
+            if cur is not None:
+                if cur_has_body:
+                    items.append(cur)
+                cur = None
+                cur_has_body = False
+            continue
+        mn = single_note_re.match(raw)
+        if mn:
+            if cur is not None and cur_has_body:
+                items.append(cur)
+            cur = [s]
+            cur_has_body = bool((mn.group(1) or "").strip())
+            continue
+        if cur is not None:
+            if (
+                heading_re.match(s)
+                or hr_re.match(s)
+                or section_meta_re.match(s)
+                or is_notes_header(s)
+                or section_end_label_re.match(raw)
+                or (item_re.match(raw) and not raw[:1].isspace())
+            ):
+                if cur_has_body:
+                    items.append(cur)
+                cur = None
+                cur_has_body = False
+            else:
+                cur.append(s)
+                cur_has_body = True
+    if cur is not None and cur_has_body:
+        items.append(cur)
+    return items
+
+
 sections = []
 cur = None
+saw_blank = False
 for raw, kind in iter_with_fences(lines):
     if kind != "text":
         if cur is not None:
             cur.append(raw)
+        saw_blank = False
         continue
     s = raw.strip()
+    if not s:
+        if cur is not None:
+            cur.append(raw)
+        saw_blank = True
+        continue
     if is_notes_header(s):
         if cur is not None:
             sections.append(cur)
@@ -850,8 +935,12 @@ for raw, kind in iter_with_fences(lines):
         if cur is not None:
             sections.append(cur)
             cur = None
+    elif cur is not None and saw_blank and section_end_label_re.match(raw):
+        sections.append(cur)
+        cur = None
     elif cur is not None:
         cur.append(raw)
+    saw_blank = False
 if cur is not None:
     sections.append(cur)
 
@@ -859,10 +948,14 @@ section_items = [item for sec in sections for item in extract_section_items(sec)
 if section_items:
     note_count = sum(1 for item in section_items if not is_item_addressed(item))
 else:
-    note_count = sum(
-        1 for raw in lines
-        if raw.strip() and not meta_re.match(raw.strip()) and not is_line_addressed(raw.strip())
-    )
+    single_note_items = extract_single_note_items(lines)
+    if single_note_items:
+        note_count = sum(1 for item in single_note_items if not is_item_addressed(item))
+    else:
+        note_count = sum(
+            1 for raw in lines
+            if raw.strip() and not meta_re.match(raw.strip()) and not is_line_addressed(raw.strip())
+        )
 if note_count == 0:
     sys.exit(0)
 addressed = 0

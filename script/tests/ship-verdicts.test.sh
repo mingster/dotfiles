@@ -682,6 +682,102 @@ run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES fallback with 
 gh pr comment "$so_pr" --repo example/repo --body "tracked in #1235" >/dev/null
 run_ship --repo example/repo --pr "$so_pr"; so_expect "PASS+NOTES fallback merges after 1 later comment for remaining line" merged
 
+# #3333: PASS+NOTES section ends at plain unindented evidence labels after a blank line, and Note:/Note (...): counts as one note.
+# Shape 1: Notes, none blocking: with 3 bullets followed by a plain Unchecked paths block with 3 path bullets.
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+Command: bash script/tests/sample.test.sh
+
+Verified diff against acceptance criteria.
+- Ran local script tests (12 pass, 0 fail)
+
+Notes, none blocking:
+- Confirm timeout constant matches config default
+- Confirm warning copy when cache dir is missing
+- Confirm cleanup runs on early exit
+
+Unchecked paths from the Checks comment, run on this host (37 pass, 0 fail):
+- script/alpha.sh
+- script/beta.sh
+- script/gamma.sh" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "shape 1: Notes, none blocking: + Unchecked paths block counts 3 notes" refused 'PASS+NOTES has 3 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: timeout matches default
+verified safe: warning copy checked" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "shape 1: 2 of 3 answers still refuses the unanswered note" refused 'PASS+NOTES has 3 note(s), only 2 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "tracked in #3350" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "shape 1: merges once all 3 notes are addressed" merged
+
+# Shape 2: evidence bullets then one Note (not from this PR, does not hold it): line with wrapped continuation.
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+Command: bash script/tests/sample.test.sh
+
+Checked locally:
+- Ran sample.test.sh (10 pass, 0 fail)
+- Verified refusal output on bad input
+- Checked clean exit path
+
+Note (not from this PR, does not hold it): unrelated warning in helper test
+observed during first run, already present on main." >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "shape 2: evidence bullets + wrapped Note (...): line counts 1 note" refused 'PASS+NOTES has 1 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: unrelated warning tracked on main" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "shape 2: merges once the single Note line is addressed" merged
+
+# Failure path: a note placed after an Unchecked paths block under a second Notes: header is still counted.
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Notes, none blocking:
+- Confirm timeout constant matches config default
+- Confirm cleanup runs on early exit
+
+Unchecked paths from the Checks comment, run on this host (12 pass, 0 fail):
+- script/alpha.sh
+- script/beta.sh
+
+Notes:
+- Follow up on retry metric name" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "second Notes: header after Unchecked paths block is still counted (3 notes)" refused 'PASS+NOTES has 3 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: timeout checked
+verified safe: cleanup checked" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "second Notes: header note refuses when only first section is addressed" refused 'PASS+NOTES has 3 note(s), only 2 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "tracked in #3351" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "second Notes: header case merges once all 3 notes are addressed" merged
+
+# All five plain unindented section-end labels (case-insensitive) end a ## Notes section after a blank line.
+for end_label in "Checked on this host:" "evidence (local run):" "Command run:" "LIVE CHECK (390x844):"; do
+  so_case "Body"
+  gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+## Notes
+- Confirm retry limit under load
+
+$end_label
+- extra bullet 1
+- extra bullet 2" >/dev/null
+  run_ship --repo example/repo --pr "$so_pr"; so_expect "## Notes ended by '$end_label' counts 1 and refuses unanswered" refused 'PASS+NOTES has 1 note(s), only 0 addressed'
+  gh pr comment "$so_pr" --repo example/repo --body "verified safe: retry limit bounded to 3" >/dev/null
+  run_ship --repo example/repo --pr "$so_pr"; so_expect "## Notes ended by '$end_label' merges after 1 answer" merged
+done
+
+# Multiple Note: / Note (...): lines with no notes section count only those lines (with wrapped lines).
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Evidence:
+- unit suite green
+- lint green
+
+Note: confirm timeout default
+wrapped detail for first note
+
+Note (minor): confirm log prefix" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "two Note:/Note (...): lines without notes section count 2" refused 'PASS+NOTES has 2 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: timeout default checked" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "two Note lines refuse when only 1 is addressed" refused 'PASS+NOTES has 2 note(s), only 1 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: log prefix checked" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "two Note lines merge after both are addressed" merged
+
 rm -rf "$so_dir"
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

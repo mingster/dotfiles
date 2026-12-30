@@ -14,7 +14,8 @@
 # For a repo named dotfiles it then runs git pull in ~/dotfiles and script/fleet-pull.sh. A refusal prints
 # "post-verdict: SHIP REFUSED: <ship.sh's reason>" and exits 0 (the Verdict stays posted): put that line in worker_done.
 # --print shows the comment body and posts nothing. The comment is always new: an edit never counts.
-# A FAIL needs --command and at least one "- [ ]" fix line in --notes. PASS does not.
+# A FAIL needs --command and at least one "- [ ]" fix line in --notes.
+# PASS+NOTES needs a "## Notes" line followed by at least one top-level "- " bullet in --notes. PASS does not.
 set -euo pipefail
 
 die() { echo "post-verdict: $*" >&2; exit 1; }
@@ -100,6 +101,66 @@ if [ "$result" = FAIL ]; then
     [[ "$line" =~ ^[[:space:]]*-[[:space:]]\[[[:space:]]\][[:space:]]+[^[:space:]] ]] && has_fix=true
   done <<<"$notes"
   [ "$has_fix" = true ] || die "FAIL needs a - [ ] fix line"
+fi
+if [ "$result" = PASS+NOTES ]; then
+  has_pass_note=false
+  in_notes=false
+  in_fence=""
+  saw_blank=false
+  fence_open_re='^(`{3,}|~{3,})'
+  notes_hdr_re='^## Notes[[:space:]]*$'
+  any_hdr_re='^#{1,6}[[:space:]]+'
+  end_lbl_re='^(unchecked[[:space:]]+paths|checked|evidence|commands?|live[[:space:]]+checks?)([^[:alnum:]_].*)?:[[:space:]]*$'
+  top_bullet_re='^- [[:space:]]*[^[:space:]]'
+  hr_dash_re='^(-[[:space:]]*){3,}$'
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    trimmed=${line#"${line%%[![:space:]]*}"}
+    if [ -n "$in_fence" ]; then
+      fence_ch=${in_fence:0:1}
+      fence_len=${#in_fence}
+      trimmed=${trimmed%"${trimmed##*[![:space:]]}"}
+      fence_close_re="^(${fence_ch}+)$"
+      if [[ "$trimmed" =~ $fence_close_re ]] && [ "${#trimmed}" -ge "$fence_len" ]; then
+        in_fence=""
+      fi
+      saw_blank=false
+      continue
+    fi
+    if [[ "$trimmed" =~ $fence_open_re ]]; then
+      in_fence=${BASH_REMATCH[1]}
+      saw_blank=false
+      continue
+    fi
+    if [ -z "${line//[[:space:]]/}" ]; then
+      saw_blank=true
+      continue
+    fi
+    if [[ "$line" =~ $notes_hdr_re ]]; then
+      in_notes=true
+      saw_blank=false
+      continue
+    fi
+    if [[ "$line" =~ $any_hdr_re ]]; then
+      in_notes=false
+      saw_blank=false
+      continue
+    fi
+    if [ "$in_notes" = true ] && [ "$saw_blank" = true ]; then
+      lower=$(printf '%s' "$line" | tr '[:upper:]' '[:lower:]')
+      if [[ "$lower" =~ $end_lbl_re ]]; then
+        in_notes=false
+        saw_blank=false
+        continue
+      fi
+    fi
+    if [ "$in_notes" = true ] && [[ "$line" =~ $top_bullet_re ]] && ! [[ "$line" =~ $hr_dash_re ]]; then
+      has_pass_note=true
+      break
+    fi
+    saw_blank=false
+  done <<<"$notes"
+  [ "$has_pass_note" = true ] || die $'PASS+NOTES needs --notes with:\n## Notes\n- <note>'
 fi
 
 body="Verdict: $result head=$head verifier=$verifier author=$author"
