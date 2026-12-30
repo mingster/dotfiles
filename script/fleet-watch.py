@@ -8484,18 +8484,80 @@ def issue_queue_group(repo, issue, config=None):
     return len(groups)
 
 
-# Dispatch order of the platforms in a project repo (owner 2026-12-26, #3047). An issue that names none is Web.
+# Dispatch order of the platforms in a project repo (owner 2026-12-26, #3047; locale lane 2026-12-30, #3327).
+# An issue that names no platform and is not a pure locale/copy issue is Web.
 ISSUE_PLATFORMS = tuple(re.compile(r'(?<![a-z0-9])(?:%s)(?![a-z0-9])' % words, re.IGNORECASE)
                         for words in (r'web\d*', r'liff', r'ios|iphone|ipad(?:os)?', r'android'))
+LOCALE_PLATFORM_RANK = len(ISSUE_PLATFORMS)
+_LOCALE_ISSUE_TITLE_RE = re.compile(
+    r'^(?:(?:copy|locale|i18n)\s*(?:\(|:)|\[(?:copy|locale|i18n)\]'
+    r'|chore\(mobile[^)]*\):.*\b(?:texts?|wording|copy|locales?|strings?)\b)',
+    re.IGNORECASE,
+)
+_LOCALE_CATALOG_PATH_RE = re.compile(
+    r'(?:^|/)(?:locales/.+\.json|[^/]*\.xcstrings|strings[^/]*\.xml)$',
+    re.IGNORECASE,
+)
+_LOCALE_COMPANION_PATH_RE = re.compile(r'(?:^|/)changelog\.d(?:/.*)?$', re.IGNORECASE)
+_LOCALE_TEST_FILE_RE = re.compile(r'(?:(?:^|/)__tests__/|\.(?:test|spec)\.[A-Za-z0-9]+$)', re.IGNORECASE)
+_LOCALE_TEST_NAME_RE = re.compile(r'(?:^|[/._-])(?:i18n|locales?|sync-(?:ios|android)-locales?)(?:[/._-]|$)', re.IGNORECASE)
+
+
+def _norm_allowed_path(path):
+    norm = str(path or '').strip()
+    while norm.startswith('./'):
+        norm = norm[2:]
+    return norm
+
+
+def _is_locale_catalog_path(path):
+    norm = _norm_allowed_path(path)
+    return bool(norm and _LOCALE_CATALOG_PATH_RE.search(norm))
+
+
+def _is_locale_companion_path(path):
+    norm = _norm_allowed_path(path)
+    if not norm:
+        return False
+    if _LOCALE_COMPANION_PATH_RE.search(norm):
+        return True
+    return bool(_LOCALE_TEST_FILE_RE.search(norm) and _LOCALE_TEST_NAME_RE.search(norm))
+
+
+def _has_locale_catalog_path(issue):
+    return any(_is_locale_catalog_path(p) for p in issue_scan_allowed_paths(issue))
+
+
+def is_locale_issue(repo, issue):
+    """True for pure copy/locale tickets routed to the dedicated locale lane (#3327).
+
+    Matches titles opening with copy(, [copy], locale(, i18n(, or chore(mobile): ... text/wording,
+    or issues whose Allowed files contain at least one locale/string catalog and strictly locale
+    catalogs, changelog.d fragments, and matching locale sync/i18n tests. Always False in dotfiles."""
+    if _is_dotfiles_repo(repo) or not isinstance(issue, dict):
+        return False
+    title = str(issue.get('title') or '').strip()
+    if title and _LOCALE_ISSUE_TITLE_RE.search(title):
+        return True
+    paths = issue_scan_allowed_paths(issue)
+    if not paths:
+        return False
+    return any(_is_locale_catalog_path(p) for p in paths) and all(
+        _is_locale_catalog_path(p) or _is_locale_companion_path(p) for p in paths
+    )
 
 
 def issue_platform_rank(repo, issue):
-    """Web 0, LIFF 1, iOS 2, Android 3. Always 0 in dotfiles, which ships no app.
+    """Web 0, LIFF 1, iOS 2, Android 3, Locale/Copy 4. Always 0 in dotfiles, which ships no app.
 
-    The labels decide, then the title before its first colon (`feat(ios): ...`), then the whole title. The first of
-    them that names a platform wins, so `fix(android): match iOS` is Android. One that names several takes the earliest."""
+    Pure copy/locale issues (`is_locale_issue`) take their own lane rank (4) so they never fold into
+    Web/LIFF/iOS/Android feature lanes. Otherwise the labels decide, then the title before its first
+    colon (`feat(ios): ...`), then the whole title. The first of them that names a platform wins, so
+    `fix(android): match iOS` is Android. One that names several takes the earliest."""
     if _is_dotfiles_repo(repo):
         return 0
+    if is_locale_issue(repo, issue):
+        return LOCALE_PLATFORM_RANK
     title = str(issue.get('title') or '')
     for text in (' '.join(str(name) for name in _issue_label_names(issue)), title.partition(':')[0], title):
         for rank, pattern in enumerate(ISSUE_PLATFORMS):
@@ -8529,9 +8591,9 @@ def issue_scan_queue_key(repo, issue, config=None, repos=()):
 def order_candidates_multilane(candidates, config=None, repos=()):
     """Keep red-main and P0 urgent fixes at the top, then interleave remaining candidates round-robin by lane.
 
-    With ``work_order.queue_groups`` configured, each ``(group, repo_rank, repo)`` is a lane so lane 0 (dotfiles)
-    gets the first slot of each round while filling remaining slots across all other independent lanes. Without
-    ``queue_groups``, distinct repos form lanes (or distinct platforms when only one repo is present)."""
+    Each independent ``(group, repo_rank, repo, platform_lane)`` forms a lane (or ``(group, platform_lane)``
+    for a single repo without ``queue_groups``), so lane 0 (dotfiles) keeps the first slot of each round while
+    Web, LIFF, iOS, Android, and dedicated Locale/Copy lanes fill remaining slots in parallel (#3184, #3327)."""
     ordered = sorted(candidates, key=lambda pair: issue_scan_queue_key(*pair, config, repos))
     if len(ordered) <= 1:
         return ordered
@@ -8553,10 +8615,11 @@ def order_candidates_multilane(candidates, config=None, repos=()):
     for pair in rest:
         repo, row = pair
         group = issue_queue_group(repo, row, config)
+        platform_lane = issue_platform_rank(repo, row)
         if has_groups or len(distinct_repos) > 1:
-            lane_key = (group, issue_repo_rank(repo, repos), repo)
+            lane_key = (group, issue_repo_rank(repo, repos), repo, platform_lane)
         else:
-            lane_key = (group, issue_platform_rank(repo, row))
+            lane_key = (group, platform_lane)
         lanes.setdefault(lane_key, []).append(pair)
     interleaved = []
     depth = 0
@@ -8622,11 +8685,58 @@ def is_builder_scan_role(role):
 
 _ALLOWED_START_RE = re.compile(r'^(?:## Allowed files\b|(?:\*\*Allowed files:\*\*|Allowed files:)(.*))', re.I)
 _ALLOWED_STOP_RE = re.compile(r'^(?:#|(?:- )?\*\*[^*]+:\*\*|[A-Z][A-Za-z -]*: )')
+_ALLOWED_VIA_NOTE_RE = re.compile(r'\(\s*via\b[^)]*\)', re.I)
+_BRACE_GROUP_RE = re.compile(r'\{([^{},]+(?:,[^{},]+)+)\}')
+
+
+def _split_allowed_tokens(line):
+    """Split an Allowed files line on whitespace and top-level commas while preserving `{a,b}` brace lists."""
+    tokens, buf, depth = [], [], 0
+    for ch in line:
+        if ch == '{':
+            depth += 1
+            buf.append(ch)
+        elif ch == '}' and depth > 0:
+            depth -= 1
+            buf.append(ch)
+        elif ch.isspace() or (ch == ',' and depth == 0):
+            if buf:
+                tokens.append(''.join(buf))
+                buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        tokens.append(''.join(buf))
+    return tokens
+
+
+def _expand_brace_path(path, limit=64):
+    """Expand simple `{a,b}` brace lists in a path; leave malformed or huge expansions unchanged."""
+    if '{' not in path:
+        return [path]
+    results = [path]
+    while True:
+        expanded = []
+        changed = False
+        for item in results:
+            match = _BRACE_GROUP_RE.search(item)
+            if not match:
+                expanded.append(item)
+                continue
+            changed = True
+            prefix, suffix = item[:match.start()], item[match.end():]
+            for option in match.group(1).split(','):
+                expanded.append(prefix + option.strip() + suffix)
+                if len(expanded) > limit:
+                    return [path]
+        results = expanded
+        if not changed:
+            return results
 
 
 def issue_scan_allowed_paths(issue):
     """The path-like names under `## Allowed files` or an `Allowed files:` label, of the brief, else of the body.
-    Reads the forms brief-lint.sh and check-issue-overlap.sh accept."""
+    Reads the forms brief-lint.sh and check-issue-overlap.sh accept, expanding `{a,b}` locale lists (#3327)."""
     for text in (issue_scan_brief_text(issue), issue.get('body') or ''):
         paths, inside = [], False
         for line in re.sub(r'^```.*?^```', '', text, flags=re.M | re.S).splitlines():
@@ -8636,10 +8746,16 @@ def issue_scan_allowed_paths(issue):
             elif _ALLOWED_STOP_RE.match(line):
                 inside = False
             if inside:
-                names = (word.lstrip('-*([`"\'').rstrip('.,;:)]`"\'') for word in re.split(r'[\s,]+', line))
-                paths += [name for name in names if name != 'N/A' and re.search(r'/|\.[A-Za-z0-9]+$', name)]
+                cleaned_line = _ALLOWED_VIA_NOTE_RE.sub('', line)
+                for word in _split_allowed_tokens(cleaned_line):
+                    raw_name = word.lstrip('-*([`"\'').rstrip('.,;:)]`"\'')
+                    if not raw_name or raw_name == 'N/A':
+                        continue
+                    for name in _expand_brace_path(raw_name):
+                        if name != 'N/A' and re.search(r'/|\.[A-Za-z0-9]+$', name):
+                            paths.append(name)
         if paths:
-            return paths
+            return list(dict.fromkeys(paths))
     return []
 
 
@@ -10233,14 +10349,85 @@ def overlap_hold(state, repo, row, pr_rows):
     return True
 
 
+def _seg_globs_meet(p, q):
+    """True when some segment string matches both single-segment globs p and q (`*` and `?`)."""
+    if p == q:
+        return True
+    if '*' not in p and '?' not in p and '*' not in q and '?' not in q:
+        return False
+    m, n = len(p), len(q)
+    memo = {}
+
+    def dp(i, j):
+        key = (i, j)
+        if key in memo:
+            return memo[key]
+        if i == m and j == n:
+            res = True
+        elif i < m and p[i] == '*':
+            res = dp(i + 1, j) or (j < n and (dp(i, j + 1) or dp(i + 1, j + 1)))
+        elif j < n and q[j] == '*':
+            res = dp(i, j + 1) or (i < m and (dp(i + 1, j) or dp(i + 1, j + 1)))
+        elif i < m and j < n and (p[i] == q[j] or p[i] == '?' or q[j] == '?'):
+            res = dp(i + 1, j + 1)
+        else:
+            res = False
+        memo[key] = res
+        return res
+
+    return dp(0, 0)
+
+
+def _path_to_segments(path):
+    norm = _norm_allowed_path(path)
+    if not norm:
+        return []
+    is_dir = norm.endswith('/')
+    segs = [s for s in norm.rstrip('/').split('/') if s]
+    if is_dir:
+        segs.append('**')
+    elif segs and segs[-1] == '*':
+        segs[-1] = '**'
+    return segs
+
+
+def _single_paths_meet(one, other):
+    segs_a = _path_to_segments(one)
+    segs_b = _path_to_segments(other)
+    if not segs_a or not segs_b:
+        return False
+    if segs_a == segs_b:
+        return True
+    m, n = len(segs_a), len(segs_b)
+    memo = {}
+
+    def dp(i, j):
+        key = (i, j)
+        if key in memo:
+            return memo[key]
+        if i == m and j == n:
+            res = True
+        elif i < m and segs_a[i] == '**':
+            res = dp(i + 1, j) or (j < n and (dp(i, j + 1) or dp(i + 1, j + 1)))
+        elif j < n and segs_b[j] == '**':
+            res = dp(i, j + 1) or (i < m and (dp(i + 1, j) or dp(i + 1, j + 1)))
+        elif i < m and j < n and _seg_globs_meet(segs_a[i], segs_b[j]):
+            res = dp(i + 1, j + 1)
+        else:
+            res = False
+        memo[key] = res
+        return res
+
+    return dp(0, 0)
+
+
 def _paths_meet(one, other):
-    """True when two allowed file entries can name the same file. `dir/` and the part before a `*` cover what is under them."""
-    heads = []
-    for path in (one, other):
-        path = path[2:] if path.startswith('./') else path
-        heads.append((path.split('*')[0], '*' in path or path.endswith('/')))
-    (a, a_open), (b, b_open) = heads
-    return a == b or (a_open and b.startswith(a)) or (b_open and a.startswith(b))
+    """True when two allowed file entries (exact paths, `dir/`, `{a,b}`, or globs) can name the same file (#3327)."""
+    if not one or not other:
+        return False
+    expanded_one = _expand_brace_path(str(one))
+    expanded_other = _expand_brace_path(str(other))
+    return any(_single_paths_meet(a, b) for a in expanded_one for b in expanded_other)
 
 
 _DEFAULT_OVERLAP_SHARED_PATHS = (
@@ -19266,6 +19453,7 @@ def _issue_scan_pass(
     per_pass = issue_starts_per_pass(config)
     # Starts prepared but not yet run. Every count below includes them, so a wave never goes over a cap.
     waiting = []
+    started_in_pass = collections.defaultdict(list)
     dotfiles_started_this_pass = False
     refill_wave_tried = False
     refill_started_in_wave = False
@@ -19403,6 +19591,7 @@ def _issue_scan_pass(
             repo_started = started.setdefault(repo, [])
             if row['number'] not in repo_started:
                 repo_started.append(row['number'])
+            started_in_pass[repo].append(row)
             started_at.setdefault(repo, {})[str(row['number'])] = now
             act(['gh', 'issue', 'edit', str(row['number']), '--repo', repo, '--remove-label', 'ready-for-agent'])
             notices.append('issue %s #%d' % (repo, row['number']))
@@ -19575,6 +19764,16 @@ def _issue_scan_pass(
         prev_attempts = attempts
         for index, (repo, row) in enumerate(queue):
             fix_pr = fix_round_prs.get((repo, row['number']))
+            # Reject same-pass concurrent starts when a locale/catalog issue overlaps one already started in an earlier wave (#3327).
+            if fix_pr is None and started_in_pass.get(repo) and (is_locale_issue(repo, row) or _has_locale_catalog_path(row)):
+                same_pass_blocker = cross_pass_overlap_blocker(
+                    repo, row, claimed_issues=started_in_pass.get(repo), pr_rows=None, config=config, is_fix_round=False,
+                )
+                if same_pass_blocker is not None:
+                    log_bits.append('issue_start_overlap=%d' % same_pass_blocker)
+                    note_issue_skip(state, now, repo, row['number'], 'overlap #%d' % same_pass_blocker)
+                    defer_issue(state, now, repo, row['number'], 'overlap_held', deferred, notices, log_bits, persist_state)
+                    continue
             # Conflict-skipping wave packing (#3279): skip a conflicting candidate and keep filling the wave with disjoint issues.
             # Two fix-rounds for different PRs never mutually deadlock on file overlap, while two issues for the same PR stay serialized.
             if waiting and any(
