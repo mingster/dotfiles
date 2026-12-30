@@ -1192,6 +1192,7 @@ for second in 'Class: design' 'Class: repeat' 'Class: lazy-test' 'no class here'
   run
   grep -q 'edit.*needs-redesign' "$tmp/calls" || fail "second FAIL ($second) adds needs-redesign"
   grep -q '^Redesign due: ' "$tmp/posted" || fail "second FAIL ($second) posts Redesign due"
+  grep -q 'fleet-watch closes this PR after 10 minutes unless a guard holds it\.' "$tmp/posted" || fail "second FAIL ($second) names fleet-watch auto-close"
 done
 grep -q '^Class: repeat agent=claude$' "$tmp/posted" || fail "a Still broken line records repeat"
 
@@ -1202,6 +1203,7 @@ printf 'Review: FAIL\nClass: mechanical\nAnother miss.\n' > "$tmp/answer"
 run
 grep -q 'edit.*needs-redesign' "$tmp/calls" || fail "third mechanical FAIL adds needs-redesign"
 grep -q '^Redesign due: FAIL 3 ' "$tmp/posted" || fail "third mechanical FAIL posts Redesign due"
+grep -q 'fleet-watch closes this PR after 10 minutes unless a guard holds it\.' "$tmp/posted" || fail "third FAIL names fleet-watch auto-close"
 
 # An earlier FAIL with no line 2, an earlier Verdict FAIL and an edited earlier FAIL each count and read as design.
 printf 'Review: FAIL\nClass: mechanical\nNew miss.\n' > "$tmp/answer"
@@ -1228,7 +1230,7 @@ refused() { # $1 what, $2 the exit status of the run
   grep -q "^Redesign due on PR 7: .*No further review on this PR. Stop and report to the coordinator.$" "$tmp/run-err" || fail "$1: prints the stderr line"
 }
 printf 'Review: PASS\nok\n' > "$tmp/answer"
-issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: design agent=claude\n\nRedesign due: second FAIL on this PR, class design.' "$h1")"
+issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: design agent=claude\n\nRedesign due: second FAIL on this PR, class design. No further patch on this PR. fleet-watch closes this PR after 10 minutes unless a guard holds it.' "$h1")"
 rc=0; run || rc=$?; refused "an earlier Redesign due comment" "$rc"
 grep -q 'edit.*needs-redesign' "$tmp/calls" || fail "the refusal makes sure the label is on"
 issue_comments_set

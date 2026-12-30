@@ -1997,7 +1997,7 @@ else
   if [ -n "$redesign_reason" ]; then
     gh pr edit "$pr" --repo "$repo" --add-label needs-redesign ||
       echo "pr-review: could not add needs-redesign to $repo#$pr; posting the Review anyway" >&2
-    printf '\nRedesign due: %s. No further patch on this PR. The coordinator closes this PR with the lesson and dispatches a redesign.\n' "$redesign_reason" >>"$work/review.md"
+    printf '\nRedesign due: %s. No further patch on this PR. fleet-watch closes this PR after 10 minutes unless a guard holds it.\n' "$redesign_reason" >>"$work/review.md"
   elif [ "$fail_n" -eq 2 ]; then
     printf '\nThird patch allowed: one more fix on this PR. The next FAIL is Redesign due.\n' >>"$work/review.md"
   fi

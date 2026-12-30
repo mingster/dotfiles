@@ -1,0 +1,1 @@
+- Auto-close `needs-redesign` PRs in `fleet-watch.py` `reconcile` after 10 minutes under five safety guards, move their issues to `needs-triage` through `issue_state.py`, alert the coordinator on the third close for an issue, and update `pr-review.sh` wording (#3339)

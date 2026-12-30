@@ -8461,11 +8461,16 @@ def _fetch_all_open(kind, repo, fields, run):
                     return None
                 return [
                     {
+                        'number': row.get('number'),
                         'title': str(row.get('title') or ''),
                         'body': str(row.get('body') or ''),
                         'state': str(row.get('state') or 'open').upper(),
+                        'isDraft': bool(row.get('draft')),
                         'headRefName': str((row.get('head') or {}).get('ref') or '')
                         if isinstance(row.get('head'), dict) else '',
+                        'headRefOid': str((row.get('head') or {}).get('sha') or '')
+                        if isinstance(row.get('head'), dict) else '',
+                        'labels': _rest_labels(row.get('labels')),
                     }
                     for row in raw if isinstance(row, dict)
                 ]
@@ -8542,7 +8547,7 @@ def fetch_open_issue_rows(repo, run=subprocess.run):
 
 
 def fetch_tracking_prs(repo, run=subprocess.run):
-    return _fetch_all_open('pr', repo, 'title,body,headRefName,state', run)
+    return _fetch_all_open('pr', repo, 'number,title,body,headRefName,headRefOid,labels,state,isDraft', run)
 
 
 def tracking_epic_pass(config, state, now, workers, list_issues=fetch_open_issue_rows, list_prs=fetch_tracking_prs):
@@ -18577,14 +18582,447 @@ def _clear_started_record(state, repo, number):
         started_at.pop(str(number), None)
 
 
+REDESIGN_CLOSE_WAIT_SECONDS = 10 * 60  # #3339: wait 10 minutes after needs-redesign before auto-closing
+_ANY_REFS_ISSUE_RE = re.compile(
+    r'(?i)(?:^|[^A-Za-z0-9_])refs?:? +'
+    r'(?:https://github\.com/(?P<url>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/|(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#)'
+    r'(?P<number>[0-9]+)'
+)
+_COUNTERSIGN_ELON_HEAD_RE = re.compile(
+    r'^Countersign:\s*Elon\b.*\bhead=(?P<head>[0-9a-fA-F]{7,40})(?:\s|$)'
+)
+_OWNER_QUESTION_LINE_RE = re.compile(r'(?m)^[ \t]*Owner question:')
+_OWNER_DECISION_START_RE = re.compile(r'^\s*Owner decision\b')
+_REDESIGN_FAIL_RECEIPT_RE = re.compile(r'^(?:Review|Verdict): FAIL(?:\s|$)')
+
+
+def fetch_pr_timeline(repo, number, run=None):
+    """PR timeline events via REST + ETag cache (or `gh api`), or None when unreadable (#3339)."""
+    if _use_gh_rest(run):
+        try:
+            owner, name = gh_rest.validate_repo(repo)
+            rows = _gh_rest_client().get_paginated(
+                '/repos/%s/%s/issues/%d/timeline' % (owner, name, int(number)),
+                [('per_page', '100')],
+            )
+            return rows if isinstance(rows, list) else None
+        except _GH_REST_ERRORS:
+            return None
+    if run is None:
+        run = subprocess.run
+    cmd = ['gh', 'api', '--paginate', '--slurp', 'repos/%s/issues/%d/timeline?per_page=100' % (repo, int(number))]
+    try:
+        proc = run(cmd, capture_output=True, text=True, timeout=30, check=False)
+        if getattr(proc, 'returncode', 1) != 0:
+            return None
+        data = json.loads(proc.stdout or '')
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+    if not isinstance(data, list):
+        return None
+    if data and all(isinstance(page, list) for page in data):
+        return [item for page in data for item in page]
+    return data
+
+
+def fetch_issue_or_pr_comments(repo, number, run=None):
+    """Normalized comments for an issue or PR via REST + ETag cache (or `gh api`), or None when unreadable (#3339)."""
+    if _use_gh_rest(run):
+        try:
+            rows = _gh_rest_client().list_comments(repo, int(number))
+            return [_rest_normalize_comment(c) for c in rows if isinstance(c, dict)]
+        except _GH_REST_ERRORS:
+            return None
+    if run is None:
+        run = subprocess.run
+    cmd = ['gh', 'api', '--paginate', '--slurp', 'repos/%s/issues/%d/comments?per_page=100' % (repo, int(number))]
+    try:
+        proc = run(cmd, capture_output=True, text=True, timeout=30, check=False)
+        if getattr(proc, 'returncode', 1) != 0:
+            return None
+        data = json.loads(proc.stdout or '')
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+    if not isinstance(data, list):
+        return None
+    if data and all(isinstance(page, list) for page in data):
+        data = [item for page in data for item in page]
+    return [_rest_normalize_comment(c) for c in data if isinstance(c, dict)]
+
+
+def fetch_issue_meta(repo, number, run=None):
+    """Minimal issue metadata (number, state, labels) for cross-repo or non-open target issues, or None (#3339)."""
+    if _use_gh_rest(run):
+        try:
+            data = _gh_rest_client().get_issue(repo, int(number))
+            if not isinstance(data, dict) or 'pull_request' in data:
+                return None
+            return {
+                'number': data.get('number') or int(number),
+                'state': str(data.get('state') or '').upper(),
+                'labels': _rest_labels(data.get('labels')),
+            }
+        except _GH_REST_ERRORS:
+            return None
+    if run is None:
+        run = subprocess.run
+    cmd = ['gh', 'issue', 'view', str(int(number)), '--repo', repo, '--json', 'number,state,labels']
+    try:
+        proc = run(cmd, capture_output=True, text=True, timeout=30, check=False)
+        if getattr(proc, 'returncode', 1) != 0:
+            return None
+        data = json.loads(proc.stdout or '')
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def redesign_target_issues(repo, body):
+    """Issues a redesign-closed PR updates: each closing issue, else its first `Refs` issue (#3339)."""
+    closing = closing_issue_refs(repo, body)
+    if closing:
+        return closing
+    match = _ANY_REFS_ISSUE_RE.search(body or '')
+    if not match:
+        return []
+    return [(match.group('url') or match.group('slug') or repo, int(match.group('number')))]
+
+
+def _committed_event_epoch(event):
+    for container_key in ('committer', 'author'):
+        nested = event.get(container_key)
+        if isinstance(nested, dict):
+            ts = _iso_epoch(nested.get('date'))
+            if ts is not None:
+                return ts
+    return _iso_epoch(event.get('created_at') or event.get('createdAt'))
+
+
+def _redesign_timeline_guard(timeline, label_name, head, now):
+    """Return None when label age >= 10m and no push occurred since labeling, else the holding guard token."""
+    if not isinstance(timeline, list):
+        return 'timeline'
+    labeled_at = None
+    labeled_idx = None
+    unlabeled_at = None
+    unlabeled_idx = None
+    for idx, ev in enumerate(timeline):
+        if not isinstance(ev, dict):
+            return 'timeline'
+        kind = str(ev.get('event') or '')
+        if kind in ('labeled', 'unlabeled'):
+            lbl = ev.get('label')
+            lbl_name = lbl.get('name') if isinstance(lbl, dict) else (lbl if isinstance(lbl, str) else '')
+            if lbl_name != label_name:
+                continue
+            ts = _iso_epoch(ev.get('created_at') or ev.get('createdAt'))
+            if ts is None:
+                return 'timeline'
+            if kind == 'labeled':
+                if labeled_at is None or (ts, idx) > (labeled_at, labeled_idx):
+                    labeled_at, labeled_idx = ts, idx
+            else:
+                if unlabeled_at is None or (ts, idx) > (unlabeled_at, unlabeled_idx):
+                    unlabeled_at, unlabeled_idx = ts, idx
+    if labeled_at is None:
+        return 'timeline'
+    if unlabeled_idx is not None and (unlabeled_at, unlabeled_idx) > (labeled_at, labeled_idx):
+        return 'timeline'
+    if now - labeled_at < REDESIGN_CLOSE_WAIT_SECONDS:
+        return 'wait'
+
+    pre_label_shas = set()
+    saw_commit_sha = False
+    for idx, ev in enumerate(timeline):
+        kind = str(ev.get('event') or '')
+        if kind == 'head_ref_force_pushed':
+            ts = _iso_epoch(ev.get('created_at') or ev.get('createdAt'))
+            if ts is None:
+                return 'timeline'
+            if ts > labeled_at or idx > labeled_idx:
+                return 'push'
+            after = ev.get('after_commit')
+            sha = str((after.get('sha') if isinstance(after, dict) else '') or ev.get('commit_id') or ev.get('sha') or '').strip()
+            if sha:
+                saw_commit_sha = True
+                pre_label_shas.add(sha.lower())
+        elif kind == 'committed':
+            if idx > labeled_idx:
+                return 'push'
+            ts = _committed_event_epoch(ev)
+            if ts is None:
+                return 'timeline'
+            if ts > labeled_at:
+                return 'push'
+            sha = str(ev.get('sha') or ev.get('commit_id') or '').strip()
+            if sha:
+                saw_commit_sha = True
+                pre_label_shas.add(sha.lower())
+    if saw_commit_sha and head and head.lower() not in pre_label_shas:
+        return 'push'
+    return None
+
+
+def _has_countersign_for_head(comments, head):
+    """True when any non-minimized comment carries `Countersign: Elon` for `head` (#3339)."""
+    target = str(head or '').strip().lower()
+    if not target:
+        return False
+    for comment in comments or ():
+        if not isinstance(comment, dict) or _comment_is_minimized(comment):
+            continue
+        first = _receipt_first_line(comment.get('body')).lstrip()
+        match = _COUNTERSIGN_ELON_HEAD_RE.match(first)
+        if match and target.startswith(match.group('head').lower()):
+            return True
+    return False
+
+
+def _ordered_comments(comments):
+    """Chronological non-minimized comments (by createdAt when all carry timestamps, else list order)."""
+    valid = [
+        (idx, c) for idx, c in enumerate(comments or ())
+        if isinstance(c, dict) and not _comment_is_minimized(c)
+    ]
+    epochs = [_iso_epoch(c.get('createdAt') or c.get('created_at')) for _idx, c in valid]
+    if valid and all(ep is not None for ep in epochs):
+        return [c for _ep, _idx, c in sorted((ep, idx, c) for (idx, c), ep in zip(valid, epochs))]
+    return [c for _idx, c in valid]
+
+
+def _has_open_owner_question(comments):
+    """True when a comment line starts with `Owner question:` and no later comment starts with `Owner decision`."""
+    open_question = False
+    for comment in _ordered_comments(comments):
+        body = str(comment.get('body') or '')
+        if _OWNER_DECISION_START_RE.match(body):
+            open_question = False
+        if _OWNER_QUESTION_LINE_RE.search(body):
+            open_question = True
+    return open_question
+
+
+def _redesign_fail_links(repo, pr_num, comments):
+    """(bullet_lines, raw_links) for failed Reviews and Verdicts on the PR, falling back to the PR URL."""
+    bullets = []
+    raw_links = []
+    seen = set()
+    for comment in _ordered_comments(comments):
+        first = _receipt_first_line(comment.get('body'))
+        if not _REDESIGN_FAIL_RECEIPT_RE.match(first):
+            continue
+        url = str(comment.get('url') or comment.get('html_url') or '').strip()
+        key = url or first
+        if key in seen:
+            continue
+        seen.add(key)
+        bullets.append('- %s (%s)' % (url, first) if url else '- %s' % first)
+        raw_links.append(url or first)
+    if not bullets:
+        pr_url = 'https://github.com/%s/pull/%d' % (repo, pr_num)
+        bullets.append('- %s' % pr_url)
+        raw_links.append(pr_url)
+    return bullets, raw_links
+
+
+def _pr_has_live_worker_or_terminal(workers, pr_row, repo, config, terminal_branches=None):
+    if pr_has_live_worker(workers, pr_row, repo=repo, config=config):
+        return True
+    branch = str(pr_row.get('headRefName') or '').strip()
+    if not branch or not isinstance(terminal_branches, dict):
+        return False
+    for w in workers or ():
+        if not isinstance(w, dict) or worker_terminal_released(w) or worker_freed_by_terminal_exit(w):
+            continue
+        if worker_inventory_status(w) in ('completed', 'succeeded', 'failed', 'released', 'cancelled', 'abandoned', 'stopped'):
+            continue
+        if repo:
+            w_repo = w.get('_repo') or (repo_for_worker(w, config) if config else None)
+            if w_repo and w_repo.lower() != repo.lower():
+                continue
+        handle = w.get('_host_terminal') or worker_terminal_handle(w)
+        if handle and terminal_branches.get(handle) == branch:
+            return True
+    return False
+
+
+def reconcile_redesign_prs(
+    repo, open_prs, open_issues_by_num, repo_workers, config, state, now, *,
+    runner, changed_repos, absent, log_bits,
+    inventory_ok=True, terminal_branches=None, deadline=None,
+    pr_timeline=None, pr_comments=None, issue_comments=None, issue_meta=None,
+    notices_out=None,
+):
+    """Close open PRs carrying `needs-redesign` once all guards pass (#3339)."""
+    closed_pr_nums = set()
+    moved_issue_nums = set()
+    deadline_expired = False
+    needs_redesign = ((config or {}).get('worker_stall') or {}).get('needs_redesign_label', 'needs-redesign')
+    timeline_fn = fetch_pr_timeline if pr_timeline is None else pr_timeline
+    pr_comments_fn = fetch_issue_or_pr_comments if pr_comments is None else pr_comments
+    issue_comments_fn = fetch_issue_or_pr_comments if issue_comments is None else issue_comments
+    issue_meta_fn = fetch_issue_meta if issue_meta is None else issue_meta
+
+    candidates = [
+        pr for pr in open_prs
+        if pr_open_for_dispatch(pr)
+        and isinstance(pr.get('number'), int) and not isinstance(pr.get('number'), bool) and pr['number'] > 0
+        and pr_has_label(pr, needs_redesign)
+    ]
+    candidates.sort(key=lambda pr: int(pr['number']))
+
+    for pr_row in candidates:
+        if _early_recovery_expired(deadline):
+            deadline_expired = True
+            break
+        pr_num = int(pr_row['number'])
+
+        if not inventory_ok or not isinstance(repo_workers, list):
+            log_bits.append('redesign_hold=%d:workers' % pr_num)
+            continue
+
+        head = str(pr_row.get('headRefOid') or '').strip()
+        if not head:
+            log_bits.append('redesign_hold=%d:head' % pr_num)
+            continue
+        branch = str(pr_row.get('headRefName') or '').strip()
+        if not branch:
+            log_bits.append('redesign_hold=%d:branch' % pr_num)
+            continue
+
+        # Guard: no live worker on the PR or its branch.
+        if _pr_has_live_worker_or_terminal(repo_workers, pr_row, repo, config, terminal_branches=terminal_branches):
+            log_bits.append('redesign_hold=%d:live_worker' % pr_num)
+            continue
+
+        # Guard: PR must not carry the `owner` label.
+        if pr_has_label(pr_row, 'owner'):
+            log_bits.append('redesign_hold=%d:owner_label' % pr_num)
+            continue
+
+        # Guards: labeled at least 10 minutes ago and no push since the label (from PR timeline).
+        timeline = timeline_fn(repo, pr_num)
+        timeline_hold = _redesign_timeline_guard(timeline, needs_redesign, head, now)
+        if timeline_hold:
+            log_bits.append('redesign_hold=%d:%s' % (pr_num, timeline_hold))
+            continue
+
+        # Guards: no Countersign: Elon for current head, no open Owner question on PR.
+        comments = pr_comments_fn(repo, pr_num)
+        if not isinstance(comments, list):
+            log_bits.append('redesign_hold=%d:comments' % pr_num)
+            continue
+        if _has_countersign_for_head(comments, head):
+            log_bits.append('redesign_hold=%d:countersign' % pr_num)
+            continue
+        if _has_open_owner_question(comments):
+            log_bits.append('redesign_hold=%d:owner_question' % pr_num)
+            continue
+
+        # Guards on target issues: `owner` label or open `Owner question:` on any target issue.
+        targets = redesign_target_issues(repo, pr_row.get('body'))
+        resolved_targets = []
+        target_hold = None
+        for irepo, inum in targets:
+            if irepo.lower() == repo.lower() and inum in open_issues_by_num:
+                irow = open_issues_by_num[inum]
+                is_open = True
+            else:
+                irow = issue_meta_fn(irepo, inum)
+                if not isinstance(irow, dict):
+                    target_hold = 'issue'
+                    break
+                is_open = str(irow.get('state') or 'OPEN').upper() == 'OPEN'
+            ilabels = _issue_label_names(irow)
+            if 'owner' in ilabels:
+                target_hold = 'owner_label'
+                break
+            icomments = issue_comments_fn(irepo, inum)
+            if not isinstance(icomments, list):
+                target_hold = 'issue_comments'
+                break
+            if _has_open_owner_question(icomments):
+                target_hold = 'owner_question'
+                break
+            resolved_targets.append((irepo, inum, is_open, ilabels))
+        if target_hold:
+            log_bits.append('redesign_hold=%d:%s' % (pr_num, target_hold))
+            continue
+
+        # All guards passed: close the PR (keep branch), post links, relabel target issues, track three strikes.
+        bullet_lines, raw_links = _redesign_fail_links(repo, pr_num, comments)
+        pr_comment = (
+            'fleet-watch: closing this `needs-redesign` PR after 10 minutes with all guards clear '
+            '(branch kept).\n\nFailed Reviews and Verdicts:\n%s' % '\n'.join(bullet_lines)
+        )
+        if runner(['gh', 'pr', 'close', str(pr_num), '--repo', repo, '--comment', pr_comment]) != 0:
+            log_bits.append('redesign_hold=%d:close_failed' % pr_num)
+            continue
+
+        closed_pr_nums.add(pr_num)
+        changed_repos.add(repo)
+        log_bits.append('redesign_closed=%d' % pr_num)
+
+        closed_root = state.setdefault('reconcile_redesign_closed', {})
+        for irepo, inum, is_open, ilabels in resolved_targets:
+            issue_comment = (
+                'fleet-watch: closed %s#%d (`needs-redesign`) and moved this issue to `needs-triage`.\n\n'
+                'Failed Reviews and Verdicts:\n%s' % (repo, pr_num, '\n'.join(bullet_lines))
+            )
+            if runner(['gh', 'issue', 'comment', str(inum), '--repo', irepo, '--body', issue_comment]) != 0:
+                log_bits.append('redesign_comment_fail=%d:%d' % (pr_num, inum))
+            if is_open:
+                if move_issue_state(
+                    irepo, inum, 'needs-triage',
+                    'reconcile: PR %s#%d closed with needs-redesign' % (repo, pr_num),
+                    act=runner, current_labels=sorted(ilabels),
+                ):
+                    changed_repos.add(irepo)
+                    _clear_started_record(state, irepo, inum)
+                    if irepo.lower() == repo.lower():
+                        absent.pop(str(inum), None)
+                        moved_issue_nums.add(inum)
+                    log_bits.append('reconcile=%d:redesign:needs-triage' % inum)
+                else:
+                    log_bits.append('reconcile_fail=%d:redesign:needs-triage' % inum)
+
+            repo_closed = closed_root.setdefault(irepo, {})
+            rec = repo_closed.get(str(inum))
+            if not isinstance(rec, dict):
+                rec = {'prs': [], 'links': [], 'notified': False}
+                repo_closed[str(inum)] = rec
+            prs_list = rec.setdefault('prs', [])
+            links_list = rec.setdefault('links', [])
+            pr_ref = '%s#%d' % (repo, pr_num) if irepo.lower() != repo.lower() else '#%d' % pr_num
+            if pr_ref not in prs_list:
+                prs_list.append(pr_ref)
+            for lk in raw_links:
+                if lk not in links_list:
+                    links_list.append(lk)
+            if len(prs_list) >= 3 and not rec.get('notified'):
+                rec['notified'] = True
+                notice_text = (
+                    'redesign three strikes: %s#%d had %d PRs closed with needs-redesign (%s); links: %s'
+                    % (irepo, inum, len(prs_list), ', '.join(prs_list), ', '.join(links_list))
+                )
+                if notices_out is not None:
+                    notices_out.append(Urgent(notice_text))
+                log_bits.append('redesign_three_strikes=%d' % inum)
+
+    return closed_pr_nums, moved_issue_nums, deadline_expired
+
+
 def reconcile_pass(
     config, state, now, workers, *,
     list_open=None, list_prs=None, issue_state=None, act=None,
-    inventory_ok=True, terminal_titles=None, deadline=None,
+    inventory_ok=True, terminal_titles=None, terminal_branches=None, deadline=None,
     lint_fn=None, has_unpushed_work=None, fetch_deploy_sha=None, is_ancestor=None,
-    changed_out=None,
+    changed_out=None, pr_timeline=None, pr_comments=None, issue_comments=None,
+    issue_meta=None, notices_out=None,
 ):
-    """Early-recovery issue state reconciliation (#3338):
+    """Early-recovery issue and redesign PR reconciliation (#3338, #3339):
+    0. Close open PRs with `needs-redesign` after 10 minutes once all guards pass, comment and move
+       their issues to `needs-triage`, and send one coordinator notice on the third close for an issue.
     1. Heal open issues with 0 or 2+ state labels (skipping old holds).
     2. Requeue orphaned status:進行中 issues after 2 consecutive good inventories with no live worker,
        no open PR, and no unpushed work (1st return -> ready-for-agent, 2nd on same body -> needs-triage).
@@ -18664,6 +19102,23 @@ def reconcile_pass(
             and not isinstance(r.get('number'), bool) and 'pull_request' not in r
         ]
         rows.sort(key=lambda r: int(r['number']))
+        open_issues_by_num = {int(r['number']): r for r in rows}
+
+        closed_pr_nums, redesign_moved_issues, redesign_deadline = reconcile_redesign_prs(
+            repo, open_prs, open_issues_by_num, repo_workers, config, state, now,
+            runner=runner, changed_repos=changed_repos, absent=absent, log_bits=log_bits,
+            inventory_ok=inventory_ok, terminal_branches=terminal_branches, deadline=deadline,
+            pr_timeline=pr_timeline, pr_comments=pr_comments, issue_comments=issue_comments,
+            issue_meta=issue_meta, notices_out=notices_out,
+        )
+        if closed_pr_nums:
+            open_prs = [pr for pr in open_prs if pr.get('number') not in closed_pr_nums]
+        if redesign_deadline:
+            _set_early_recovery_cursor(state, 'reconcile', repo, last_repo)
+            if 'early_recovery_deadline=reconcile' not in log_bits:
+                log_bits.append('early_recovery_deadline=reconcile')
+            deadline_expired = True
+            break
 
         moves = 0
         visited_all = True
@@ -18684,6 +19139,8 @@ def reconcile_pass(
                 break
 
             number = int(row['number'])
+            if number in redesign_moved_issues:
+                continue
             key = str(number)
             labels = _issue_label_names(row)
             if labels & old_holds:
@@ -19496,7 +19953,6 @@ def _issue_scan_pass(
                 if act(['gh', 'pr', 'edit', str(pr_num), '--repo', repo, '--add-label', needs_redesign]) != 0:
                     log_bits.append('rework_cap_label_fail=%d' % pr_num)
                 escalated[pr_key] = True
-                notices.append(Urgent('%s #%d needs redesign' % (repo, pr_num)))
                 log_bits.append('rework_cap=%d' % pr_num)
                 if persist_state:
                     persist_state()
@@ -23996,6 +24452,7 @@ def _main():
     if inventory_ok and not gh_read_only:
         def reconcile_phase():
             changed = set()
+            reconcile_notices = []
             try:
                 bits, _ = reconcile_pass(
                     config, state, now, workers,
@@ -24003,18 +24460,24 @@ def _main():
                     list_prs=fetch_open_pr_rows_once,
                     inventory_ok=inventory_ok,
                     terminal_titles=term_titles,
+                    terminal_branches=term_branches,
                     deadline=early_recovery_deadline,
                     changed_out=changed,
+                    notices_out=reconcile_notices,
                 )
-                return bits
+                return bits, reconcile_notices
             except Exception as error:
                 print('fleet-watch: reconcile skipped: %s' % (repr(error),), file=sys.stderr)
-                return []
+                return [], []
             finally:
                 for changed_repo in changed:
                     open_issues_cache.pop(changed_repo, None)
+                    open_pr_rows_cache.pop(changed_repo, None)
+                    open_prs_cache.pop(changed_repo, None)
+                    pass_prs.pop(changed_repo, None)
 
-        reconcile_log = run_phase('reconcile', reconcile_phase, [])
+        reconcile_log, reconcile_extra = run_phase('reconcile', reconcile_phase, ([], []))
+        notices += reconcile_extra
 
         def open_handoffs():
             try:
