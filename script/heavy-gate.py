@@ -81,6 +81,10 @@ Bounded bun test parallelism (#3285): when wrapping ``bun test`` or ``bun run te
 ``sh -c``/``bash -c``), ``heavy-gate.py`` caps or injects ``--parallel=3`` when the host is normal and
 ``--parallel=1`` when heavy (1-minute load per core >= 0.7, free memory < 35%, or active heavy-gate
 contention), without raising an explicit lower ``--parallel=1`` or ``--parallel=2`` flag.
+Disabled Xcode parallel testing (#3286): when wrapping ``xcodebuild`` with a ``test`` or
+``test-without-building`` action (directly or inside ``sh -c``/``bash -c``), ``heavy-gate.py`` injects
+``-parallel-testing-enabled NO`` if absent and clamps any non-``NO`` ``-parallel-testing-enabled`` value
+to ``NO``, leaving non-test ``xcodebuild`` commands (such as ``build`` and ``archive``) unchanged.
 """
 import argparse
 import calendar
@@ -937,6 +941,7 @@ def measure_gate(args, job):
             return RELEASED_STATUS
         command = cap_bun_test_command(
             args.command[1:], exclude_token=os.environ.get('HEAVY_GATE_TOKEN') or None, announce=True)
+        command = cap_xcodebuild_test_command(command, announce=True)
         with children() as processes:
             proc = spawn(None, processes, command, keep_fds=suite_lock_fds(args))
             try:
@@ -2075,8 +2080,8 @@ def _shell_segments_with_spans(script):
     return segments, substitutions
 
 
-def _collect_shell_bun_targets(script, offset=0):
-    """Return (targets, unparseable) where each target is (seg_with_global_offsets,). Recurses into `$(...)`/backticks."""
+def _collect_shell_targets(script, predicate, offset=0):
+    """Return (targets, unparseable) for segments matching predicate, recursing into `$(...)`/backticks."""
     parsed = _shell_segments_with_spans(script)
     if parsed is None:
         return [], True
@@ -2084,13 +2089,25 @@ def _collect_shell_bun_targets(script, offset=0):
     targets = []
     unparseable = False
     for seg in segments:
-        if _bun_test_arg_start([w for w, _, _ in seg]) is not None:
+        if predicate([w for w, _, _ in seg]):
             targets.append([(w, s + offset, e + offset) for w, s, e in seg])
     for sub_start, sub_end in substitutions:
-        sub_targets, sub_bad = _collect_shell_bun_targets(script[sub_start:sub_end], offset + sub_start)
+        sub_targets, sub_bad = _collect_shell_targets(script[sub_start:sub_end], predicate, offset + sub_start)
         targets.extend(sub_targets)
         unparseable = unparseable or sub_bad
     return targets, unparseable
+
+
+def _apply_shell_edits(script, edits):
+    """Apply (start, end, replacement) spans to script, dropping nested edits inside wider replacements."""
+    kept = []
+    for s, e, replacement in sorted(edits, key=lambda item: (item[0], -(item[1] - item[0]))):
+        if kept and s >= kept[-1][0] and e <= kept[-1][1] and kept[-1][0] < kept[-1][1]:
+            continue
+        kept.append((s, e, replacement))
+    for s, e, replacement in sorted(kept, reverse=True):
+        script = script[:s] + replacement + script[e:]
+    return script
 
 
 def cap_bun_test_command(command, cap=None, *, exclude_token=None, extra_active_slots=0, announce=False):
@@ -2138,7 +2155,7 @@ def cap_bun_test_command(command, cap=None, *, exclude_token=None, extra_active_
             maybe_announce(chosen, reason)
         return words
     script = words[script_idx]
-    targets, unparseable = _collect_shell_bun_targets(script)
+    targets, unparseable = _collect_shell_targets(script, lambda seg: _bun_test_arg_start(seg) is not None)
     if unparseable and re.search(r'\bbun\b', script) and re.search(r'\btest\b', script):
         print('heavy-gate: warning: could not parse shell script to cap bun test parallelism',
               file=sys.stderr, flush=True)
@@ -2159,16 +2176,169 @@ def cap_bun_test_command(command, cap=None, *, exclude_token=None, extra_active_
             edits.append((anchor_end, anchor_end, f' --parallel={chosen}'))
     if not edits:
         return words
-    # Drop nested edits inside a wider replacement span (e.g. a substitution inside a replaced --parallel= flag).
-    kept = []
-    for s, e, replacement in sorted(edits, key=lambda item: (item[0], -(item[1] - item[0]))):
-        if kept and s >= kept[-1][0] and e <= kept[-1][1] and kept[-1][0] < kept[-1][1]:
-            continue
-        kept.append((s, e, replacement))
-    for s, e, replacement in sorted(kept, reverse=True):
-        script = script[:s] + replacement + script[e:]
-    words[script_idx] = script
+    words[script_idx] = _apply_shell_edits(script, edits)
     maybe_announce(chosen, reason)
+    return words
+
+
+XCRUN_VALUE_OPTIONS = {'--sdk', '--toolchain'}
+XCRUN_QUERY_OPTIONS = {
+    '-f', '--find', '--show-sdk-path', '--show-sdk-version', '--show-sdk-build-version',
+    '--show-sdk-platform-path', '--show-sdk-platform-version', '--show-sdk-platform-build-version',
+    '-h', '--help', '--version',
+}
+XCODEBUILD_TEST_ACTIONS = {'test', 'test-without-building'}
+XCODEBUILD_VALUE_FLAGS = {
+    '-downloadPlatform', '-project', '-target', '-workspace', '-scheme', '-configuration',
+    '-xcconfig', '-arch', '-sdk', '-toolchain', '-destination', '-destination-timeout',
+    '-jobs', '-maximum-concurrent-test-device-destinations',
+    '-maximum-concurrent-test-simulator-destinations',
+    '-parallel-testing-enabled', '-parallel-testing-worker-count',
+    '-maximum-parallel-testing-workers', '-find-executable', '-find-library',
+    '-enableAddressSanitizer', '-enableThreadSanitizer', '-enableUndefinedBehaviorSanitizer',
+    '-resultBundlePath', '-resultStreamPath', '-resultBundleVersion',
+    '-clonedSourcePackagesDirPath', '-derivedDataPath', '-archivePath',
+    '-exportOptionsPlist', '-enableCodeCoverage', '-exportPath',
+    '-localizationPath', '-exportLanguage', '-defaultLanguage',
+    '-xctestrun', '-testProductsPath', '-enablePerformanceTestsDiagnostics',
+    '-testPlan', '-only-testing', '-skip-testing', '-test-timeouts-enabled',
+    '-default-test-execution-time-allowance', '-maximum-test-execution-time-allowance',
+    '-test-iterations', '-test-repetition-relaunch-enabled',
+    '-only-test-configuration', '-skip-test-configuration', '-collect-test-diagnostics',
+    '-testLanguage', '-testRegion', '-test-enumeration-style', '-test-enumeration-format',
+    '-test-enumeration-output-path', '-packageCachePath', '-defaultPackageRegistryURL',
+    '-packageDependencySCMToRegistryTransformation', '-packageFingerprintPolicy',
+    '-packageSigningEntityPolicy', '-authenticationKeyPath', '-authenticationKeyID',
+    '-authenticationKeyIssuerID', '-scmProvider',
+    '-framework', '-library', '-headers', '-output', '-debug-symbols',
+}
+
+
+def _xcodebuild_command_index(words):
+    """Index of `xcodebuild` in a simple command (past env/wrappers and non-query `xcrun`), else None."""
+    i = command_word(words)
+    if i is None or '=' in words[i]:
+        return None
+    name = os.path.basename(words[i])
+    if name == 'xcrun':
+        i += 1
+        while i < len(words) and words[i].startswith('-'):
+            option = words[i]
+            if option == '--':
+                i += 1
+                break
+            if option in XCRUN_QUERY_OPTIONS:
+                return None
+            i += 2 if option in XCRUN_VALUE_OPTIONS else 1
+        if i >= len(words) or '=' in words[i]:
+            return None
+        name = os.path.basename(words[i])
+    return i if name == 'xcodebuild' else None
+
+
+def _plan_xcodebuild_parallel(words):
+    """Return (insert_index, replacements, append_no_at, saw_flag) for an xcodebuild test command, else None."""
+    xcode_idx = _xcodebuild_command_index(words)
+    if xcode_idx is None:
+        return None
+    has_test_action = False
+    saw_flag = False
+    replacements = {}
+    append_no_at = None
+    idx = xcode_idx + 1
+    while idx < len(words):
+        token = words[idx]
+        if token == '-parallel-testing-enabled':
+            saw_flag = True
+            if idx + 1 < len(words):
+                if words[idx + 1] != 'NO':
+                    replacements[idx + 1] = 'NO'
+                idx += 2
+                continue
+            append_no_at = idx
+            idx += 1
+            continue
+        if token.startswith('-parallel-testing-enabled='):
+            saw_flag = True
+            if token.split('=', 1)[1] != 'NO':
+                replacements[idx] = '-parallel-testing-enabled=NO'
+            idx += 1
+            continue
+        if token in XCODEBUILD_VALUE_FLAGS:
+            idx += 2
+            continue
+        if not token.startswith('-') and '=' not in token and token in XCODEBUILD_TEST_ACTIONS:
+            has_test_action = True
+        idx += 1
+    if not has_test_action:
+        return None
+    return xcode_idx + 1, replacements, append_no_at, saw_flag
+
+
+def cap_xcodebuild_test_command(command, *, announce=False):
+    """Enforce `-parallel-testing-enabled NO` on `xcodebuild` `test` / `test-without-building`, else unchanged (#3286)."""
+    words = list(command)
+    env_split_idx = _env_split_option_index(words)
+    if env_split_idx is not None:
+        try:
+            split_words = shlex.split(words[env_split_idx + 1])
+        except ValueError:
+            return words
+        trailing = words[env_split_idx + 2:]
+        combined = split_words + trailing
+        rewritten = cap_xcodebuild_test_command(combined, announce=announce)
+        if rewritten == combined:
+            return words
+        head_len = len(rewritten) - len(trailing)
+        return [*words[:env_split_idx + 1], shlex.join(rewritten[:head_len]), *rewritten[head_len:]]
+
+    def maybe_announce():
+        if announce:
+            print('heavy-gate: xcodebuild -parallel-testing-enabled NO', file=sys.stderr, flush=True)
+
+    script_idx = _shell_script_index(words)
+    if script_idx is None:
+        plan = _plan_xcodebuild_parallel(words)
+        if plan is None:
+            return words
+        insert_index, replacements, append_no_at, saw_flag = plan
+        changed = bool(replacements) or append_no_at is not None or not saw_flag
+        for idx, value in replacements.items():
+            words[idx] = value
+        if append_no_at is not None:
+            words.insert(append_no_at + 1, 'NO')
+        elif not saw_flag:
+            words[insert_index:insert_index] = ['-parallel-testing-enabled', 'NO']
+        if changed:
+            maybe_announce()
+        return words
+
+    script = words[script_idx]
+    targets, unparseable = _collect_shell_targets(script, lambda seg: _plan_xcodebuild_parallel(seg) is not None)
+    if unparseable and re.search(r'\bxcodebuild\b', script) and re.search(r'\btest(?:-without-building)?\b', script):
+        print('heavy-gate: warning: could not parse shell script to enforce xcodebuild -parallel-testing-enabled NO',
+              file=sys.stderr, flush=True)
+    if not targets:
+        return words
+    edits = []
+    for seg in targets:
+        plan = _plan_xcodebuild_parallel([w for w, _, _ in seg])
+        if plan is None:
+            continue
+        insert_index, replacements, append_no_at, saw_flag = plan
+        for idx, value in replacements.items():
+            _, s, e = seg[idx]
+            edits.append((s, e, value))
+        if append_no_at is not None:
+            anchor_end = seg[append_no_at][2]
+            edits.append((anchor_end, anchor_end, ' NO'))
+        elif not saw_flag:
+            anchor_end = seg[insert_index - 1][2]
+            edits.append((anchor_end, anchor_end, ' -parallel-testing-enabled NO'))
+    if not edits:
+        return words
+    words[script_idx] = _apply_shell_edits(script, edits)
+    maybe_announce()
     return words
 
 
@@ -2354,6 +2524,7 @@ def run_gate(args, job):
         own_token = (os.environ.get('HEAVY_GATE_TOKEN') or None) if nested else slots.token
         command = cap_bun_test_command(
             args.command[1:], exclude_token=own_token, extra_active_slots=len(slots.stuck), announce=True)
+        command = cap_xcodebuild_test_command(command, announce=True)
         with children(slots, nested=nested) as processes:
             env = dict(os.environ)
             if not nested:
