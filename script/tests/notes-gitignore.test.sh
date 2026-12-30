@@ -69,5 +69,5 @@ for tracked_note in \
   assert_not_ignored "$tracked_note"
 done
 
-echo "test_notes_gitignore: $pass passed, $fail failed"
+echo "notes-gitignore: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
