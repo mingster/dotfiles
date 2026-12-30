@@ -550,10 +550,98 @@ daily_store_prune() {
     *) round_log "node-modules-store prune exit $rc" ;; # logged only, like the same prune in the weekly cleanup
   esac
 }
-# #3133: prune ephemeral scratch entries under ~/.cache/agent-team/ (older than WRAP_UP_DAILY_SCRATCH_DAYS, default 14)
-# and ~/.node-modules-store/retired/ (older than WRAP_UP_DAILY_RETIRED_DAYS, default 7) as a safety net alongside
-# nm_store_prune (which keeps retired entries 15 minutes by default). Skips symlinks, recent files, active locks/PIDs,
-# and entries held open by running processes.
+# #3133, #3288: prune ephemeral scratch entries under ~/.cache/agent-team/ (older than WRAP_UP_DAILY_SCRATCH_DAYS, default 7),
+# ~/.node-modules-store/retired/ (older than WRAP_UP_DAILY_RETIRED_DAYS, default 7), and allowlisted agent/browser/gradle
+# cache dirs. Skips symlinks, recent files, active locks/PIDs, protected paths, and entries held open by running processes.
+scratch_ttl_days() { # <value> <default>
+  case "$1" in ''|0*|*[!0-9]*) printf '%s\n' "$2" ;; *) printf '%s\n' "$1" ;; esac
+}
+scratch_lsof_init() {
+  if [ -z "${lsof_bin+x}" ]; then
+    lsof_bin=${WRAP_UP_LSOF:-${NM_STORE_LSOF:-lsof}}
+    if [ -z "${WRAP_UP_LSOF:-}${NM_STORE_LSOF:-}" ] && ! command -v "$lsof_bin" >/dev/null 2>&1 && [ -x /usr/sbin/lsof ]; then
+      lsof_bin=/usr/sbin/lsof
+    fi
+  fi
+  : "${open:=}" "${listed:=}"
+}
+scratch_validate_root() { # <root>: 0 when real dir under $HOME, 3 when absent/non-dir, 2 when refused
+  local root=${1%/} link
+  [ -e "$root" ] || [ -L "$root" ] || return 3
+  case "$root/" in
+    */../*|*/./*|*//*) echo "Skip $root: not a plain path"; return 2 ;;
+    "${HOME%/}"/?*) ;;
+    *) echo "Skip $root: not under $HOME"; return 2 ;;
+  esac
+  if link=$(scratch_path_link "$root"); then echo "Skip $root: $link is a link"; return 2; fi
+  [ -d "$root" ] || return 3
+  return 0
+}
+scratch_open_under() { # <real_root> <lsof -Fn output>
+  [ -n "$2" ] || return 0
+  awk -v r="$1" 'substr($0, 1, 1) == "n" { p = substr($0, 2); if (p == r || index(p, r "/") == 1) print }' <<< "$2"
+}
+scratch_load_open_arr() { # <real_root> <lsof -Fn output>: populates caller's dir_open_arr (paths without leading 'n')
+  local line
+  dir_open_arr=()
+  [ -n "$2" ] || return 0
+  while IFS= read -r line; do
+    [ -n "$line" ] && dir_open_arr+=("$line")
+  done < <(awk -v r="$1" 'substr($0, 1, 1) == "n" { p = substr($0, 2); if (p == r || index(p, r "/") == 1) print p }' <<< "$2")
+}
+scratch_in_open_arr() { # <real_path> (reads caller's dir_open_arr): 0 when in use
+  local target=$1 p
+  for p in ${dir_open_arr[@]+"${dir_open_arr[@]}"}; do
+    case "$p" in "$target"|"$target"/*) return 0 ;; esac
+  done
+  return 1
+}
+scratch_scan_aged_dirs() { # <root> <mins> <check_locks:0|1> <dir...>: sets skip_dirs_set and skip_dirs_ok (0|1)
+  local root=${1%/} mins=$2 check_locks=$3
+  shift 3
+  local i=0 n=$# chunk=() path rel child base rc=0 chunk_rc
+  skip_dirs_set=$'\n'
+  skip_dirs_ok=1
+  [ "$n" -gt 0 ] || return 0
+  while [ "$i" -lt "$n" ]; do
+    chunk=("${@:$((i + 1)):200}")
+    i=$((i + 200))
+    chunk_rc=1
+    if [ "$check_locks" = 1 ]; then
+      while IFS= read -r -d '' path; do
+        case "$path" in
+          __FIND_RC__=*) chunk_rc=${path#__FIND_RC__=}; continue ;;
+        esac
+        rel=${path#"$root"/}
+        child=${rel%%/*}
+        case "$skip_dirs_set" in *$'\n'"$child"$'\n'*) continue ;; esac
+        base=${path##*/}
+        case "$base" in
+          *.lock|.lock|*.pid|.lock-*|SingletonLock)
+            if [ -n "$(find "$path" -maxdepth 0 ! -mmin "+$mins" 2>/dev/null)" ] \
+              || { ! scratch_is_pkg_lockfile "$base" && scratch_lock_file_active "$path"; }; then
+              skip_dirs_set+="$child"$'\n'
+            fi ;;
+          *)
+            skip_dirs_set+="$child"$'\n' ;;
+        esac
+      done < <({ find "${chunk[@]}" -mindepth 1 \( ! -mmin "+$mins" -o -type f \( -name '*.lock' -o -name '.lock' -o -name '*.pid' \) -o -type d -name '.lock-*' -o -type l -name 'SingletonLock' \) -print0 2>/dev/null; printf '__FIND_RC__=%d\0' "$?"; })
+    else
+      while IFS= read -r -d '' path; do
+        case "$path" in
+          __FIND_RC__=*) chunk_rc=${path#__FIND_RC__=}; continue ;;
+        esac
+        rel=${path#"$root"/}
+        child=${rel%%/*}
+        case "$skip_dirs_set" in *$'\n'"$child"$'\n'*) continue ;; esac
+        skip_dirs_set+="$child"$'\n'
+      done < <({ find "${chunk[@]}" -mindepth 1 ! -mmin "+$mins" -print0 2>/dev/null; printf '__FIND_RC__=%d\0' "$?"; })
+    fi
+    [ "$chunk_rc" -eq 0 ] || rc=1
+  done
+  [ "$rc" -eq 0 ] || skip_dirs_ok=0
+  return 0
+}
 scratch_path_link() { # <path under $HOME>: prints the first symlink among $HOME, each folder down, and the path
   local cur=${HOME%/} rel=${1#"${HOME%/}"/}
   while :; do
@@ -667,7 +755,7 @@ daily_scratch_prune_item() { # <item> <root> <days> <dry> <check_locks> (uses ca
   if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; fi
 }
 # #3154: treat ~/.cache/agent-team/walks/ as a container: keep walks/, archive/, slot-*/, and slot-*/.claude/,
-# while pruning expired items (>14d) inside walks/archive/, expired non-.claude entries inside walks/slot-*/, and loose files.
+# while pruning expired items (>7d default) inside walks/archive/, expired non-.claude entries inside walks/slot-*/, and loose files.
 daily_scratch_prune_walks() { # <walks_dir> <root> <days> <dry> <check_locks> (uses caller's lsof_bin, open, listed, refused, failed)
   local walks=$1 root=$2 days=$3 dry=$4 check_locks=$5 entry base child cbase
   for entry in "$walks"/* "$walks"/.[!.]*; do
@@ -697,19 +785,11 @@ daily_scratch_prune_walks() { # <walks_dir> <root> <days> <dry> <check_locks> (u
   done
 }
 daily_scratch_prune_dir() { # <dry:0|1> <root> <days> <skip_containers:0|1>
-  local dry=$1 root=${2%/} days=$3 skip_containers=$4 link path item base failed=0 refused=0
-  local lsof_bin=${WRAP_UP_LSOF:-${NM_STORE_LSOF:-lsof}} open='' listed='' check_locks=$skip_containers
-  if [ -z "${WRAP_UP_LSOF:-}${NM_STORE_LSOF:-}" ] && ! command -v "$lsof_bin" >/dev/null 2>&1 && [ -x /usr/sbin/lsof ]; then
-    lsof_bin=/usr/sbin/lsof
-  fi
-  [ -e "$root" ] || [ -L "$root" ] || return 0
-  case "$root/" in
-    */../*|*/./*|*//*) echo "Skip $root: not a plain path"; return 2 ;;
-    "${HOME%/}"/?*) ;;
-    *) echo "Skip $root: not under $HOME"; return 2 ;;
-  esac
-  if link=$(scratch_path_link "$root"); then echo "Skip $root: $link is a link"; return 2; fi
-  [ -d "$root" ] || return 0
+  local dry=$1 root=${2%/} days=$3 skip_containers=$4 path item base failed=0 refused=0 vrc=0
+  local check_locks=$skip_containers
+  scratch_lsof_init
+  scratch_validate_root "$root" || vrc=$?
+  if [ "$vrc" -eq 3 ]; then return 0; elif [ "$vrc" -ne 0 ]; then return "$vrc"; fi
   for path in "$root"/* "$root"/.[!.]*; do
     [ -e "$path" ] || [ -L "$path" ] || continue
     base=${path##*/}
@@ -735,7 +815,7 @@ daily_scratch_prune_dir() { # <dry:0|1> <root> <days> <skip_containers:0|1>
   [ "$failed" = 0 ] || return 1
   [ "$refused" = 0 ] || return 2
 }
-# #3152: shared lsof loader and legacy ~/.claude/state/screenshots/ + muggle walk-slot transcript pruning.
+# #3152: shared lsof loader and legacy ~/.claude/state/screenshots/ + Claude transcript pruning.
 scratch_require_lsof() { # (uses caller's lsof_bin, open, listed): 0 when open list loaded, 1 when unavailable
   if [ -z "$listed" ]; then
     if [ -n "$lsof_bin" ] && command -v "$lsof_bin" >/dev/null 2>&1 \
@@ -801,19 +881,10 @@ daily_scratch_prune_legacy_node() { # <item> <root> <days> <dry> (uses caller's 
   fi
 }
 daily_scratch_prune_legacy_dir() { # <dry:0|1> <root> <days>
-  local dry=$1 root=${2%/} days=$3 link path failed=0 refused=0 removed=0
-  local lsof_bin=${WRAP_UP_LSOF:-${NM_STORE_LSOF:-lsof}} open='' listed=''
-  if [ -z "${WRAP_UP_LSOF:-}${NM_STORE_LSOF:-}" ] && ! command -v "$lsof_bin" >/dev/null 2>&1 && [ -x /usr/sbin/lsof ]; then
-    lsof_bin=/usr/sbin/lsof
-  fi
-  [ -e "$root" ] || [ -L "$root" ] || return 0
-  case "$root/" in
-    */../*|*/./*|*//*) echo "Skip $root: not a plain path"; return 2 ;;
-    "${HOME%/}"/?*) ;;
-    *) echo "Skip $root: not under $HOME"; return 2 ;;
-  esac
-  if link=$(scratch_path_link "$root"); then echo "Skip $root: $link is a link"; return 2; fi
-  [ -d "$root" ] || return 0
+  local dry=$1 root=${2%/} days=$3 path failed=0 refused=0 removed=0 vrc=0
+  scratch_lsof_init
+  scratch_validate_root "$root" || vrc=$?
+  if [ "$vrc" -eq 3 ]; then return 0; elif [ "$vrc" -ne 0 ]; then return "$vrc"; fi
   for path in "$root"/* "$root"/.[!.]*; do
     daily_scratch_prune_legacy_node "$path" "$root" "$days" "$dry"
   done
@@ -846,107 +917,591 @@ is_muggle_project_slug() { # <dir_basename> <home_slug> [real_home_slug]
   esac
   return 1
 }
-daily_muggle_transcript_prune_dir() { # <dry:0|1> <projects_root> <days>
-  local dry=$1 root=${2%/} days=$3 link home_slug real_home real_home_slug slot_dir slug item comp comp_base comp_has_link rc
-  local failed=0 refused=0 lsof_bin=${WRAP_UP_LSOF:-${NM_STORE_LSOF:-lsof}} open='' listed=''
-  if [ -z "${WRAP_UP_LSOF:-}${NM_STORE_LSOF:-}" ] && ! command -v "$lsof_bin" >/dev/null 2>&1 && [ -x /usr/sbin/lsof ]; then
-    lsof_bin=/usr/sbin/lsof
-  fi
-  [ -e "$root" ] || [ -L "$root" ] || return 0
-  case "$root/" in
-    */../*|*/./*|*//*) echo "Skip $root: not a plain path"; return 2 ;;
-    "${HOME%/}"/?*) ;;
-    *) echo "Skip $root: not under $HOME"; return 2 ;;
-  esac
-  if link=$(scratch_path_link "$root"); then echo "Skip $root: $link is a link"; return 2; fi
-  [ -d "$root" ] || return 0
+daily_claude_transcript_prune_dir() { # <dry:0|1> <projects_root> <muggle_days> <claude_days>
+  local dry=$1 root=${2%/} muggle_days=$3 claude_days=$4
+  local home_slug real_home real_home_slug real_root root_open_loaded=0
+  local dir_open_arr=() muggle_dirs=() items=()
+  local proj_dir slug days mins muggle_mins claude_mins item item_real comp comp_base comp_real comp_has_link rc vrc=0
+  local failed=0 refused=0
+  scratch_lsof_init
+  scratch_validate_root "$root" || vrc=$?
+  if [ "$vrc" -eq 3 ]; then return 0; elif [ "$vrc" -ne 0 ]; then return "$vrc"; fi
   home_slug=$(claude_project_slug "$HOME")
   real_home=$(real "$HOME")
   real_home_slug=''
   [ "$real_home" = "${HOME%/}" ] || real_home_slug=$(claude_project_slug "$real_home")
-  for slot_dir in "$root"/*; do
-    [ -e "$slot_dir" ] || [ -L "$slot_dir" ] || continue
-    slug=${slot_dir##*/}
-    is_muggle_project_slug "$slug" "$home_slug" "$real_home_slug" || continue
-    if [ -L "$slot_dir" ]; then echo "skip $slot_dir (symlink)"; refused=1; continue; fi
-    [ -d "$slot_dir" ] || continue
-    if [ ! -r "$slot_dir" ] || [ ! -x "$slot_dir" ]; then echo "skip $slot_dir (unreadable)"; refused=1; continue; fi
-    for item in "$slot_dir"/*.jsonl; do
-      [ -e "$item" ] || [ -L "$item" ] || continue
-      if [ -L "$item" ]; then echo "skip $item (symlink)"; refused=1; continue; fi
-      [ -f "$item" ] || continue
-      scratch_entry_older "$item" "$days" || continue
-      comp=${item%.jsonl}
-      comp_base=${comp##*/}
-      if [ "$comp_base" != memory ] && [ -d "$comp" ] && [ ! -L "$comp" ]; then
-        scratch_entry_older "$comp" "$days" || continue
-      fi
-      if ! scratch_require_lsof; then echo "skip $item (cannot list open files)"; refused=1; continue; fi
-      if scratch_in_use "$item" "$open"; then echo "skip $item (in use)"; continue; fi
-      if [ "$comp_base" != memory ] && [ -d "$comp" ] && [ ! -L "$comp" ] && scratch_in_use "$comp" "$open"; then
+  real_root=$(real "$root")
+  muggle_mins=$((muggle_days * 1440))
+  claude_mins=$((claude_days * 1440))
+  for proj_dir in "$root"/*; do
+    [ -e "$proj_dir" ] || [ -L "$proj_dir" ] || continue
+    if [ -L "$proj_dir" ]; then echo "skip $proj_dir (symlink)"; refused=1; continue; fi
+    [ -d "$proj_dir" ] || continue
+    if [ ! -r "$proj_dir" ] || [ ! -x "$proj_dir" ]; then echo "skip $proj_dir (unreadable)"; refused=1; continue; fi
+    slug=${proj_dir##*/}
+    if is_muggle_project_slug "$slug" "$home_slug" "$real_home_slug"; then
+      muggle_dirs+=("$proj_dir")
+    fi
+  done
+  # Pass 1: muggle walk slots (usually 0 to 6 dirs) at muggle_days TTL.
+  if [ "${#muggle_dirs[@]}" -gt 0 ]; then
+    while IFS= read -r -d '' item; do
+      items+=("$item")
+    done < <(find "${muggle_dirs[@]}" -mindepth 1 -maxdepth 1 -name '*.jsonl' -mmin "+$muggle_mins" -print0 2>/dev/null)
+  fi
+  # Pass 2: one bulk find for all non-muggle project dirs at claude_days TTL.
+  while IFS= read -r -d '' item; do
+    proj_dir=${item%/*}
+    [ ! -L "$proj_dir" ] || continue
+    slug=${proj_dir##*/}
+    is_muggle_project_slug "$slug" "$home_slug" "$real_home_slug" && continue
+    items+=("$item")
+  done < <(find "$root" -mindepth 2 -maxdepth 2 -name '*.jsonl' -mmin "+$claude_mins" -print0 2>/dev/null)
+  for item in ${items[@]+"${items[@]}"}; do
+    [ -e "$item" ] || [ -L "$item" ] || continue
+    if [ -L "$item" ]; then echo "skip $item (symlink)"; refused=1; continue; fi
+    [ -f "$item" ] || continue
+    proj_dir=${item%/*}
+    slug=${proj_dir##*/}
+    if is_muggle_project_slug "$slug" "$home_slug" "$real_home_slug"; then
+      days=$muggle_days
+    else
+      days=$claude_days
+    fi
+    comp=${item%.jsonl}
+    comp_base=${comp##*/}
+    if [ "$comp_base" != memory ] && [ -d "$comp" ] && [ ! -L "$comp" ]; then
+      scratch_entry_older "$comp" "$days" || continue
+    fi
+    if ! scratch_require_lsof; then echo "skip $item (cannot list open files)"; refused=1; continue; fi
+    if [ "$root_open_loaded" = 0 ]; then
+      scratch_load_open_arr "$real_root" "$open"
+      root_open_loaded=1
+    fi
+    item_real="$real_root/$slug/${item##*/}"
+    if scratch_in_open_arr "$item_real"; then echo "skip $item (in use)"; continue; fi
+    if [ "$comp_base" != memory ] && [ -d "$comp" ] && [ ! -L "$comp" ]; then
+      comp_real="$real_root/$slug/$comp_base"
+      if scratch_in_open_arr "$comp_real"; then
         echo "skip $item (in use)"
         continue
       fi
-      comp_has_link=0
-      if [ "$comp_base" != memory ] && [ -d "$comp" ] && [ ! -L "$comp" ] && [ -n "$(find "$comp" -type l -print -quit 2>/dev/null)" ]; then
-        comp_has_link=1
+    fi
+    comp_has_link=0
+    if [ "$comp_base" != memory ] && [ -d "$comp" ] && [ ! -L "$comp" ] && [ -n "$(find "$comp" -type l -print -quit 2>/dev/null)" ]; then
+      comp_has_link=1
+    fi
+    if [ "$dry" = 1 ]; then
+      echo "would remove $item"
+      if [ "$comp_base" != memory ] && [ -d "$comp" ] && [ ! -L "$comp" ]; then
+        if [ "$comp_has_link" = 1 ]; then echo "skip $comp (contains symlink)"; refused=1
+        else echo "would remove $comp"; fi
       fi
-      if [ "$dry" = 1 ]; then
-        echo "would remove $item"
-        if [ "$comp_base" != memory ] && [ -d "$comp" ] && [ ! -L "$comp" ]; then
-          if [ "$comp_has_link" = 1 ]; then echo "skip $comp (contains symlink)"; refused=1
-          else echo "would remove $comp"; fi
+      continue
+    fi
+    rc=0
+    guarded_scratch_entry_rm "$item" "$proj_dir" || rc=$?
+    if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; continue; fi
+    if [ "$comp_base" != memory ] && [ -d "$comp" ] && [ ! -L "$comp" ]; then
+      if [ "$comp_has_link" = 1 ]; then
+        echo "skip $comp (contains symlink)"
+        refused=1
+      else
+        rc=0
+        guarded_scratch_entry_rm "$comp" "$proj_dir" || rc=$?
+        if [ "$rc" = 0 ]; then echo "remove $comp"; else echo "could not remove $comp"; failed=1; fi
+      fi
+    fi
+  done
+  [ "$failed" = 0 ] || return 1
+  [ "$refused" = 0 ] || return 2
+}
+# #3288: generic aged-entry pruner for allowlisted cache/artifact subdirs (fail-closed on lsof and symlinks).
+daily_aged_entries_prune_dir() { # <dry:0|1> <root> <days> [check_locks:0|1] [descend_one:0|1] [reuse_open:0|1]
+  local dry=$1 root=${2%/} days=$3 check_locks=${4:-1} descend_one=${5:-0} reuse_open=${6:-0}
+  local vrc=0 rc=0 failed=0 refused=0 mins real_root dir_open_loaded=$reuse_open
+  local aged_items=() aged_dirs=()
+  local skip_dirs_set=$'\n' skip_dirs_ok=1
+  local item base item_real had_children sub_rc rel parent
+  if [ "$reuse_open" = 0 ]; then local dir_open_arr=(); fi
+  scratch_lsof_init
+  scratch_validate_root "$root" || vrc=$?
+  if [ "$vrc" -eq 3 ]; then return 0; elif [ "$vrc" -ne 0 ]; then return "$vrc"; fi
+  if [ ! -r "$root" ] || [ ! -x "$root" ]; then echo "skip $root (unreadable)"; return 2; fi
+  mins=$((days * 1440))
+  real_root=$(real "$root")
+  if [ "$descend_one" = 1 ]; then
+    local aged_top_set=$'\n' aged_parent_set=$'\n'
+    while IFS= read -r -d '' item; do
+      [ -e "$item" ] || [ -L "$item" ] || continue
+      if [ ! -L "$item" ] && [ -d "$item" ]; then aged_dirs+=("$item"); fi
+      aged_top_set+="${item##*/}"$'\n'
+    done < <(find "$root" -mindepth 1 -maxdepth 1 -mmin "+$mins" -print0 2>/dev/null)
+    while IFS= read -r -d '' item; do
+      rel=${item#"$root"/}
+      parent=${rel%%/*}
+      case "$aged_parent_set" in *$'\n'"$parent"$'\n'*) ;; *) aged_parent_set+="$parent"$'\n' ;; esac
+    done < <(find "$root" -mindepth 2 -maxdepth 2 -mmin "+$mins" -print0 2>/dev/null)
+    if [ "${#aged_dirs[@]}" -gt 0 ]; then
+      scratch_scan_aged_dirs "$root" "$mins" "$check_locks" "${aged_dirs[@]}"
+    fi
+    for item in "$root"/* "$root"/.[!.]*; do
+      [ -e "$item" ] || [ -L "$item" ] || continue
+      if [ -L "$item" ]; then echo "skip $item (symlink)"; refused=1; continue; fi
+      base=${item##*/}
+      if [ -d "$item" ]; then
+        if [ ! -r "$item" ] || [ ! -x "$item" ]; then echo "skip $item (unreadable)"; refused=1; continue; fi
+        local whole_ok=0
+        case "$aged_top_set" in
+          *$'\n'"$base"$'\n'*)
+            if [ "$skip_dirs_ok" = 1 ]; then
+              case "$skip_dirs_set" in *$'\n'"$base"$'\n'*) ;; *) whole_ok=1 ;; esac
+            elif scratch_entry_older "$item" "$days" && { [ "$check_locks" = 0 ] || ! scratch_lock_active "$item"; }; then
+              whole_ok=1
+            fi ;;
+        esac
+        if [ "$whole_ok" = 1 ]; then
+          if [ "$check_locks" = 1 ] && scratch_dir_has_direct_lock "$item"; then echo "skip $item (active lock)"; continue; fi
+          if ! scratch_require_lsof; then echo "skip $item (cannot list open files)"; refused=1; continue; fi
+          if [ "$dir_open_loaded" = 0 ]; then scratch_load_open_arr "$real_root" "$open"; dir_open_loaded=1; fi
+          item_real="$real_root/$base"
+          if ! scratch_in_open_arr "$item_real"; then
+            if [ "$dry" = 1 ]; then echo "would remove $item"; continue; fi
+            rc=0; guarded_scratch_entry_rm "$item" "$root" || rc=$?
+            if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; fi
+            continue
+          fi
+        fi
+        case "$aged_parent_set" in *$'\n'"$base"$'\n'*) ;; *) continue ;; esac
+        if [ "$check_locks" = 1 ] && scratch_dir_has_direct_lock "$item"; then echo "skip $item (active lock)"; continue; fi
+        if ! scratch_require_lsof; then echo "skip $item (cannot list open files)"; refused=1; continue; fi
+        if [ "$dir_open_loaded" = 0 ]; then scratch_load_open_arr "$real_root" "$open"; dir_open_loaded=1; fi
+        had_children=1
+        sub_rc=0
+        daily_aged_entries_prune_dir "$dry" "$item" "$days" "$check_locks" 0 1 || sub_rc=$?
+        if [ "$sub_rc" = 1 ]; then failed=1; elif [ "$sub_rc" = 2 ]; then refused=1; fi
+        if [ "$dry" = 0 ] && [ "$had_children" = 1 ]; then
+          item_real="$real_root/$base"
+          if ! scratch_in_open_arr "$item_real"; then
+            guarded_scratch_rmdir "$item" "$root" 2>/dev/null || true
+          fi
         fi
         continue
       fi
-      rc=0
-      guarded_scratch_entry_rm "$item" "$slot_dir" || rc=$?
-      if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; continue; fi
-      if [ "$comp_base" != memory ] && [ -d "$comp" ] && [ ! -L "$comp" ]; then
-        if [ "$comp_has_link" = 1 ]; then
-          echo "skip $comp (contains symlink)"
-          refused=1
+      case "$aged_top_set" in *$'\n'"$base"$'\n'*) ;; *) continue ;; esac
+      if [ "$check_locks" = 1 ] && scratch_lock_active "$item"; then echo "skip $item (active lock)"; continue; fi
+      if ! scratch_require_lsof; then echo "skip $item (cannot list open files)"; refused=1; continue; fi
+      if [ "$dir_open_loaded" = 0 ]; then scratch_load_open_arr "$real_root" "$open"; dir_open_loaded=1; fi
+      item_real="$real_root/$base"
+      if scratch_in_open_arr "$item_real"; then echo "skip $item (in use)"; continue; fi
+      if [ "$dry" = 1 ]; then echo "would remove $item"; continue; fi
+      rc=0; guarded_scratch_entry_rm "$item" "$root" || rc=$?
+      if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; fi
+    done
+  else
+    while IFS= read -r -d '' item; do
+      [ -e "$item" ] || [ -L "$item" ] || continue
+      aged_items+=("$item")
+      if [ ! -L "$item" ] && [ -d "$item" ]; then aged_dirs+=("$item"); fi
+    done < <(find "$root" -mindepth 1 -maxdepth 1 -mmin "+$mins" -print0 2>/dev/null)
+    if [ "${#aged_dirs[@]}" -gt 0 ]; then
+      scratch_scan_aged_dirs "$root" "$mins" "$check_locks" "${aged_dirs[@]}"
+    fi
+    for item in ${aged_items[@]+"${aged_items[@]}"}; do
+      if [ -L "$item" ]; then echo "skip $item (symlink)"; refused=1; continue; fi
+      base=${item##*/}
+      if [ -d "$item" ]; then
+        if [ "$skip_dirs_ok" = 1 ]; then
+          case "$skip_dirs_set" in *$'\n'"$base"$'\n'*) continue ;; esac
         else
-          rc=0
-          guarded_scratch_entry_rm "$comp" "$slot_dir" || rc=$?
-          if [ "$rc" = 0 ]; then echo "remove $comp"; else echo "could not remove $comp"; failed=1; fi
+          scratch_entry_older "$item" "$days" || continue
+          if [ "$check_locks" = 1 ] && scratch_lock_active "$item"; then echo "skip $item (active lock)"; continue; fi
         fi
+      elif [ "$check_locks" = 1 ] && scratch_lock_active "$item"; then
+        echo "skip $item (active lock)"; continue
       fi
+      if ! scratch_require_lsof; then echo "skip $item (cannot list open files)"; refused=1; continue; fi
+      if [ "$dir_open_loaded" = 0 ]; then scratch_load_open_arr "$real_root" "$open"; dir_open_loaded=1; fi
+      item_real="$real_root/$base"
+      if scratch_in_open_arr "$item_real"; then echo "skip $item (in use)"; continue; fi
+      if [ "$dry" = 1 ]; then echo "would remove $item"; continue; fi
+      rc=0; guarded_scratch_entry_rm "$item" "$root" || rc=$?
+      if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; fi
+    done
+  fi
+  [ "$failed" = 0 ] || return 1
+  [ "$refused" = 0 ] || return 2
+}
+# #3288: prune ONLY allowlisted Chromium cache subdirs inside a browser profile when the profile is idle.
+# Preserves Cookies, Preferences, Local Storage, auth, Extensions, and Local State.
+daily_browser_profile_cache_prune_dir() { # <dry:0|1> <profile_root>
+  local dry=$1 root=${2%/} vrc=0 rc=0 failed=0 refused=0 real_root prof_open
+  local base_dir name target
+  local candidates=()
+  scratch_lsof_init
+  scratch_validate_root "$root" || vrc=$?
+  if [ "$vrc" -eq 3 ]; then return 0; elif [ "$vrc" -ne 0 ]; then return "$vrc"; fi
+  if [ ! -r "$root" ] || [ ! -x "$root" ]; then echo "skip $root (unreadable)"; return 2; fi
+  if [ -L "$root/SingletonLock" ] && scratch_lock_file_active "$root/SingletonLock"; then
+    echo "skip $root (active browser profile)"
+    return 0
+  fi
+  for base_dir in "$root" "$root"/*; do
+    if [ "$base_dir" != "$root" ]; then
+      [ -e "$base_dir" ] || [ -L "$base_dir" ] || continue
+      if [ -L "$base_dir" ]; then continue; fi
+      [ -d "$base_dir" ] || continue
+    fi
+    for name in 'Cache' 'Code Cache' 'GPUCache' 'GrShaderCache' 'ShaderCache' 'Service Worker/CacheStorage'; do
+      if [ "$name" = 'Service Worker/CacheStorage' ] && [ -L "$base_dir/Service Worker" ]; then
+        echo "skip $base_dir/Service Worker (symlink)"
+        refused=1
+        continue
+      fi
+      target="$base_dir/$name"
+      [ -e "$target" ] || [ -L "$target" ] || continue
+      candidates+=("$target")
+    done
+  done
+  if [ "${#candidates[@]}" -eq 0 ]; then
+    [ "$refused" = 0 ] || return 2
+    return 0
+  fi
+  if ! scratch_require_lsof; then echo "skip $root (cannot list open files)"; return 2; fi
+  real_root=$(real "$root")
+  prof_open=$(scratch_open_under "$real_root" "$open")
+  if [ -n "$prof_open" ]; then
+    echo "skip $root (in use)"
+    return 0
+  fi
+  for target in "${candidates[@]}"; do
+    if [ -L "$target" ]; then echo "skip $target (symlink)"; refused=1; continue; fi
+    [ -d "$target" ] || continue
+    if [ "$dry" = 1 ]; then echo "would remove $target"; continue; fi
+    rc=0; guarded_scratch_entry_rm "$target" "$root" || rc=$?
+    if [ "$rc" = 0 ]; then echo "remove $target"; else echo "could not remove $target"; failed=1; fi
+  done
+  [ "$failed" = 0 ] || return 1
+  [ "$refused" = 0 ] || return 2
+}
+# #3288: prune aged entries in ~/.gemini/antigravity-cli/{conversations,brain,log} only.
+daily_gemini_prune_dir() { # <dry:0|1> <cli_root> <days>
+  local dry=$1 root=${2%/} days=$3 vrc=0 sub rc failed=0 refused=0
+  scratch_lsof_init
+  scratch_validate_root "$root" || vrc=$?
+  if [ "$vrc" -eq 3 ]; then return 0; elif [ "$vrc" -ne 0 ]; then return "$vrc"; fi
+  for sub in conversations brain log; do
+    [ -e "$root/$sub" ] || [ -L "$root/$sub" ] || continue
+    rc=0; daily_aged_entries_prune_dir "$dry" "$root/$sub" "$days" 1 0 || rc=$?
+    if [ "$rc" = 1 ]; then failed=1; elif [ "$rc" = 2 ]; then refused=1; fi
+  done
+  [ "$failed" = 0 ] || return 1
+  [ "$refused" = 0 ] || return 2
+}
+is_grok_daemon_protected_name() { # <basename>
+  case "$1" in
+    *auth*|*config*|*.toml|*.lock|*.pid|*.sock|*.db|*.db-*|*.sqlite*|*.key|*.pem|*.token) return 0 ;;
+  esac
+  return 1
+}
+is_grok_daemon_log_or_temp() { # <basename>
+  is_grok_daemon_protected_name "$1" && return 1
+  case "$1" in
+    *.log|*.log.*|*.out|*.err|*.tmp|*.temp|*.bak|*.dmp|*.core|*.trace|*.gz|tmp-*|temp-*) return 0 ;;
+  esac
+  return 1
+}
+daily_grok_daemon_prune_dir() { # <dry:0|1> <daemon_dir> <days>
+  local dry=$1 root=${2%/} days=$3 vrc=0 rc=0 failed=0 refused=0 mins real_root dir_open_loaded=0
+  local dir_open_arr=() aged_items=() aged_dirs=() skip_dirs_set=$'\n' skip_dirs_ok=1
+  local item base item_real sub sub_dir sub_real
+  scratch_lsof_init
+  scratch_validate_root "$root" || vrc=$?
+  if [ "$vrc" -eq 3 ]; then return 0; elif [ "$vrc" -ne 0 ]; then return "$vrc"; fi
+  if [ ! -r "$root" ] || [ ! -x "$root" ]; then echo "skip $root (unreadable)"; return 2; fi
+  mins=$((days * 1440))
+  real_root=$(real "$root")
+  while IFS= read -r -d '' item; do
+    [ -e "$item" ] || [ -L "$item" ] || continue
+    base=${item##*/}
+    is_grok_daemon_log_or_temp "$base" || continue
+    if [ -L "$item" ]; then echo "skip $item (symlink)"; refused=1; continue; fi
+    [ -f "$item" ] || continue
+    if ! scratch_require_lsof; then echo "skip $item (cannot list open files)"; refused=1; continue; fi
+    if [ "$dir_open_loaded" = 0 ]; then scratch_load_open_arr "$real_root" "$open"; dir_open_loaded=1; fi
+    item_real="$real_root/$base"
+    if scratch_in_open_arr "$item_real"; then echo "skip $item (in use)"; continue; fi
+    if [ "$dry" = 1 ]; then echo "would remove $item"; continue; fi
+    rc=0; guarded_scratch_entry_rm "$item" "$root" || rc=$?
+    if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; fi
+  done < <(find "$root" -mindepth 1 -maxdepth 1 -mmin "+$mins" -print0 2>/dev/null)
+  for sub in logs log tmp temp cache crashes sessions; do
+    sub_dir="$root/$sub"
+    [ -e "$sub_dir" ] || [ -L "$sub_dir" ] || continue
+    if [ -L "$sub_dir" ]; then echo "skip $sub_dir (symlink)"; refused=1; continue; fi
+    [ -d "$sub_dir" ] && [ -r "$sub_dir" ] && [ -x "$sub_dir" ] || continue
+    sub_real=$(real "$sub_dir")
+    aged_items=(); aged_dirs=(); skip_dirs_set=$'\n'; skip_dirs_ok=1
+    while IFS= read -r -d '' item; do
+      [ -e "$item" ] || [ -L "$item" ] || continue
+      aged_items+=("$item")
+      if [ ! -L "$item" ] && [ -d "$item" ]; then aged_dirs+=("$item"); fi
+    done < <(find "$sub_dir" -mindepth 1 -maxdepth 1 -mmin "+$mins" -print0 2>/dev/null)
+    if [ "${#aged_dirs[@]}" -gt 0 ]; then
+      scratch_scan_aged_dirs "$sub_dir" "$mins" 1 "${aged_dirs[@]}"
+    fi
+    for item in ${aged_items[@]+"${aged_items[@]}"}; do
+      base=${item##*/}
+      is_grok_daemon_protected_name "$base" && continue
+      if [ -L "$item" ]; then echo "skip $item (symlink)"; refused=1; continue; fi
+      if [ -d "$item" ]; then
+        if [ "$skip_dirs_ok" = 1 ]; then
+          case "$skip_dirs_set" in *$'\n'"$base"$'\n'*) continue ;; esac
+        else
+          scratch_entry_older "$item" "$days" || continue
+          if scratch_lock_active "$item"; then echo "skip $item (active lock)"; continue; fi
+        fi
+      elif scratch_lock_active "$item"; then
+        echo "skip $item (active lock)"; continue
+      fi
+      if ! scratch_require_lsof; then echo "skip $item (cannot list open files)"; refused=1; continue; fi
+      if [ "$dir_open_loaded" = 0 ]; then scratch_load_open_arr "$real_root" "$open"; dir_open_loaded=1; fi
+      item_real="$sub_real/$base"
+      if scratch_in_open_arr "$item_real"; then echo "skip $item (in use)"; continue; fi
+      if [ "$dry" = 1 ]; then echo "would remove $item"; continue; fi
+      rc=0; guarded_scratch_entry_rm "$item" "$sub_dir" || rc=$?
+      if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; fi
     done
   done
   [ "$failed" = 0 ] || return 1
   [ "$refused" = 0 ] || return 2
 }
+# #3288: prune aged entries in ~/.grok/{sessions,downloads} and log/temp files in agent-host-daemon/.
+daily_grok_prune_dir() { # <dry:0|1> <grok_dir> <days>
+  local dry=$1 root=${2%/} days=$3 vrc=0 rc failed=0 refused=0
+  scratch_lsof_init
+  scratch_validate_root "$root" || vrc=$?
+  if [ "$vrc" -eq 3 ]; then return 0; elif [ "$vrc" -ne 0 ]; then return "$vrc"; fi
+  if [ -e "$root/sessions" ] || [ -L "$root/sessions" ]; then
+    rc=0; daily_aged_entries_prune_dir "$dry" "$root/sessions" "$days" 1 1 || rc=$?
+    if [ "$rc" = 1 ]; then failed=1; elif [ "$rc" = 2 ]; then refused=1; fi
+  fi
+  if [ -e "$root/downloads" ] || [ -L "$root/downloads" ]; then
+    rc=0; daily_aged_entries_prune_dir "$dry" "$root/downloads" "$days" 1 0 || rc=$?
+    if [ "$rc" = 1 ]; then failed=1; elif [ "$rc" = 2 ]; then refused=1; fi
+  fi
+  if [ -e "$root/agent-host-daemon" ] || [ -L "$root/agent-host-daemon" ]; then
+    rc=0; daily_grok_daemon_prune_dir "$dry" "$root/agent-host-daemon" "$days" || rc=$?
+    if [ "$rc" = 1 ]; then failed=1; elif [ "$rc" = 2 ]; then refused=1; fi
+  fi
+  [ "$failed" = 0 ] || return 1
+  [ "$refused" = 0 ] || return 2
+}
+# #3288: prune aged run artifacts/reports/logs/traces under ~/.local/share/*-regression/ while preserving checkout/ and configs.
+daily_regression_prune_dir() { # <dry:0|1> <local_share_dir> <days>
+  local dry=$1 share=${2%/} days=$3 vrc=0 reg_dir sub rc failed=0 refused=0
+  scratch_lsof_init
+  scratch_validate_root "$share" || vrc=$?
+  if [ "$vrc" -eq 3 ]; then return 0; elif [ "$vrc" -ne 0 ]; then return "$vrc"; fi
+  for reg_dir in "$share"/*-regression; do
+    [ -e "$reg_dir" ] || [ -L "$reg_dir" ] || continue
+    if [ -L "$reg_dir" ]; then echo "skip $reg_dir (symlink)"; refused=1; continue; fi
+    [ -d "$reg_dir" ] || continue
+    for sub in reports logs artifacts traces screenshots test-results playwright-report runs; do
+      [ -e "$reg_dir/$sub" ] || [ -L "$reg_dir/$sub" ] || continue
+      rc=0; daily_aged_entries_prune_dir "$dry" "$reg_dir/$sub" "$days" 1 0 || rc=$?
+      if [ "$rc" = 1 ]; then failed=1; elif [ "$rc" = 2 ]; then refused=1; fi
+    done
+  done
+  [ "$failed" = 0 ] || return 1
+  [ "$refused" = 0 ] || return 2
+}
+daily_gradle_prune_cache_children() { # <dry:0|1> <dir> <days> (caller verified idle lsof; updates caller's failed, refused)
+  local dry=$1 dir=${2%/} days=$3 mins item base rc aged_items=() aged_dirs=() skip_dirs_set=$'\n' skip_dirs_ok=1
+  [ -e "$dir" ] || [ -L "$dir" ] || return 0
+  if [ -L "$dir" ]; then echo "skip $dir (symlink)"; refused=1; return 0; fi
+  [ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ] || return 0
+  mins=$((days * 1440))
+  while IFS= read -r -d '' item; do
+    [ -e "$item" ] || [ -L "$item" ] || continue
+    aged_items+=("$item")
+    if [ ! -L "$item" ] && [ -d "$item" ]; then aged_dirs+=("$item"); fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 -mmin "+$mins" -print0 2>/dev/null)
+  if [ "${#aged_dirs[@]}" -gt 0 ]; then
+    scratch_scan_aged_dirs "$dir" "$mins" 0 "${aged_dirs[@]}"
+  fi
+  for item in ${aged_items[@]+"${aged_items[@]}"}; do
+    if [ -L "$item" ]; then echo "skip $item (symlink)"; refused=1; continue; fi
+    base=${item##*/}
+    case "$base" in *.lock|gc.properties|CACHEDIR.TAG) continue ;; esac
+    if [ -d "$item" ]; then
+      if [ "$skip_dirs_ok" = 1 ]; then
+        case "$skip_dirs_set" in *$'\n'"$base"$'\n'*) continue ;; esac
+      else
+        scratch_entry_older "$item" "$days" || continue
+      fi
+    fi
+    if [ "$dry" = 1 ]; then echo "would remove $item"; continue; fi
+    rc=0; guarded_scratch_entry_rm "$item" "$dir" || rc=$?
+    if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; fi
+  done
+}
+# #3288: prune aged Gradle daemon/*/*.out.log (>7d) and stale caches/ build-cache and transforms (>14d) when idle in lsof.
+# Never touches ~/.gradle/jdks/, wrapper/, or modules-2/.
+daily_gradle_prune_dir() { # <dry:0|1> <gradle_dir> <daemon_days> <cache_days>
+  local dry=$1 root=${2%/} daemon_days=$3 cache_days=$4 vrc=0 rc=0 failed=0 refused=0
+  local real_root gradle_open daemon_mins ver_dir item bc_dir t_dir
+  scratch_lsof_init
+  scratch_validate_root "$root" || vrc=$?
+  if [ "$vrc" -eq 3 ]; then return 0; elif [ "$vrc" -ne 0 ]; then return "$vrc"; fi
+  if [ ! -r "$root" ] || [ ! -x "$root" ]; then echo "skip $root (unreadable)"; return 2; fi
+  if [ ! -e "$root/daemon" ] && [ ! -L "$root/daemon" ] && [ ! -e "$root/caches" ] && [ ! -L "$root/caches" ]; then
+    return 0
+  fi
+  if ! scratch_require_lsof; then echo "skip $root (cannot list open files)"; return 2; fi
+  real_root=$(real "$root")
+  gradle_open=$(scratch_open_under "$real_root" "$open")
+  if [ -n "$gradle_open" ]; then
+    echo "skip $root (in use)"
+    return 0
+  fi
+  if [ -e "$root/daemon" ] || [ -L "$root/daemon" ]; then
+    if [ -L "$root/daemon" ]; then
+      echo "skip $root/daemon (symlink)"; refused=1
+    elif [ -d "$root/daemon" ] && [ -r "$root/daemon" ] && [ -x "$root/daemon" ]; then
+      daemon_mins=$((daemon_days * 1440))
+      for ver_dir in "$root/daemon"/*; do
+        [ -e "$ver_dir" ] || [ -L "$ver_dir" ] || continue
+        if [ -L "$ver_dir" ]; then echo "skip $ver_dir (symlink)"; refused=1; continue; fi
+        [ -d "$ver_dir" ] && [ -r "$ver_dir" ] && [ -x "$ver_dir" ] || continue
+        while IFS= read -r -d '' item; do
+          [ -e "$item" ] || [ -L "$item" ] || continue
+          if [ -L "$item" ]; then echo "skip $item (symlink)"; refused=1; continue; fi
+          [ -f "$item" ] || continue
+          if [ "$dry" = 1 ]; then echo "would remove $item"; continue; fi
+          rc=0; guarded_scratch_entry_rm "$item" "$ver_dir" || rc=$?
+          if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; fi
+        done < <(find "$ver_dir" -mindepth 1 -maxdepth 1 -name '*.out.log' -mmin "+$daemon_mins" -print0 2>/dev/null)
+      done
+    fi
+  fi
+  if [ -e "$root/caches" ] || [ -L "$root/caches" ]; then
+    if [ -L "$root/caches" ]; then
+      echo "skip $root/caches (symlink)"; refused=1
+    elif [ -d "$root/caches" ] && [ -r "$root/caches" ] && [ -x "$root/caches" ]; then
+      for bc_dir in "$root/caches"/build-cache-*; do
+        daily_gradle_prune_cache_children "$dry" "$bc_dir" "$cache_days"
+      done
+      for t_dir in "$root/caches"/transforms-*; do
+        daily_gradle_prune_cache_children "$dry" "$t_dir" "$cache_days"
+      done
+      for ver_dir in "$root/caches"/[0-9]*; do
+        [ -e "$ver_dir" ] || [ -L "$ver_dir" ] || continue
+        if [ -L "$ver_dir" ]; then echo "skip $ver_dir (symlink)"; refused=1; continue; fi
+        [ -d "$ver_dir" ] && [ -r "$ver_dir" ] && [ -x "$ver_dir" ] || continue
+        if scratch_entry_older "$ver_dir" "$cache_days"; then
+          if [ "$dry" = 1 ]; then echo "would remove $ver_dir"; continue; fi
+          rc=0; guarded_scratch_entry_rm "$ver_dir" "$root/caches" || rc=$?
+          if [ "$rc" = 0 ]; then echo "remove $ver_dir"; else echo "could not remove $ver_dir"; failed=1; fi
+          continue
+        fi
+        if [ -e "$ver_dir/transforms" ] || [ -L "$ver_dir/transforms" ]; then
+          daily_gradle_prune_cache_children "$dry" "$ver_dir/transforms" "$cache_days"
+        fi
+      done
+    fi
+  fi
+  [ "$failed" = 0 ] || return 1
+  [ "$refused" = 0 ] || return 2
+}
 daily_scratch_prune() {
-  local dry=0 scratch_root scratch_days retired_root retired_days legacy_screenshots_root claude_projects_root muggle_transcript_days out rc=0 line
+  local dry=0 scratch_root scratch_days retired_root retired_days legacy_screenshots_root
+  local claude_dir claude_projects_root muggle_transcript_days claude_transcript_days
+  local gemini_cli_dir gemini_browser_dir gemini_days
+  local grok_dir grok_days cursor_browser_dir
+  local local_share_dir regression_days
+  local gradle_dir gradle_daemon_days gradle_cache_days
+  local out rc=0
   [ "${scheduled_dry:-0}" != 1 ] || dry=1
   scratch_root=${AGENT_SCRATCH_ROOT:-$HOME/.cache/agent-team}
-  scratch_days=${WRAP_UP_DAILY_SCRATCH_DAYS:-14}
-  case "$scratch_days" in ''|0*|*[!0-9]*) scratch_days=14 ;; esac
+  scratch_days=$(scratch_ttl_days "${WRAP_UP_DAILY_SCRATCH_DAYS:-7}" 7)
   retired_root="${NODE_MODULES_STORE:-$HOME/.node-modules-store}/retired"
-  retired_days=${WRAP_UP_DAILY_RETIRED_DAYS:-7}
-  case "$retired_days" in ''|0*|*[!0-9]*) retired_days=7 ;; esac
-  legacy_screenshots_root="${WRAP_UP_CLAUDE_STATE_DIR:-$HOME/.claude/state}/screenshots"
-  claude_projects_root=${WRAP_UP_CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}
-  muggle_transcript_days=${WRAP_UP_MUGGLE_TRANSCRIPT_TTL_DAYS:-3}
-  case "$muggle_transcript_days" in ''|0*|*[!0-9]*) muggle_transcript_days=3 ;; esac
+  retired_days=$(scratch_ttl_days "${WRAP_UP_DAILY_RETIRED_DAYS:-7}" 7)
+  claude_dir=${WRAP_UP_CLAUDE_DIR:-$HOME/.claude}
+  legacy_screenshots_root="${WRAP_UP_CLAUDE_STATE_DIR:-$claude_dir/state}/screenshots"
+  claude_projects_root=${WRAP_UP_CLAUDE_PROJECTS_DIR:-$claude_dir/projects}
+  muggle_transcript_days=$(scratch_ttl_days "${WRAP_UP_MUGGLE_TRANSCRIPT_TTL_DAYS:-3}" 3)
+  claude_transcript_days=$(scratch_ttl_days "${WRAP_UP_CLAUDE_TRANSCRIPT_TTL_DAYS:-14}" 14)
+  gemini_cli_dir=${WRAP_UP_GEMINI_CLI_DIR:-$HOME/.gemini/antigravity-cli}
+  gemini_browser_dir=${WRAP_UP_GEMINI_BROWSER_PROFILE_DIR:-$HOME/.gemini/antigravity-browser-profile}
+  gemini_days=$(scratch_ttl_days "${WRAP_UP_GEMINI_TTL_DAYS:-7}" 7)
+  grok_dir=${WRAP_UP_GROK_DIR:-$HOME/.grok}
+  grok_days=$(scratch_ttl_days "${WRAP_UP_GROK_TTL_DAYS:-7}" 7)
+  cursor_browser_dir=${WRAP_UP_CURSOR_BROWSER_PROFILE_DIR:-$HOME/.cursor/chrome-dev-agent-profile}
+  local_share_dir=${WRAP_UP_LOCAL_SHARE_DIR:-$HOME/.local/share}
+  regression_days=$(scratch_ttl_days "${WRAP_UP_REGRESSION_TTL_DAYS:-7}" 7)
+  gradle_dir=${WRAP_UP_GRADLE_DIR:-$HOME/.gradle}
+  gradle_daemon_days=$(scratch_ttl_days "${WRAP_UP_GRADLE_DAEMON_LOG_TTL_DAYS:-7}" 7)
+  gradle_cache_days=$(scratch_ttl_days "${WRAP_UP_GRADLE_CACHE_TTL_DAYS:-14}" 14)
   daily_detail=$detail_file
-  # shellcheck disable=SC2016 # $1..$8 belong to the child
+  # shellcheck disable=SC2016 # env vars and merge_rc belong to the child
   out=$(
-    export -f real scratch_path_link scratch_pid_live scratch_is_pkg_lockfile scratch_lock_file_active scratch_lock_active scratch_dir_has_direct_lock scratch_entry_older scratch_in_use scratch_require_lsof guarded_scratch_entry_rm guarded_scratch_rmdir daily_scratch_prune_item daily_scratch_prune_walks daily_scratch_prune_dir daily_scratch_prune_legacy_node daily_scratch_prune_legacy_dir claude_project_slug is_muggle_project_slug daily_muggle_transcript_prune_dir
-    run_limited "${WRAP_UP_SCRATCH_PRUNE_LIMIT:-60}" bash -c '
-      r1=0; r2=0; r3=0; r4=0
-      daily_scratch_prune_dir "$1" "$2" "$3" 1 || r1=$?
-      daily_scratch_prune_dir "$1" "$4" "$5" 0 || r2=$?
-      daily_scratch_prune_legacy_dir "$1" "$6" "$3" || r3=$?
-      daily_muggle_transcript_prune_dir "$1" "$7" "$8" || r4=$?
-      for r in "$r1" "$r2" "$r3" "$r4"; do [ "$r" -ne 1 ] || exit 1; done
-      for r in "$r1" "$r2" "$r3" "$r4"; do [ "$r" -ne 2 ] || exit 2; done
-      for r in "$r1" "$r2" "$r3" "$r4"; do [ "$r" -eq 0 ] || exit "$r"; done
-      exit 0
-    ' _ "$dry" "$scratch_root" "$scratch_days" "$retired_root" "$retired_days" "$legacy_screenshots_root" "$claude_projects_root" "$muggle_transcript_days" 2>&1
+    export -f real scratch_ttl_days scratch_lsof_init scratch_validate_root scratch_open_under \
+      scratch_load_open_arr scratch_in_open_arr scratch_scan_aged_dirs \
+      scratch_path_link scratch_pid_live scratch_is_pkg_lockfile scratch_lock_file_active scratch_lock_active \
+      scratch_dir_has_direct_lock scratch_entry_older scratch_in_use scratch_require_lsof \
+      guarded_scratch_entry_rm guarded_scratch_rmdir \
+      daily_scratch_prune_item daily_scratch_prune_walks daily_scratch_prune_dir \
+      daily_scratch_prune_legacy_node daily_scratch_prune_legacy_dir \
+      claude_project_slug is_muggle_project_slug daily_claude_transcript_prune_dir \
+      daily_aged_entries_prune_dir daily_browser_profile_cache_prune_dir \
+      daily_gemini_prune_dir is_grok_daemon_protected_name is_grok_daemon_log_or_temp \
+      daily_grok_daemon_prune_dir daily_grok_prune_dir daily_regression_prune_dir \
+      daily_gradle_prune_cache_children daily_gradle_prune_dir
+    run_limited "${WRAP_UP_SCRATCH_PRUNE_LIMIT:-120}" env \
+      SP_DRY="$dry" \
+      SP_SCRATCH_ROOT="$scratch_root" SP_SCRATCH_DAYS="$scratch_days" \
+      SP_RETIRED_ROOT="$retired_root" SP_RETIRED_DAYS="$retired_days" \
+      SP_LEGACY_SHOTS="$legacy_screenshots_root" \
+      SP_CLAUDE_DIR="$claude_dir" SP_CLAUDE_PROJECTS="$claude_projects_root" \
+      SP_MUGGLE_DAYS="$muggle_transcript_days" SP_CLAUDE_DAYS="$claude_transcript_days" \
+      SP_GEMINI_CLI="$gemini_cli_dir" SP_GEMINI_BROWSER="$gemini_browser_dir" SP_GEMINI_DAYS="$gemini_days" \
+      SP_GROK_DIR="$grok_dir" SP_GROK_DAYS="$grok_days" \
+      SP_CURSOR_BROWSER="$cursor_browser_dir" \
+      SP_LOCAL_SHARE="$local_share_dir" SP_REGRESSION_DAYS="$regression_days" \
+      SP_GRADLE_DIR="$gradle_dir" SP_GRADLE_DAEMON_DAYS="$gradle_daemon_days" SP_GRADLE_CACHE_DAYS="$gradle_cache_days" \
+      bash -c '
+        scratch_lsof_init
+        worst=0
+        run_step() {
+          local r=0
+          "$@" || r=$?
+          if [ "$r" -eq 1 ]; then worst=1
+          elif [ "$r" -eq 2 ] && [ "$worst" -ne 1 ]; then worst=2
+          elif [ "$r" -ne 0 ] && [ "$worst" -eq 0 ]; then worst=$r; fi
+        }
+        run_step daily_scratch_prune_dir "$SP_DRY" "$SP_SCRATCH_ROOT" "$SP_SCRATCH_DAYS" 1
+        run_step daily_scratch_prune_dir "$SP_DRY" "$SP_RETIRED_ROOT" "$SP_RETIRED_DAYS" 0
+        run_step daily_scratch_prune_legacy_dir "$SP_DRY" "$SP_LEGACY_SHOTS" "$SP_SCRATCH_DAYS"
+        run_step daily_claude_transcript_prune_dir "$SP_DRY" "$SP_CLAUDE_PROJECTS" "$SP_MUGGLE_DAYS" "$SP_CLAUDE_DAYS"
+        run_step daily_aged_entries_prune_dir "$SP_DRY" "$SP_CLAUDE_DIR/file-history" "$SP_CLAUDE_DAYS" 1 0
+        run_step daily_aged_entries_prune_dir "$SP_DRY" "$SP_CLAUDE_DIR/debug" "$SP_CLAUDE_DAYS" 1 0
+        run_step daily_gemini_prune_dir "$SP_DRY" "$SP_GEMINI_CLI" "$SP_GEMINI_DAYS"
+        run_step daily_browser_profile_cache_prune_dir "$SP_DRY" "$SP_GEMINI_BROWSER"
+        run_step daily_grok_prune_dir "$SP_DRY" "$SP_GROK_DIR" "$SP_GROK_DAYS"
+        run_step daily_browser_profile_cache_prune_dir "$SP_DRY" "$SP_CURSOR_BROWSER"
+        run_step daily_regression_prune_dir "$SP_DRY" "$SP_LOCAL_SHARE" "$SP_REGRESSION_DAYS"
+        run_step daily_gradle_prune_dir "$SP_DRY" "$SP_GRADLE_DIR" "$SP_GRADLE_DAEMON_DAYS" "$SP_GRADLE_CACHE_DAYS"
+        exit "$worst"
+      ' 2>&1
   ) || rc=$?
-  while IFS= read -r line; do [ -z "$line" ] || daily_say "scratch: $line"; done <<< "$out"
+  if [ -n "$out" ]; then
+    if [ "${scheduled_dry:-0}" = 1 ]; then
+      awk 'NF { print "scratch: " $0 }' <<< "$out" | tee -a "$daily_detail"
+    else
+      awk 'NF { print "scratch: " $0 }' <<< "$out" >> "$daily_detail"
+    fi
+  fi
   case "$rc" in
     0|2) ;;
     124) round_defer 'scratch prune' 'timed out' ;;

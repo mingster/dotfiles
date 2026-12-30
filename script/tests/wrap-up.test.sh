@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# #3133: unit tests for wrap-up.sh --daily pruning of ~/.cache/agent-team/ (>14 days)
+# #3133, #3288: unit tests for wrap-up.sh --daily pruning of ~/.cache/agent-team/ (>7 days default)
 # and the 7-day fallback prune of ~/.node-modules-store/retired/, including negative paths.
 set -euo pipefail
 # shellcheck source=lib/asdf-pin.sh
@@ -189,8 +189,8 @@ rm -rf "$scratch" "$store" "$HOME/keep-outside.txt" "$HOME/.claude" "$tmp/outsid
   ago_days 15 "$HOME/keep-outside.txt"
   ago_days 15 "$HOME/.claude/state/screenshots/repo/1/phone.png"
   ago_days 15 "$HOME/.claude/state/screenshots/repo/1"
-  ago_days 13 "$HOME/.claude/state/screenshots/repo/recent/phone.png"
-  ago_days 13 "$HOME/.claude/state/screenshots/repo/recent"
+  ago_days 5 "$HOME/.claude/state/screenshots/repo/recent/phone.png"
+  ago_days 5 "$HOME/.claude/state/screenshots/repo/recent"
   ago_days 15 "$HOME/.claude/state/screenshots/repo/locked/phone.png"
   ago_days 15 "$HOME/.claude/state/screenshots/repo/locked/run.lock"
   ago_days 15 "$HOME/.claude/state/screenshots/repo/locked"
@@ -214,9 +214,9 @@ rm -rf "$scratch" "$store" "$HOME/keep-outside.txt" "$HOME/.claude" "$tmp/outsid
   ago_days 15 "$scratch/tmp/live.lock"
   ago_days 15 "$scratch/tmp/dead.lock"
 
-  ago_days 13 "$scratch/briefs/new.md"
-  ago_days 13 "$scratch/profiles/new-chrome/data"
-  ago_days 13 "$scratch/profiles/new-chrome"
+  ago_days 5 "$scratch/briefs/new.md"
+  ago_days 5 "$scratch/profiles/new-chrome/data"
+  ago_days 5 "$scratch/profiles/new-chrome"
   ago_days 2 "$scratch/profiles/old-dir-recent-file/inner.txt"
 
   chmod -R u+w "$store/retired/old-retired/node_modules"
@@ -242,7 +242,7 @@ check 'dry-run lists old brief as would remove' grep -Fq "scratch: would remove 
 check 'dry-run lists old retired entry as would remove' grep -Fq "scratch: would remove $store/retired/old-retired" "$tmp/output"
 check 'dry-run lists old legacy screenshot as would remove' grep -Fq "scratch: would remove $HOME/.claude/state/screenshots/repo/1" "$tmp/output"
 
-# 2. Apply prunes stale scratch (>14d), stale legacy screenshots (>14d), and stale retired (>7d), while skipping protected/recent/locked/open items.
+# 2. Apply prunes stale scratch (>7d default), stale legacy screenshots (>7d default), and stale retired (>7d), while skipping protected/recent/locked/open items.
 fixture
 NODE_MODULES_STORE_RETIRED_MINUTES=20000 FAKE_LSOF_OPEN="$scratch/profiles/in-use-dir/data"$'\n'"$HOME/.claude/state/screenshots/repo/in-use/phone.png"$'\n'"$scratch/walks/archive/2026-12-01-open-walk/report.md" daily
 check 'old brief pruned' test ! -e "$scratch/briefs/old.md"
@@ -265,8 +265,8 @@ check 'walks archive expired walk pruned' test ! -e "$scratch/walks/archive/2026
 check 'walks archive recent walk kept' test -f "$scratch/walks/archive/2026-12-27-archived-recent/report.md"
 check 'walks archive open walk kept' test -f "$scratch/walks/archive/2026-12-01-open-walk/report.md"
 
-check 'recent brief (<14d) kept' test -f "$scratch/briefs/new.md"
-check 'recent profile (<14d) kept' test -d "$scratch/profiles/new-chrome"
+check 'recent brief (<7d) kept' test -f "$scratch/briefs/new.md"
+check 'recent profile (<7d) kept' test -d "$scratch/profiles/new-chrome"
 check 'old dir with recent inner file kept' test -d "$scratch/profiles/old-dir-recent-file"
 check 'old dir with unreadable subdir kept (fails closed)' test -d "$scratch/profiles/unreadable-subdir"
 check 'active pid lock dir kept' test -d "$scratch/profiles/active-lock-dir"
@@ -278,8 +278,8 @@ check 'symlink skipped and target kept' test -L "$scratch/tmp/old-link" -a -f "$
 check 'approval-keychain helper kept' test -f "$scratch/approval-keychain" -a -f "$scratch/approval-keychain.sha256"
 check 'retired entry younger than 7 days kept (with nm_store_prune window raised)' test -d "$store/retired/recent-retired"
 check 'file outside central root kept' test -f "$HOME/keep-outside.txt"
-check 'legacy screenshot older than 14 days pruned' test ! -e "$HOME/.claude/state/screenshots/repo/1"
-check 'recent legacy screenshot (<14d) kept' test -f "$HOME/.claude/state/screenshots/repo/recent/phone.png"
+check 'legacy screenshot older than 7 days pruned' test ! -e "$HOME/.claude/state/screenshots/repo/1"
+check 'recent legacy screenshot (<7d) kept' test -f "$HOME/.claude/state/screenshots/repo/recent/phone.png"
 check 'active-lock legacy screenshot kept' test -f "$HOME/.claude/state/screenshots/repo/locked/phone.png"
 check 'open legacy screenshot kept' test -f "$HOME/.claude/state/screenshots/repo/in-use/phone.png"
 check 'symlink inside legacy screenshots skipped and target kept' test -L "$HOME/.claude/state/screenshots/repo/old-link.png" -a -f "$tmp/outside-target.txt"
