@@ -1,7 +1,9 @@
 """#3259: mixed local/remote waves, dotfiles wave sharing, non-overlapping ready_supply, and refill scheduling."""
+import http.server
 import importlib.util
 import json
 import os
+import re
 import time
 from pathlib import Path
 import subprocess
@@ -10,6 +12,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+import urllib.parse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fleet_watch_test_env  # noqa: F401  keeps log lines off ~/.orca/logs (#1864)
@@ -71,6 +74,156 @@ def fleet_config(
     if host_load_ceilings is not None:
         cfg['host_load_ceilings'] = dict(host_load_ceilings)
     return cfg
+
+
+def _start_gh_rest_stub_server(ready_issues, open_prs=(), ref_issue=None):
+    """Local HTTP stub for script/lib/gh-rest.sh so refuse_before_dotfiles tests make zero network calls."""
+    issues_payload = list(ready_issues)
+    prs_payload = list(open_prs)
+    ref_payload = ref_issue if ref_issue is not None else {'labels': [{'name': 'ready-for-agent'}], 'title': 'app'}
+    ref_issue_re = re.compile(r'^/repos/%s/issues/\d+$' % re.escape(REPO))
+    comments_re = re.compile(r'^/repos/%s/issues/(\d+)/comments$' % re.escape(DOTFILES))
+    checks_re = re.compile(r'^/repos/%s/commits/([^/]+)/check-runs$' % re.escape(DOTFILES))
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def _send_json(self, status, body, etag=None):
+            payload = json.dumps(body).encode('utf-8')
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(payload)))
+            if etag:
+                self.send_header('ETag', etag)
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self):  # noqa: N802
+            path = urllib.parse.urlsplit(self.path).path
+            if path == '/repos/%s/issues' % DOTFILES:
+                self._send_json(200, issues_payload, etag='"test-issues-etag"')
+                return
+            if path == '/repos/%s/pulls' % DOTFILES:
+                self._send_json(200, prs_payload, etag='"test-pulls-etag"')
+                return
+            if ref_issue_re.match(path):
+                self._send_json(200, ref_payload, etag='"test-ref-etag"')
+                return
+            m_comments = comments_re.match(path)
+            if m_comments:
+                num = int(m_comments.group(1))
+                rows = []
+                for item in prs_payload + issues_payload:
+                    if item.get('number') == num and isinstance(item.get('comments'), list):
+                        rows = item['comments']
+                        break
+                self._send_json(200, rows, etag='"test-comments-%d"' % num)
+                return
+            m_checks = checks_re.match(path)
+            if m_checks:
+                sha = urllib.parse.unquote(m_checks.group(1))
+                runs = []
+                for pr in prs_payload:
+                    head_sha = (pr.get('head') or {}).get('sha') if isinstance(pr.get('head'), dict) else None
+                    if (head_sha or pr.get('headRefOid')) == sha and isinstance(pr.get('statusCheckRollup'), list):
+                        runs = pr['statusCheckRollup']
+                        break
+                self._send_json(200, {'check_runs': runs}, etag='"test-checks-%s"' % sha)
+                return
+            self._send_json(404, {'message': 'Not Found: %s' % path})
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def run_refuse_before_dotfiles(ready_issues, open_prs=(), state_data=None, extra_env=None):
+    """Run real worker-startup.sh refuse_before_dotfiles against an isolated local REST + ETag cache."""
+    startup = ROOT / 'script/worker-startup.sh'
+    server, thread = _start_gh_rest_stub_server(ready_issues, open_prs=open_prs)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            (bin_dir / 'gh').write_text(
+                '#!/usr/bin/env bash\n'
+                'echo "unexpected gh call in refuse_before_dotfiles test: $*" >&2\n'
+                'exit 99\n',
+                encoding='utf-8',
+            )
+            (bin_dir / 'orca').write_text(
+                '#!/usr/bin/env bash\n'
+                'echo \'{"ok":true,"result":{"workers":[],"tasks":[]}}\'\n',
+                encoding='utf-8',
+            )
+            (bin_dir / 'gh').chmod(0o755)
+            (bin_dir / 'orca').chmod(0o755)
+            spec_file = root / 'spec.md'
+            spec_file.write_text('Refs acme/app#10\n\n## Acceptance\n- [ ] ok\n', encoding='utf-8')
+            startup_text = startup.read_text(encoding='utf-8')
+            gh_rest_start = startup_text.index('gh_rest() {')
+            gh_rest_end = startup_text.index('\n}\n', gh_rest_start) + 3
+            liveness_start = startup_text.index("worker_liveness_py='")
+            liveness_end = startup_text.index("\n'\n", liveness_start) + 3
+            block_start = startup_text.index('drop_blocked_issues() {')
+            block_end = startup_text.index('\nrun_label_gate() {', block_start)
+            harness_file = root / 'harness.sh'
+            harness_file.write_text(
+                'set -euo pipefail\n'
+                'here="%s"\n'
+                '. "$here/lib/worker-role.sh"\n'
+                'orca=orca\n'
+                'python3=python3\n'
+                'gh_rest_cli=${GH_REST_CLI:-$here/lib/gh-rest.sh}\n'
+                'role_class() { echo builder; }\n'
+                'die() { echo "worker-startup: $*" >&2; exit 1; }\n'
+                '%s\n%s\n%s\n'
+                'refuse_before_dotfiles "%s" "#10|fullstack-dev" "" "run_x"\n'
+                % (
+                    ROOT / 'script',
+                    startup_text[gh_rest_start:gh_rest_end],
+                    startup_text[liveness_start:liveness_end],
+                    startup_text[block_start:block_end],
+                    spec_file,
+                ),
+                encoding='utf-8',
+            )
+            state_path = root / 'state.json'
+            if state_data is not None:
+                state_path.write_text(json.dumps(state_data), encoding='utf-8')
+            cache_dir = root / 'gh-rest-cache'
+            env = {
+                **os.environ,
+                'PATH': '%s:%s' % (bin_dir, os.environ['PATH']),
+                'DOTFILES_REPO': DOTFILES,
+                'FLEET_WATCH_STATE': str(state_path),
+                'WORKER_STARTUP_LOCK_DIR': str(root / 'locks'),
+                'GH_REST_API_BASE': 'http://127.0.0.1:%d' % server.server_address[1],
+                'GH_REST_CACHE_DIR': str(cache_dir),
+                'GH_TOKEN': 'test-token-3259',
+                'NO_PROXY': '127.0.0.1,localhost',
+                'no_proxy': '127.0.0.1,localhost',
+            }
+            for key in (
+                'GH_REST_CLI',
+                'GITHUB_TOKEN',
+                'FLEET_WATCH_MULTILANE',
+                'FLEET_WATCH_DOTFILES_ACTIVE',
+                'FLEET_WATCH_DOTFILES_LANE',
+                'FLEET_WATCH_DOTFILES_DEFERRED',
+                'FLEET_WATCH',
+            ):
+                env.pop(key, None)
+            if extra_env:
+                env.update(extra_env)
+            return subprocess.run(['bash', str(harness_file)], capture_output=True, text=True, env=env, check=False)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 def flag(command, name):
@@ -388,72 +541,17 @@ class DotfilesWaveSharing(unittest.TestCase):
 
     def test_worker_startup_allows_other_repo_when_scheduled_mark_set(self):
         """Real worker-startup.sh refuse_before_dotfiles allows the other repo with FLEET_WATCH_DOTFILES_LANE=scheduled and refuses without it."""
-        startup = ROOT / 'script/worker-startup.sh'
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            bin_dir = root / 'bin'
-            bin_dir.mkdir()
-            (bin_dir / 'gh').write_text(
-                '#!/usr/bin/env bash\n'
-                'if [ "$1" = issue ] && [ "$2" = list ]; then\n'
-                '  echo \'[{"number":1,"labels":[{"name":"ready-for-agent"}],"title":"dot","body":"## Acceptance\\n- x","comments":[]}]\'\n'
-                '  exit 0\n'
-                'fi\n'
-                'if [ "$1" = issue ] && [ "$2" = view ]; then\n'
-                '  echo \'{"labels":[{"name":"ready-for-agent"}],"title":"app"}\'\n'
-                '  exit 0\n'
-                'fi\n'
-                'exit 0\n',
-                encoding='utf-8',
-            )
-            (bin_dir / 'orca').write_text(
-                '#!/usr/bin/env bash\n'
-                'echo \'{"ok":true,"result":{"workers":[],"tasks":[]}}\'\n',
-                encoding='utf-8',
-            )
-            (bin_dir / 'gh').chmod(0o755)
-            (bin_dir / 'orca').chmod(0o755)
-            spec_file = root / 'spec.md'
-            spec_file.write_text('Refs acme/app#10\n\n## Acceptance\n- [ ] ok\n', encoding='utf-8')
-            startup_text = startup.read_text(encoding='utf-8')
-            liveness_start = startup_text.index("worker_liveness_py='")
-            liveness_end = startup_text.index("\n'\n", liveness_start) + 3
-            block_start = startup_text.index('drop_blocked_issues() {')
-            block_end = startup_text.index('\nrun_label_gate() {', block_start)
-            harness_file = root / 'harness.sh'
-            harness_file.write_text(
-                'set -euo pipefail\n'
-                'here="%s"\n'
-                '. "$here/lib/worker-role.sh"\n'
-                'orca=orca\n'
-                'python3=python3\n'
-                'role_class() { echo builder; }\n'
-                'die() { echo "worker-startup: $*" >&2; exit 1; }\n'
-                '%s\n%s\n'
-                'refuse_before_dotfiles "%s" "#10|fullstack-dev" "" "run_x"\n'
-                % (ROOT / 'script', startup_text[liveness_start:liveness_end], startup_text[block_start:block_end], spec_file),
-                encoding='utf-8',
-            )
-            base_env = {
-                **os.environ,
-                'PATH': '%s:%s' % (bin_dir, os.environ['PATH']),
-                'DOTFILES_REPO': DOTFILES,
-                'FLEET_WATCH_STATE': str(root / 'none.json'),
-                'WORKER_STARTUP_LOCK_DIR': str(root / 'locks'),
-            }
-            base_env.pop('FLEET_WATCH_MULTILANE', None)
-            base_env.pop('FLEET_WATCH_DOTFILES_ACTIVE', None)
-            base_env.pop('FLEET_WATCH_DOTFILES_LANE', None)
-            base_env.pop('FLEET_WATCH', None)
+        ready_one = [{'number': 1, 'labels': [{'name': 'ready-for-agent'}], 'title': 'dot', 'body': '## Acceptance\n- x', 'comments': []}]
+        refused = run_refuse_before_dotfiles(ready_one)
+        self.assertNotEqual(refused.returncode, 0, refused.stderr)
+        self.assertIn('dotfiles issue #1 is ready and not started', refused.stderr)
 
-            refused = subprocess.run(['bash', str(harness_file)], capture_output=True, text=True, env=base_env, check=False)
-            self.assertNotEqual(refused.returncode, 0, refused.stderr)
-            self.assertIn('dotfiles issue #1 is ready and not started', refused.stderr)
-
-            allowed_env = {**base_env, 'FLEET_WATCH': '1', 'FLEET_WATCH_DOTFILES_LANE': 'scheduled'}
-            allowed = subprocess.run(['bash', str(harness_file)], capture_output=True, text=True, env=allowed_env, check=False)
-            self.assertEqual(allowed.returncode, 0, allowed.stderr)
-            self.assertIn('multi-lane: allowing acme/app#10', allowed.stderr)
+        allowed = run_refuse_before_dotfiles(
+            ready_one,
+            extra_env={'FLEET_WATCH': '1', 'FLEET_WATCH_DOTFILES_LANE': 'scheduled'},
+        )
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertIn('multi-lane: allowing acme/app#10', allowed.stderr)
 
 
 class RefillSchedulingHostSupplyAndStop(unittest.TestCase):
@@ -743,76 +841,7 @@ class DotfilesFirstExemptionCompleteness(unittest.TestCase):
         fw.end_pass_clock()
 
     def _run_refuse_before_dotfiles(self, ready_issues, open_prs=(), state_data=None, extra_env=None):
-        startup = ROOT / 'script/worker-startup.sh'
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            bin_dir = root / 'bin'
-            bin_dir.mkdir()
-            issues_file = root / 'issues.json'
-            prs_file = root / 'prs.json'
-            issues_file.write_text(json.dumps(ready_issues), encoding='utf-8')
-            prs_file.write_text(json.dumps(list(open_prs)), encoding='utf-8')
-            (bin_dir / 'gh').write_text(
-                '#!/usr/bin/env bash\n'
-                'if [ "$1" = issue ] && [ "$2" = list ]; then\n'
-                '  cat "%s"\n'
-                '  exit 0\n'
-                'fi\n'
-                'if [ "$1" = pr ] && [ "$2" = list ]; then\n'
-                '  cat "%s"\n'
-                '  exit 0\n'
-                'fi\n'
-                'if [ "$1" = issue ] && [ "$2" = view ]; then\n'
-                '  echo \'{"labels":[{"name":"ready-for-agent"}],"title":"app"}\'\n'
-                '  exit 0\n'
-                'fi\n'
-                'exit 0\n' % (issues_file, prs_file),
-                encoding='utf-8',
-            )
-            (bin_dir / 'orca').write_text(
-                '#!/usr/bin/env bash\n'
-                'echo \'{"ok":true,"result":{"workers":[],"tasks":[]}}\'\n',
-                encoding='utf-8',
-            )
-            (bin_dir / 'gh').chmod(0o755)
-            (bin_dir / 'orca').chmod(0o755)
-            spec_file = root / 'spec.md'
-            spec_file.write_text('Refs acme/app#10\n\n## Acceptance\n- [ ] ok\n', encoding='utf-8')
-            startup_text = startup.read_text(encoding='utf-8')
-            liveness_start = startup_text.index("worker_liveness_py='")
-            liveness_end = startup_text.index("\n'\n", liveness_start) + 3
-            block_start = startup_text.index('drop_blocked_issues() {')
-            block_end = startup_text.index('\nrun_label_gate() {', block_start)
-            harness_file = root / 'harness.sh'
-            harness_file.write_text(
-                'set -euo pipefail\n'
-                'here="%s"\n'
-                '. "$here/lib/worker-role.sh"\n'
-                'orca=orca\n'
-                'python3=python3\n'
-                'role_class() { echo builder; }\n'
-                'die() { echo "worker-startup: $*" >&2; exit 1; }\n'
-                '%s\n%s\n'
-                'refuse_before_dotfiles "%s" "#10|fullstack-dev" "" "run_x"\n'
-                % (ROOT / 'script', startup_text[liveness_start:liveness_end], startup_text[block_start:block_end], spec_file),
-                encoding='utf-8',
-            )
-            state_path = root / 'state.json'
-            if state_data is not None:
-                state_path.write_text(json.dumps(state_data), encoding='utf-8')
-            env = {
-                **os.environ,
-                'PATH': '%s:%s' % (bin_dir, os.environ['PATH']),
-                'DOTFILES_REPO': DOTFILES,
-                'FLEET_WATCH_STATE': str(state_path),
-                'WORKER_STARTUP_LOCK_DIR': str(root / 'locks'),
-            }
-            for key in ('FLEET_WATCH_MULTILANE', 'FLEET_WATCH_DOTFILES_ACTIVE', 'FLEET_WATCH_DOTFILES_LANE',
-                        'FLEET_WATCH_DOTFILES_DEFERRED', 'FLEET_WATCH'):
-                env.pop(key, None)
-            if extra_env:
-                env.update(extra_env)
-            return subprocess.run(['bash', str(harness_file)], capture_output=True, text=True, env=env, check=False)
+        return run_refuse_before_dotfiles(ready_issues, open_prs=open_prs, state_data=state_data, extra_env=extra_env)
 
     def test_open_pr_skip_writes_exemption_and_unblocks_other_repo(self):
         cfg = fleet_config(repos=(DOTFILES, REPO), local_host='coord', host_caps={'coord': 2, 'host-a': 4})
@@ -958,7 +987,14 @@ class DotfilesFirstExemptionCompleteness(unittest.TestCase):
 
     def test_negative_path_runnable_dotfiles_issue_still_blocks_other_repo(self):
         ready_one = [{'number': 1, 'labels': [{'name': 'ready-for-agent'}], 'title': 'dot1', 'body': '## Acceptance\n- x', 'comments': []}]
-        refused = self._run_refuse_before_dotfiles(ready_one, open_prs=[], state_data=None)
+        with tempfile.TemporaryDirectory() as cache_tmp:
+            refused = self._run_refuse_before_dotfiles(
+                ready_one, open_prs=[], state_data=None, extra_env={'GH_REST_CACHE_DIR': cache_tmp},
+            )
+            self.assertTrue(
+                list(Path(cache_tmp).glob('*.json')),
+                'expected REST ETag cache files in isolated GH_REST_CACHE_DIR',
+            )
         self.assertNotEqual(refused.returncode, 0, 'runnable dotfiles issue must still enforce dotfiles-first')
         self.assertIn('dotfiles issue #1 is ready and not started', refused.stderr)
 

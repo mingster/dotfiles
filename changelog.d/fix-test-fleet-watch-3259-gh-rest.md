@@ -1,0 +1,1 @@
+- tests: update `script/tests/test_fleet_watch_3259.py` `refuse_before_dotfiles` harness to serve GitHub REST endpoints through `script/lib/gh-rest.sh` with an isolated temp `GH_REST_CACHE_DIR` (#3321).
