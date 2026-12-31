@@ -374,14 +374,80 @@ class TestPromoteObservations(unittest.TestCase):
             self.assertEqual(payload["promoted"], [])
             self.assertEqual(len(payload["escalated"]), 1)
             self.assertEqual(payload["escalated"][0]["issue_number"], 801)
-            self.assertIn("needs-elon", payload["escalated"][0]["labels"])
-            self.assertIn("owner", payload["escalated"][0]["labels"])
+            self.assertEqual(payload["escalated"][0]["labels"], ["owner", "P1", "role:ops", "size:S"])
+            self.assertNotIn("needs-elon", payload["escalated"][0]["labels"])
             self.assertNotIn("ready-for-agent", payload["escalated"][0]["labels"])
             self.assertEqual(tsv.read_text(encoding="utf-8"), before)
 
             saved_state = json.loads(state.read_text(encoding="utf-8"))
             self.assertTrue(saved_state["fingerprints"]["observation:flaky-gate"]["circuit_broken"])
+            gh_created = json.loads(gh_state.read_text(encoding="utf-8"))["created"]
+            self.assertEqual(len(gh_created), 1)
+            self.assertEqual(gh_created[0]["labels"], ["owner", "P1", "role:ops", "size:S"])
+
+            # A later run while the escalation is open does not file a second issue.
+            proc2 = _run_cli(
+                "--promote-observations",
+                "--apply",
+                "--tsv", str(tsv),
+                "--state-file", str(state),
+                "--gh-bin", str(gh_bin),
+                "--now", self.NOW,
+                "--json",
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            payload2 = json.loads(proc2.stdout)
+            self.assertEqual(payload2["promoted"], [])
+            self.assertEqual(payload2["escalated"], [])
+            self.assertTrue(
+                any(s.get("fp") == "observation:flaky-gate" and s["reason"] == "circuit_breaker_open=#801" for s in payload2["skipped"])
+            )
             self.assertEqual(len(json.loads(gh_state.read_text(encoding="utf-8"))["created"]), 1)
+
+    def test_apply_escalation_gh_create_failure_reports_error_and_exits_one(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            tsv = tmp / "team-observations.tsv"
+            state = tmp / "auto-file.json"
+            tsv.write_text("2026-12-20\tflaky-gate\tPR #9\t4\t-\topen\n", encoding="utf-8")
+            state.write_text(json.dumps({
+                "filed_events": [],
+                "fingerprints": {
+                    "observation:flaky-gate": {
+                        "open_issue": None,
+                        "closed_at": "2026-12-18T00:00:00Z",
+                        "strikes": ["2026-12-10T00:00:00Z", "2026-12-15T00:00:00Z"],
+                        "circuit_broken": False,
+                        "escalation_issue": None,
+                        "last_title": "team-audit: observation flaky-gate",
+                    }
+                },
+            }), encoding="utf-8")
+            gh_bin, gh_state = _init_fake_gh(
+                tmp,
+                next_number=801,
+                fail_create_titles=["team-audit escalate: observation flaky-gate"],
+            )
+
+            proc = _run_cli(
+                "--promote-observations",
+                "--apply",
+                "--tsv", str(tsv),
+                "--state-file", str(state),
+                "--gh-bin", str(gh_bin),
+                "--now", self.NOW,
+                "--json",
+            )
+            self.assertEqual(proc.returncode, 1)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["escalated"], [])
+            self.assertEqual(len(payload["errors"]), 1)
+            self.assertEqual(payload["errors"][0]["fp"], "observation:flaky-gate")
+            self.assertEqual(payload["errors"][0]["error"], "escalation create: simulated gh create failure")
+            self.assertEqual(json.loads(gh_state.read_text(encoding="utf-8"))["created"], [])
+            saved_fp = json.loads(state.read_text(encoding="utf-8"))["fingerprints"]["observation:flaky-gate"]
+            self.assertIsNone(saved_fp["escalation_issue"])
+            self.assertEqual(len(saved_fp["strikes"]), 2)
 
     def test_apply_partial_gh_failure_preserves_created_link_and_exits_one(self) -> None:
         with tempfile.TemporaryDirectory() as td:

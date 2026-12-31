@@ -1,0 +1,1 @@
+- Circuit breaker escalations in `script/team-audit.sh` and `script/check-observations-hotspots.py` now apply `owner`, `P1`, `role:ops`, and `size:S` without the retired `needs-elon` label (#3391).
