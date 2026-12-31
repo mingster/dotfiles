@@ -35,6 +35,7 @@ case "$1" in
             [ "${FAKE_LABEL_STRONG:-}" = 1 ] && labels_val=$(jq -c '. + [{name:"review-strong"}]' <<<"$labels_val")
             [ "${FAKE_LABEL_STRONG:-}" = L ] && labels_val=$(jq -c '. + [{name:"size:L"}]' <<<"$labels_val")
             [ "${FAKE_LABEL_REDESIGN:-}" = 1 ] && labels_val=$(jq -c '. + [{name:"needs-redesign"}]' <<<"$labels_val")
+            [ "${FAKE_LABEL_P0:-}" = 1 ] && labels_val=$(jq -c '. + [{name:"P0"}]' <<<"$labels_val")
             jq -nc \
               --arg oid "$FAKE_HEAD" \
               --arg ref "${FAKE_HEAD_REF:-feat-x}" \
@@ -63,6 +64,7 @@ case "$1" in
             if [ "${FAKE_LABEL_STRONG:-}" = 1 ]; then echo review-strong; fi
             if [ "${FAKE_LABEL_STRONG:-}" = L ]; then echo size:L; fi
             if [ "${FAKE_LABEL_REDESIGN:-}" = 1 ]; then echo needs-redesign; fi
+            if [ "${FAKE_LABEL_P0:-}" = 1 ]; then echo P0; fi
             ;;
           *) echo "{}" ;;
         esac
@@ -80,8 +82,8 @@ case "$1" in
   issue)
     case "$*" in
       # #2525: the size:M backend check reads labels and body as one JSON object.
-      *"--json labels,body"*) if [ -f "$FAKE/issue-json" ]; then cat "$FAKE/issue-json"; else echo "issue $3 asks for a refund button"; fi ;;
-      *--jq*labels*|*labels*--jq*) if [ -n "${FAKE_ISSUE_LARGE:-}" ]; then echo size:L; else echo P2; fi ;;
+      *"--json labels,body"* | *"--json number,title,body"*) if [ -f "$FAKE/issue-json" ]; then cat "$FAKE/issue-json"; else echo "issue $3 asks for a refund button"; fi ;;
+      *--jq*labels*|*labels*--jq*) if [ -n "${FAKE_ISSUE_LARGE:-}" ]; then echo size:L; elif [ -n "${FAKE_ISSUE_P0:-}" ]; then echo P0; else echo P2; fi ;;
       *) echo "issue $3 asks for a refund button" ;;
     esac
     ;;
@@ -1185,23 +1187,137 @@ PR_HEAD=$hN run
 [ -e "$tmp/claude-args" ] || fail "after a mechanical second FAIL a new head still gets a review"
 grep -q "^Review: PASS head=$hN" "$tmp/posted" || fail "the third patch PASS is posted"
 
-# A second FAIL that is design, repeat, unclassed, or mechanical with a Still broken line: Redesign due.
-for second in 'Class: design' 'Class: repeat' 'Class: lazy-test' 'no class here' $'Class: mechanical\nStill broken: the guard: still empty'; do
+# A second FAIL after mechanical (design, repeat, unclassed, or Still broken) does NOT trigger Redesign due;
+# only 2+ design/repeat FAILs trigger Redesign due. Still broken still records Class: repeat.
+for second in 'Class: design' 'Class: repeat' 'no class here' $'Class: mechanical\nStill broken: the guard: still empty'; do
   issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude\nfirst' "$h1")"
   printf 'Review: FAIL\n%s\nDefect.\n' "$second" > "$tmp/answer"
   run
-  grep -q 'edit.*needs-redesign' "$tmp/calls" || fail "second FAIL ($second) adds needs-redesign"
-  grep -q '^Redesign due: ' "$tmp/posted" || fail "second FAIL ($second) posts Redesign due"
+  ! grep -q 'needs-redesign' "$tmp/calls" || fail "mechanical + ($second) adds no needs-redesign"
+  ! grep -q '^Redesign due:' "$tmp/posted" || fail "mechanical + ($second) posts no Redesign due"
+  grep -q 'Third patch allowed' "$tmp/posted" || fail "mechanical + ($second) allows another fix"
 done
 grep -q '^Class: repeat agent=claude$' "$tmp/posted" || fail "a Still broken line records repeat"
 
-# A third FAIL, even mechanical: Redesign due.
+# mechanical + mechanical + design still does NOT trigger Redesign due (only 1 design/repeat FAIL so far).
+issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude\nfirst' "$h1")" \
+  "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude\nsecond' "$h2")"
+printf 'Review: FAIL\nClass: design\nDefect.\n' > "$tmp/answer"
+run
+! grep -q 'needs-redesign' "$tmp/calls" || fail "mechanical + mechanical + design adds no needs-redesign"
+! grep -q '^Redesign due:' "$tmp/posted" || fail "mechanical + mechanical + design posts no Redesign due"
+grep -q 'Third patch allowed' "$tmp/posted" || fail "mechanical + mechanical + design allows another fix"
+
+# mechanical + design + repeat AND mechanical + mechanical + design + repeat DO trigger Redesign due.
+issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude\nfirst' "$h1")" \
+  "$(printf 'Review: FAIL head=%s model=sonnet\nClass: design agent=claude\nsecond' "$h2")"
+printf 'Review: FAIL\nClass: repeat\nStill broken.\n' > "$tmp/answer"
+run
+grep -q 'edit.*needs-redesign' "$tmp/calls" || fail "mechanical + design + repeat adds needs-redesign"
+grep -q '^Redesign due: FAIL 3 on this PR (2 design/repeat' "$tmp/posted" || fail "mechanical + design + repeat posts Redesign due"
+
+issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude\nfirst' "$h1")" \
+  "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude\nsecond' "$h2")" \
+  "$(printf 'Review: FAIL head=%s model=sonnet\nClass: design agent=claude\nthird' "$h3")"
+printf 'Review: FAIL\nClass: repeat\nStill broken.\n' > "$tmp/answer"
+run
+grep -q 'edit.*needs-redesign' "$tmp/calls" || fail "mechanical + mechanical + design + repeat adds needs-redesign"
+grep -q '^Redesign due: FAIL 4 on this PR (2 design/repeat' "$tmp/posted" || fail "mechanical + mechanical + design + repeat posts Redesign due"
+
+# Two design FAILs or two repeat FAILs still trigger Redesign due cleanly.
+for pair in 'design design' 'design repeat' 'repeat repeat'; do
+  c1=${pair%% *}; c2=${pair##* }
+  issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: %s agent=claude\nfirst' "$h1" "$c1")"
+  printf 'Review: FAIL\nClass: %s\nDefect.\n' "$c2" > "$tmp/answer"
+  run
+  grep -q 'edit.*needs-redesign' "$tmp/calls" || fail "$c1 + $c2 adds needs-redesign"
+  grep -q '^Redesign due: ' "$tmp/posted" || fail "$c1 + $c2 posts Redesign due"
+done
+
+# A second FAIL that is lazy-test does not trigger Redesign due (only design or repeat does).
+issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude\nfirst' "$h1")"
+printf 'Review: FAIL\nClass: lazy-test\nOnly a helper test.\n' > "$tmp/answer"
+run
+! grep -q 'needs-redesign' "$tmp/calls" || fail "second lazy-test FAIL adds no needs-redesign"
+! grep -q '^Redesign due:' "$tmp/posted" || fail "second lazy-test FAIL posts no Redesign due"
+
+# Two design FAILs plus a mechanical-only fix (no prior Redesign due text/label): review runs and no Redesign due.
+issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: design agent=claude\nfirst' "$h1")" \
+  "$(printf 'Review: FAIL head=%s model=sonnet\nClass: design agent=claude\nsecond' "$h2")"
+printf 'Review: FAIL\nClass: mechanical\nTest ripple miss.\n' > "$tmp/answer"
+run
+[ -e "$tmp/claude-args" ] || fail "2 design + 1 mechanical still runs review"
+! grep -q 'needs-redesign' "$tmp/calls" || fail "2 design + 1 mechanical adds no needs-redesign"
+! grep -q '^Redesign due:' "$tmp/posted" || fail "2 design + 1 mechanical posts no Redesign due"
+grep -q 'Third patch allowed' "$tmp/posted" || fail "2 design + 1 mechanical allows another fix"
+
+# A third mechanical FAIL does not trigger Redesign due.
 issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude' "$h1")" \
-  "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude\n\nThird patch allowed: one more fix on this PR. The next FAIL is Redesign due.' "$h2")"
+  "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude\n\nThird patch allowed: one more fix on this PR.' "$h2")"
 printf 'Review: FAIL\nClass: mechanical\nAnother miss.\n' > "$tmp/answer"
 run
-grep -q 'edit.*needs-redesign' "$tmp/calls" || fail "third mechanical FAIL adds needs-redesign"
-grep -q '^Redesign due: FAIL 3 ' "$tmp/posted" || fail "third mechanical FAIL posts Redesign due"
+! grep -q 'needs-redesign' "$tmp/calls" || fail "third mechanical FAIL adds no needs-redesign"
+! grep -q '^Redesign due:' "$tmp/posted" || fail "third mechanical FAIL posts no Redesign due"
+
+# P0 express lane scope check: P0 PRs permit directly affected test/E2E-seed files and changelog fragments alongside Allowed files.
+cat >"$tmp/issue-json" <<'JSON'
+{"number":41,"title":"P0 fix","labels":[{"name":"P0"}],"body":"## Allowed files\n- web/src/a.ts\n"}
+JSON
+printf '%s\n' \
+  web/src/a.ts \
+  web/src/consumer.test.ts \
+  web/src/consumer.spec.tsx \
+  ios/AppTests.swift \
+  android/AppTest.kt \
+  script/tests/test_fleet_watch_scan.py \
+  e2e/helpers/seed.ts \
+  web/e2e/helpers/auth.ts \
+  api/e2e/fixture.ts \
+  web/api/e2e/seed.ts \
+  changelog.d/41-fix.md \
+  CHANGELOG.md >"$tmp/files"
+issue_comments_set
+printf 'Review: PASS\nok\n' > "$tmp/answer"
+FAKE_LABEL_P0=1 run
+grep -q "^Review: PASS head=$sha" "$tmp/posted" || fail "P0 test/E2E-seed/changelog ripple files pass scope check"
+grep -q 'This is a P0 PR.' "$tmp/claude-args" || fail "P0 prompt includes test/E2E-seed ripple exemption note"
+grep -q 'test_\*\.py' "$tmp/claude-args" || fail "P0 prompt includes Python test_*.py ripple exemption"
+
+# Non-P0 PR with placeholder changelog.d/<issue>-<slug>.md allows changelog.d/41-fix.md and CHANGELOG.md.
+cat >"$tmp/issue-json" <<'JSON'
+{"number":41,"title":"Normal fix","labels":[{"name":"P2"}],"body":"## Allowed files\n- web/src/a.ts\n- changelog.d/<issue>-<slug>.md\n"}
+JSON
+printf '%s\n' web/src/a.ts changelog.d/41-fix.md CHANGELOG.md >"$tmp/files"
+run
+grep -q "^Review: PASS head=$sha" "$tmp/posted" || fail "non-P0 changelog fragment and CHANGELOG.md pass scope check"
+
+# P0 negative path: unlisted production source files still fail closed AND post visible Scope gate comment + failure status.
+cat >"$tmp/issue-json" <<'JSON'
+{"number":41,"title":"P0 fix","labels":[{"name":"P0"}],"body":"## Allowed files\n- web/src/a.ts\n"}
+JSON
+for bad_file in web/src/unlisted.ts web/src/test-helper.ts web/src/myTests.ts; do
+  printf '%s\n' web/src/a.ts "$bad_file" >"$tmp/files"
+  rc=0; FAKE_LABEL_P0=1 REVIEW_POST_STATUS=1 run || rc=$?
+  [ "$rc" -eq 1 ] || fail "P0 unlisted prod file ($bad_file) exits 1 (got $rc)"
+  [ ! -e "$tmp/claude-args" ] || fail "P0 unlisted prod file ($bad_file) runs no reviewer"
+  grep -q "out of scope (P0).*$bad_file" "$tmp/run-err" || fail "P0 unlisted prod file ($bad_file) names file in stderr"
+  grep -q "^Scope gate: FAIL head=$sha$" "$tmp/posted" || fail "P0 unlisted prod file ($bad_file) posts Scope gate FAIL comment"
+  grep -q "out of scope (P0).*$bad_file" "$tmp/posted" || fail "P0 unlisted prod file ($bad_file) names file in PR comment"
+  grep -q "statuses/$sha" "$tmp/status-calls" && grep -qi -- "-f state=failure" "$tmp/status-calls" || fail "P0 unlisted prod file ($bad_file) posts failure status"
+done
+
+# Non-P0 negative path: unlisted test/E2E-seed/test_*.py files still fail closed AND post visible Scope gate comment + failure status.
+for bad_file in web/src/consumer.test.ts e2e/helpers/seed.ts api/e2e/fixture.ts script/tests/test_fleet_watch_scan.py; do
+  printf '%s\n' web/src/a.ts "$bad_file" >"$tmp/files"
+  rc=0; REVIEW_POST_STATUS=1 run || rc=$?
+  [ "$rc" -eq 1 ] || fail "non-P0 unlisted file ($bad_file) exits 1 (got $rc)"
+  [ ! -e "$tmp/claude-args" ] || fail "non-P0 unlisted file ($bad_file) runs no reviewer"
+  grep -q "out of scope (non-P0).*$bad_file" "$tmp/run-err" || fail "non-P0 unlisted file ($bad_file) names file in stderr"
+  grep -q "^Scope gate: FAIL head=$sha$" "$tmp/posted" || fail "non-P0 unlisted file ($bad_file) posts Scope gate FAIL comment"
+  grep -q "statuses/$sha" "$tmp/status-calls" && grep -qi -- "-f state=failure" "$tmp/status-calls" || fail "non-P0 unlisted file ($bad_file) posts failure status"
+done
+rm -f "$tmp/issue-json"
+echo web/src/a.ts > "$tmp/files"
 
 # An earlier FAIL with no line 2, an earlier Verdict FAIL and an edited earlier FAIL each count and read as design.
 printf 'Review: FAIL\nClass: mechanical\nNew miss.\n' > "$tmp/answer"
@@ -1215,9 +1331,16 @@ jq -n --arg h "$h1" '[{id: 1, user: {login: "reviewer"}, body: ("Review: FAIL he
   created_at: "2026-01-01T00:01:00Z", updated_at: "2026-01-03T00:00:00Z"}]' >"$tmp/issue-comments.json"
 printf 'Review: FAIL\nClass: design\nDefect.\n' > "$tmp/answer"
 run
-grep -q '^Redesign due: second FAIL' "$tmp/posted" || fail "an edited earlier FAIL still counts"
+! grep -q '^Redesign due:' "$tmp/posted" || fail "edited mechanical + design does not trigger Redesign due"
+grep -q 'Third patch allowed' "$tmp/posted" || fail "edited mechanical + design allows another fix"
 grep -q 'edited text' "$tmp/seen-prior-fails" || fail "an edited earlier FAIL is in prior-fails.md"
-grep -q 'earlier class: mechanical' "$tmp/posted" || fail "an edited earlier FAIL keeps its line 2 class"
+jq -n --arg h "$h1" '[{id: 1, user: {login: "reviewer"}, body: ("Review: FAIL head=" + $h + " model=sonnet\nClass: design agent=claude\nedited design text"),
+  created_at: "2026-01-01T00:01:00Z", updated_at: "2026-01-03T00:00:00Z"}]' >"$tmp/issue-comments.json"
+printf 'Review: FAIL\nClass: design\nDefect.\n' > "$tmp/answer"
+run
+grep -q '^Redesign due: FAIL 2 on this PR (2 design/repeat' "$tmp/posted" || fail "edited design + design still triggers Redesign due"
+grep -q 'edited design text' "$tmp/seen-prior-fails" || fail "an edited earlier design FAIL is in prior-fails.md"
+grep -q 'earlier classes: design' "$tmp/posted" || fail "an edited earlier FAIL keeps its line 2 class"
 
 # Refusal: exit 3, no reviewer, no comment, the stderr line, the label made sure.
 refused() { # $1 what, $2 the exit status of the run

@@ -28,6 +28,7 @@ SECRET_TOKEN="ghp_worker_startup_rest_secret_9876543210"
 cat >"$tmp/rest-server.py" <<'PY'
 import http.server
 import json
+import socketserver
 import sys
 from pathlib import Path
 
@@ -90,7 +91,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+class LocalServer(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+
+
+server = LocalServer(("127.0.0.1", 0), Handler)
 port_file.write_text(str(server.server_address[1]), encoding="utf-8")
 server.serve_forever()
 PY
@@ -532,7 +539,7 @@ DOTFILES_REPO=acme/dots run_ws "#101|fullstack-dev" "$spec_101"
 
 spec_106="$tmp/spec-106.txt"
 printf 'Refs acme/app#106\n\n# fullstack-dev - urgent P0\n\n%s\n' "$spec_base" >"$spec_106"
-DOTFILES_REPO=acme/dots run_ws "#106|fullstack-dev" "$spec_106"
+DOTFILES_REPO=acme/dots run_ws "#106|fullstack-dev" "$spec_106" --route-override "dotfiles-first test"
 [ "$ws_ec" = 0 ] && ok || bad "9b: P0 project issue beats waiting dotfiles P2 via REST tier lookup (ec=$ws_ec) $(cat "$tmp/ws.err")"
 
 set_routes dotfiles_comment_acceptance
