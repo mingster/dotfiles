@@ -110,7 +110,7 @@ echo "$dry" | grep -q 'team-audit-daily' && echo "$dry" | grep -q '30 6 \* \* \*
 echo "$dry" | grep -q 'automation-precheck-team-audit-daily.sh' && check 'dry-run team-audit-daily runs daily precheck script' true || check 'dry-run team-audit-daily runs daily precheck script' false
 echo "$dry" | grep -q 'team-audit-weekly' && check 'dry-run prints team audit create' true || check 'dry-run prints team audit create' false
 echo "$dry" | grep -q 'self-regression-bottleneck' && echo "$dry" | grep -q '0 \*/2 \* \* \*' && check 'dry-run prints self-regression-bottleneck create every 2 hours' true || check 'dry-run prints self-regression-bottleneck create every 2 hours' false
-echo "$dry" | grep -q 'self-regression-daily-brief.py --bottleneck-check' && check 'dry-run self-regression-bottleneck runs self-regression-daily-brief.py --bottleneck-check' true || check 'dry-run self-regression-bottleneck runs self-regression-daily-brief.py --bottleneck-check' false
+echo "$dry" | grep -q 'self-regression-daily-brief.py' && echo "$dry" | grep -q -- '--bottleneck-check' && echo "$dry" | grep -q '</dev/null' && check 'dry-run self-regression-bottleneck runs self-regression-daily-brief.py --bottleneck-check </dev/null' true || check 'dry-run self-regression-bottleneck runs self-regression-daily-brief.py --bottleneck-check </dev/null' false
 echo "$dry" | grep -q 'weekly-update' && check 'dry-run prints weekly-update create' true || check 'dry-run prints weekly-update create' false
 echo "$dry" | grep -q 'fleet-toolchain' && check 'dry-run prints fleet-toolchain create' true || check 'dry-run prints fleet-toolchain create' false
 echo "$dry" | grep -q 'daily-program-1900' && check 'dry-run prints daily-program-1900 create' true || check 'dry-run prints daily-program-1900 create' false
@@ -442,29 +442,91 @@ for a in d["automations"]:
         print(a["rrule"])
 ')
 echo "$sr_pc" | grep -q 'automation-precheck-wrapper.sh' && check 'self-regression-bottleneck precheck uses trace wrapper' true || check 'self-regression-bottleneck precheck uses trace wrapper' false
-echo "$sr_pc" | grep -q 'self-regression-daily-brief.py --bottleneck-check' && check 'self-regression-bottleneck precheck runs self-regression-daily-brief.py --bottleneck-check' true || check 'self-regression-bottleneck precheck runs self-regression-daily-brief.py --bottleneck-check' false
+echo "$sr_pc" | grep -q 'self-regression-daily-brief.py' && echo "$sr_pc" | grep -q -- '--bottleneck-check' && check 'self-regression-bottleneck precheck runs self-regression-daily-brief.py --bottleneck-check' true || check 'self-regression-bottleneck precheck runs self-regression-daily-brief.py --bottleneck-check' false
+echo "$sr_pc" | grep -q '</dev/null' && check 'self-regression-bottleneck precheck redirects stdin from /dev/null' true || check 'self-regression-bottleneck precheck redirects stdin from /dev/null' false
 echo "$sr_pc" | grep -q 'ORCA_CLI_COMMAND=' && check 'self-regression-bottleneck precheck passes ORCA_CLI_COMMAND' true || check 'self-regression-bottleneck precheck passes ORCA_CLI_COMMAND' false
 echo "$sr_pc" | grep -q "FLEET_WATCH_CONFIG=$FLEET_WATCH_CONFIG" && check 'self-regression-bottleneck precheck passes FLEET_WATCH_CONFIG' true || check 'self-regression-bottleneck precheck passes FLEET_WATCH_CONFIG' false
 echo "$sr_pc" | grep -q 'exit 1' && check 'self-regression-bottleneck precheck ends with exit 1' true || check 'self-regression-bottleneck precheck ends with exit 1' false
 echo "$sr_pc" | grep -q '^0 \*/2 \* \* \*$' && check 'self-regression-bottleneck schedule is every 2 hours' true || check 'self-regression-bottleneck schedule is every 2 hours' false
 echo "$sr_pc" | grep -q '^120$' && check 'self-regression-bottleneck timeout 120' true || check 'self-regression-bottleneck timeout 120' false
 
+# Run the real generated precheck command end-to-end against a stub brief script (#3383).
+sr_dot="$tmp/sr-dotfiles"
+sr_cfg="$tmp/sr-fleet-watch.json"
+sr_env="$tmp/sr-automations.env"
+sr_store="$tmp/sr-automations.json"
 sr_log="$tmp/sr-bottleneck.log"
+mkdir -p "$sr_dot/script/lib"
+touch "$sr_dot/script/fleet-watch.py"
+cp "$root/script/host-telemetry.sh" "$sr_dot/script/"
+cp "$root/script/automation-precheck-wrapper.sh" "$sr_dot/script/"
+cp "$root/script/lib/dotfiles-fresh.sh" "$sr_dot/script/lib/"
+cat >"$sr_dot/script/self-regression-daily-brief.py" <<'PY'
+import os, sys
+if os.environ.get("SR_STUB_READ_STDIN") == "1":
+    data = sys.stdin.read()
+    assert data == "", f"expected empty stdin, got {data!r}"
+if os.environ.get("SR_STUB_OUT"):
+    print(os.environ["SR_STUB_OUT"])
+if os.environ.get("SR_STUB_ERR"):
+    print(os.environ["SR_STUB_ERR"], file=sys.stderr)
+sys.exit(int(os.environ.get("SR_STUB_EXIT", "0")))
+PY
+printf '{"runs":[]}\n' >"$sr_cfg"
+printf '%s\n' \
+  "DOTFILES_DIR=$sr_dot" \
+  "FLEET_WATCH_CONFIG=$sr_cfg" \
+  "FLEET_WATCH_STATE=$FLEET_WATCH_STATE" \
+  "FLEET_WATCH_PRECHECK_LOG=$FLEET_WATCH_PRECHECK_LOG" \
+  "SELF_REGRESSION_BOTTLENECK_LOG=$sr_log" \
+  >"$sr_env"
+FLEET_AUTOMATIONS_ENV="$sr_env" FAKE_ORCA_STORE="$sr_store" bash "$script" --install >/dev/null
+sr_real_cmd=$(FAKE_ORCA_STORE="$sr_store" python3 -c '
+import json, os
+d=json.load(open(os.environ["FAKE_ORCA_STORE"]))
+print(next(a["precheck"]["command"] for a in d["automations"] if a["name"] == "self-regression-bottleneck"))
+')
+
+# Ok path with stdin read proves </dev/null prevents blocking and exits 1 (ok).
 sr_ok_rc=0
-sr_ok_out=$(bash "$root/script/automation-precheck-wrapper.sh" self-regression-bottleneck "$sr_log" -- \
-  "$python3_bin" -c 'print("bottlenecks=0 escalation=none")' 2>&1) || sr_ok_rc=$?
-check 'self-regression-bottleneck wrapper ok exits 1' test "$sr_ok_rc" -eq 1
-echo "$sr_ok_out" | grep -q '^ok self-regression-bottleneck:' && check 'self-regression-bottleneck wrapper ok prints ok line' true || check 'self-regression-bottleneck wrapper ok prints ok line' false
+sr_ok_out=$(DOTFILES_FRESH_DONE=1 SR_STUB_READ_STDIN=1 SR_STUB_OUT='bottlenecks=0 escalation=none' SR_STUB_EXIT=0 \
+  bash -c "$sr_real_cmd" <<<'must-not-be-read' 2>&1) || sr_ok_rc=$?
+check 'self-regression-bottleneck precheck ok exits 1 and receives empty stdin' test "$sr_ok_rc" -eq 1
+echo "$sr_ok_out" | grep -q '^ok self-regression-bottleneck:' && check 'self-regression-bottleneck precheck ok prints ok line' true || check 'self-regression-bottleneck precheck ok prints ok line' false
 
+# Negative path: escalation=failed with exit 0 must exit 2 (FAILED).
+sr_ef_rc=0
+sr_ef_out=$(DOTFILES_FRESH_DONE=1 SR_STUB_OUT='bottlenecks=1 new=1 escalation=failed' SR_STUB_EXIT=0 \
+  bash -c "$sr_real_cmd" 2>&1) || sr_ef_rc=$?
+check 'self-regression-bottleneck escalation=failed with exit 0 exits 2' test "$sr_ef_rc" -eq 2
+echo "$sr_ef_out" | grep -q '^FAILED self-regression-bottleneck:' && echo "$sr_ef_out" | grep -q 'escalation=failed' && check 'self-regression-bottleneck escalation=failed prints FAILED line and reason' true || check 'self-regression-bottleneck escalation=failed prints FAILED line and reason' false
+
+# Negative path: bottlenecks=unknown with exit 0 must exit 2 (FAILED).
+sr_bu_rc=0
+sr_bu_out=$(DOTFILES_FRESH_DONE=1 SR_STUB_OUT='bottlenecks=unknown escalation=none' SR_STUB_ERR='self-regression-daily-brief: github failed' SR_STUB_EXIT=0 \
+  bash -c "$sr_real_cmd" 2>&1) || sr_bu_rc=$?
+check 'self-regression-bottleneck bottlenecks=unknown with exit 0 exits 2' test "$sr_bu_rc" -eq 2
+echo "$sr_bu_out" | grep -q '^FAILED self-regression-bottleneck:' && echo "$sr_bu_out" | grep -q 'bottlenecks=unknown' && check 'self-regression-bottleneck bottlenecks=unknown prints FAILED line and reason' true || check 'self-regression-bottleneck bottlenecks=unknown prints FAILED line and reason' false
+
+# Negative path: missing FLEET_WATCH_CONFIG must exit 2 (FAILED).
+rm -f "$sr_cfg"
+sr_mc_rc=0
+sr_mc_out=$(DOTFILES_FRESH_DONE=1 SR_STUB_OUT='bottlenecks=0 escalation=none' SR_STUB_EXIT=0 \
+  bash -c "$sr_real_cmd" 2>&1) || sr_mc_rc=$?
+check 'self-regression-bottleneck missing FLEET_WATCH_CONFIG exits 2' test "$sr_mc_rc" -eq 2
+echo "$sr_mc_out" | grep -q '^FAILED self-regression-bottleneck:' && echo "$sr_mc_out" | grep -q 'missing or unreadable FLEET_WATCH_CONFIG' && check 'self-regression-bottleneck missing FLEET_WATCH_CONFIG prints FAILED line and reason' true || check 'self-regression-bottleneck missing FLEET_WATCH_CONFIG prints FAILED line and reason' false
+printf '{"runs":[]}\n' >"$sr_cfg"
+
+# Negative path: non-zero exit must exit 2 (FAILED).
 sr_fail_rc=0
-sr_fail_out=$(bash "$root/script/automation-precheck-wrapper.sh" self-regression-bottleneck "$sr_log" -- \
-  "$python3_bin" -c 'import sys; sys.exit(3)' 2>&1) || sr_fail_rc=$?
-check 'self-regression-bottleneck wrapper surfaces non-zero exit as 2' test "$sr_fail_rc" -eq 2
-echo "$sr_fail_out" | grep -q '^FAILED self-regression-bottleneck: failed inner exit 3' && check 'self-regression-bottleneck wrapper prints FAILED line on non-zero exit' true || check 'self-regression-bottleneck wrapper prints FAILED line on non-zero exit' false
+sr_fail_out=$(DOTFILES_FRESH_DONE=1 SR_STUB_EXIT=3 bash -c "$sr_real_cmd" 2>&1) || sr_fail_rc=$?
+check 'self-regression-bottleneck precheck surfaces non-zero exit as 2' test "$sr_fail_rc" -eq 2
+echo "$sr_fail_out" | grep -q '^FAILED self-regression-bottleneck: failed inner exit 3' && check 'self-regression-bottleneck precheck prints FAILED line on non-zero exit' true || check 'self-regression-bottleneck precheck prints FAILED line on non-zero exit' false
 
+# Negative path: missing brief script must exit 2 (FAILED).
+rm -f "$sr_dot/script/self-regression-daily-brief.py"
 sr_miss_rc=0
-sr_miss_out=$(bash "$root/script/automation-precheck-wrapper.sh" self-regression-bottleneck "$sr_log" -- \
-  "$python3_bin" "$tmp/does-not-exist-brief.py" --bottleneck-check 2>&1) || sr_miss_rc=$?
+sr_miss_out=$(DOTFILES_FRESH_DONE=1 bash -c "$sr_real_cmd" 2>&1) || sr_miss_rc=$?
 check 'self-regression-bottleneck missing script exits 2 (never silent 0 or 1)' test "$sr_miss_rc" -eq 2
 echo "$sr_miss_out" | grep -q '^FAILED self-regression-bottleneck:' && check 'self-regression-bottleneck missing script prints FAILED line' true || check 'self-regression-bottleneck missing script prints FAILED line' false
 
