@@ -1,11 +1,11 @@
 # Coordinator operations
 
-Read before status reports, dispatch, or wake loops. Supervision and stall recovery follow `autopilot-full.md` and `babysit.md` in `.agents/skills/poteto-mode/playbooks/` (overlays in `.agents/skills/orca-adapter/playbooks/`). Offload bulk reads (`principle-guard-the-context-window`); use `figure-it-out` when no playbook fits.
+Read before status reports, dispatch, or wake loops. Supervision and stall recovery follow `.agents/skills/poteto-mode/playbooks/autopilot-full.md` and `.agents/skills/poteto-mode/playbooks/babysit.md` (overlays in `.agents/skills/orca-adapter/playbooks/`). Offload bulk reads (`principle-guard-the-context-window`); use `figure-it-out` when no playbook fits.
 
 ## Status evidence and process improvement
 
 - Quota comes from `python3 ~/dotfiles/script/usage-gate.py show` (summed weekly % left over Claude accounts vs reset time, no daily cap, ADR 0001; `.claude/model-routing.md`). Say "not checked" for unchecked items.
-- Drain pending deliveries each wake; ack/drop empty `--type heartbeat`. On `consumer_fenced`, run `orca orchestration run-use --id <run>`, then `check --run <run> --wait` with `--ack`. Never scrape `orca orchestration inbox`.
+- Drain deliveries each wake; ack/drop empty `--type heartbeat`. On `consumer_fenced`, run `orca orchestration run-use --id <run>`, then `check --run <run> --wait` with `--ack`. Never scrape `orca orchestration inbox`.
 - Any unit > 10m start to MERGED: log cause/fix via `~/dotfiles/script/team-audit.sh --log "<finding>" "<evidence>"` (`principle-encode-lessons-in-structure`, `correct`). Weekly measures (GitHub/Orca): post-merge errors, median hours ready to MERGED, merged PRs/working day.
 - `long-run-review:` in the digest: MUST review that worker (`worker-read`, PR checks/review timeline, ask waits) for spec/process friction vs thrash, then file a concrete `dotfiles` tune-up or log why it was legitimate.
 
@@ -24,10 +24,10 @@ Read before status reports, dispatch, or wake loops. Supervision and stall recov
   2. Verify new starts within 2m (`~/.claude/skills/orca-team/worker-start-check.sh <dispatch>`); check `usage-gate.py show`, `worker-list`, ready count, open PRs, `release-manager` screen.
   3. **GitHub budget (5000/hr):** below 500 (`gh api rate_limit --jq .resources.core.remaining`), stay read-only/local.
   4. Keep a live PR owner on every open PR; handle `needs-redesign`, `needs-elon`, split review, and unstarted `FAIL: send to architect-pm:` (`fail-to-pm-brief.md`, #2506).
-  5. Run `worker-watch.sh`; replace stalled workers/verifiers (`babysit.md`). Inspect `unverifiable` (`3+2?`) remote screens (`orca terminal read --environment <id>`) and wake idle prompts via `script/orca-reply.sh`.
-  6. Empty ready queue + free seat: cross-family `architect-pm` triage; remove `needs-triage` same wake after outcomes (#2347). Answer read-only prompts immediately. `wrap-up.sh --scheduled` sweeps finished workers.
+  5. Run `worker-watch.sh`; replace stalled workers/verifiers. Inspect `unverifiable` (`3+2?`) remote screens (`orca terminal read --environment <id>`) and wake idle prompts via `script/orca-reply.sh`.
+  6. Empty ready queue + free seat: cross-family `architect-pm` triage; remove `needs-triage` same wake after outcomes (#2347). Answer read-only prompts at once. `wrap-up.sh --scheduled` sweeps finished workers.
 
 ## Production job order and coordinator takeover
 
 - **Production job order:** `release-manager` reads this before moving `production`. Inside matching user approval, run project SQL apply (dry run then apply), secret script, and pending one-time data steps from `docs/agents/deploy-facts.md`; pass any named schema rehearsal at exact SHA before promote.
-- **Takeover:** only on user direction. Run `bash script/take-over-coordinator.sh --yes` (`--dry-run` first) to fence the old host via `coordinator.conf` in `agent-state`. User pairs Orca and starts coordinator; hosts absent from `coordinator.conf` refuse `sync.sh push`.
+- **Takeover:** only on user direction. Run `bash script/take-over-coordinator.sh --yes` (`--dry-run` first) to fence the old host via `coordinator.conf` in `agent-state`. User pairs Orca and starts coordinator; hosts not in `coordinator.conf` refuse `sync.sh push`.
