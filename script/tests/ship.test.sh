@@ -175,6 +175,41 @@ else
   bad "a role file merges on a passing Verdict with no Owner-approved trailer" "rc=$SHIP_RC out=$SHIP_OUT"
 fi
 
+# 8c. Former monotonic_guard paths merge on green Checks and Verdict PASS without Owner-approved:, while owner_only_path files still refuse (#3405)
+mg_n=34050
+for p in script/team-audit.sh script/check-pipeline-regression.sh script/check-pipeline-sla.py .agents/ratchets.json; do
+  mg_n=$((mg_n + 1))
+  mf_pr_add "$mg_n" "feat-nomono-$mg_n" "Body" "$p"
+  h_mg=$(jq -r .headRefOid "$MF_GH_DIR/pr-$mg_n.json")
+  mf_self_review "$mg_n" "$h_mg"
+  set_checks "$mg_n" "$green_checks"
+  gh pr comment "$mg_n" --repo example/repo --body "Review: PASS head=$h_mg model=opus" >/dev/null
+  post_verdict "$mg_n" PASS "$h_mg"
+  : > "$MF_GH_LOG"
+  run_ship --repo example/repo --pr "$mg_n"
+  if [ "$SHIP_RC" -eq 0 ] && grep -q "gh pr merge $mg_n " "$MF_GH_LOG"; then
+    ok "$p merges without Owner-approved trailer after monotonic_guard removal"
+  else
+    bad "$p merges without Owner-approved trailer after monotonic_guard removal" "rc=$SHIP_RC out=$SHIP_OUT"
+  fi
+done
+for p in bin/owner-approve.sh script/lib/protected-paths.sh script/agent-hooks/guard.sh example.rules; do
+  mg_n=$((mg_n + 1))
+  mf_pr_add "$mg_n" "feat-owneronly-$mg_n" "Body" "$p"
+  h_mg=$(jq -r .headRefOid "$MF_GH_DIR/pr-$mg_n.json")
+  mf_self_review "$mg_n" "$h_mg"
+  set_checks "$mg_n" "$green_checks"
+  gh pr comment "$mg_n" --repo example/repo --body "Review: PASS head=$h_mg model=opus" >/dev/null
+  post_verdict "$mg_n" PASS "$h_mg"
+  : > "$MF_GH_LOG"
+  run_ship --repo example/repo --pr "$mg_n"
+  if [ "$SHIP_RC" -ne 0 ] && grep -q "waits for the owner" <<<"$SHIP_OUT" && ! grep -q "pr merge" "$MF_GH_LOG"; then
+    ok "owner_only_path $p still waits for the owner"
+  else
+    bad "owner_only_path $p still waits for the owner" "rc=$SHIP_RC out=$SHIP_OUT"
+  fi
+done
+
 # 9. --dry-run merges nothing
 mf_pr_add 9 feat-dry "Body"
 h9=$(jq -r .headRefOid "$MF_GH_DIR/pr-9.json")

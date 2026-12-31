@@ -98,3 +98,5 @@ Both arrays of objects (`[{"path": "...", "seconds": 1.0}]` or `[{"route": "/", 
 ## Monotonic Tightening Workflow
 
 Pass `--propose-tighten` to compute `proposed_ceilings` and a `tightened` list in JSON output (and a summary section in human output). Any measured metric that beats its existing ceiling by at least 15% lowers to the measured value (rounded to two decimals for floating point metrics). Metrics that improved by less than 15%, metrics at `0`, unmeasured timing metrics, and breaching metrics keep their existing ceilings so no ceiling ever moves upward.
+
+Per owner decision 2026.12.31 (`#3405`), `monotonic_guard` was removed from `script/lib/protected-paths.sh`. Updates to ratchet files (`.agents/ratchets.json` and `.agents/quality-ratchets.json`) merge under standard green Checks, cross family `Review: PASS`, and `Verdict: PASS` without an `Owner-approved:` trailer, while `owner_only_path` continues protecting hooks, settings, `bin/owner-approve.sh`, `*.rules`, `script/lib/protected-paths.sh`, and `script/agent-hooks/guard.sh`.

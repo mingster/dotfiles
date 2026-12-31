@@ -97,7 +97,7 @@ Last, `--report` runs `script/tier0-audit.py report --repo <owner/name>` per pro
 
 ## Monotonic ratchets
 
-`.agents/ratchets.json` stores numeric high water mark ceilings enforced by `script/check-ratchets.py` (Python 3 standard library only, no network or third party imports). It is protected by `monotonic_guard_path()` in `script/lib/protected-paths.sh`: adding new entries or lowering a `ceiling` merges without `Owner-approved:`, while raising or removing an entry requires `Owner-approved:`. Keep the file free of volatile metadata such as timestamps so automated tightening PRs pass the monotonic guard cleanly.
+`.agents/ratchets.json` stores numeric high water mark ceilings enforced by `script/check-ratchets.py` (Python 3 standard library only, no network or third party imports). Per owner decision 2026.12.31 (`#3405`), `monotonic_guard` was removed from `script/lib/protected-paths.sh`: edits to `.agents/ratchets.json`, `script/team-audit.sh`, `script/check-pipeline-regression.sh`, `script/check-pipeline-sla.py`, and guard tests merge through standard green Checks plus cross family `Review: PASS` and `Verdict: PASS` without an `Owner-approved:` trailer, while `owner_only_path` continues protecting security critical hooks, settings, `bin/owner-approve.sh`, `*.rules`, `script/lib/protected-paths.sh`, and `script/agent-hooks/guard.sh`. Keep `.agents/ratchets.json` free of volatile metadata such as timestamps so automated tightening PRs stay clean and diffable.
 
 Initial baselines measured on 2026.12.20 after `#2758` (17 completed successful `checks.yml` runs and main run `50628712299`):
 
