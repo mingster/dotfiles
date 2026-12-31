@@ -1266,21 +1266,21 @@ PY
 # 1. Terminal heal recovers a linked log whose own no_sender_terminal attempt was already capped.
 reset_fake
 rm -f "$tmp/state/state.json"
-printf '100 0 tv.5ik.support-ticket-relay\n' > "$FAKE_STATE/launchctl.list"
-printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.tv.5ik.support-ticket-relay"
+printf '100 0 com.example.support-ticket-relay\n' > "$FAKE_STATE/launchctl.list"
+printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.support-ticket-relay"
 printf 'fatal: no_sender_terminal\n' > "$FAKE_STATE/logs/ticket-relay.log"
 touch_epoch "$FAKE_STATE/logs/ticket-relay.log" "$SUPPORT_BOT_HEALTH_NOW"
 cat > "$tmp/config.json" <<EOF
 {
   "schema": 1,
   "launchagents": [
-    {"label": "tv.5ik.support-ticket-relay", "require_running": true}
+    {"label": "com.example.support-ticket-relay", "require_running": true}
   ],
   "logs": [
-    {"name": "support-ticket-relay", "path": "$FAKE_STATE/logs/ticket-relay.log", "max_age_seconds": 900, "tail_lines": 50, "sender_terminal": "pstv-support-relay", "launchagent": "tv.5ik.support-ticket-relay"}
+    {"name": "support-ticket-relay", "path": "$FAKE_STATE/logs/ticket-relay.log", "max_age_seconds": 900, "tail_lines": 50, "sender_terminal": "app-support-relay", "launchagent": "com.example.support-ticket-relay"}
   ],
   "terminals": [
-    {"name": "pstv-support-relay", "worktree": "path:/tmp/example", "launchagent": "tv.5ik.support-ticket-relay"}
+    {"name": "app-support-relay", "worktree": "path:/tmp/example", "launchagent": "com.example.support-ticket-relay"}
   ]
 }
 EOF
@@ -1305,9 +1305,9 @@ grep -Fq '"status": "healthy"' "$tmp/stdout" || fail "3379-terminal: next pass s
 # 2. LaunchAgent kickstart heal recovers a linked log whose own no_sender_terminal attempt was already capped.
 reset_fake
 rm -f "$tmp/state/state.json"
-printf '%s 0 tv.5ik.support-ticket-relay\n' '-' > "$FAKE_STATE/launchctl.list"
-printf 'state = not running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.tv.5ik.support-ticket-relay"
-echo '{"ok":true,"result":{"terminals":[{"handle":"term_existing","title":"pstv-support-relay","connected":true}],"truncated":false}}' > "$FAKE_STATE/orca.terminals.json"
+printf '%s 0 com.example.support-ticket-relay\n' '-' > "$FAKE_STATE/launchctl.list"
+printf 'state = not running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.support-ticket-relay"
+echo '{"ok":true,"result":{"terminals":[{"handle":"term_existing","title":"app-support-relay","connected":true}],"truncated":false}}' > "$FAKE_STATE/orca.terminals.json"
 printf 'fatal: no_sender_terminal\n' > "$FAKE_STATE/logs/ticket-relay.log"
 touch_epoch "$FAKE_STATE/logs/ticket-relay.log" "$SUPPORT_BOT_HEALTH_NOW"
 seed_log_heal_attempt "support-ticket-relay"
@@ -1326,8 +1326,8 @@ run_check --json
 # 3. pass failed on the same line as no_sender_terminal clears after verified heal; a later standalone pass failed still fires P1.
 reset_fake
 rm -f "$tmp/state/state.json"
-printf '100 0 tv.5ik.support-ticket-relay\n' > "$FAKE_STATE/launchctl.list"
-printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.tv.5ik.support-ticket-relay"
+printf '100 0 com.example.support-ticket-relay\n' > "$FAKE_STATE/launchctl.list"
+printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.support-ticket-relay"
 printf 'pass failed: no_sender_terminal\n' > "$FAKE_STATE/logs/ticket-relay.log"
 touch_epoch "$FAKE_STATE/logs/ticket-relay.log" "$SUPPORT_BOT_HEALTH_NOW"
 run_check --auto-heal --json
@@ -1350,21 +1350,21 @@ grep -Fq '"code": "pass failed"' "$tmp/stdout" || fail "3379-same-line: missing 
 # 4. Log linked only via launchagent advances when a terminal configured for that launchagent heals.
 reset_fake
 rm -f "$tmp/state/state.json"
-printf '100 0 tv.5ik.support-ticket-relay\n' > "$FAKE_STATE/launchctl.list"
-printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.tv.5ik.support-ticket-relay"
+printf '100 0 com.example.support-ticket-relay\n' > "$FAKE_STATE/launchctl.list"
+printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.support-ticket-relay"
 printf 'fatal: no_sender_terminal\n' > "$FAKE_STATE/logs/ticket-relay.log"
 touch_epoch "$FAKE_STATE/logs/ticket-relay.log" "$SUPPORT_BOT_HEALTH_NOW"
 cat > "$tmp/config.json" <<EOF
 {
   "schema": 1,
   "launchagents": [
-    {"label": "tv.5ik.support-ticket-relay", "require_running": true}
+    {"label": "com.example.support-ticket-relay", "require_running": true}
   ],
   "logs": [
-    {"name": "support-ticket-relay", "path": "$FAKE_STATE/logs/ticket-relay.log", "max_age_seconds": 900, "tail_lines": 50, "launchagent": "tv.5ik.support-ticket-relay"}
+    {"name": "support-ticket-relay", "path": "$FAKE_STATE/logs/ticket-relay.log", "max_age_seconds": 900, "tail_lines": 50, "launchagent": "com.example.support-ticket-relay"}
   ],
   "terminals": [
-    {"name": "pstv-support-relay", "worktree": "path:/tmp/example", "launchagent": "tv.5ik.support-ticket-relay"}
+    {"name": "app-support-relay", "worktree": "path:/tmp/example", "launchagent": "com.example.support-ticket-relay"}
   ]
 }
 EOF
@@ -1381,21 +1381,21 @@ PY
 # 5. Negative path: new no_sender_terminal appended during heal keeps P1 and does NOT advance offset.
 reset_fake
 rm -f "$tmp/state/state.json"
-printf '100 0 tv.5ik.support-ticket-relay\n' > "$FAKE_STATE/launchctl.list"
-printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.tv.5ik.support-ticket-relay"
+printf '100 0 com.example.support-ticket-relay\n' > "$FAKE_STATE/launchctl.list"
+printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.support-ticket-relay"
 printf 'fatal: no_sender_terminal before heal\n' > "$FAKE_STATE/logs/ticket-relay.log"
 touch_epoch "$FAKE_STATE/logs/ticket-relay.log" "$SUPPORT_BOT_HEALTH_NOW"
 cat > "$tmp/config.json" <<EOF
 {
   "schema": 1,
   "launchagents": [
-    {"label": "tv.5ik.support-ticket-relay", "require_running": true}
+    {"label": "com.example.support-ticket-relay", "require_running": true}
   ],
   "logs": [
-    {"name": "support-ticket-relay", "path": "$FAKE_STATE/logs/ticket-relay.log", "max_age_seconds": 900, "tail_lines": 50, "sender_terminal": "pstv-support-relay", "launchagent": "tv.5ik.support-ticket-relay"}
+    {"name": "support-ticket-relay", "path": "$FAKE_STATE/logs/ticket-relay.log", "max_age_seconds": 900, "tail_lines": 50, "sender_terminal": "app-support-relay", "launchagent": "com.example.support-ticket-relay"}
   ],
   "terminals": [
-    {"name": "pstv-support-relay", "worktree": "path:/tmp/example", "launchagent": "tv.5ik.support-ticket-relay"}
+    {"name": "app-support-relay", "worktree": "path:/tmp/example", "launchagent": "com.example.support-ticket-relay"}
   ]
 }
 EOF
@@ -1424,8 +1424,8 @@ grep -Fq '"heal_class": "escalate"' "$tmp/stdout" || fail "3379-neg-new-nst: nex
 # 6. Negative path: new standalone pass failed appended during heal keeps pass failed P1 and offset at 0.
 reset_fake
 rm -f "$tmp/state/state.json"
-printf '100 0 tv.5ik.support-ticket-relay\n' > "$FAKE_STATE/launchctl.list"
-printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.tv.5ik.support-ticket-relay"
+printf '100 0 com.example.support-ticket-relay\n' > "$FAKE_STATE/launchctl.list"
+printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.support-ticket-relay"
 printf 'pass failed: no_sender_terminal\n' > "$FAKE_STATE/logs/ticket-relay.log"
 touch_epoch "$FAKE_STATE/logs/ticket-relay.log" "$SUPPORT_BOT_HEALTH_NOW"
 cat > "$tmp/bin/orca-append-pf" <<'EOF'
