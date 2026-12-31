@@ -44,13 +44,163 @@ export type Pr = {
   size?: "S" | "M" | "L";
   reviewPassAt?: string | null;
   verdictPassAt?: string | null;
+  reviewFailCount?: number;
+  duplicateChecksPassMax?: number;
+  allowedFilesTestBounces?: number;
+  mechanicalRedesignKills?: number;
 };
 
 export const TOTAL_BUDGET_MINUTES = { S: 30, M: 45, L: 60 } as const;
-export type Issue = { number: number; createdAt: string; labels: string[] };
+export const P0_CYCLE_TIME_LIMIT_MINUTES = 30;
+export const P0_REVIEW_REWORK_LIMIT = 1;
+export const DUPLICATE_CHECKS_PASS_MIN = 2;
+export const P0_STARVATION_WAIT_MINUTES = 20;
+
+export type Issue = {
+  number: number;
+  createdAt: string;
+  labels: string[];
+  state?: string;
+  body?: string;
+  allowedFiles?: string[];
+  blockedBy?: number[];
+};
 export type Data = { now: string; prs: Pr[]; issues: Issue[] };
 
 const UNKNOWN = "unknown";
+const CLAIM_LABEL = "status:\u9032\u884c\u4e2d";
+const HEAD_RE = /\bhead=([0-9a-f]{7,40})\b/i;
+const REVIEW_FAIL_RE = /^Review:\s*FAIL\b/;
+const VERDICT_FAIL_RE = /^Verdict:\s*FAIL\b/;
+const CHECKS_PASS_RE = /^Checks:\s*PASS\b/;
+const SHIP_REFUSED_RE = /\bSHIP REFUSED\b/;
+const ALLOWED_FILES_REF_RE = /\ballowed\s+files\b/i;
+const ALLOWED_FILES_BOUNCE_RE = /(?:\b(?:outside|not\s+in|not\s+covered\s+by|missing\s+from|exceeds?|violat(?:es?|ed))\b[\s\S]{0,40}\ballowed\s+files\b|\ballowed\s+files\b[\s\S]{0,40}\b(?:bounce[sd]?|reject(?:ed|s)?|refuse[sd]?|block(?:ed|s)?|out\s+of\s+scope)\b)/i;
+const TEST_SEED_PATH_RE = /(?:^|[\s/`'"(])(?:tests?|specs?|seeds?|fixtures?)(?:\/|\b)|\.test\.|\.spec\.|_test\.|\btest_[A-Za-z0-9_]+/i;
+const MECHANICAL_REDESIGN_KILL_RE = /(?:\bredesign\s+due\b|\bmechanical\b[\s\S]{0,40}\bredesign\b[\s\S]{0,40}\b(?:kill(?:ed|s)?|stop(?:ped|s)?|refus(?:ed|es)?|clos(?:ed|es)?)\b|\b(?:kill(?:ed|s)?|stop(?:ped|s)?|abort(?:ed|s)?)\b[\s\S]{0,40}\b(?:mechanical|class:\s*mechanical)\b|\bclass:\s*design\b)/i;
+const BLOCKED_BY_LINE_RE = /^\s*(?:[-*]\s+)?blocked\s+by\b:?(?!\s+(?:red\s+gate|deploy)\b)(.*)$/i;
+const BLOCKED_BY_HEADING_RE = /^#{1,6}\s*blocked\s+by\b:?(.*)$/i;
+const ALLOWED_START_RE = /^(?:#{1,6}\s*allowed\s+files\b:?|\*\*allowed\s+files:?\*\*|allowed\s+files:)(.*)$/i;
+const ALLOWED_STOP_RE = /^(?:#{1,6}\s|\*\*[^*]+:?\*\*|[A-Za-z][A-Za-z ]+:)/;
+
+function hasLabel(labels: string[] | undefined, target: string): boolean {
+  const low = target.toLowerCase();
+  return (labels ?? []).some((l) => l.toLowerCase() === low);
+}
+
+function isP0Pr(p: Pr): boolean {
+  return hasLabel(p.labels, "P0") || hasLabel(p.closingIssue?.labels, "P0");
+}
+
+function parseIssueBlockedBy(issue: Issue): number[] {
+  if (issue.blockedBy) return issue.blockedBy.filter((n) => Number.isInteger(n) && n !== issue.number);
+  const refs = new Set<number>();
+  let inSection = false;
+  for (const line of (issue.body ?? "").split("\n")) {
+    const head = line.match(BLOCKED_BY_HEADING_RE);
+    let text: string | null = null;
+    if (head) {
+      inSection = true;
+      text = head[1];
+    } else {
+      if (inSection && /^#{1,6}\s/.test(line)) inSection = false;
+      const item = line.match(BLOCKED_BY_LINE_RE);
+      if (item) text = item[1];
+      else if (inSection && /^\s*[-*]\s+/.test(line)) text = line;
+    }
+    if (!text) continue;
+    for (const m of text.matchAll(/#(\d+)\b/g)) {
+      const n = Number(m[1]);
+      if (Number.isInteger(n) && n !== issue.number) refs.add(n);
+    }
+  }
+  return [...refs];
+}
+
+function parseIssueAllowedFiles(issue: Issue): string[] {
+  if (issue.allowedFiles) return issue.allowedFiles;
+  const body = (issue.body ?? "").replace(/^```[\s\S]*?^```/gm, "");
+  const out = new Set<string>();
+  let inside = false;
+  for (const rawLine of body.split("\n")) {
+    let line = rawLine;
+    const start = line.match(ALLOWED_START_RE);
+    if (start) {
+      inside = true;
+      line = start[1] ?? "";
+    } else if (ALLOWED_STOP_RE.test(line)) {
+      inside = false;
+    }
+    if (!inside) continue;
+    for (const tok of line.split(/[\s,]+/)) {
+      const cleaned = tok.replace(/^[-*([`"']+/, "").replace(/[.,;:)\]`"']+$/, "");
+      if (!cleaned || cleaned === "N/A") continue;
+      if (/\/|\.[A-Za-z0-9]+$/.test(cleaned)) out.add(cleaned);
+    }
+  }
+  return [...out];
+}
+
+function pathsOverlapIgnoringShared(mine: string[], theirs: string[]): boolean {
+  const norm = (p: string) => p.trim().replace(/^\.\//, "");
+  const shared = (p: string) => {
+    const low = norm(p).toLowerCase();
+    return low === "changelog.md" || low.startsWith("changelog.d/");
+  };
+  const meet = (a: string, b: string) => {
+    const na = norm(a);
+    const nb = norm(b);
+    if (!na || !nb) return false;
+    return na === nb || (na.endsWith("/") && nb.startsWith(na)) || (nb.endsWith("/") && na.startsWith(nb));
+  };
+  for (const a of mine) {
+    if (!a || a.includes("<issue>") || shared(a)) continue;
+    for (const b of theirs) {
+      if (!b || b.includes("<issue>") || shared(b)) continue;
+      if (meet(a, b)) return true;
+    }
+  }
+  return false;
+}
+
+export function commentDetectors(comments: { createdAt: string; body: string | null }[]): Pick<
+  Pr,
+  "reviewFailCount" | "duplicateChecksPassMax" | "allowedFilesTestBounces" | "mechanicalRedesignKills"
+> {
+  let reviewFailCount = 0;
+  let allowedFilesTestBounces = 0;
+  let mechanicalRedesignKills = 0;
+  const checksPassCounts = new Map<string, number>();
+  for (const c of comments) {
+    const body = c.body ?? "";
+    const first = body.split("\n")[0].trim();
+    const isFailOrRefuse = REVIEW_FAIL_RE.test(first) || VERDICT_FAIL_RE.test(first) || SHIP_REFUSED_RE.test(body);
+    if (REVIEW_FAIL_RE.test(first)) reviewFailCount += 1;
+    if (CHECKS_PASS_RE.test(first)) {
+      const hm = first.match(HEAD_RE);
+      if (hm) {
+        const key = `${hm[1].toLowerCase()}\0${first.replace(/\s+/g, " ")}`;
+        checksPassCounts.set(key, (checksPassCounts.get(key) ?? 0) + 1);
+      }
+    }
+    if (TEST_SEED_PATH_RE.test(body) && ((isFailOrRefuse && ALLOWED_FILES_REF_RE.test(body)) || ALLOWED_FILES_BOUNCE_RE.test(body))) {
+      allowedFilesTestBounces += 1;
+    }
+    const isKillComment = isFailOrRefuse || /\b(?:kill(?:ed)?|clos(?:ed|ing)|stop(?:ped)?|redesign\s+due)\b/i.test(body);
+    if (
+      isKillComment &&
+      MECHANICAL_REDESIGN_KILL_RE.test(body) &&
+      !( /^(?:Review|Checks|Verdict):\s*PASS\b/.test(first) && !SHIP_REFUSED_RE.test(body) )
+    ) {
+      mechanicalRedesignKills += 1;
+    }
+  }
+  let duplicateChecksPassMax = 0;
+  for (const count of checksPassCounts.values()) {
+    if (count >= DUPLICATE_CHECKS_PASS_MIN && count > duplicateChecksPassMax) duplicateChecksPassMax = count;
+  }
+  return { reviewFailCount, duplicateChecksPassMax, allowedFilesTestBounces, mechanicalRedesignKills };
+}
 
 // Nearest rank percentile, matching the report table.
 export function percentile(values: number[], p: number): number | null {
@@ -196,6 +346,91 @@ export function computeMetrics(
     out[`${k}_max`] = num(v.length ? Math.max(...v) : null);
     out[`${k}_n`] = String(v.length);
   }
+
+  // P0 cycle time (>30m open->merge or >1 review rework round)
+  const p0CycleMins: number[] = [];
+  const p0Reworks: number[] = [];
+  let p0CycleBreaches = 0;
+  let p0CycleN = 0;
+  let allowedFilesTestBounces = 0;
+  let mechanicalRedesignKills = 0;
+  let duplicateChecksPrs = 0;
+  let duplicateChecksMax = 0;
+  for (const p of prs) {
+    allowedFilesTestBounces += p.allowedFilesTestBounces ?? 0;
+    mechanicalRedesignKills += p.mechanicalRedesignKills ?? 0;
+    if ((p.duplicateChecksPassMax ?? 0) >= DUPLICATE_CHECKS_PASS_MIN) {
+      duplicateChecksPrs += 1;
+      if ((p.duplicateChecksPassMax ?? 0) > duplicateChecksMax) {
+        duplicateChecksMax = p.duplicateChecksPassMax ?? 0;
+      }
+    }
+    if (!isP0Pr(p)) continue;
+    const cycleMin = minutes(p.createdAt, p.mergedAt);
+    const hasRework = p.reviewFailCount !== undefined;
+    if (cycleMin !== null) p0CycleMins.push(cycleMin);
+    if (hasRework) p0Reworks.push(p.reviewFailCount as number);
+    if (cycleMin !== null || hasRework) p0CycleN += 1;
+    if (
+      (cycleMin !== null && cycleMin > P0_CYCLE_TIME_LIMIT_MINUTES) ||
+      (hasRework && (p.reviewFailCount as number) > P0_REVIEW_REWORK_LIMIT)
+    ) {
+      p0CycleBreaches += 1;
+    }
+  }
+  out.p0_cycle_time_n = String(p0CycleN);
+  out.p0_cycle_time_median_minutes = num(median(p0CycleMins));
+  out.p0_cycle_time_max_minutes = num(p0CycleMins.length ? Math.max(...p0CycleMins) : null);
+  out.p0_review_rework_max = num(p0Reworks.length ? Math.max(...p0Reworks) : null);
+  out.p0_cycle_time_breaches = String(p0CycleBreaches);
+  out.allowed_files_test_bounces = String(allowedFilesTestBounces);
+  out.mechanical_redesign_kills = String(mechanicalRedesignKills);
+  out.duplicate_head_checks_prs = String(duplicateChecksPrs);
+  out.duplicate_head_checks_max = String(duplicateChecksMax);
+
+  // P0 overlap downstream starvation (open P0 with >=1 open Blocked by: dependent waiting >20m behind fewer-dependent claimed overlap)
+  const openIssues = data.issues.filter((i) => !i.state || i.state.toUpperCase() === "OPEN");
+  const dependents = new Map<number, Set<number>>();
+  const allowedByNum = new Map<number, string[]>();
+  for (const issue of openIssues) {
+    allowedByNum.set(issue.number, parseIssueAllowedFiles(issue));
+    for (const blockerNum of parseIssueBlockedBy(issue)) {
+      const set = dependents.get(blockerNum) ?? new Set<number>();
+      set.add(issue.number);
+      dependents.set(blockerNum, set);
+    }
+  }
+  const claimed = openIssues.filter((i) => hasLabel(i.labels, CLAIM_LABEL));
+  let starvationCount = 0;
+  let starvationMaxWait: number | null = null;
+  for (const p0 of openIssues) {
+    if (!hasLabel(p0.labels, "P0") || hasLabel(p0.labels, CLAIM_LABEL)) continue;
+    const p0Deps = dependents.get(p0.number)?.size ?? 0;
+    if (p0Deps < 1) continue;
+    const p0Paths = allowedByNum.get(p0.number) ?? [];
+    if (p0Paths.length === 0) continue;
+    const p0Age = (now - Date.parse(p0.createdAt)) / 60000;
+    if (!Number.isFinite(p0Age)) continue;
+    let worstWait: number | null = null;
+    for (const runner of claimed) {
+      if (runner.number === p0.number) continue;
+      const runnerDeps = dependents.get(runner.number)?.size ?? 0;
+      if (runnerDeps >= p0Deps) continue;
+      const runnerAge = (now - Date.parse(runner.createdAt)) / 60000;
+      if (!Number.isFinite(runnerAge)) continue;
+      const waited = Math.min(p0Age, runnerAge);
+      if (waited <= P0_STARVATION_WAIT_MINUTES) continue;
+      if (!pathsOverlapIgnoringShared(p0Paths, allowedByNum.get(runner.number) ?? [])) continue;
+      if (worstWait === null || waited > worstWait) worstWait = waited;
+    }
+    if (worstWait !== null) {
+      starvationCount += 1;
+      if (starvationMaxWait === null || worstWait > starvationMaxWait) starvationMaxWait = worstWait;
+    }
+  }
+  out.p0_overlap_downstream_starvation = String(starvationCount);
+  out.p0_overlap_downstream_starvation_max_wait_minutes = num(starvationMaxWait);
+
   return out;
 }
 
@@ -325,6 +560,7 @@ export function toPr(p: RawPr): Pr {
     size: sizeOf(issue?.labels?.nodes.map((l) => l.name) ?? []),
     ...passTimes(p.comments?.nodes ?? []),
     ...builderAndVerdict(p),
+    ...(p.comments?.nodes?.length ? commentDetectors(p.comments.nodes) : {}),
   };
 }
 
@@ -338,11 +574,13 @@ export function fetchData(repo: string, days: number): Data {
   const prs = res.data.search.nodes.filter((p) => p && p.number).map(toPr);
   const issues = (gh([
     "issue", "list", "--repo", repo, "--state", "all", "--limit", "500",
-    "--search", `created:>=${monthStart}`, "--json", "number,createdAt,labels",
-  ]) as { number: number; createdAt: string; labels: { name: string }[] }[]).map((i) => ({
+    "--search", `created:>=${monthStart}`, "--json", "number,createdAt,labels,state,body",
+  ]) as { number: number; createdAt: string; labels: { name: string }[]; state?: string; body?: string }[]).map((i) => ({
     number: i.number,
     createdAt: i.createdAt,
     labels: i.labels.map((l) => l.name),
+    ...(i.state ? { state: i.state } : {}),
+    ...(i.body !== undefined ? { body: i.body } : {}),
   }));
   return { now: now.toISOString(), prs, issues };
 }

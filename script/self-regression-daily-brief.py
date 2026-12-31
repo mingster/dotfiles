@@ -42,6 +42,16 @@ MERGE_TAIL_SLOW_MINUTES = 5.0
 MERGE_TAIL_MIN_SAMPLES = 3
 VERDICT_BOUNCE_RATE = 0.30
 AWAITING_CLOSE_MINUTES = 10.0
+P0_CYCLE_TIME_LIMIT_MINUTES = 30.0
+P0_REVIEW_REWORK_LIMIT = 1
+DUPLICATE_CHECKS_PASS_MIN = 2
+P0_STARVATION_WAIT_MINUTES = 20.0
+BOTTLENECK_ALERT_COOLDOWN_MINUTES = 120
+BOTTLENECK_ALERT_RETENTION_DAYS = 7
+BOTTLENECK_GH_BUDGET = 12.0
+BOTTLENECK_STAGE_SAMPLE_LIMIT = 10
+BOTTLENECK_TOP_N = 3
+BOTTLENECK_MAX_LINES = 15
 
 DURATION_RE = re.compile(r"\bduration_s=(\d+)\b")
 HEAD_RE = re.compile(r"\bhead=([0-9a-f]{7,40})\b", re.I)
@@ -53,6 +63,41 @@ VERDICT_PASS_NOTES_RE = re.compile(r"^Verdict:\s*PASS\+NOTES\b")
 VERDICT_PASS_RE = re.compile(r"^Verdict:\s*PASS(?:\+NOTES)?\b")
 VERDICT_FAIL_RE = re.compile(r"^Verdict:\s*FAIL\b")
 SHIP_REFUSED_RE = re.compile(r"\bSHIP REFUSED\b")
+
+# 2026-11-28 owner waiver (#2061): role files, model-routing.md, and docs/agents/ merge on passing Verdict.
+# Owner-only/protected paths are never waived.
+WAIVED_RECEIPT_PATHS_RE = re.compile(
+    r"(?:^|[\s'\"`:/])(?:templates/agent-team/)?(?:\.claude/agents(?:/|$|\b)|docs/agents(?:/|$|\b)|\.claude/model-routing\.md\b)"
+)
+OWNER_ONLY_RECEIPT_PATHS_RE = re.compile(
+    r"(?:\.claude/hooks(?:/|\b)|\.claude/settings\.json\b|bin/owner-approve\.sh\b|"
+    r"script/lib/protected-paths\.sh\b|script/agent-hooks/guard\.sh\b|docs/intent(?:/|\b)|\.rules\b)",
+    re.I,
+)
+ALLOWED_FILES_REF_RE = re.compile(r"\ballowed\s+files\b", re.I)
+ALLOWED_FILES_BOUNCE_RE = re.compile(
+    r"(?:\b(?:outside|not\s+in|not\s+covered\s+by|missing\s+from|exceeds?|violat(?:es?|ed))\b.{0,40}\ballowed\s+files\b|"
+    r"\ballowed\s+files\b.{0,40}\b(?:bounce[sd]?|reject(?:ed|s)?|refuse[sd]?|block(?:ed|s)?|out\s+of\s+scope)\b)",
+    re.I | re.S,
+)
+TEST_SEED_PATH_RE = re.compile(
+    r"(?:^|[\s/`'\"(])(?:tests?|specs?|seeds?|fixtures?)(?:/|\b)|\.test\.|\.spec\.|_test\.|\btest_[A-Za-z0-9_]+",
+    re.I,
+)
+MECHANICAL_REDESIGN_KILL_RE = re.compile(
+    r"(?:\bredesign\s+due\b|"
+    r"\bmechanical\b.{0,40}\bredesign\b.{0,40}\b(?:kill(?:ed|s)?|stop(?:ped|s)?|refus(?:ed|es)?|clos(?:ed|es)?)\b|"
+    r"\b(?:kill(?:ed|s)?|stop(?:ped|s)?|abort(?:ed|s)?)\b.{0,40}\b(?:mechanical|class:\s*mechanical)\b|"
+    r"\bclass:\s*design\b)",
+    re.I | re.S,
+)
+_BLOCKED_BY_FALLBACK_RE = re.compile(r"^\s*(?:[-*]\s+)?blocked\s+by\b:?(?!\s+(?:red\s+gate|deploy)\b)(.*)$", re.I)
+_BLOCKED_BY_HEADING_FALLBACK_RE = re.compile(r"^#{1,6}\s*blocked\s+by\b:?(.*)$", re.I)
+_ISSUE_REF_FALLBACK_RE = re.compile(r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)\b")
+_ALLOWED_START_FALLBACK_RE = re.compile(r"^(?:#{1,6}\s*allowed\s+files\b:?|\*\*allowed\s+files:?\*\*|allowed\s+files:)(.*)$", re.I)
+_ALLOWED_STOP_FALLBACK_RE = re.compile(r"^(?:#{1,6}\s|\*\*[^*]+:?\*\*|[A-Za-z][A-Za-z ]+:)")
+_SHARED_OVERLAP_BASENAMES = frozenset(("changelog.md",))
+_SHARED_OVERLAP_PREFIXES = ("changelog.d/",)
 
 AUTO_FILE_RE = re.compile(r"^AUTO-FILE ([A-Z][A-Z-]*)[ :]+(.*)$")
 SEVERITY_RE = re.compile(r"\((P[0-3])\)")
@@ -133,6 +178,7 @@ class Audit:
     exit_code: int
     finished: bool = False
     findings: list = field(default_factory=list)  # (check, severity, detail)
+    waived_receipts: list = field(default_factory=list)  # receipt lines waived by 2026-11-28 owner rule
     warnings: list = field(default_factory=list)
     filed: list = field(default_factory=list)
     suppressed: list = field(default_factory=list)  # (reason, text)
@@ -172,6 +218,20 @@ class GitHub:
     open_prs_awaiting_close: list = field(default_factory=list)
     awaiting_close_checked: int = 0
     awaiting_close_skipped: int = 0
+    p0_cycle_breaches: list = field(default_factory=list)
+    allowed_files_test_bounces: list = field(default_factory=list)
+    mechanical_redesign_kills: list = field(default_factory=list)
+    duplicate_head_checks: list = field(default_factory=list)
+    p0_overlap_starvation: list = field(default_factory=list)
+
+
+def is_waived_receipt_finding(check, detail):
+    """Honor the 2026-11-28 owner waiver for role/agent-guide files without waiving owner-only paths."""
+    if check.strip().lower() != "receipt":
+        return False
+    if OWNER_ONLY_RECEIPT_PATHS_RE.search(detail):
+        return False
+    return bool(WAIVED_RECEIPT_PATHS_RE.search(detail))
 
 
 def parse_audit(text, exit_code):
@@ -181,9 +241,14 @@ def parse_audit(text, exit_code):
             audit.finished = exit_code == 0
         elif line.startswith("FINDING "):
             check, _, detail = line[len("FINDING "):].partition(":")
-            severity = SEVERITY_RE.search(detail)
+            check_name = check.strip()
+            detail_text = detail.strip()
+            if is_waived_receipt_finding(check_name, detail_text):
+                audit.waived_receipts.append(detail_text)
+                continue
+            severity = SEVERITY_RE.search(detail_text)
             # team-audit.sh pick_severity: a finding that names no severity is P1.
-            audit.findings.append((check.strip(), severity.group(1) if severity else "P1", detail.strip()))
+            audit.findings.append((check_name, severity.group(1) if severity else "P1", detail_text))
         elif line.startswith("WARN "):
             audit.warnings.append(line[len("WARN "):])
         else:
@@ -423,7 +488,280 @@ def priority(row):
     return min((name for name in names if re.fullmatch(r"P[0-3]", name)), default="no priority")
 
 
-def read_github(repos, now, config=None, gh_budget=None):
+def _analyze_pr_comments_detectors(comments, cutoff=None):
+    """Return (review_fail_count, duplicate_checks, allowed_files_bounce_reason, mechanical_kill_reason)."""
+    review_fail_count = 0
+    checks_pass_counts = Counter()
+    allowed_bounce = ""
+    mechanical_kill = ""
+    for ts, first_line, body, head_sha in _sorted_comments(comments):
+        if cutoff is not None and ts is not None and ts > cutoff:
+            continue
+        is_fail_or_refuse = bool(
+            REVIEW_FAIL_RE.match(first_line)
+            or VERDICT_FAIL_RE.match(first_line)
+            or SHIP_REFUSED_RE.search(body)
+        )
+        if REVIEW_FAIL_RE.match(first_line):
+            review_fail_count += 1
+        if CHECKS_PASS_RE.match(first_line) and head_sha:
+            norm_line = re.sub(r"\s+", " ", first_line.strip())
+            checks_pass_counts[(head_sha.lower(), norm_line)] += 1
+        if not allowed_bounce and TEST_SEED_PATH_RE.search(body):
+            if (is_fail_or_refuse and ALLOWED_FILES_REF_RE.search(body)) or ALLOWED_FILES_BOUNCE_RE.search(body):
+                allowed_bounce = first_line[:140] or "allowed-files test/seed bounce"
+        if not mechanical_kill:
+            is_kill_comment = is_fail_or_refuse or bool(re.search(r"\b(?:kill(?:ed)?|clos(?:ed|ing)|stop(?:ped)?|redesign\s+due)\b", body, re.I))
+            if is_kill_comment and MECHANICAL_REDESIGN_KILL_RE.search(body):
+                if not (re.match(r"^(?:Review|Checks|Verdict):\s*PASS\b", first_line) and not SHIP_REFUSED_RE.search(body)):
+                    mechanical_kill = first_line[:140] or "mechanical redesign kill"
+    dup_by_sha = {}
+    for (sha, _line), count in checks_pass_counts.items():
+        if count >= DUPLICATE_CHECKS_PASS_MIN:
+            if sha not in dup_by_sha or count > dup_by_sha[sha]:
+                dup_by_sha[sha] = count
+    duplicates = sorted(dup_by_sha.items(), key=lambda item: (-item[1], item[0]))
+    return review_fail_count, duplicates, allowed_bounce, mechanical_kill
+
+
+def _has_label(row, label_name):
+    target = label_name.lower()
+    return any(
+        isinstance(lbl, dict) and str(lbl.get("name") or "").lower() == target
+        for lbl in (row.get("labels") or [])
+    )
+
+
+def _is_p0_pr(row, issue_labels_by_url=None):
+    if _has_label(row, "P0"):
+        return True
+    if issue_labels_by_url:
+        for ref in row.get("closingIssuesReferences") or []:
+            if not isinstance(ref, dict):
+                continue
+            labels = issue_labels_by_url.get(ref.get("url") or "")
+            if labels and "p0" in labels:
+                return True
+    return False
+
+
+def _fallback_blocker_refs(issue, repo):
+    body = issue.get("body") or ""
+    own_num = int(issue.get("number") or 0)
+    refs = []
+    in_section = False
+    for line in body.splitlines():
+        m_head = _BLOCKED_BY_HEADING_FALLBACK_RE.match(line)
+        if m_head:
+            in_section = True
+            text = m_head.group(1)
+        else:
+            if in_section and re.match(r"^#{1,6}\s", line):
+                in_section = False
+            m_line = _BLOCKED_BY_FALLBACK_RE.match(line)
+            if m_line:
+                text = m_line.group(1)
+            elif in_section and re.match(r"^\s*[-*]\s+", line):
+                text = line
+            else:
+                continue
+        for match in _ISSUE_REF_FALLBACK_RE.finditer(text):
+            ref = (match.group(1) or repo, int(match.group(2)))
+            if ref != (repo, own_num) and ref not in refs:
+                refs.append(ref)
+    return refs
+
+
+def _fallback_allowed_paths(issue):
+    body = issue.get("body") or ""
+    paths = []
+    inside = False
+    cleaned = re.sub(r"^```.*?^```", "", body, flags=re.M | re.S)
+    for line in cleaned.splitlines():
+        start = _ALLOWED_START_FALLBACK_RE.match(line)
+        if start:
+            inside = True
+            line = start.group(1) or ""
+        elif _ALLOWED_STOP_FALLBACK_RE.match(line):
+            inside = False
+        if not inside:
+            continue
+        for token in re.split(r"[\s,]+", line):
+            raw = token.lstrip("-*([`\"'").rstrip(".,;:)]`\"'")
+            if not raw or raw == "N/A":
+                continue
+            if re.search(r"/|\.[A-Za-z0-9]+$", raw):
+                paths.append(raw)
+    return list(dict.fromkeys(paths))
+
+
+def _norm_overlap_path(path):
+    p = str(path or "").strip().lstrip("./")
+    return p
+
+
+def _fallback_paths_overlap(mine, theirs):
+    def is_shared(p):
+        norm = _norm_overlap_path(p).lower()
+        return norm in _SHARED_OVERLAP_BASENAMES or any(norm.startswith(pfx) for pfx in _SHARED_OVERLAP_PREFIXES)
+
+    def meet(a, b):
+        na = _norm_overlap_path(a)
+        nb = _norm_overlap_path(b)
+        if not na or not nb:
+            return False
+        if na == nb:
+            return True
+        if na.endswith("/") and nb.startswith(na):
+            return True
+        if nb.endswith("/") and na.startswith(nb):
+            return True
+        return False
+
+    for a in mine or ():
+        if not a or "<issue>" in a or is_shared(a):
+            continue
+        for b in theirs or ():
+            if not b or "<issue>" in b or is_shared(b):
+                continue
+            if meet(a, b):
+                return True
+    return False
+
+
+def detect_p0_overlap_starvation(open_issues_by_repo, open_prs_by_repo, now, fw=None, config=None):
+    """Find open P0 issues with >=1 open Blocked by: dependent waiting >20m behind an overlapping runner with fewer dependents."""
+    get_blockers = getattr(fw, "issue_blocker_refs", None) if fw is not None else None
+    get_allowed = getattr(fw, "issue_scan_allowed_paths", None) if fw is not None else None
+    paths_overlap = getattr(fw, "_paths_overlap_ignoring_shared", None) if fw is not None else None
+
+    def blockers_of(issue, repo):
+        if callable(get_blockers):
+            return get_blockers(issue, repo)
+        return _fallback_blocker_refs(issue, repo)
+
+    def allowed_of(issue):
+        if callable(get_allowed):
+            return get_allowed(issue)
+        return _fallback_allowed_paths(issue)
+
+    def overlap(paths_a, paths_b):
+        if callable(paths_overlap):
+            return paths_overlap(paths_a, paths_b, config)
+        return _fallback_paths_overlap(paths_a, paths_b)
+
+    dependents = {}  # (repo, num) -> set((dep_repo, dep_num))
+    allowed_cache = {}
+    issues_by_key = {}
+    for repo, issues in open_issues_by_repo.items():
+        for issue in issues:
+            num = int(issue.get("number") or 0)
+            if not num:
+                continue
+            key = (repo, num)
+            issues_by_key[key] = issue
+            allowed_cache[key] = allowed_of(issue)
+            for ref in blockers_of(issue, repo):
+                dependents.setdefault(ref, set()).add(key)
+
+    runners = []
+    for key, issue in issues_by_key.items():
+        if _has_label(issue, CLAIM_LABEL):
+            runners.append({
+                "kind": "issue",
+                "repo": key[0],
+                "number": key[1],
+                "url": issue.get("url") or "",
+                "created": parse_time(issue.get("createdAt")),
+                "paths": allowed_cache.get(key) or [],
+                "dependents": len(dependents.get(key) or ()),
+                "issue_urls": {issue.get("url") or ""},
+            })
+    for repo, prs in open_prs_by_repo.items():
+        for pr in prs:
+            if pr.get("isDraft"):
+                continue
+            pr_num = int(pr.get("number") or 0)
+            pr_paths = [
+                f["path"] for f in (pr.get("files") or [])
+                if isinstance(f, dict) and f.get("path")
+            ]
+            if not pr_paths:
+                pr_paths = allowed_of(pr)
+            if not pr_paths:
+                continue
+            closing_urls = {
+                ref.get("url") or ""
+                for ref in (pr.get("closingIssuesReferences") or [])
+                if isinstance(ref, dict) and ref.get("url")
+            }
+            pr_deps = 0
+            for url in closing_urls:
+                for key, issue in issues_by_key.items():
+                    if (issue.get("url") or "") == url:
+                        pr_deps = max(pr_deps, len(dependents.get(key) or ()))
+            runners.append({
+                "kind": "pr",
+                "repo": repo,
+                "number": pr_num,
+                "url": pr.get("url") or "",
+                "created": parse_time(pr.get("createdAt")),
+                "paths": pr_paths,
+                "dependents": pr_deps,
+                "issue_urls": closing_urls,
+            })
+
+    breaches = []
+    for key, issue in issues_by_key.items():
+        if not _has_label(issue, "P0") or _has_label(issue, CLAIM_LABEL):
+            continue
+        p0_deps = len(dependents.get(key) or ())
+        if p0_deps < 1:
+            continue
+        p0_paths = allowed_cache.get(key) or []
+        if not p0_paths:
+            continue
+        p0_created = parse_time(issue.get("createdAt"))
+        if p0_created is None:
+            continue
+        p0_age = (now - p0_created).total_seconds() / 60.0
+        p0_url = issue.get("url") or ""
+        worst = None
+        for runner in runners:
+            if runner["repo"] == key[0] and runner["kind"] == "issue" and runner["number"] == key[1]:
+                continue
+            if p0_url and p0_url in runner["issue_urls"]:
+                continue
+            if runner["dependents"] >= p0_deps:
+                continue
+            if runner["created"] is None:
+                continue
+            runner_age = (now - runner["created"]).total_seconds() / 60.0
+            waited = min(p0_age, runner_age)
+            if waited <= P0_STARVATION_WAIT_MINUTES:
+                continue
+            if not overlap(p0_paths, runner["paths"]):
+                continue
+            if worst is None or waited > worst["waited_minutes"]:
+                worst = {
+                    "repo": key[0],
+                    "number": key[1],
+                    "title": issue.get("title") or "",
+                    "url": p0_url,
+                    "dependents": p0_deps,
+                    "runner_kind": runner["kind"],
+                    "runner_repo": runner["repo"],
+                    "runner_number": runner["number"],
+                    "runner_dependents": runner["dependents"],
+                    "waited_minutes": waited,
+                }
+        if worst is not None:
+            breaches.append(worst)
+    breaches.sort(key=lambda row: (-row["waited_minutes"], -row["dependents"], row["repo"], row["number"]))
+    return breaches
+
+
+def read_github(repos, now, config=None, gh_budget=None, fast_bottleneck=False):
     result = GitHub()
     since = now - WINDOW
     stamp = since.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -433,27 +771,42 @@ def read_github(repos, now, config=None, gh_budget=None):
     issues, pulls = {}, []
     open_candidates = []
     merged_by_repo = {}
+    open_issues_by_repo = {}
+    open_prs_by_repo = {}
+    issue_labels_by_url = {}
+    sample_limit = BOTTLENECK_STAGE_SAMPLE_LIMIT if fast_bottleneck else STAGE_SAMPLE_LIMIT
     fw = _load_fleet_watch()
     state_labels = getattr(fw, "WORKFLOW_STATE_LABELS", WORKFLOW_STATE_LABELS) if fw is not None else WORKFLOW_STATE_LABELS
     for repo in repos:
         try:
             opened = gh_list(["issue", "list", "--repo", repo, "--state", "open", "--json", issue_fields], deadline, budget)
-            closed = gh_list(["issue", "list", "--repo", repo, "--state", "closed", "--search", f"closed:>={stamp}",
-                              "--json", issue_fields], deadline, budget)
+            closed = [] if fast_bottleneck else gh_list(
+                ["issue", "list", "--repo", repo, "--state", "closed", "--search", f"closed:>={stamp}",
+                 "--json", issue_fields], deadline, budget)
             merged = gh_list(["pr", "list", "--repo", repo, "--state", "merged", "--search", f"merged:>={stamp}",
-                              "--json", "number,title,url,createdAt,mergedAt,closingIssuesReferences"], deadline, budget)
+                              "--json", "number,title,url,createdAt,mergedAt,labels,closingIssuesReferences"], deadline, budget)
         except RuntimeError as exc:
             result.notes.append(f"gh: {repo} was not read ({exc}).")
             continue
         result.read += 1
+        open_issues_by_repo[repo] = opened
+        for row in opened + closed:
+            url = row.get("url") or ""
+            if url:
+                issue_labels_by_url[url] = {
+                    str(lbl.get("name") or "").lower()
+                    for lbl in (row.get("labels") or [])
+                    if isinstance(lbl, dict) and lbl.get("name")
+                }
         repo_prs = []
         try:
             prs = gh_list(["pr", "list", "--repo", repo, "--state", "open", "--json",
-                           "number,title,url,headRefName,headRefOid,mergeable,createdAt,isDraft,body,files"], deadline, budget)
+                           "number,title,url,headRefName,headRefOid,mergeable,createdAt,isDraft,labels,body,files,closingIssuesReferences"], deadline, budget)
         except RuntimeError as exc:
             result.notes.append(f"gh: open PRs in {repo} were not read for conflicts or overlap-adjusted supply ({exc}).")
         else:
             repo_prs = prs
+            open_prs_by_repo[repo] = prs
             result.conflicts_read += 1
             result.conflicts += [{**row, "repo": repo} for row in prs if row.get("mergeable") == "CONFLICTING"]
             for row in prs:
@@ -464,7 +817,8 @@ def read_github(repos, now, config=None, gh_budget=None):
                 if age_minutes is not None and age_minutes > 60.0:
                     result.open_prs_over_60m.append({**row, "repo": repo, "age_minutes": age_minutes})
                 if row.get("mergeable") != "CONFLICTING":
-                    if age_minutes is not None and age_minutes <= AWAITING_CLOSE_MINUTES:
+                    is_p0 = _is_p0_pr(row, issue_labels_by_url)
+                    if age_minutes is not None and age_minutes <= AWAITING_CLOSE_MINUTES and not is_p0:
                         result.awaiting_close_checked += 1
                     else:
                         open_candidates.append({**row, "repo": repo, "_age_minutes": age_minutes})
@@ -499,6 +853,10 @@ def read_github(repos, now, config=None, gh_budget=None):
         pulls += repo_merged
         merged_by_repo[repo] = repo_merged
 
+    result.p0_overlap_starvation = detect_p0_overlap_starvation(
+        open_issues_by_repo, open_prs_by_repo, now, fw=fw, config=config,
+    )
+
     def in_window(value):
         moment = parse_time(value)
         return moment is not None and moment >= since
@@ -520,9 +878,9 @@ def read_github(repos, now, config=None, gh_budget=None):
         in_win = [row for row in merged_by_repo.get(repo, []) if in_window(row.get("mergedAt"))]
         in_win.sort(key=lambda row: parse_time(row.get("mergedAt")) or epoch_min, reverse=True)
         if in_win:
-            per_repo_samples.append(in_win[:STAGE_SAMPLE_LIMIT])
+            per_repo_samples.append(in_win[:sample_limit])
     merged_candidates = []
-    for idx in range(STAGE_SAMPLE_LIMIT):
+    for idx in range(sample_limit):
         for bucket in per_repo_samples:
             if idx < len(bucket):
                 merged_candidates.append(bucket[idx])
@@ -562,6 +920,26 @@ def read_github(repos, now, config=None, gh_budget=None):
         if had_verdict_bounce:
             result.verdict_bounce_prs += 1
 
+        merged_at = parse_time(row.get("mergedAt"))
+        created_at = parse_time(row.get("createdAt"))
+        review_fails, dup_checks, allowed_bounce, mech_kill = _analyze_pr_comments_detectors(comments, cutoff=merged_at)
+        cycle_min = (merged_at - created_at).total_seconds() / 60.0 if (created_at is not None and merged_at is not None and merged_at >= created_at) else None
+        if _is_p0_pr(row, issue_labels_by_url):
+            if (cycle_min is not None and cycle_min > P0_CYCLE_TIME_LIMIT_MINUTES) or review_fails > P0_REVIEW_REWORK_LIMIT:
+                result.p0_cycle_breaches.append({
+                    **row,
+                    "state": "merged",
+                    "cycle_minutes": cycle_min,
+                    "review_fails": review_fails,
+                })
+        if dup_checks:
+            sha, count = dup_checks[0]
+            result.duplicate_head_checks.append({**row, "head_sha": sha, "count": count})
+        if allowed_bounce:
+            result.allowed_files_test_bounces.append({**row, "reason": allowed_bounce})
+        if mech_kill:
+            result.mechanical_redesign_kills.append({**row, "reason": mech_kill})
+
     for idx, row in enumerate(open_candidates):
         if budget_hit:
             result.awaiting_close_skipped += len(open_candidates) - idx
@@ -581,6 +959,24 @@ def read_github(repos, now, config=None, gh_budget=None):
         idle_minutes = _open_pr_awaiting_close(row, comments, now)
         if idle_minutes is not None:
             result.open_prs_awaiting_close.append({**row, "idle_minutes": idle_minutes})
+
+        review_fails, dup_checks, allowed_bounce, mech_kill = _analyze_pr_comments_detectors(comments)
+        age_min = row.get("_age_minutes")
+        if _is_p0_pr(row, issue_labels_by_url):
+            if (age_min is not None and age_min > P0_CYCLE_TIME_LIMIT_MINUTES) or review_fails > P0_REVIEW_REWORK_LIMIT:
+                result.p0_cycle_breaches.append({
+                    **row,
+                    "state": "open",
+                    "cycle_minutes": age_min,
+                    "review_fails": review_fails,
+                })
+        if dup_checks:
+            sha, count = dup_checks[0]
+            result.duplicate_head_checks.append({**row, "head_sha": sha, "count": count})
+        if allowed_bounce:
+            result.allowed_files_test_bounces.append({**row, "reason": allowed_bounce})
+        if mech_kill:
+            result.mechanical_redesign_kills.append({**row, "reason": mech_kill})
 
     result.open_prs_awaiting_close.sort(key=lambda row: -row["idle_minutes"])
     total_comment_skipped = result.stage_skipped + result.awaiting_close_skipped
@@ -689,7 +1085,181 @@ def bottlenecks(audit, github, repos, worker_startup=None):
             f"{len(github.open_prs_awaiting_close)} open PR(s) passed gates and idle >10m: {shown}{more}",
             "inspect fleet-watch merge/verdict dispatch and run ship.sh or post-verdict.sh on the ready PRs",
         ))
+    if github.p0_cycle_breaches:
+        shown = ", ".join(
+            f"{link(row)} ({int(row['cycle_minutes']) if row.get('cycle_minutes') is not None else '?'}m, {row['review_fails']} review FAIL)"
+            for row in github.p0_cycle_breaches[:TOP_BACKLOG]
+        )
+        found.append((
+            "p0_cycle_time",
+            f"{len(github.p0_cycle_breaches)} P0 PR(s) >30m or >1 review rework round: {shown}",
+            "express-lane P0 PRs, stop non-essential rework, and split oversized diffs",
+        ))
+    if github.allowed_files_test_bounces:
+        shown = ", ".join(f"{link(row)}" for row in github.allowed_files_test_bounces[:TOP_BACKLOG])
+        found.append((
+            "allowed_files_test_bounces",
+            f"{len(github.allowed_files_test_bounces)} PR(s) bounced on test/seed Allowed files: {shown}",
+            "include affected test/seed files in Allowed files briefs or pre-validate brief scope",
+        ))
+    if github.mechanical_redesign_kills:
+        shown = ", ".join(f"{link(row)}" for row in github.mechanical_redesign_kills[:TOP_BACKLOG])
+        found.append((
+            "mechanical_redesign_kills",
+            f"{len(github.mechanical_redesign_kills)} PR(s) hit mechanical/redesign kills: {shown}",
+            "review kill reason and tighten mechanical fix vs redesign boundaries",
+        ))
+    if github.duplicate_head_checks:
+        shown = ", ".join(
+            f"{link(row)} ({row['count']}x on {row['head_sha'][:12]})"
+            for row in github.duplicate_head_checks[:TOP_BACKLOG]
+        )
+        found.append((
+            "duplicate_head_checks_per_sha",
+            f"{len(github.duplicate_head_checks)} PR(s) posted duplicate Checks: PASS receipts: {shown}",
+            "dedupe head-checks receipt posting per (PR, head_sha) before commenting",
+        ))
+    if github.p0_overlap_starvation:
+        shown = ", ".join(
+            f"{link(row)} ({int(row['waited_minutes'])}m, {row['dependents']} dep(s) behind "
+            f"{row['runner_repo']}#{row['runner_number']} with {row['runner_dependents']} dep(s))"
+            for row in github.p0_overlap_starvation[:TOP_BACKLOG]
+        )
+        found.append((
+            "p0_overlap_downstream_starvation",
+            f"{len(github.p0_overlap_starvation)} unblocker P0 issue(s) waiting >20m behind fewer-dependent overlap: {shown}",
+            "prioritize the unblocker P0 in the dispatch queue ahead of leaf overlapping work",
+        ))
     return found
+
+
+def pr_p0_detector_lines(github):
+    if github.read == 0:
+        return ["P0 bottleneck detectors (24h): unknown, gh could not be read."]
+    return [
+        "P0 bottleneck detectors (24h): "
+        f"p0_cycle_time={len(github.p0_cycle_breaches)}, "
+        f"allowed_files_test_bounces={len(github.allowed_files_test_bounces)}, "
+        f"mechanical_redesign_kills={len(github.mechanical_redesign_kills)}, "
+        f"duplicate_head_checks_per_sha={len(github.duplicate_head_checks)}, "
+        f"p0_overlap_downstream_starvation={len(github.p0_overlap_starvation)}."
+    ]
+
+
+def collect_actionable_bottlenecks(audit, github):
+    """Return prioritized (rank, fingerprint, name, evidence, remedy) for proactive escalation."""
+    items = []
+    for check, severity, detail in audit.findings:
+        if check.strip().lower() == "receipt":
+            fp_slug = re.sub(r"[^a-z0-9._-]+", "-", detail.lower()).strip("-")[:48] or "protected"
+            items.append((
+                0,
+                f"receipt:{fp_slug}",
+                f"receipt ({severity})",
+                detail[:160],
+                "require Owner-approved: receipt for hook/protected-path change",
+            ))
+    for row in github.p0_overlap_starvation:
+        items.append((
+            1,
+            f"p0_overlap_downstream_starvation:{row['repo']}#{row['number']}:behind:{row['runner_kind']}{row['runner_number']}",
+            "p0_overlap_downstream_starvation",
+            (f"{row['repo']}#{row['number']} ({int(row['waited_minutes'])}m, {row['dependents']} deps) "
+             f"behind {row['runner_kind']} {row['runner_repo']}#{row['runner_number']} ({row['runner_dependents']} deps)"),
+            "preempt or prioritize the unblocker P0 ahead of the overlapping leaf task",
+        ))
+    for row in github.p0_cycle_breaches:
+        dur = f"{int(row['cycle_minutes'])}m" if row.get("cycle_minutes") is not None else "?m"
+        items.append((
+            2,
+            f"p0_cycle_time:{row['repo']}#{row['number']}",
+            "p0_cycle_time",
+            f"{row['repo']}#{row['number']} ({row.get('state', 'pr')}, {dur}, {row['review_fails']} review FAIL)",
+            "express-lane the P0 PR and cut unnecessary rework rounds",
+        ))
+    for row in github.mechanical_redesign_kills:
+        items.append((
+            3,
+            f"mechanical_redesign_kills:{row['repo']}#{row['number']}",
+            "mechanical_redesign_kills",
+            f"{row['repo']}#{row['number']}: {row['reason'][:120]}",
+            "inspect redesign kill and clarify mechanical fix vs redesign policy",
+        ))
+    for row in github.allowed_files_test_bounces:
+        items.append((
+            4,
+            f"allowed_files_test_bounces:{row['repo']}#{row['number']}",
+            "allowed_files_test_bounces",
+            f"{row['repo']}#{row['number']}: {row['reason'][:120]}",
+            "include required test/seed files in Allowed files briefs",
+        ))
+    for row in github.duplicate_head_checks:
+        items.append((
+            5,
+            f"duplicate_head_checks_per_sha:{row['repo']}#{row['number']}@{row['head_sha'][:12]}",
+            "duplicate_head_checks_per_sha",
+            f"{row['repo']}#{row['number']} posted {row['count']}x Checks: PASS on {row['head_sha'][:12]}",
+            "dedupe head-checks receipt posting per (PR, head_sha)",
+        ))
+    items.sort(key=lambda item: (item[0], item[1]))
+    return items
+
+
+def default_alert_state_path():
+    override = os.environ.get("BOTTLENECK_ALERTS_STATE", "").strip()
+    if override:
+        return pathlib.Path(override)
+    return pathlib.Path.home() / ".local/state/agent-team/bottleneck-alerts.json"
+
+
+def load_alert_state(path):
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"alerts": {}}
+    except (OSError, ValueError) as exc:
+        print(f"self-regression-daily-brief: ignoring unreadable alert state {path}: {exc}", file=sys.stderr)
+        return {"alerts": {}}
+    if not isinstance(raw, dict) or not isinstance(raw.get("alerts"), dict):
+        return {"alerts": {}}
+    return raw
+
+
+def save_alert_state(path, state, now):
+    cutoff = now - dt.timedelta(days=BOTTLENECK_ALERT_RETENTION_DAYS)
+    kept = {}
+    for fp, ts_raw in (state.get("alerts") or {}).items():
+        ts = parse_time(ts_raw) if isinstance(ts_raw, str) else None
+        if ts is not None and ts >= cutoff:
+            kept[str(fp)] = ts.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    payload = json.dumps({"alerts": kept}, indent=2, sort_keys=True) + "\n"
+    save(payload, [path])
+
+
+def filter_deduped_bottlenecks(items, state, now, cooldown_minutes=BOTTLENECK_ALERT_COOLDOWN_MINUTES):
+    alerts = state.get("alerts") or {}
+    fresh = []
+    cooldown = dt.timedelta(minutes=cooldown_minutes)
+    for item in items:
+        fp = item[1]
+        last_ts = parse_time(alerts.get(fp)) if isinstance(alerts.get(fp), str) else None
+        if last_ts is not None and (now - last_ts) < cooldown:
+            continue
+        fresh.append(item)
+    return fresh
+
+
+def format_bottleneck_escalation(fresh_items, total_active):
+    """Compact <=15-line Top-3 Real Bottlenecks escalation message."""
+    top = fresh_items[:BOTTLENECK_TOP_N]
+    lines = [
+        f"Self-regression Top-3 Real Bottlenecks ({total_active} active, {len(fresh_items)} new):",
+    ]
+    for idx, (_rank, _fp, name, evidence, remedy) in enumerate(top, start=1):
+        lines.append(f"{idx}. `{name}`: {evidence[:150]}")
+        lines.append(f"   Action: {remedy}")
+    lines.append("Route unresolved systemic bottlenecks to the owner on the next brief.")
+    return "\n".join(lines[:BOTTLENECK_MAX_LINES])
 
 
 def worker_startup_lines(worker_startup):
@@ -824,6 +1394,7 @@ def capacity_lines(audit, github, repos, worker_startup=None):
     out += worker_startup_lines(worker_startup)
     out += pr_close_time_lines(github)
     out += pr_stage_lines(github)
+    out += pr_p0_detector_lines(github)
     found = bottlenecks(audit, github, repos, worker_startup=worker_startup)
     out += ["", f"Bottlenecks: {len(found)}", ""]
     out += bullets([f"`{name}` {evidence}. Fix: {remedy}." for name, evidence, remedy in found],
@@ -847,6 +1418,8 @@ def render(audit, github, repos, notes, delivery, now, worker_startup=None):
         out += [f"- {detail}" for name, level, detail in audit.findings if (level, name) == (severity, check)] + [""]
     if not audit.findings:
         out += ["0 findings." if audit.finished else "The audit did not finish, so this is not a clean result.", ""]
+    if audit.waived_receipts:
+        out += [f"Waived per 2026-11-28 owner rule (role/agent-guide files): {len(audit.waived_receipts)}.", ""]
     if audit.warnings:
         out += [f"### Checks with warnings: {len(audit.warnings)}", "", *bullets(audit.warnings, ""), ""]
 
@@ -883,7 +1456,7 @@ def notice(audit, github, repos, notes, path, worker_startup=None):
     return "\n".join([*lines, f"Full brief: {path}"])
 
 
-def send_notice(config, body):
+def send_notice(config, body, subject="Daily self-regression brief"):
     """Return (status, sentence). A status message, because a sender with no dispatch may not escalate (#2297)."""
     runs = config.get("runs")
     run = runs[0] if isinstance(runs, list) and runs and isinstance(runs[0], dict) else {}
@@ -896,7 +1469,7 @@ def send_notice(config, body):
         "orchestration", "send", "--to", f"run:{run_id}", "--run", run_id]
     if run.get("terminal"):  # a scheduled job has no Orca terminal of its own
         command += ["--from", str(run["terminal"])]
-    command += ["--type", "status", "--subject", "Daily self-regression brief", "--body", body, "--json"]
+    command += ["--type", "status", "--subject", subject, "--body", body, "--json"]
     try:
         proc = subprocess.run(command, capture_output=True, text=True, timeout=CALL_TIMEOUT, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -915,11 +1488,59 @@ def save(text, paths):
         partial.replace(path)
 
 
+def run_bottleneck_check(args, now):
+    audit_text = ""
+    if not sys.stdin.isatty():
+        audit_text = sys.stdin.read()
+    audit = parse_audit(audit_text, args.audit_exit) if audit_text.strip() else Audit(exit_code=0, finished=True)
+    notes = []
+    config, repos = load_config(notes)
+    budget = args.gh_budget if args.gh_budget is not None else BOTTLENECK_GH_BUDGET
+    github = read_github(repos, now, config=config, gh_budget=budget, fast_bottleneck=True)
+    items = collect_actionable_bottlenecks(audit, github)
+    if not items:
+        print("bottlenecks=0 escalation=none")
+        return 0
+    state_path = pathlib.Path(args.state_file) if args.state_file else default_alert_state_path()
+    state = load_alert_state(state_path)
+    fresh = filter_deduped_bottlenecks(items, state, now, cooldown_minutes=args.cooldown_minutes)
+    if not fresh:
+        print(f"bottlenecks={len(items)} escalation=deduped")
+        return 0
+    body = format_bottleneck_escalation(fresh, len(items))
+    status, _delivery = send_notice(config, body, subject="Self-regression P0 bottlenecks")
+    if status == "sent":
+        stamp = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        alerts = state.setdefault("alerts", {})
+        for item in fresh[:BOTTLENECK_TOP_N]:
+            alerts[item[1]] = stamp
+        try:
+            save_alert_state(state_path, state, now)
+        except OSError as exc:
+            print(f"self-regression-daily-brief: cannot save alert state: {exc}", file=sys.stderr)
+    print(f"bottlenecks={len(items)} new={len(fresh)} escalation={status}")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Write the daily self-regression brief from team-audit output on stdin.")
     parser.add_argument("--audit-exit", type=int, default=0, help="exit code of the team-audit.sh run")
+    parser.add_argument("--bottleneck-check", action="store_true",
+                        help="run lightweight P0 bottleneck scan and send deduped Top-3 alert to Elon")
+    parser.add_argument("--state-file", default="", help="dedup state file for --bottleneck-check")
+    parser.add_argument("--cooldown-minutes", type=int, default=BOTTLENECK_ALERT_COOLDOWN_MINUTES,
+                        help="dedup cooldown window in minutes for --bottleneck-check")
+    parser.add_argument("--gh-budget", type=float, default=None, help="override GitHub API budget in seconds")
+    parser.add_argument("--now", default="", help="override current UTC timestamp (ISO-8601, for tests)")
     args = parser.parse_args(argv)
-    now = dt.datetime.now(dt.timezone.utc)
+    now = parse_time(args.now) if args.now else None
+    if now is None:
+        if args.now:
+            print(f"self-regression-daily-brief: invalid --now timestamp: {args.now}", file=sys.stderr)
+            return 2
+        now = dt.datetime.now(dt.timezone.utc)
+    if args.bottleneck_check:
+        return run_bottleneck_check(args, now)
     state = pathlib.Path.home() / ".local/state/agent-team"
     latest = state / "self-regression-daily.md"
     paths = [state / "self-regression-briefs" / f"{now.astimezone():%Y-%m-%d}.md", latest]
