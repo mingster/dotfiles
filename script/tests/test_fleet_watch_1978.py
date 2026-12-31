@@ -7,6 +7,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parent.parent
 
@@ -68,6 +69,62 @@ class DurationLog(Base):
     def test_settled_worker_never_seen_live_is_not_logged(self):
         self.tick(NOW, [worker('ctx_a', '#5|qa-sdet', state='completed')])
         self.assertEqual(wd.read(self.log), {})
+
+
+class EndTime(Base):
+    """The end is when the worker finished, not the pass that noticed it (#3434)."""
+
+    def orca_row(self, completed_at, **extra):
+        """A worker row as run_workers builds it from Orca's worker-list and task-list replies."""
+        listed = dict({'dispatchId': 'ctx_a', 'taskId': 'task_a', 'dispatchStatus': 'completed', 'terminalState': 'active',
+                       'projection': {'outcome': 'succeeded', 'liveness': {'verdict': 'live'}}}, **extra)
+        task = {'id': 'task_a', 'task_title': '#5|fullstack-dev', 'completed_at': completed_at}
+        with patch.object(fw, 'task_rows', return_value={'task_a': task}), \
+                patch.object(fw, 'list_pages', return_value=[{'workers': [listed]}]):
+            return fw.run_workers('run_a')[0]
+
+    @staticmethod
+    def stamp(epoch):
+        return fw.utc_stamp(epoch).replace('Z', '.407Z')
+
+    def minutes(self):
+        row = wd.read(self.log)['ctx_a']
+        return round((row['ended'] - row['started']) / 60)
+
+    def start(self):
+        self.tick(NOW, [worker('ctx_a', '#5|fullstack-dev')])
+
+    def test_late_pass_uses_the_task_completion_time(self):
+        self.start()
+        self.tick(NOW + 50 * 60, [self.orca_row(self.stamp(NOW + 5 * 60))])
+        self.assertEqual(self.minutes(), 5)
+
+    def test_late_pass_uses_the_worker_done_message_time(self):
+        self.start()
+        done = {'type': 'worker_done', 'created_at': fw.utc_stamp(NOW + 5 * 60), 'payload': {'dispatchId': 'ctx_a'}}
+        self.tick(NOW + 50 * 60, [worker('ctx_a', '#5|fullstack-dev')], [done])
+        self.assertEqual(self.minutes(), 5)
+
+    def test_read_worker_done_in_done_hold_ends_an_open_worker_at_the_hold_time(self):
+        self.start()
+        self.state['done_hold'] = {'ctx_a': {'since': NOW + 5 * 60}}
+        self.tick(NOW + 50 * 60, [worker('ctx_a', '#5|fullstack-dev')])
+        self.assertEqual(self.minutes(), 5)
+
+    def test_worker_that_ran_50_minutes_is_logged_as_50(self):
+        self.start()
+        self.tick(NOW + 45 * 60, [worker('ctx_a', '#5|fullstack-dev')])
+        self.assertNotIn('ended', wd.read(self.log)['ctx_a'])
+        self.tick(NOW + 55 * 60, [self.orca_row(self.stamp(NOW + 50 * 60))])
+        self.assertEqual(self.minutes(), 50)
+
+    def test_completion_time_from_an_earlier_dispatch_of_the_task_does_not_end_the_worker(self):
+        self.start()
+        live = self.orca_row(self.stamp(NOW - 600), dispatchStatus='dispatched', projection={})
+        self.tick(NOW + 50 * 60, [live])
+        self.assertNotIn('ended', wd.read(self.log)['ctx_a'])
+        self.tick(NOW + 60 * 60, [dict(live, dispatchStatus='completed')])
+        self.assertEqual(self.minutes(), 60)
 
 
 class Limits(Base):
