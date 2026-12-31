@@ -79,10 +79,22 @@ check() {
 shellcheck -x --severity=error "$script"
 
 export FAKE_HOSTNAME=throwaway
+bad_opt_rc=0
+bash "$script" --bogus >/dev/null 2>&1 || bad_opt_rc=$?
+check 'unknown option exits 2' test "$bad_opt_rc" -eq 2
+bad_dry_rc=0
+bash "$script" --dry-run >/dev/null 2>&1 || bad_dry_rc=$?
+check '--dry-run without --install exits 2' test "$bad_dry_rc" -eq 2
 missing_coord_rc=0
 missing_coord_out=$(bash "$script" --install 2>&1) || missing_coord_rc=$?
 check 'missing coordinator.conf exits non-zero' test "$missing_coord_rc" -ne 0
 echo "$missing_coord_out" | grep -q 'coordinator.conf' && check 'missing coordinator.conf names coordinator.conf' true || check 'missing coordinator.conf names coordinator.conf' false
+printf 'backup some-host\n' >"$HOME/agent-state/coordinator.conf"
+empty_coord_rc=0
+empty_coord_out=$(bash "$script" --install 2>&1) || empty_coord_rc=$?
+check 'coordinator.conf without coordinator entry exits non-zero' test "$empty_coord_rc" -ne 0
+echo "$empty_coord_out" | grep -q 'missing coordinator' && check 'coordinator.conf without coordinator entry reports reason' true || check 'coordinator.conf without coordinator entry reports reason' false
+rm -f "$HOME/agent-state/coordinator.conf"
 
 printf 'coordinator coord-host\n' >"$HOME/agent-state/coordinator.conf"
 
@@ -97,6 +109,8 @@ echo "$dry" | grep -q 'sync-team-skills-drift' && check 'dry-run prints sync dri
 echo "$dry" | grep -q 'team-audit-daily' && echo "$dry" | grep -q '30 6 \* \* \*' && check 'dry-run prints team-audit-daily create at 06:30' true || check 'dry-run prints team-audit-daily create at 06:30' false
 echo "$dry" | grep -q 'automation-precheck-team-audit-daily.sh' && check 'dry-run team-audit-daily runs daily precheck script' true || check 'dry-run team-audit-daily runs daily precheck script' false
 echo "$dry" | grep -q 'team-audit-weekly' && check 'dry-run prints team audit create' true || check 'dry-run prints team audit create' false
+echo "$dry" | grep -q 'self-regression-bottleneck' && echo "$dry" | grep -q '0 \*/2 \* \* \*' && check 'dry-run prints self-regression-bottleneck create every 2 hours' true || check 'dry-run prints self-regression-bottleneck create every 2 hours' false
+echo "$dry" | grep -q 'self-regression-daily-brief.py --bottleneck-check' && check 'dry-run self-regression-bottleneck runs self-regression-daily-brief.py --bottleneck-check' true || check 'dry-run self-regression-bottleneck runs self-regression-daily-brief.py --bottleneck-check' false
 echo "$dry" | grep -q 'weekly-update' && check 'dry-run prints weekly-update create' true || check 'dry-run prints weekly-update create' false
 echo "$dry" | grep -q 'fleet-toolchain' && check 'dry-run prints fleet-toolchain create' true || check 'dry-run prints fleet-toolchain create' false
 echo "$dry" | grep -q 'daily-program-1900' && check 'dry-run prints daily-program-1900 create' true || check 'dry-run prints daily-program-1900 create' false
@@ -113,6 +127,7 @@ echo "$first" | grep -q 'wrap-up-daily created' && check 'first install creates 
 echo "$first" | grep -q 'sync-team-skills-drift created' && check 'first install creates sync drift' true || check 'first install creates sync drift' false
 echo "$first" | grep -q 'team-audit-daily created' && check 'first install creates team audit daily' true || check 'first install creates team audit daily' false
 echo "$first" | grep -q 'team-audit-weekly created' && check 'first install creates team audit weekly' true || check 'first install creates team audit weekly' false
+echo "$first" | grep -q 'self-regression-bottleneck created' && check 'first install creates self-regression-bottleneck' true || check 'first install creates self-regression-bottleneck' false
 echo "$first" | grep -q 'weekly-update created' && check 'first install creates weekly-update' true || check 'first install creates weekly-update' false
 echo "$first" | grep -q 'fleet-toolchain created' && check 'first install creates fleet-toolchain' true || check 'first install creates fleet-toolchain' false
 echo "$first" | grep -q 'daily-program-1900 created' && check 'first install creates daily-program-1900' true || check 'first install creates daily-program-1900' false
@@ -123,6 +138,7 @@ echo "$status_off" | grep -q 'wrap-up-scheduled' && check 'status lists no wrap-
 echo "$status_off" | grep -q 'wrap-up-daily: enabled' && check 'non-coordinator status enabled wrap-up-daily' true || check 'non-coordinator status enabled wrap-up-daily' false
 echo "$status_off" | grep -q 'team-audit-daily: disabled' && check 'non-coordinator status disabled team-audit-daily' true || check 'non-coordinator status disabled team-audit-daily' false
 echo "$status_off" | grep -q 'team-audit-weekly: disabled' && check 'non-coordinator status disabled team-audit-weekly' true || check 'non-coordinator status disabled team-audit-weekly' false
+echo "$status_off" | grep -q 'self-regression-bottleneck: disabled' && check 'non-coordinator status disabled self-regression-bottleneck' true || check 'non-coordinator status disabled self-regression-bottleneck' false
 echo "$status_off" | grep -q 'daily-program-1900: disabled' && check 'non-coordinator status disabled daily-program-1900' true || check 'non-coordinator status disabled daily-program-1900' false
 
 # Re-running the installer on a non-coordinator host fixes a stale rrule (0 */2 * * *) and a disabled entry.
@@ -210,6 +226,7 @@ echo "$coord_status" | grep -q 'sync-team-skills-drift: disabled' && check 'coor
 # Both team-audit jobs already exist disabled from the non-coordinator run, so keep:1 keeps that disabled state (#2762).
 echo "$coord_status" | grep -q 'team-audit-daily: disabled' && check 'coordinator keeps an existing disabled team-audit-daily' true || check 'coordinator keeps an existing disabled team-audit-daily' false
 echo "$coord_status" | grep -q 'team-audit-weekly: disabled' && check 'coordinator keeps an existing disabled team-audit-weekly' true || check 'coordinator keeps an existing disabled team-audit-weekly' false
+echo "$coord_status" | grep -q 'self-regression-bottleneck: disabled' && check 'coordinator keeps an existing disabled self-regression-bottleneck' true || check 'coordinator keeps an existing disabled self-regression-bottleneck' false
 
 # An owner opt-in survives a re-install: weekly-update turned on by hand stays on.
 python3 - <<'PY'
@@ -247,8 +264,8 @@ manual_rc() { local rc=0; bash -c "$(printf '%s' "$manual_cmd" | sed "s|bash '[^
 [ "$(manual_rc 2)" -ne 0 ] && check 'manual run command exits non zero for a failed job' true || check 'manual run command exits non zero for a failed job' false
 case "$wrap_prompt" in *'"ok wrap-up-daily" or "FAILED wrap-up-daily"'*) check 'manual run prompt asks for the result line' true ;; *) check 'manual run prompt asks for the result line' false ;; esac
 echo "$coord_status" | grep -q 'weekly-update: disabled' && check 'coordinator creates weekly-update disabled (owner opt-in)' true || check 'coordinator creates weekly-update disabled (owner opt-in)' false
-[ "$(python3 -c 'import json, os; print(len(json.load(open(os.environ["FAKE_ORCA_STORE"]))["automations"]))')" -eq 10 ] \
-  && check 'coordinator install has ten automations' true || check 'coordinator install has ten automations' false
+[ "$(python3 -c 'import json, os; print(len(json.load(open(os.environ["FAKE_ORCA_STORE"]))["automations"]))')" -eq 11 ] \
+  && check 'coordinator install has eleven automations' true || check 'coordinator install has eleven automations' false
 
 fw_id=$(python3 -c '
 import json, os
@@ -267,6 +284,7 @@ echo "$un" | grep -q 'wrap-up-daily removed' && check 'uninstall removes wrap-up
 echo "$un" | grep -q 'sync-team-skills-drift removed' && check 'uninstall removes sync drift' true || check 'uninstall removes sync drift' false
 echo "$un" | grep -q 'team-audit-daily removed' && check 'uninstall removes team audit daily' true || check 'uninstall removes team audit daily' false
 echo "$un" | grep -q 'team-audit-weekly removed' && check 'uninstall removes team audit weekly' true || check 'uninstall removes team audit weekly' false
+echo "$un" | grep -q 'self-regression-bottleneck removed' && check 'uninstall removes self-regression-bottleneck' true || check 'uninstall removes self-regression-bottleneck' false
 echo "$un" | grep -q 'weekly-update removed' && check 'uninstall removes weekly-update' true || check 'uninstall removes weekly-update' false
 echo "$un" | grep -q 'fleet-toolchain removed' && check 'uninstall removes fleet-toolchain' true || check 'uninstall removes fleet-toolchain' false
 echo "$un" | grep -q 'daily-program-1900 removed' && check 'uninstall removes daily-program-1900' true || check 'uninstall removes daily-program-1900' false
@@ -281,12 +299,13 @@ fw_new=$(bash "$script" --status)
 echo "$fw_new" | grep -q 'fleet-watch: enabled' && check 'coordinator creates fleet-watch enabled' true || check 'coordinator creates fleet-watch enabled' false
 echo "$fw_new" | grep -q 'team-audit-daily: enabled' && check 'coordinator creates team-audit-daily enabled (keep:1)' true || check 'coordinator creates team-audit-daily enabled (keep:1)' false
 echo "$fw_new" | grep -q 'team-audit-weekly: enabled' && check 'coordinator creates team-audit-weekly enabled (keep:1)' true || check 'coordinator creates team-audit-weekly enabled (keep:1)' false
+echo "$fw_new" | grep -q 'self-regression-bottleneck: enabled' && check 'coordinator creates self-regression-bottleneck enabled (keep:1)' true || check 'coordinator creates self-regression-bottleneck enabled (keep:1)' false
 python3 - <<'PY2'
 import json, os
 p = os.environ["FAKE_ORCA_STORE"]
 d = json.load(open(p))
 for a in d["automations"]:
-    if a["name"] in ("fleet-watch", "team-audit-daily", "team-audit-weekly"):
+    if a["name"] in ("fleet-watch", "team-audit-daily", "team-audit-weekly", "self-regression-bottleneck"):
         a["enabled"] = False
 json.dump(d, open(p, "w"))
 PY2
@@ -294,16 +313,18 @@ fw_keep=$(bash "$script" --install 2>&1)
 echo "$fw_keep" | grep -q 'fleet-watch unchanged' && check 're-install leaves owner disabled fleet-watch unchanged' true || check 're-install leaves owner disabled fleet-watch unchanged' false
 echo "$fw_keep" | grep -q 'team-audit-daily unchanged' && check 're-install leaves owner disabled team-audit-daily unchanged' true || check 're-install leaves owner disabled team-audit-daily unchanged' false
 echo "$fw_keep" | grep -q 'team-audit-weekly unchanged' && check 're-install leaves owner disabled team-audit-weekly unchanged' true || check 're-install leaves owner disabled team-audit-weekly unchanged' false
+echo "$fw_keep" | grep -q 'self-regression-bottleneck unchanged' && check 're-install leaves owner disabled self-regression-bottleneck unchanged' true || check 're-install leaves owner disabled self-regression-bottleneck unchanged' false
 fw_kept=$(bash "$script" --status)
 echo "$fw_kept" | grep -q 'fleet-watch: disabled' && check 're-install keeps fleet-watch disabled' true || check 're-install keeps fleet-watch disabled' false
 echo "$fw_kept" | grep -q 'team-audit-daily: disabled' && check 're-install keeps team-audit-daily disabled' true || check 're-install keeps team-audit-daily disabled' false
 echo "$fw_kept" | grep -q 'team-audit-weekly: disabled' && check 're-install keeps team-audit-weekly disabled' true || check 're-install keeps team-audit-weekly disabled' false
+echo "$fw_kept" | grep -q 'self-regression-bottleneck: disabled' && check 're-install keeps self-regression-bottleneck disabled' true || check 're-install keeps self-regression-bottleneck disabled' false
 python3 - <<'PY2'
 import json, os
 p = os.environ["FAKE_ORCA_STORE"]
 d = json.load(open(p))
 for a in d["automations"]:
-    if a["name"] in ("fleet-watch", "team-audit-daily", "team-audit-weekly"):
+    if a["name"] in ("fleet-watch", "team-audit-daily", "team-audit-weekly", "self-regression-bottleneck"):
         a["enabled"] = True
 json.dump(d, open(p, "w"))
 PY2
@@ -410,6 +431,43 @@ echo "$audit_pc" | grep -q 'exit 1' && check 'team audit precheck ends with exit
 echo "$audit_pc" | grep -q '^0 7 \* \* 1$' && check 'team audit schedule weekly monday' true || check 'team audit schedule weekly monday' false
 echo "$audit_pc" | grep -q '^600$' && check 'team audit timeout 600' true || check 'team audit timeout 600' false
 
+# #3362: self-regression-bottleneck runs every 2 hours on the coordinator and surfaces non-zero failures.
+sr_pc=$(python3 -c '
+import json, os
+d=json.load(open(os.environ["FAKE_ORCA_STORE"]))
+for a in d["automations"]:
+    if a["name"] == "self-regression-bottleneck":
+        print(a["precheck"]["command"])
+        print(a["precheck"]["timeoutSeconds"])
+        print(a["rrule"])
+')
+echo "$sr_pc" | grep -q 'automation-precheck-wrapper.sh' && check 'self-regression-bottleneck precheck uses trace wrapper' true || check 'self-regression-bottleneck precheck uses trace wrapper' false
+echo "$sr_pc" | grep -q 'self-regression-daily-brief.py --bottleneck-check' && check 'self-regression-bottleneck precheck runs self-regression-daily-brief.py --bottleneck-check' true || check 'self-regression-bottleneck precheck runs self-regression-daily-brief.py --bottleneck-check' false
+echo "$sr_pc" | grep -q 'ORCA_CLI_COMMAND=' && check 'self-regression-bottleneck precheck passes ORCA_CLI_COMMAND' true || check 'self-regression-bottleneck precheck passes ORCA_CLI_COMMAND' false
+echo "$sr_pc" | grep -q "FLEET_WATCH_CONFIG=$FLEET_WATCH_CONFIG" && check 'self-regression-bottleneck precheck passes FLEET_WATCH_CONFIG' true || check 'self-regression-bottleneck precheck passes FLEET_WATCH_CONFIG' false
+echo "$sr_pc" | grep -q 'exit 1' && check 'self-regression-bottleneck precheck ends with exit 1' true || check 'self-regression-bottleneck precheck ends with exit 1' false
+echo "$sr_pc" | grep -q '^0 \*/2 \* \* \*$' && check 'self-regression-bottleneck schedule is every 2 hours' true || check 'self-regression-bottleneck schedule is every 2 hours' false
+echo "$sr_pc" | grep -q '^120$' && check 'self-regression-bottleneck timeout 120' true || check 'self-regression-bottleneck timeout 120' false
+
+sr_log="$tmp/sr-bottleneck.log"
+sr_ok_rc=0
+sr_ok_out=$(bash "$root/script/automation-precheck-wrapper.sh" self-regression-bottleneck "$sr_log" -- \
+  "$python3_bin" -c 'print("bottlenecks=0 escalation=none")' 2>&1) || sr_ok_rc=$?
+check 'self-regression-bottleneck wrapper ok exits 1' test "$sr_ok_rc" -eq 1
+echo "$sr_ok_out" | grep -q '^ok self-regression-bottleneck:' && check 'self-regression-bottleneck wrapper ok prints ok line' true || check 'self-regression-bottleneck wrapper ok prints ok line' false
+
+sr_fail_rc=0
+sr_fail_out=$(bash "$root/script/automation-precheck-wrapper.sh" self-regression-bottleneck "$sr_log" -- \
+  "$python3_bin" -c 'import sys; sys.exit(3)' 2>&1) || sr_fail_rc=$?
+check 'self-regression-bottleneck wrapper surfaces non-zero exit as 2' test "$sr_fail_rc" -eq 2
+echo "$sr_fail_out" | grep -q '^FAILED self-regression-bottleneck: failed inner exit 3' && check 'self-regression-bottleneck wrapper prints FAILED line on non-zero exit' true || check 'self-regression-bottleneck wrapper prints FAILED line on non-zero exit' false
+
+sr_miss_rc=0
+sr_miss_out=$(bash "$root/script/automation-precheck-wrapper.sh" self-regression-bottleneck "$sr_log" -- \
+  "$python3_bin" "$tmp/does-not-exist-brief.py" --bottleneck-check 2>&1) || sr_miss_rc=$?
+check 'self-regression-bottleneck missing script exits 2 (never silent 0 or 1)' test "$sr_miss_rc" -eq 2
+echo "$sr_miss_out" | grep -q '^FAILED self-regression-bottleneck:' && check 'self-regression-bottleneck missing script prints FAILED line' true || check 'self-regression-bottleneck missing script prints FAILED line' false
+
 # Negative path: fresh install on a non-coordinator spoke creates both team-audit jobs disabled (never enabled).
 spoke_store="$tmp/spoke-automations.json"
 FAKE_HOSTNAME=spoke-host FAKE_ORCA_STORE="$spoke_store" bash "$script" --install >/dev/null 2>&1
@@ -419,15 +477,16 @@ import json, os, sys
 by_name = {a["name"]: a for a in json.load(open(os.environ["FAKE_ORCA_STORE"]))["automations"]}
 d = by_name.get("team-audit-daily") or {}
 w = by_name.get("team-audit-weekly") or {}
-if d.get("enabled") is not False or w.get("enabled") is not False:
+sr = by_name.get("self-regression-bottleneck") or {}
+if d.get("enabled") is not False or w.get("enabled") is not False or sr.get("enabled") is not False:
     sys.exit(1)
-if d.get("rrule") != "30 6 * * *" or w.get("rrule") != "0 7 * * 1":
+if d.get("rrule") != "30 6 * * *" or w.get("rrule") != "0 7 * * 1" or sr.get("rrule") != "0 */2 * * *":
     sys.exit(1)
 PY
 then
   spoke_audit_ok=1
 fi
-check 'non-coordinator spoke fresh install keeps team-audit-daily and team-audit-weekly disabled' test "$spoke_audit_ok" -eq 1
+check 'non-coordinator spoke fresh install keeps team-audit-daily, team-audit-weekly and self-regression-bottleneck disabled' test "$spoke_audit_ok" -eq 1
 
 # Precheck wrapper smoke tests for team-audit-daily and team-audit-weekly (#2762).
 ta_dot="$tmp/ta-dotfiles"
@@ -749,7 +808,7 @@ if [ -f "$FAKE_ORCA_STORE" ]; then
 import json, os, sys
 d = json.load(open(os.environ["FAKE_ORCA_STORE"]))
 autos = d.get("automations", [])
-if len(autos) != 10:
+if len(autos) != 11:
     sys.exit(1)
 want = os.environ["CANON_HOME_DOTFILES"]
 bad = os.environ["FAKE_WT"]

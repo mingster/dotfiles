@@ -1,0 +1,1 @@
+- Schedule `self-regression-bottleneck` every 2 hours (`0 */2 * * *`) in `script/install-fleet-automations.sh` to run `self-regression-daily-brief.py --bottleneck-check` on the coordinator host (`keep:1`) with `ORCA_CLI_COMMAND` and `FLEET_WATCH_CONFIG` passed explicitly through `automation-precheck-wrapper.sh`. (Closes #3362, Refs #3352)
