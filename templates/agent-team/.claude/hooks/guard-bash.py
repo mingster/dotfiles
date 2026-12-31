@@ -4517,38 +4517,6 @@ def check_no_prose_bash(segment, base, args, cwd=None):
                         )
 
 
-SCRATCH_ASSIGN = re.compile(
-    r"(?m)(?:^|[;&])[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)="
-    r"(\"?)((?:~|\$HOME|\$\{HOME\})/\.cache/agent-team/tmp(?:/[A-Za-z0-9_.+-]+)*/?)\2[ \t]*(?=$|[;&])")
-# segments() cuts a target at the `}` of `${NAME}`, so the braced form also ends the target with no brace.
-SCRATCH_REF = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?:\}|$)|([A-Za-z_][A-Za-z0-9_]*))")
-
-
-def scratch_variables(command):
-    """{name: path} for each `NAME=~/.cache/agent-team/tmp/...` step of the command (#3417). A name counts only
-    when the command sets it once, to a plain path, names it nowhere else without a `$`, and every use is a
-    `$NAME` or `${NAME}` that starts its word and is followed by plain path parts to the end of the word.
-    `${NAME:+x}`, `$NAME/..`, `'$NAME'` and `$NAME$OTHER` name another place to the shell, so one such use
-    drops the name, and so does a command that names `HOME` or `IFS` without a `$`. Any other variable keeps
-    its text, so the write is still refused."""
-    found = {}
-    if re.search(r"(?<![A-Za-z0-9_${])(?:HOME|IFS)(?![A-Za-z0-9_])", command):
-        return found
-    for m in SCRATCH_ASSIGN.finditer(command):
-        name, quoted, value = m[1], m[2], m[3]
-        if (quoted and value.startswith("~")) or ".." in value.split("/"):
-            continue
-        if len(re.findall(rf"(?<![A-Za-z0-9_${{]){name}(?![A-Za-z0-9_])", command)) != 1:
-            continue
-        uses = re.findall(rf"\$\{{?{name}(?![A-Za-z0-9_])", command)
-        plain = re.findall(rf"(?<![^\s<>;&|(=])\"?\$(?:{name}(?![A-Za-z0-9_])|\{{{name}\}})\"?"
-                           rf"((?:/[A-Za-z0-9_.+-]+)*/?)\"?(?=$|[\s;&|)<>])", command)
-        if len(plain) != len(uses) or any(".." in tail.split("/") for tail in plain):
-            continue
-        found[name] = os.path.expanduser("~" + value[value.index("/"):])
-    return found
-
-
 def check_tmp_and_role_bash_writes(segment, base, args, cwd=None):
     """R5 bash write redirects/in-place edits/removals and R8 ad-hoc /tmp/ scratch writes & mv node_modules to /tmp.
     Runs after check_secrets_dir so secrets-dir denials keep their higher-priority message."""
@@ -4613,13 +4581,9 @@ def check_tmp_and_role_bash_writes(segment, base, args, cwd=None):
             if base == "mv":
                 removal_targets.extend(operands[:-1])
 
-    scratch = scratch_variables(RAW_COMMAND)
     for target, content_write in write_targets:
-        target = SCRATCH_REF.sub(lambda m: scratch.get(m[1] or m[2], m[0]), target)
         if _is_tmp_scratch_path(target, eff_cwd):
             deny_tmp_scratch(target)
-        if "$" in target:  # a variable the hook cannot read: `..` after it must not walk the check out of the repo
-            target = target.replace("..", "__")
         full = os.path.normpath(os.path.join(eff_cwd, os.path.expanduser(target.strip("'\""))))
         check_role_write_boundary("Bash", full, cwd=eff_cwd, bash_content_write=content_write)
         check_builder_allowed_files("Bash", full)
