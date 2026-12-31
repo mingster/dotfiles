@@ -42,19 +42,32 @@ ROUTINE_QUOTA_RE = re.compile(
     r"\busage\s+(?:gate|limit|pct|percent|reading)\b|"
     r"\d+%|週上限|重置|冷卻|剩餘)"
 )
+SENTENCE_SPLIT_RE = re.compile(r"(?:(?<=[.!?])\s+|(?<=[。！？；])\s*|\n+|;\s+)")
+RESOURCE_NOUN_EN = r"\b(?:quota|subscriptions?|accounts?|credits?|seats?|tools?|credentials?)\b"
+RESOURCE_NOUN_ZH = r"(?:配額|額度|訂閱|帳號|點數|席位|工具|憑證)"
+RESOURCE_ASK_VERBS_EN = (
+    r"(?:add|provide|approve|upgrade|top\s*up|buy|get|give|enable|supply|grant|provision)"
+)
+RESOURCE_ASK_VERBS_ZH = r"(?:提供|補充|新增|開啟|購買|核准|加購|申請|給予)"
 RESOURCE_ASK_RE = re.compile(
-    r"(?i)(?:\b(?:please|kindly)\s+(?:add|provide|approve|upgrade|top\s*up|buy|get|give|enable|supply|grant|provision)\b|"
-    r"\b(?:could|can|would)\s+you\s+(?:please\s+)?(?:add|provide|approve|upgrade|top\s*up|buy|get|give|enable|supply|grant|provision)\b|"
-    r"\bneed(?:s)?\s+(?:you|your|the\s+owner|owner)\s+(?:help\s+)?to\s+(?:add|provide|approve|upgrade|top\s*up|buy|get|give|enable|supply|grant|provision)\b|"
-    r"\bask(?:ing)?\s+(?:you|the\s+owner)\s+(?:for|to\s+(?:add|provide|approve|upgrade|top\s*up|buy|get|give|enable|supply|grant|provision))\b|"
-    r"請(?:您|協助|幫(?:忙|我))?(?:提供|補充|新增|開啟|購買|核准|加購|申請|給予)|"
-    r"需要您(?:協助)?(?:提供|補充|新增|開啟|購買|核准|加購)|"
-    r"能否(?:協助)?(?:提供|補充|新增|開啟|購買|核准|加購))"
+    r"(?i)(?:\b(?:(?:please|kindly)\s+|(?:could|can|would)\s+you\s+(?:please\s+)?|"
+    r"need(?:s)?\s+(?:you|your|the\s+owner|owner)\s+(?:help\s+)?to\s+|"
+    r"ask(?:ing)?\s+(?:you|the\s+owner)\s+to\s+)"
+    + RESOURCE_ASK_VERBS_EN + r"\b[^\n]{0,80}" + RESOURCE_NOUN_EN + r"|"
+    r"\bask(?:ing)?\s+(?:you|the\s+owner)\s+for\b[^\n]{0,80}" + RESOURCE_NOUN_EN + r"|"
+    r"(?:請(?:您)?(?:協助|幫(?:忙|我))?|需要您(?:協助)?|能否(?:協助)?)"
+    + RESOURCE_ASK_VERBS_ZH + r"[^\n]{0,40}" + RESOURCE_NOUN_ZH + r")"
+)
+SHORTAGE_RE = re.compile(
+    r"(?i)(?:\b(?:exhaust(?:ed|ing)?|deplet(?:ed|ing)?|shortage|out\s+of|ran\s+out|run(?:ning)?\s+out|used\s+up|"
+    r"unavailable|no\s+(?:\w+\s+){0,2}(?:quota|accounts?)\s+left)\b|"
+    r"耗盡|用盡|短缺|不足|用完)"
 )
 BLOCKING_SHORTAGE_RE = re.compile(
-    r"(?i)(?:\b(?:block(?:s|ed|ing)?|unblock(?:s|ed|ing)?|shortage|goal)\b|"
+    r"(?i)(?:\b(?:exhaust(?:ed|ing)?|deplet(?:ed|ing)?|shortage|out\s+of|ran\s+out|run(?:ning)?\s+out|used\s+up|"
+    r"unblock(?:s|ed|ing)?|block(?:s|ed|ing)?)\b|"
     r"\b(?:cannot|can't|unable\s+to)\s+(?:continue|proceed|finish|ship|complete|run|build)\b|"
-    r"卡住|阻擋|阻塞|無法繼續|短缺|目標)"
+    r"耗盡|用盡|短缺|不足|用完|卡住|阻擋|阻塞|無法繼續)"
 )
 FLEET_FULL_CLAIM_RE = re.compile(
     r"(?i)(?:\b(?:fleet|slots?|capacity|workers?|lanes?)\s+(?:is|are|now|currently|all\s+are|are\s+all|are\s+now|is\s+now|at)?\s*full\b|"
@@ -79,11 +92,16 @@ def coordinator_reply_block_reason(reply):
     """R21: block routine provider quota/usage-gate chatter (allowing explicit goal-blocking owner resource asks) or unproved fleet-full claims."""
     if not reply:
         return ""
-    for para in re.split(r"\n\s*\n", reply):
-        if not QUOTA_LEAK_RE.search(para):
-            continue
-        if ROUTINE_QUOTA_RE.search(para) or not (
-            RESOURCE_ASK_RE.search(para) and BLOCKING_SHORTAGE_RE.search(para)
+    if QUOTA_LEAK_RE.search(reply):
+        sentences = [s for s in SENTENCE_SPLIT_RE.split(reply) if s.strip()]
+        quota_sentences = [s for s in sentences if QUOTA_LEAK_RE.search(s)]
+        has_resource_ask = any(RESOURCE_ASK_RE.search(s) for s in sentences)
+        has_blocking_shortage = bool(BLOCKING_SHORTAGE_RE.search(reply))
+        every_quota_sentence_allowed = all(
+            SHORTAGE_RE.search(s) or RESOURCE_ASK_RE.search(s) for s in quota_sentences
+        )
+        if ROUTINE_QUOTA_RE.search(reply) or not (
+            has_resource_ask and has_blocking_shortage and every_quota_sentence_allowed
         ):
             return (
                 "Do not report routine provider quota, headroom, percentages, or usage-gate details to the owner "

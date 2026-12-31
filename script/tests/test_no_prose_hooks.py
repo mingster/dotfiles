@@ -1335,6 +1335,7 @@ class TestRuleChecksAndOwnerStopR21(HookTestBase):
             "Could you add an extra subscription or more AI quota so we can continue?",
             "Need you to approve adding a Gemini subscription or quota to unblock #123 (no unused account left).",
             "配額已耗盡（Claude），確認沒有閒置帳號，目前卡住目標。請協助提供額外的 Claude 訂閱或配額。",
+            "Claude quota is exhausted on every account and #8 is blocked.\n\nPlease add one Claude subscription.",
         ):
             with self.subTest(allowed=allowed_reply):
                 self.assertIsNone(self.run_owner_stop(allowed_reply))
@@ -1349,6 +1350,10 @@ class TestRuleChecksAndOwnerStopR21(HookTestBase):
             "Claude quota is depleted.",
             "Claude quota is exhausted and blocking the goal. Please provide an extra subscription.\n\nAntigravity quota is fine.",
             "Claude 配額目前剩餘 95%，週上限預計重置。",
+            "Claude quota is healthy and the release goal is on track. Please approve PR #8.",
+            "Claude quota is low today. PR #8 is blocked on review. Could you approve it?",
+            "Antigravity quota is fine.\nClaude quota is exhausted and blocking #8. Please add a subscription.",
+            "Claude quota is exhausted on every account and #8 is blocked.\n\nPlease approve PR #9.",
         ):
             with self.subTest(blocked=blocked_reply):
                 res = self.run_owner_stop(blocked_reply)
