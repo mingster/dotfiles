@@ -28,6 +28,7 @@ SECRET_TOKEN="ghp_worker_startup_rest_secret_9876543210"
 cat >"$tmp/rest-server.py" <<'PY'
 import http.server
 import json
+import socketserver
 import sys
 from pathlib import Path
 
@@ -90,7 +91,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+class LocalServer(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+
+
+server = LocalServer(("127.0.0.1", 0), Handler)
 port_file.write_text(str(server.server_address[1]), encoding="utf-8")
 server.serve_forever()
 PY

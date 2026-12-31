@@ -922,7 +922,7 @@ builder_sections_line() {
   printf -- '- PR body sections (checked by `bash ~/dotfiles/script/check-pr-body.sh <body file>` before the PR opens): at most 40 lines per `worker.md`, ordered `##` headings `Why`, `What changed`, `Scope`, `Tradeoffs`, `Blast Radius`, `Verification` (empty ones dropped), concise verify command and result in `## Verification` (put long logs and tables in a PR comment), plus the issue closing line, the `Builder:` line (agent and model), and required metadata (`Readers:`, `Perf:`, `Mobile parity:`, `Decisions:` when required).\n'
 }
 builder_p0_ripple_line() {
-  printf -- '- P0 test/E2E-seed ripple exemption: directly broken consumer test and E2E seed files (`*.test.*`, `*.spec.*`, `*Tests.swift`, `*Test.kt`, `e2e/helpers/*`, `api/e2e/*`) are permitted alongside `Allowed files`. Unlisted production source files stay strictly forbidden.\n'
+  printf -- '- P0 test/E2E-seed ripple exemption: directly broken consumer test and E2E seed files (`*.test.*`, `*.spec.*`, `*Tests.swift`, `*Test.kt`, `test_*.py`, `e2e/helpers/*`, `api/e2e/*`) are permitted alongside `Allowed files`. Unlisted production source files stay strictly forbidden.\n'
 }
 builder_is_p0() { # <spec_file> <title>
   [ -n "${labels_num:-}" ] && [ "${labels_rc:-1}" -eq 0 ] || return 1
@@ -2062,7 +2062,7 @@ is_verifier_start() { # <spec_file> <title>: role qa-sdet or a Type: verify brie
 # Fails closed (returns non-zero, 3 when pick exits 3 or returns no alternate) with no hard-coded fallback.
 pick_backup_model() { # <avoid-provider|failed> <target> <host> <spec_file> <title>
   local mode=$1 target=$2 host=${3:-} spec_file=${4:-} title=${5:-}
-  local role pick_role kind='' strong='' medium='' medium_start='' p0_start='' eff_avoid_family=''
+  local role pick_role kind='' strong='' medium='' medium_start='' eff_avoid_family=''
   local pick_py pick_err pick_out pick_ec=0 want_agent='' want_model='' flag
   local -a pick_args=() want_extra=()
 
@@ -3624,8 +3624,22 @@ builder_is_complex() { # <role> <spec_file> <title>
   read_issue_labels "$ref" "${claim_repo_sel:-$repo}" "$wt" || return 1
   # The same read tells a size:M start (#2499): on Claude it takes Opus, then Sonnet.
   if grep -qx 'size:M' <<<"$labels_text"; then medium_start=1; else medium_start=''; fi
-  if grep -qxE 'P0|bug' <<<"$labels_text"; then p0_start=1; else p0_start=''; fi
   grep -qxE 'size:L|P0|bug' <<<"$labels_text"
+}
+
+# Ensure issue labels are loaded before build_brief_spec so builder_is_p0 injects the P0 ripple line even on
+# rework, head-checks fix, and slice starts where refuse_large_issue returns early.
+prime_builder_issue_labels() { # <spec_file> <title> [<repo_sel> <worktree>]
+  local spec_file=$1 title=$2 role kind btype ref
+  role=$(role_from_title "$title")
+  [ -n "$role" ] && [ "$role" != qa-sdet ] || return 0
+  kind=$(role_class "$role" 2>/dev/null) || return 0
+  [ "$kind" = builder ] || return 0
+  btype=$(sed -n 's/^Type:[[:space:]]*//p' "$spec_file" | head -1)
+  [ "$btype" != verify ] || return 0
+  ref=$(started_issue_ref "$spec_file" "$title")
+  [ -n "$ref" ] || return 0
+  read_issue_labels "$ref" "${3:-}" "${4:-}" || true
 }
 
 # An explicit start on the picked model takes the pick's cli_args after its model pair, unless its model id already
@@ -3640,7 +3654,7 @@ adopt_pick_effort() { # reads agent, model and want_extra; sets effort_args and 
 resolve_builder_provider() { # <placed_host> <agy_swapped>
   local placed_host=$1 agy_swapped=${2:-} role pick_role kind pick_py pick_out pick_err flags strong='' want_agent want_model
   local want_extra=() flag
-  local effective_avoid_provider=$avoid_provider effective_bounded=$bounded pick_args=() pick_ec=0 medium='' medium_start='' p0_start=''
+  local effective_avoid_provider=$avoid_provider effective_bounded=$bounded pick_args=() pick_ec=0 medium='' medium_start=''
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
   [ "$role" = qa-sdet ] && return 0 # a verifier start never edits the issue labels (#1271)
@@ -4782,6 +4796,7 @@ run_mode() {
   refuse_after_two_fails "$spec" "$title"
   run_label_gate
   refuse_large_issue "$spec" "$title" "$allow_large" "$repo" "$wt" # after the gate: claim_issue reuses this read
+  prime_builder_issue_labels "$spec" "$title" "$repo" "$wt"
   refuse_before_dotfiles "$spec" "$title" "$skip_dotfiles" "$run"
   claim_repo_sel=$repo # the caller's own selector, before a remote placement rewrites it (#1778)
   warn_live_verifier "$spec" "$title" "$name" "$run" "$allow_overlap"

@@ -78,5 +78,37 @@ printf '{"dotfiles_deferred":{"6":%s}}\n' "$(date +%s)" >"$deferred_state"
 FLEET_WATCH_STATE=$deferred_state GH_STUB_ISSUES=$ready_issue DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium
 [ "$route_ec" -ne 0 ] && ok || bad "a deferral of another dotfiles issue must not lift the rule for issue 5 (ec=$route_ec)"
 
+# P0 express lane (#3351): builder_is_p0 injects P0 test/E2E-seed ripple exemption even on rework, head-checks fix,
+# and slice starts with explicit --agent/--model or --route-override (where refuse_large_issue returns early).
+printf 'Refs acme/app#7950\nType: rework\nVerdict: https://github.com/acme/app/pull/99#issuecomment-1\n\n# fullstack-dev - rework 7950\n\n%s\n' "$spec_saved" | sed '/^## Acceptance/a\
+- Self-check: confirm the rework fix.' >"$spec_file"
+GH_STUB_VIEW='{"labels":[{"name":"P0"}],"title":"fix: x"}' GH_STUB_ISSUES='[]' DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude fable
+[ "$route_ec" = 0 ] && ok || bad "P0 rework with explicit Strong model starts (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -qF 'P0 test/E2E-seed ripple exemption' "$tmp/orca-route.log" && ok || bad "P0 rework brief includes ripple exemption line"
+grep -qF 'test_*.py' "$tmp/orca-route.log" && ok || bad "P0 rework ripple exemption includes test_*.py"
+
+printf 'Refs acme/app#7950\nGrill approved: fleet-watch head-checks fix of acme/app#99\n\n# fullstack-dev - fix 7950\n\n%s\n' "$spec_saved" >"$spec_file"
+GH_STUB_VIEW='{"labels":[{"name":"bug"}],"title":"fix: y"}' GH_STUB_ISSUES='[]' DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium --route-override "test override"
+[ "$route_ec" = 0 ] && ok || bad "bug head-checks fix with --route-override starts (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -qF 'P0 test/E2E-seed ripple exemption' "$tmp/orca-route.log" && ok || bad "bug head-checks fix with --route-override includes ripple exemption line"
+
+printf 'Refs acme/app#7950\n\n# fullstack-dev - #7950 L2 slice\n\n%s\n' "$spec_saved" >"$spec_file"
+GH_STUB_VIEW='{"labels":[{"name":"P0"}],"title":"fix: z"}' GH_STUB_ISSUES='[]' DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude fable
+[ "$route_ec" = 0 ] && ok || bad "P0 slice with explicit Strong model starts (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -qF 'P0 test/E2E-seed ripple exemption' "$tmp/orca-route.log" && ok || bad "P0 slice with explicit Strong model includes ripple exemption line"
+
+# Negative path: P0/bug issue refuses a non-Strong model without --route-override.
+printf 'Refs acme/app#7950\n\n# fullstack-dev - urgent 7950\n\n%s\n' "$spec_saved" >"$spec_file"
+GH_STUB_VIEW='{"labels":[{"name":"P0"}],"title":"fix: x"}' GH_STUB_ISSUES='[]' DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium
+[ "$route_ec" -ne 0 ] && ok || bad "P0 issue must refuse non-Strong model without --route-override (ec=$route_ec)"
+grep -qF 'refused complex (size:L or P0)' "$tmp/route.err" && ok || bad "P0 refusal names complex (size:L or P0) ($(cat "$tmp/route.err"))"
+
+# Negative path: non-P0 rework brief must NOT include P0 ripple exemption line.
+printf 'Refs acme/app#7950\nType: rework\nVerdict: https://github.com/acme/app/pull/99#issuecomment-2\n\n# fullstack-dev - rework 7950\n\n%s\n' "$spec_saved" | sed '/^## Acceptance/a\
+- Self-check: confirm the rework fix.' >"$spec_file"
+GH_STUB_VIEW='{"labels":[{"name":"P2"}],"title":"chore: normal"}' GH_STUB_ISSUES='[]' DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 0 ] && ok || bad "non-P0 rework starts (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -qF 'P0 test/E2E-seed ripple exemption' "$tmp/orca-route.log" && bad "non-P0 rework brief must not include P0 ripple exemption line" || ok
+
 echo "worker-startup-hand-start: $pass passed, $fail failed"
 [ "$fail" = 0 ]

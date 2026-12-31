@@ -302,6 +302,7 @@ PY
 }
 
 # P0 express lane: fail closed when a PR with an Allowed files list modifies unlisted files.
+# Required changelog.d/*.md fragments (and CHANGELOG.md) are exempt for all PRs.
 # On P0/bug PRs, directly affected consumer test and E2E seed files are permitted alongside Allowed files;
 # unlisted production source files and non-P0 unlisted files are rejected.
 review_check_scope() { # <is_p0> <names> <issues_json_file> <pr_json_file>
@@ -313,10 +314,6 @@ import fnmatch, importlib.util, json, posixpath, re, sys
 
 fw_path, is_p0_raw, names_raw, issues_file, pr_file = sys.argv[1:6]
 is_p0 = is_p0_raw == "1"
-
-spec = importlib.util.spec_from_file_location("fleet_watch", fw_path)
-fw = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(fw)
 
 def load_json_objects(path):
     try:
@@ -342,24 +339,50 @@ def load_json_objects(path):
         idx = end
     return objs
 
+issue_objs = load_json_objects(issues_file)
+pr_objs = load_json_objects(pr_file)
+
+# Fast path: avoid loading fleet-watch.py (and its lib/ siblings) when no issue or PR mentions Allowed files.
+if not any(re.search(r"allowed files", (obj.get("body") or ""), re.I) for obj in issue_objs + pr_objs):
+    sys.exit(0)
+
+spec = importlib.util.spec_from_file_location("fleet_watch", fw_path)
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+
 allowed = []
-for issue in load_json_objects(issues_file):
+for issue in issue_objs:
     for p in fw.issue_scan_allowed_paths(issue):
         if p not in allowed:
             allowed.append(p)
 if not allowed:
-    for pr_obj in load_json_objects(pr_file):
+    for pr_obj in pr_objs:
         for p in fw.issue_scan_allowed_paths(pr_obj):
             if p not in allowed:
                 allowed.append(p)
 if not allowed:
     sys.exit(0)
 
-def is_p0_ripple_exempt(path):
+def _norm_rel(path):
     norm = path.replace("\\", "/")
     while norm.startswith("./"):
         norm = norm[2:]
     if not norm or norm.startswith("/") or ".." in norm.split("/"):
+        return ""
+    return norm
+
+def is_changelog_exempt(path):
+    norm = _norm_rel(path)
+    if not norm:
+        return False
+    if norm == "CHANGELOG.md":
+        return True
+    parts = norm.split("/")
+    return len(parts) >= 2 and parts[-2] == "changelog.d" and parts[-1].endswith(".md")
+
+def is_p0_ripple_exempt(path):
+    norm = _norm_rel(path)
+    if not norm:
         return False
     base = posixpath.basename(norm)
     if (
@@ -367,6 +390,7 @@ def is_p0_ripple_exempt(path):
         or fnmatch.fnmatchcase(base, "*.spec.*")
         or fnmatch.fnmatchcase(base, "*Tests.swift")
         or fnmatch.fnmatchcase(base, "*Test.kt")
+        or fnmatch.fnmatchcase(base, "test_*.py")
     ):
         return True
     if re.search(r"(^|/)e2e/helpers/", norm) or re.search(r"(^|/)api/e2e/", norm):
@@ -377,6 +401,8 @@ unlisted = []
 for raw in names_raw.splitlines():
     path = raw.strip()
     if not path:
+        continue
+    if is_changelog_exempt(path):
         continue
     if any(fw._paths_meet(path, entry) for entry in allowed):
         continue
@@ -1000,14 +1026,14 @@ else
   gate_target=(--conf "$gate_conf")
 fi
 shopt -u nocasematch
-# #2741: post one deduplicated PR comment per head SHA when pr-body-gate or check-pr-body-issues refuses the body,
+# #2741: post one deduplicated PR comment per head SHA when a pre-review gate refuses the PR,
 # so fleet-watch and the builder wake immediately instead of stalling silently. Never uses Review:/Verdict: prefix.
-post_body_gate_comment() {
-  local reason=$1 existing_raw head_lc marker comment_f
+post_gate_comment() {
+  local label=$1 reason=$2 hint=$3 existing_raw head_lc marker comment_f
   head_lc=$(printf '%s' "$head" | tr '[:upper:]' '[:lower:]')
-  marker="pr body gate: fail head=$head_lc"
+  marker="$(printf '%s' "$label" | tr '[:upper:]' '[:lower:]'): fail head=$head_lc"
   if ! existing_raw=$(gh api --paginate "repos/$repo/issues/$pr/comments" 2>/dev/null); then
-    echo "pr-review: could not read comments to deduplicate body-gate failure on $repo#$pr" >&2
+    echo "pr-review: could not read comments to deduplicate ${label} failure on $repo#$pr" >&2
     return 0
   fi
   if jq -se --arg m "$marker" \
@@ -1017,13 +1043,21 @@ post_body_gate_comment() {
   fi
   comment_f=$(mktemp)
   {
-    echo "PR body gate: FAIL head=$head"
-    echo "PR body fails pr-body-gate: ${reason}"
-    echo "Fix the PR body (for example: gh pr edit $pr --repo $repo --body-file <file>), then rerun pr-review.sh."
+    echo "$label: FAIL head=$head"
+    echo "$reason"
+    echo "$hint"
   } >"$comment_f"
   gh pr comment "$pr" --repo "$repo" --body-file "$comment_f" >/dev/null ||
-    echo "pr-review: could not post body-gate failure comment on $repo#$pr" >&2
+    echo "pr-review: could not post ${label} failure comment on $repo#$pr" >&2
   rm -f "$comment_f"
+}
+post_body_gate_comment() {
+  post_gate_comment "PR body gate" "PR body fails pr-body-gate: ${1}" \
+    "Fix the PR body (for example: gh pr edit $pr --repo $repo --body-file <file>), then rerun pr-review.sh."
+}
+post_scope_gate_comment() {
+  post_gate_comment "Scope gate" "${1}" \
+    "Remove the unlisted files or ask the coordinator to widen the issue Allowed files, then rerun pr-review.sh."
 }
 
 gh pr diff "$pr" --repo "$repo" >"$pr_diff_file" || {
@@ -1332,7 +1366,13 @@ work=$(mktemp -d "$_pr_tmp_base/pr-review.XXXXXX")
 mkdir "$work/head"
 jq '{title, body}' "$pr_meta_json" >"$work/pr.json"
 for issue in $closing_issues; do gh issue view "$issue" --repo "$repo" --json number,title,body; done >"$work/issues.json" 2>/dev/null || : >"$work/issues.json"
-review_check_scope "$is_p0" "$names" "$work/issues.json" "$work/pr.json" || exit 1
+if ! scope_err=$(review_check_scope "$is_p0" "$names" "$work/issues.json" "$work/pr.json" 2>&1); then
+  scope_msg=${scope_err:-pr-review: changed files outside Allowed files}
+  printf '%s\n' "$scope_msg" >&2
+  post_review_status failure
+  post_scope_gate_comment "$scope_msg"
+  exit 1
+fi
 cp "$pr_diff_file" "$work/diff.patch"
 
 # #2559 / #2750: a fix round is when the newest earlier Review or Verdict on another head is a FAIL. The reviewer gets
@@ -1777,7 +1817,7 @@ prompt=$REVIEW_PROMPT
 if [ "${is_p0:-0}" -eq 1 ]; then
   prompt+="
 
-Note: This is a P0 PR. Directly affected consumer test and E2E seed files (*.test.*, *.spec.*, *Tests.swift, *Test.kt, e2e/helpers/*, api/e2e/*) are permitted alongside Allowed files. Do not flag them as out-of-scope blockers. Unlisted production source files remain out-of-scope blockers."
+Note: This is a P0 PR. Directly affected consumer test and E2E seed files (*.test.*, *.spec.*, *Tests.swift, *Test.kt, test_*.py, e2e/helpers/*, api/e2e/*) are permitted alongside Allowed files. Do not flag them as out-of-scope blockers. Unlisted production source files remain out-of-scope blockers."
 fi
 if [ "${HEAD_IS_SPARSE:-0}" -eq 1 ]; then
   prompt+="
@@ -2097,19 +2137,15 @@ if [ "$verdict" = "Review: PASS" ]; then
 else
   post_review_status failure
   # #2559 / P0 express lane: Redesign due counts only Class: design or Class: repeat failures; never trigger it on
-  # Class: mechanical (or a mechanical-only fix). A second FAIL that is design or repeat triggers Redesign due.
+  # Class: mechanical or Class: lazy-test. Redesign due fires if and only if redesign_fail_n >= 2 on a design/repeat FAIL.
   fail_n=$((prior_fail_count + 1))
   redesign_fail_n=$prior_redesign_fail_count
   if [ "$fail_class" = design ] || [ "$fail_class" = repeat ]; then
     redesign_fail_n=$((redesign_fail_n + 1))
   fi
   redesign_reason=""
-  if [ "$fail_class" = design ] || [ "$fail_class" = repeat ]; then
-    if [ "$redesign_fail_n" -ge 2 ]; then
-      redesign_reason="FAIL $fail_n on this PR ($redesign_fail_n design/repeat; earlier classes: $prior_fail_classes; this one: $fail_class)"
-    elif [ "$fail_n" -eq 2 ]; then
-      redesign_reason="second FAIL on this PR, class $fail_class (earlier class: $prior_fail_classes)"
-    fi
+  if { [ "$fail_class" = design ] || [ "$fail_class" = repeat ]; } && [ "$redesign_fail_n" -ge 2 ]; then
+    redesign_reason="FAIL $fail_n on this PR ($redesign_fail_n design/repeat; earlier classes: $prior_fail_classes; this one: $fail_class)"
   fi
   if [ -n "$redesign_reason" ]; then
     gh pr edit "$pr" --repo "$repo" --add-label needs-redesign ||

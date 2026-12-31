@@ -111,13 +111,15 @@ export GH_REST_CLI="$saved_rest_cli"
 [ "$route_ec" -ne 0 ] && grep -q 'refused: could not read the labels of acme/app#7960' "$tmp/route.err" && ! started && ok || bad "a start with no gh should refuse (ec=$route_ec) $(cat "$tmp/route.err")"
 run_path=$run_path_gh
 
-# Skipped starts. --tier strong keeps the Strong routing check from reading the labels, so any read is the size check's.
+# Skipped starts. --tier strong keeps the Strong routing check from reading labels; verify does 0 reads, while rework does
+# 1 cached read (prime_builder_issue_labels for P0 ripple injection) and is never refused by the size check on failure.
 for btype in rework verify; do
   # brief-lint wants a Verdict link and a Self-check of a rework brief, and post-verdict.sh of a verify one
   printf 'Refs acme/app#7960\nType: %s\n\n# fullstack-dev - issue 7960\nVerdict: https://github.com/acme/app/pull/1#issuecomment-1\n\n%s\n' \
     "$btype" "${spec_saved/- \[ \] Do the task./- [ ] Do the task, add a Self-check, post with script\/post-verdict.sh.}" >"$spec_file"
+  want_views=0; [ "$btype" != rework ] || want_views=1
   GH_VIEW_FAIL=1 large_run "#7960|fullstack-dev" $opus --tier strong
-  [ "$route_ec" = 0 ] && [ "$(views)" = 0 ] && ok || bad "a $btype brief is not size checked (ec=$route_ec views=$(views)) $(cat "$tmp/route.err")"
+  [ "$route_ec" = 0 ] && [ "$(views)" = "$want_views" ] && ok || bad "a $btype brief is not size checked (ec=$route_ec views=$(views)) $(cat "$tmp/route.err")"
 done
 printf 'Refs acme/app#7960\n\n# qa-sdet - verify 7960\n\n%s\n' "$spec_saved" >"$spec_file"
 GH_VIEW_FAIL=1 large_run "#7960|qa-sdet" $sonnet
