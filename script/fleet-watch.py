@@ -94,6 +94,167 @@ def _issue_state():
     return _sibling('issue_state', 'issue_state.py')
 
 
+def _record_start():
+    return _sibling('record_start', 'record-start.py')
+
+
+START_RECORD_STALE_SECONDS = 600.0  # in-flight detached start expires after 10 minutes (#3341)
+
+
+def start_records_dir(config=None):
+    """Directory holding atomic start-record JSON files (default ~/.local/state/agent-team/start-records/)."""
+    raw = (config or {}).get('start_records_dir') if isinstance(config, dict) else None
+    if isinstance(raw, (str, Path)) and str(raw).strip():
+        return Path(str(raw).strip()).expanduser()
+    return _record_start().default_records_dir()
+
+
+def _resolve_records_dir(config, records_dir=None, *, default_when_unset=False):
+    if records_dir is not None:
+        return Path(records_dir).expanduser()
+    raw = (config or {}).get('start_records_dir') if isinstance(config, dict) else None
+    if isinstance(raw, (str, Path)) and str(raw).strip():
+        return Path(str(raw).strip()).expanduser()
+    env_dir = (os.environ.get('FLEET_WATCH_START_RECORDS_DIR') or '').strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    if default_when_unset:
+        return _record_start().default_records_dir()
+    return None
+
+
+def start_record_key(kind, repo, number=None, head=None):
+    if kind == 'issue':
+        return 'issue:%s#%d' % (repo, int(number))
+    if kind == 'rework':
+        return 'rework:%s#%d:%s' % (repo, int(number), str(head or '')[:8])
+    if kind == 'refill':
+        return 'refill:%s' % repo
+    return '%s:%s' % (kind, repo)
+
+
+def _parse_start_record_key(key):
+    """Best-effort (kind, repo, issue_num, head_prefix) parsed from a record key when state lacks metadata."""
+    text = str(key or '')
+    if text.startswith('issue:'):
+        body = text[6:]
+        if '#' in body:
+            repo, num = body.rsplit('#', 1)
+            if num.isdigit():
+                return 'issue', repo, int(num), ''
+    elif text.startswith('rework:'):
+        body = text[7:]
+        head = ''
+        if ':' in body:
+            body, head = body.rsplit(':', 1)
+        if '#' in body:
+            repo, num = body.rsplit('#', 1)
+            if num.isdigit():
+                return 'rework', repo, int(num), head
+    elif text.startswith('refill:'):
+        return 'refill', text[7:], None, ''
+    return '', '', None, ''
+
+
+def _record_identity(rec):
+    key = str((rec or {}).get('key') or '')
+    p_kind, p_repo, p_num, p_head = _parse_start_record_key(key)
+    kind = str((rec or {}).get('kind') or '') or p_kind
+    repo = str((rec or {}).get('repo') or '') or p_repo
+    raw_issue = (rec or {}).get('issue')
+    if isinstance(raw_issue, int) and not isinstance(raw_issue, bool):
+        issue_num = raw_issue
+    elif isinstance(raw_issue, str) and raw_issue.isdigit():
+        issue_num = int(raw_issue)
+    else:
+        issue_num = p_num
+    return kind, repo, issue_num, p_head
+
+
+def classify_start_records(records_dir, now=None, *, stale_seconds=START_RECORD_STALE_SECONDS, pid_alive_fn=None):
+    """Partition start records on disk into in_flight, finished, and dead (dead pid or >10m without end)."""
+    mod = _record_start()
+    in_flight, finished, dead = [], [], []
+    if records_dir is None:
+        return {'in_flight': in_flight, 'finished': finished, 'dead': dead}
+    now_ts = time.time() if now is None else float(now)
+    for path, rec in mod.list_records(records_dir):
+        if mod.record_is_finished(rec):
+            finished.append((path, rec))
+            continue
+        is_dead, why = mod.record_is_stale_or_dead(
+            rec, now=now_ts, stale_seconds=stale_seconds, pid_alive_fn=pid_alive_fn,
+        )
+        if is_dead:
+            dead.append((path, rec, why))
+        else:
+            in_flight.append((path, rec))
+    return {'in_flight': in_flight, 'finished': finished, 'dead': dead}
+
+
+def _unlink_record(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def launch_recorded_start(
+    records_dir, key, command, *, host='local', issue=None, kind='', repo='',
+    extra_env=None, popen=None, now=None, timeout=None,
+):
+    """Write an atomic in-flight start record and launch ``record-start.py`` detached with start_new_session=True (#3341)."""
+    mod = _record_start()
+    rec_path = mod.record_path(records_dir, key)
+    begin_ts = time.time() if now is None else float(now)
+    initial = {
+        'key': str(key),
+        'issue': mod.parse_issue_value(issue),
+        'host': str(host or 'local'),
+        'pid': None,
+        'begin_time': begin_ts,
+        'end_time': None,
+        'exit_code': None,
+        'reason': '',
+        'dispatch_id': '',
+        'terminal': '',
+        'kind': str(kind or ''),
+        'repo': str(repo or ''),
+    }
+    mod.write_record_atomic(rec_path, initial)
+    wrapper = [
+        sys.executable,
+        str(Path(__file__).resolve().with_name('record-start.py')),
+        '--dir', str(Path(records_dir).expanduser()),
+        '--key', str(key),
+        '--host', str(host or 'local'),
+        '--kind', str(kind or ''),
+        '--repo', str(repo or ''),
+    ]
+    if issue is not None:
+        wrapper += ['--issue', str(issue)]
+    if timeout is not None:
+        wrapper += ['--timeout', str(timeout)]
+    wrapper += ['--'] + list(command)
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    launcher = subprocess.Popen if popen is None else popen
+    try:
+        launcher(
+            wrapper,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        return BabysitStartResult(0)
+    except OSError as exc:
+        _unlink_record(rec_path)
+        return BabysitStartResult(1, _start_reason(str(exc)))
+
+
 def move_issue_state(
     repo, number, to_state, reason, *, act=None, current_labels=None,
     add_labels=(), remove_labels=(), in_progress_live=True,
@@ -1364,15 +1525,24 @@ def _first_admitted_overflow_host(host, config, workers, env_names=None, repo=No
     local_names = {'local', host}
     if isinstance(local_host, str) and local_host.strip():
         local_names.add(local_host.strip())
-    for candidate in ((config or {}).get('host_caps') or {}):
+    host_caps = (config or {}).get('host_caps') or {}
+    best = None
+    for idx, candidate in enumerate(host_caps):
         if candidate in local_names:
             continue
         if not _overflow_host_ok(config, candidate, repo, repo_lookup):
             continue
         remote_receipt = admit(candidate, config, workers=workers, env_names=env_names if env_names is not None else {})
         if remote_receipt.get('admitted'):
-            return candidate
-    return None
+            cap = remote_receipt.get('cap')
+            if cap is None:
+                cap = host_caps.get(candidate, 4)
+            occupied = remote_receipt.get('occupied') or 0
+            free = max(0, int(cap) - int(occupied))
+            rank = (-free, idx)
+            if best is None or rank < best[0]:
+                best = (rank, candidate)
+    return best[1] if best is not None else None
 
 
 def admit(host, config, workers=None, env_names=None, repo=None, repo_lookup=None, released_ids=None):
@@ -8617,6 +8787,11 @@ def issue_scan_priority(issue):
     return 2
 
 
+def _issue_is_p0(issue):
+    """True when an issue carries P0 (or legacy bug) priority (#3341, owner 2026-12-31)."""
+    return issue_scan_priority(issue) == 0
+
+
 def issue_scan_size(issue):
     """size:S 0, no size label (M) 1, size:L 2."""
     labels = _issue_label_names(issue)
@@ -11500,7 +11675,7 @@ def prepare_backlog_sweep(
     pick_fn=None, triage_started=False, place_remote=None, host_loads=None,
     waiting_items=(), check_budget=True, extra_cost=0.0, floor_wave=False,
     list_needs_triage=None, list_backlog=None, persist_state=None, unexhausted_repos=None,
-    supply_by_repo=None,
+    supply_by_repo=None, detached=False, in_flight_local=0, in_flight_total=0, in_flight_refill=False,
 ):
     """Validate every refill guard and build a RefillPlan, or return (None, skip_log_bits) (#2613, #2943, #3259, #3280)."""
     scan = config.get('issue_scan') or {}
@@ -11527,18 +11702,18 @@ def prepare_backlog_sweep(
     interval = scan.get('backlog_sweep_interval_seconds', _BACKLOG_SWEEP_INTERVAL)
     if not issue_scan_backlog_sweep_due(state, now, interval):
         return None, ['backlog_sweep_skip_recent']
-    if state.get('issue_scan_backlog_sweep_pending'):
+    if state.get('issue_scan_backlog_sweep_pending') or in_flight_refill:
         return None, ['backlog_sweep_skip_pending']
     # worker-startup.sh refuses a second live architect-pm on #0. The workers list predates this pass, so it misses
     # a triage worker started a moment ago.
     if triage_started or any(_is_live_backlog_refill_worker(w, state) for w in workers or []):
         return None, ['backlog_sweep_skip_live']
-    if at_max_workers(config, workers, slack=-len(waiting_items), host_loads=host_loads):
+    if at_max_workers(config, workers, slack=-(len(waiting_items) + in_flight_total), host_loads=host_loads):
         return None, ['backlog_sweep_max_workers']
     order = work_order_settings(config, host_loads=host_loads, workers=workers)
-    if order is not None and fleet_live_count(workers) + len(waiting_items) >= order[1]:
+    if order is not None and fleet_live_count(workers) + len(waiting_items) + in_flight_total >= order[1]:
         return None, ['backlog_sweep_target_workers']  # a ready issue is held here too, so the refill never passes one
-    local_waiting = sum(1 for item in waiting_items if not item.placement)
+    local_waiting = sum(1 for item in waiting_items if not item.placement) + in_flight_local
     local_seat = local_host_block_reason(
         host, config, admission, extra_starts, host_loads=host_loads, local_waiting=local_waiting,
         state=state, now=now, workers=workers, waiting_items=waiting_items,
@@ -11552,7 +11727,10 @@ def prepare_backlog_sweep(
         chosen = choose_pick((pick_fn or pick_role)('architect-pm', avoid_family=_avoid_family(builder)), builder)
     if not chosen:
         return None, ['backlog_sweep_pick_blocked']
-    cost = agent_start_cost(chosen[0]) + (0.0 if floor_wave else extra_cost)
+    if detached:
+        cost = START_COST_DETACHED + (0.0 if (floor_wave or not waiting_items) else START_COST_DETACHED_SHARED)
+    else:
+        cost = agent_start_cost(chosen[0]) + (0.0 if floor_wave else extra_cost)
     if check_budget and not start_fits_pass(cost, floor_wave=floor_wave):  # not start_allowed: the scan gets here at about 110 s (#2009)
         return None, ['backlog_sweep_budget=%s' % repo]
     if not local_seat:
@@ -11571,7 +11749,7 @@ def prepare_backlog_sweep(
 
 def settle_backlog_sweep(
     config, state, now, repos, host, placement, result, persist_state=None,
-    repo=None, baseline=None, notices=None,
+    repo=None, baseline=None, notices=None, count_seat=True,
 ):
     """Record the outcome of a refill start. Only exit 0 starts the 30 minute interval (#2613, #3259)."""
     code, reason = start_result_parts(result)
@@ -11602,8 +11780,9 @@ def settle_backlog_sweep(
             'repo': target_repo,
             'baseline': baseline,
         }
-        count_worker_started()
-        count_host_started(placement[0] if placement else host, config)
+        if count_seat:
+            count_worker_started()
+            count_host_started(placement[0] if placement else host, config)
         log_bits = ['backlog_sweep_start=architect-pm']
     else:
         count_failed()
@@ -11619,7 +11798,8 @@ def issue_scan_try_backlog_sweep(
     config, state, now, repos, supply, host, admission, extra_starts, workers,
     start_worker, persist_state, pick_fn=None, triage_started=False, place_remote=None,
     host_loads=None, list_needs_triage=None, list_backlog=None, unexhausted_repos=None,
-    supply_by_repo=None,
+    supply_by_repo=None, launch_detached=None, in_flight_local=0, in_flight_total=0,
+    in_flight_refill=False,
 ):
     """Ready supply under the floor: start one architect-pm that promotes clear needs-triage issues, files the missing
     tickets of accepted specs and reports held issues whose hold looks finished (#2613, #2943, #3037, #3259).
@@ -11627,12 +11807,15 @@ def issue_scan_try_backlog_sweep(
     supply is None when a ready list could not be read. place_remote(agent, repos) finds (repo, (host, repo_id)) when
     this host has no seat, or None; without it only this host is used.
     Only a start that worked sets the interval, so a refused or failed one is due again on the next pass."""
+    detached = launch_detached is not None
     plan, skip_bits = prepare_backlog_sweep(
         config, state, now, repos, supply, host, admission, extra_starts, workers,
         pick_fn=pick_fn, triage_started=triage_started, place_remote=place_remote,
         host_loads=host_loads, list_needs_triage=list_needs_triage, list_backlog=list_backlog,
         persist_state=persist_state, unexhausted_repos=unexhausted_repos,
-        supply_by_repo=supply_by_repo,
+        supply_by_repo=supply_by_repo, detached=detached,
+        in_flight_local=in_flight_local, in_flight_total=in_flight_total,
+        in_flight_refill=in_flight_refill,
     )
     if plan is None:
         return skip_bits
@@ -11643,6 +11826,34 @@ def issue_scan_try_backlog_sweep(
         return ['backlog_sweep_budget=%s' % plan.repo]
     state['issue_scan_backlog_sweep_pending'] = True
     state['issue_scan_backlog_sweep_pending_at'] = now
+    if detached:
+        target_host = plan.placement[0] if plan.placement else host
+        rec_key = start_record_key('refill', plan.repo)
+        state.setdefault('detached_starts', {})[rec_key] = {
+            'kind': 'refill',
+            'repo': plan.repo,
+            'placement': list(plan.placement) if plan.placement else None,
+            'host': target_host,
+            'baseline': baseline,
+            'launched_at': now,
+        }
+        if persist_state:
+            persist_state()
+        with agy_signin_exit_env(), coordinator_handle_env(config):
+            launch_res = launch_detached(
+                rec_key, plan.command, host=target_host, issue=None, kind='refill', repo=plan.repo,
+            )
+        l_code, _l_reason = start_result_parts(launch_res)
+        if l_code != 0:
+            (state.get('detached_starts') or {}).pop(rec_key, None)
+            log_bits, _ok = settle_backlog_sweep(
+                config, state, now, repos, host, plan.placement, launch_res,
+                persist_state=persist_state, repo=plan.repo, baseline=baseline,
+            )
+            return log_bits
+        count_worker_started()
+        count_host_started(target_host, config)
+        return ['backlog_sweep_launch=architect-pm']
     if persist_state:
         persist_state()
     result = start_worker(plan.command)
@@ -13528,6 +13739,8 @@ def babysit_settings(config):
 START_FINISH_BY = 140.0  # a start may begin only if it can end before this many seconds into the pass (#1820); not the issue start (#2009) or the backlog refill (#2943)
 START_COST_AGY = 105.0  # an antigravity start that keeps worker-startup's 60 s sign in screen wait
 START_COST_OTHER = 45.0  # any other start
+START_COST_DETACHED = 5.0  # launch cost of a detached start via record-start.py (#3341), not full start time
+START_COST_DETACHED_SHARED = 1.0  # added per extra detached start in a wave (#3341)
 ISSUE_START_WAVE = 6  # ready issue starts that run at the same time (#2702, #3184)
 START_COST_SHARED = 15.0  # added to each start after the first in a wave: the wave lasts as long as its slowest start
 START_TAIL = 25.0  # work after the last start (audit, issue scan, deliver, save, process exit) took 10 to 22 s in the #1820 live check
@@ -13550,8 +13763,10 @@ def agent_start_cost(agent):
     return START_COST_AGY if _AGENT_ALIASES.get(agent, agent) == 'antigravity' else START_COST_OTHER
 
 
-def start_cost(command):
-    """Cost of a start command by its --agent. A command with no --agent (the ship script) is the cheap kind."""
+def start_cost(command, detached=False):
+    """Cost of a start command by its --agent, or launch cost when launched detached (#3341)."""
+    if detached:
+        return START_COST_DETACHED
     if isinstance(command, (list, tuple)) and '--agent' in command:
         index = command.index('--agent') + 1
         if index < len(command):
@@ -18815,17 +19030,44 @@ def _clear_started_record(state, repo, number):
         started_at.pop(str(number), None)
 
 
+def _clear_pending_for_dead_record(state, rec):
+    """Clear any pending markers and detached_starts metadata associated with a dead/expired start record."""
+    key = str((rec or {}).get('key') or '')
+    if key and isinstance(state.get('detached_starts'), dict):
+        state['detached_starts'].pop(key, None)
+    kind, repo, issue_num, head = _record_identity(rec)
+    if kind == 'issue' and repo and isinstance(issue_num, int):
+        pend = (state.get('issue_scan_pending') or {}).get(repo)
+        if isinstance(pend, list) and issue_num in pend:
+            pend.remove(issue_num)
+        pend_at = (state.get('issue_scan_pending_at') or {}).get(repo)
+        if isinstance(pend_at, dict):
+            pend_at.pop(str(issue_num), None)
+    elif kind == 'rework' and repo:
+        rw_pend = (state.get('issue_scan_rework_pending') or {}).get(repo)
+        rw_at = (state.get('issue_scan_rework_pending_at') or {}).get(repo)
+        if isinstance(rw_pend, dict) and head:
+            for k in [hk for hk in rw_pend if hk.startswith(head)]:
+                rw_pend.pop(k, None)
+                if isinstance(rw_at, dict):
+                    rw_at.pop(k, None)
+    elif kind == 'refill':
+        state.pop('issue_scan_backlog_sweep_pending', None)
+        state.pop('issue_scan_backlog_sweep_pending_at', None)
+
+
 def reconcile_pass(
     config, state, now, workers, *,
     list_open=None, list_prs=None, issue_state=None, act=None,
     inventory_ok=True, terminal_titles=None, deadline=None,
     lint_fn=None, has_unpushed_work=None, fetch_deploy_sha=None, is_ancestor=None,
-    changed_out=None,
+    changed_out=None, records_dir=None, pid_alive_fn=None,
 ):
-    """Early-recovery issue state reconciliation (#3338):
+    """Early-recovery issue state reconciliation (#3338, #3341):
     1. Heal open issues with 0 or 2+ state labels (skipping old holds).
     2. Requeue orphaned status:進行中 issues after 2 consecutive good inventories with no live worker,
        no open PR, and no unpushed work (1st return -> ready-for-agent, 2nd on same body -> needs-triage).
+       A dead/expired detached start record (no end + dead pid or >=10m) frees its seat and requeues immediately.
     3. Evaluate typed blocker lines (`Blocked by: #N`, `Blocked until: YYYY-MM-DD`,
        `Blocked by deploy: <owner/repo>@<sha>`) and move unresolvable `blocked` issues to `needs-triage`.
 
@@ -18857,6 +19099,23 @@ def reconcile_pass(
     absent_root = state.setdefault('reconcile_orphan_absent', {})
     returns_root = state.setdefault('reconcile_orphan_returns', {})
 
+    eff_records_dir = _resolve_records_dir(config, records_dir, default_when_unset=False)
+    record_pending_by_repo = collections.defaultdict(set)
+    dead_issue_records = {}
+    dead_other_records = []
+    if eff_records_dir is not None:
+        classified = classify_start_records(eff_records_dir, now, pid_alive_fn=pid_alive_fn)
+        for _path, rec in classified['in_flight'] + classified['finished']:
+            r_kind, r_repo, r_num, _r_head = _record_identity(rec)
+            if r_kind == 'issue' and r_repo and isinstance(r_num, int):
+                record_pending_by_repo[r_repo.lower()].add(r_num)
+        for d_path, d_rec, d_why in classified['dead']:
+            r_kind, r_repo, r_num, _r_head = _record_identity(d_rec)
+            if r_kind == 'issue' and r_repo and isinstance(r_num, int):
+                dead_issue_records[(r_repo.lower(), r_num)] = (d_path, d_rec, d_why)
+            else:
+                dead_other_records.append((d_path, d_rec, d_why))
+
     ordered_repos = _order_early_recovery(repos, lambda r: r, _early_recovery_cursor(state, 'reconcile'))
     last_repo = None
     deadline_expired = False
@@ -18883,7 +19142,7 @@ def reconcile_pass(
             w for w in workers
             if isinstance(w, dict) and (w.get('_repo') or repo_for_worker(w, config) or repo).lower() == repo.lower()
         ]
-        pending_numbers = set(pending_by_repo.get(repo) or ())
+        pending_numbers = set(pending_by_repo.get(repo) or ()) | set(record_pending_by_repo.get(repo.lower()) or ())
         absent = absent_root.setdefault(repo, {})
         returns = returns_root.setdefault(repo, {})
         worktrees_cache = None
@@ -18927,6 +19186,14 @@ def reconcile_pass(
             if labels & old_holds:
                 continue
 
+            dead_entry = dead_issue_records.pop((repo.lower(), number), None)
+            if dead_entry is not None:
+                dead_path, dead_rec, dead_why = dead_entry
+                _unlink_record(dead_path)
+                _clear_pending_for_dead_record(state, dead_rec)
+                pending_numbers.discard(number)
+                log_bits.append('start_record_dead=%s:%s' % (dead_rec.get('key') or number, dead_why))
+
             states = mod.current_states(labels)
 
             # 1. Heal missing or conflicting state labels.
@@ -18965,7 +19232,8 @@ def reconcile_pass(
 
             only_state = states[0]
 
-            # 2. Requeue orphaned status:進行中 issues after two consecutive good inventories.
+            # 2. Requeue orphaned status:進行中 issues after two consecutive good inventories
+            # (or immediately when a dead/expired detached start record proves the start died).
             if only_state == ISSUE_CLAIM_LABEL:
                 open_in_progress_keys.add(key)
                 has_live = _reconcile_issue_live(repo_workers, number, live_term_issues, pending_numbers)
@@ -18978,7 +19246,7 @@ def reconcile_pass(
                     log_bits.append('reconcile_skip=%d:unpushed' % number)
                     continue
                 count = int(absent.get(key) or 0) + 1
-                if count < 2:
+                if dead_entry is None and count < 2:
                     absent[key] = count
                     continue
                 body_hash = hashlib.sha256((row.get('body') or '').encode('utf-8')).hexdigest()
@@ -19035,12 +19303,21 @@ def reconcile_pass(
                 absent.pop(old_key, None)
             for old_key in [k for k in returns if k not in open_all_keys]:
                 returns.pop(old_key, None)
+            for pair in [k for k in list(dead_issue_records) if k[0] == repo.lower()]:
+                d_path, d_rec, d_why = dead_issue_records.pop(pair)
+                _unlink_record(d_path)
+                _clear_pending_for_dead_record(state, d_rec)
+                log_bits.append('start_record_dead=%s:%s' % (d_rec.get('key') or pair[1], d_why))
 
         if deadline_expired:
             break
 
     if not deadline_expired:
         _clear_early_recovery_cursor(state, 'reconcile')
+        for d_path, d_rec, d_why in dead_other_records:
+            _unlink_record(d_path)
+            _clear_pending_for_dead_record(state, d_rec)
+            log_bits.append('start_record_dead=%s:%s' % (d_rec.get('key') or 'start', d_why))
     return log_bits, changed_repos
 
 
@@ -19059,6 +19336,7 @@ def _issue_scan_pass(
     deferred=None, list_claimed=None, notify_worker=None, fetch_issue=None, list_blocked=None,
     rate_limit_check=None, github_read_only=False, terminal_titles=None, host_loads=None,
     triage_activity=None, messages=None, read_full=None, list_needs_triage=None, list_open=None,
+    records_dir=None, detached_starts=None, pid_alive_fn=None,
 ):
     """Start every eligible ready issue the host caps and the usage gate allow, and one rework worker per new failing review head."""
     notices = []
@@ -19092,6 +19370,9 @@ def _issue_scan_pass(
         note_scan_stop(state, now, 'inventory_failed')
         return notices, log_bits
 
+    detached_mode = bool(detached_starts) if detached_starts is not None else (start_worker is None)
+    eff_records_dir = _resolve_records_dir(config, records_dir, default_when_unset=detached_mode)
+
     if gate_check is None:
         gate_check = default_issue_scan_gate
     if admit_fn is None:
@@ -19105,14 +19386,310 @@ def _issue_scan_pass(
         start_detached = default_detached_start
 
     host = scan.get('host') or 'local'
+    host_key = _host_start_key(host, config)
     effective_loads = pass_host_loads(host_loads)
+    repos = scan.get('repos') or []
+
+    extra_starts = 0
+    # The workers inventory is a snapshot from before this pass, so count this pass's starts per host.
+    pass_starts = {}
+    pass_heavy_hosts = set()
+    started_in_pass = collections.defaultdict(list)
+    dotfiles_started_this_pass = False
+
+    rework_heads = state.setdefault('issue_scan_rework', {})
+    rework_pending = state.setdefault('issue_scan_rework_pending', {})
+    rework_pending_at_map = state.setdefault('issue_scan_rework_pending_at', {})
+    rework_rounds = state.setdefault('issue_scan_rework_rounds', {})
+    started = state.setdefault('issue_scan_started', {})
+    started_at = state.setdefault('issue_scan_started_at', {})
+    issue_pending = state.setdefault('issue_scan_pending', {})
+    pending_at = state.setdefault('issue_scan_pending_at', {})
+    listed = {}
+
+    def _worker_present_in_inventory(dispatch_id, kind, repo, number=None):
+        if dispatch_id:
+            for w in workers or ():
+                if isinstance(w, dict) and worker_row_is_live(w) and _worker_dispatch_id(w) == dispatch_id:
+                    return True
+        if kind == 'issue' and isinstance(number, int):
+            return issue_has_live_dispatch(workers, number)
+        if kind == 'rework' and isinstance(number, int):
+            return pr_has_live_fix_worker(workers, {'number': number, 'headRefName': ''})
+        if kind == 'refill':
+            return any(_is_live_backlog_refill_worker(w, state) for w in workers or ())
+        return False
+
+    def _settle_rework_result(
+        repo, pr_num, head, conflict_only, park_key, rework_placement, command, started_worker, *,
+        from_detached=False,
+    ):
+        nonlocal extra_starts
+        code, res_reason = start_result_parts(started_worker)
+        seen = rework_heads.setdefault(repo, {})
+        pending = rework_pending.setdefault(repo, {})
+        pending_at_repo = rework_pending_at_map.setdefault(repo, {})
+        rounds = rework_rounds.setdefault(repo, {})
+        pr_key = str(pr_num)
+        if code in BABYSIT_DEFERRED_EXITS or (code != 0 and (
+                refusal_token(res_reason) == 'usage_gate' or start_gate_refusal(res_reason)
+                or transient_overlap_refusal(res_reason))):
+            pending.pop(head, None)
+            pending_at_repo.pop(head, None)
+            if persist_state:
+                persist_state()
+            suffix = ':%s' % res_reason if res_reason else ''
+            log_bits.append('rework_deferred=%d%s' % (pr_num, suffix))
+            return
+        if code == 0:
+            remember_started_dispatch(state, started_worker, 'rework', repo)
+            seen[head] = True
+            pending.pop(head, None)
+            pending_at_repo.pop(head, None)
+            if not conflict_only:
+                rounds[pr_key] = rounds.get(pr_key, 0) + 1
+            count_seat = not (from_detached and _worker_present_in_inventory(
+                getattr(started_worker, 'dispatch_id', ''), 'rework', repo, pr_num,
+            ))
+            if count_seat:
+                if rework_placement:
+                    pass_starts[rework_placement[0]] = pass_starts.get(rework_placement[0], 0) + 1
+                    count_host_started(rework_placement[0], config)
+                else:
+                    extra_starts += 1
+                    count_host_started(host, config)
+                count_worker_started()
+            notices.append('rework %s #%d %s' % (repo, pr_num, head[:8]))
+            log_bits.append('rework_start=%s' % head[:8])
+            if persist_state:
+                persist_state()
+        else:
+            pending.pop(head, None)
+            pending_at_repo.pop(head, None)
+            if park_failure(state, park_key, res_reason, config, repo=repo, pr=pr_num, head=head):
+                notices.append(handoff_notice(state, now, 'rework', repo, pr_num, res_reason, command, head))
+            if persist_state:
+                persist_state()
+            suffix = ':%s' % res_reason if res_reason else ''
+            log_bits.append('rework_fail=%d%s' % (pr_num, suffix))
+
+    def _settle_issue_result(
+        repo, number, updated_at, labels, heavy, command, placement, start_agent, fix_pr,
+        overlap_fp, started_worker, *, row_for_pass=None, from_detached=False,
+    ):
+        nonlocal extra_starts, dotfiles_started_this_pass
+        code, res_reason = start_result_parts(started_worker)
+        pending_list = issue_pending.setdefault(repo, [])
+        if number in pending_list:
+            pending_list.remove(number)
+        pending_at.get(repo, {}).pop(str(number), None)
+        fix_head = (fix_pr.get('headRefOid') or '') if isinstance(fix_pr, dict) else ''
+        suffix = ':%s' % res_reason if res_reason else ''
+        if code == AGY_SIGNIN_HELD_EXIT:
+            held_host, notify = agy_signin_held(res_reason)
+            log_bits.append('issue_start_agy_signin=%d' % number)
+            if notify:
+                notices.append(Urgent(_agy_signin_line(held_host)))
+            if persist_state:
+                persist_state()
+            return
+        delivered = start_delivered_refusal(res_reason) if code != 0 else None
+        if delivered:
+            log_bits.append('issue_start_delivered=%d' % number)
+            defer_issue(state, now, repo, number, delivered, deferred, notices, log_bits, persist_state)
+            return
+        if code in BABYSIT_DEFERRED_EXITS or (code != 0 and (
+                refusal_token(res_reason) == 'usage_gate' or start_gate_refusal(res_reason)
+                or transient_overlap_refusal(res_reason))):
+            refused_prov = refused_provider_from_start(start_agent, res_reason)
+            if refused_prov and 'consumer_fenced' not in (res_reason or ''):
+                issue_provider_refused_mark(state, repo, number, updated_at, refused_prov)
+            if persist_state:
+                persist_state()
+            log_bits.append('issue_start_deferred=%d%s' % (number, suffix))
+            if 'overlaps other work in flight' in str(res_reason or '').lower():
+                fp = overlap_fp
+                if fp is None and row_for_pass is not None:
+                    fp = overlap_fingerprint(row_for_pass, listed.get(repo))
+                state.setdefault('issue_scan_overlap', {}).setdefault(repo, {})[str(number)] = {
+                    'fp': fp or '', 'passes': 0}
+                if persist_state:
+                    persist_state()
+            defer_issue(state, now, repo, number, res_reason or 'start_deferred', deferred, notices, log_bits, persist_state)
+            return
+        if code == 0:
+            issue_provider_refused_clear(state, repo, number)
+            state.get('issue_scan_overlap', {}).get(repo, {}).pop(str(number), None)
+            clear_issue_deferral(state, repo, number)
+            remember_started_dispatch(state, started_worker, 'issue', repo)
+            if _is_dotfiles_repo(repo):
+                dotfiles_started_this_pass = True
+            count_seat = not (from_detached and _worker_present_in_inventory(
+                getattr(started_worker, 'dispatch_id', ''), 'issue', repo, number,
+            ))
+            if count_seat:
+                if placement:
+                    pass_starts[placement[0]] = pass_starts.get(placement[0], 0) + 1
+                    count_host_started(placement[0], config)
+                else:
+                    extra_starts += 1
+                    count_host_started(host, config)
+                count_worker_started()
+            if heavy:
+                pass_heavy_hosts.add(_host_start_key(placement[0] if placement else host, config).lower())
+            if isinstance(fix_pr, dict):
+                if fix_head:
+                    rework_heads.setdefault(repo, {})[fix_head] = True
+                pr_key = str(fix_pr['number'])
+                repo_rounds = rework_rounds.setdefault(repo, {})
+                repo_rounds[pr_key] = repo_rounds.get(pr_key, 0) + 1
+            repo_started = started.setdefault(repo, [])
+            if number not in repo_started:
+                repo_started.append(number)
+            if row_for_pass is not None:
+                started_in_pass[repo].append(row_for_pass)
+            started_at.setdefault(repo, {})[str(number)] = now
+            move_issue_state(
+                repo, number, ISSUE_CLAIM_LABEL, 'started worker holds claim',
+                act=act, current_labels=sorted(set(labels) | {ISSUE_CLAIM_LABEL}),
+            )
+            notices.append('issue %s #%d' % (repo, number))
+            log_bits.append('issue_start=%d' % number)
+            if persist_state:
+                persist_state()
+        else:
+            park_key = park_id('issue', repo, number, updated_at)
+            if park_failure(state, park_key, res_reason, config, repo=repo, issue=number):
+                notices.append(handoff_notice(state, now, 'issue', repo, number, res_reason, command))
+            move_issue_state(
+                repo, number, 'needs-triage', 'worker start failed',
+                act=act, current_labels=sorted(set(labels)) if labels else ('ready-for-agent',),
+            )
+            if persist_state:
+                persist_state()
+            log_bits.append('issue_start_fail=%d%s' % (number, suffix))
+
+    in_flight_keys = set()
+    in_flight_by_host = collections.Counter()
+    in_flight_issues = set()
+    in_flight_reworks = set()
+    in_flight_refill = False
+    in_flight_issue_rows = collections.defaultdict(list)
+
+    if eff_records_dir is not None:
+        detached_meta = state.get('detached_starts')
+        if not isinstance(detached_meta, dict):
+            detached_meta = {}
+        classified = classify_start_records(eff_records_dir, now, pid_alive_fn=pid_alive_fn)
+        for rec_path, rec in classified['finished']:
+            rec_key = str(rec.get('key') or '')
+            meta = detached_meta.pop(rec_key, None)
+            if not isinstance(meta, dict):
+                meta = {}
+            r_kind, r_repo, r_num, r_head = _record_identity(rec)
+            r_kind = meta.get('kind') or r_kind
+            r_repo = meta.get('repo') or r_repo
+            r_host = meta.get('host') or rec.get('host') or host
+            raw_pl = meta.get('placement')
+            r_placement = tuple(raw_pl) if isinstance(raw_pl, (list, tuple)) and len(raw_pl) == 2 else None
+            if r_placement is None and not _is_local_coordinator_host(r_host, config) and r_host != host:
+                r_placement = (r_host, '')
+            exit_code = int(rec.get('exit_code')) if rec.get('exit_code') is not None else 1
+            res = BabysitStartResult(
+                exit_code,
+                str(rec.get('reason') or ''),
+                str(rec.get('dispatch_id') or ''),
+                str(rec.get('terminal') or ''),
+            )
+            if r_kind == 'issue' and r_repo and isinstance(r_num, int):
+                _settle_issue_result(
+                    r_repo,
+                    r_num,
+                    str(meta.get('updatedAt') or ''),
+                    meta.get('labels') or ['ready-for-agent'],
+                    bool(meta.get('heavy')),
+                    meta.get('command') or [],
+                    r_placement,
+                    meta.get('start_agent'),
+                    meta.get('fix_pr'),
+                    meta.get('overlap_fp'),
+                    res,
+                    row_for_pass=meta.get('overlap_row'),
+                    from_detached=True,
+                )
+            elif r_kind == 'rework' and r_repo and isinstance(r_num, int):
+                full_head = str(meta.get('head') or r_head)
+                rw_park_key = str(meta.get('park_key') or park_id('rework', r_repo, r_num, full_head, 1))
+                _settle_rework_result(
+                    r_repo,
+                    r_num,
+                    full_head,
+                    bool(meta.get('conflict_only')),
+                    rw_park_key,
+                    r_placement,
+                    meta.get('command') or [],
+                    res,
+                    from_detached=True,
+                )
+            elif r_kind == 'refill':
+                count_seat = not _worker_present_in_inventory(res.dispatch_id, 'refill', r_repo)
+                sweep_bits, ok = settle_backlog_sweep(
+                    config, state, now, repos, host, r_placement, res,
+                    persist_state=persist_state, repo=r_repo, baseline=meta.get('baseline'),
+                    notices=notices, count_seat=count_seat,
+                )
+                log_bits.extend(sweep_bits)
+                if ok and count_seat:
+                    if r_placement:
+                        pass_starts[r_placement[0]] = pass_starts.get(r_placement[0], 0) + 1
+                    else:
+                        extra_starts += 1
+            _unlink_record(rec_path)
+        for dead_path, dead_rec, dead_why in classified['dead']:
+            _unlink_record(dead_path)
+            _clear_pending_for_dead_record(state, dead_rec)
+            log_bits.append('start_record_dead=%s:%s' % (dead_rec.get('key') or 'start', dead_why))
+        for _rec_path, rec in classified['in_flight']:
+            rec_key = str(rec.get('key') or '')
+            if rec_key:
+                in_flight_keys.add(rec_key)
+            rec_host = _host_start_key(rec.get('host') or host, config)
+            in_flight_by_host[rec_host] += 1
+            r_kind, r_repo, r_num, _r_head = _record_identity(rec)
+            if r_kind == 'issue' and r_repo and isinstance(r_num, int):
+                in_flight_issues.add((r_repo.lower(), r_num))
+                meta = detached_meta.get(rec_key) if isinstance(detached_meta, dict) else None
+                if isinstance(meta, dict) and isinstance(meta.get('overlap_row'), dict):
+                    in_flight_issue_rows[r_repo].append(meta['overlap_row'])
+            elif r_kind == 'rework' and r_repo and isinstance(r_num, int):
+                in_flight_reworks.add((r_repo.lower(), r_num))
+            elif r_kind == 'refill':
+                in_flight_refill = True
+        if 'detached_starts' in state and not state['detached_starts']:
+            state.pop('detached_starts', None)
+        if classified['finished'] or classified['dead']:
+            if persist_state:
+                persist_state()
+
+    prior_in_flight_local = in_flight_by_host.get(host_key, 0)
+    prior_in_flight_total = sum(in_flight_by_host.values())
+
+    def _in_flight_for_host(candidate):
+        return in_flight_by_host.get(_host_start_key(candidate, config), 0)
+
+    def _launch_detached_record(rec_key, command, *, target_host, issue=None, kind='', repo=''):
+        return launch_recorded_start(
+            eff_records_dir, rec_key, command, host=target_host, issue=issue, kind=kind, repo=repo, now=now,
+        )
+
     seen_refusals = len(USAGE_GATE_REFUSALS)
     if not gate_check(config):
         fresh = USAGE_GATE_REFUSALS[seen_refusals:]
         reason = one_line_reason(fresh[-1].get('reason') if fresh else 'unknown')
         count_refused('usage_gate')
         note_scan_stop(state, now, 'usage_gate: %s' % reason)
-        return notices, ['issue_scan_gate=%s' % reason]
+        log_bits.append('issue_scan_gate=%s' % reason)
+        return notices, log_bits
     state.pop('issue_scan_stop', None)  # an old stop never shadows this pass's per issue reasons (#2260)
     admission = admit_fn(host, config, workers)
     refused = not admission.get('admitted')
@@ -19124,7 +19701,7 @@ def _issue_scan_pass(
     remote_hosts = []
     local_refusal_counted = False
     if refused:
-        log_bits = ['issue_scan_load', 'issue_scan_refused=%s' % reason]
+        log_bits.extend(['issue_scan_load', 'issue_scan_refused=%s' % reason])
         remote_hosts = list(spill_hosts)
 
     def count_local_refusal_once():
@@ -19133,19 +19710,15 @@ def _issue_scan_pass(
             count_refused(refusal_token(reason))
             local_refusal_counted = True
 
-    extra_starts = 0
     lookup = repo_id_lookup or default_repo_id_lookup
-    # The workers inventory is a snapshot from before this pass, so count this pass's starts per host.
-    pass_starts = {}
-    pass_heavy_hosts = set()
-    host_key = _host_start_key(host, config)
 
     def local_block_reason(local_waiting=0, waiting_items=(), starting_heavy=False):
         """None when the local host can take one more start, else the refusal reason token (#3239, #3259, #3280)."""
         if refused:
             return refusal_token(reason)
         return local_host_block_reason(
-            host, config, admission, extra_starts, host_loads=effective_loads, local_waiting=local_waiting,
+            host, config, admission, extra_starts, host_loads=effective_loads,
+            local_waiting=local_waiting + prior_in_flight_local,
             state=state, now=now, workers=workers, waiting_items=waiting_items, starting_heavy=starting_heavy,
             started_heavy_hosts=pass_heavy_hosts,
         )
@@ -19171,8 +19744,8 @@ def _issue_scan_pass(
             remote_repo_id_cache[key] = lookup(candidate, target_repo)
         return remote_repo_id_cache[key]
 
-    def host_has_room(candidate, waiting_there=0, pending_refusals=None, waiting_items=(), starting_heavy=False):
-        """True when a remote host admits one more start under its cap, heavy-job-alone rule, and hardware headroom."""
+    def host_free_seats(candidate, waiting_there=0, pending_refusals=None, waiting_items=(), starting_heavy=False):
+        """Remaining free seats (>0) when a remote host admits one more start, else None (#3341)."""
         def record_refusal(tok):
             if pending_refusals is not None:
                 pending_refusals.append(tok)
@@ -19186,46 +19759,55 @@ def _issue_scan_pass(
         if heavy_why:
             log_bits.append('issue_scan_refused_%s=%s' % (candidate, heavy_why))
             record_refusal('heavy_job')
-            return False
+            return None
         receipt = cached_admit_remote(candidate)
         if not receipt.get('admitted'):
             why = re.sub(r'[,;\s]+', ' ', str(receipt.get('reason') or 'unknown')).strip()
             log_bits.append('issue_scan_refused_%s=%s' % (candidate, why))
             record_refusal(refusal_token(why))
-            return False
+            return None
         base_occupied = receipt.get('occupied') or 0
-        pending_here = max(pass_starts.get(candidate, 0), pass_host_started(candidate, config)) + waiting_there
+        pending_here = (
+            max(pass_starts.get(candidate, 0), pass_host_started(candidate, config))
+            + waiting_there
+            + _in_flight_for_host(candidate)
+        )
         occupied_now = base_occupied + pending_here
         candidate_key = _host_start_key(candidate, config)
+        hw_addable = None
         if isinstance(effective_loads, dict) and candidate_key in effective_loads:
             hw = hardware_host_headroom(candidate_key, config, effective_loads, occupied=base_occupied, pending=pending_here)
             if hw['breached'] or (hw['addable'] is not None and hw['addable'] <= 0):
                 why = hw['reason'] or 'load_ceiling'
                 log_bits.append('issue_scan_refused_%s=%s' % (candidate, why))
                 record_refusal(why)
-                return False
+                return None
+            hw_addable = hw['addable']
         host_cap = receipt.get('cap')
         if host_cap is None:
             host_cap = config.get('host_caps', {}).get(candidate, 4)
-        if occupied_now >= host_cap:
+        cap_free = host_cap - occupied_now
+        if cap_free <= 0:
             log_bits.append('issue_scan_full_%s' % candidate)
             record_refusal('host_cap')
-            return False
-        return True
+            return None
+        return min(cap_free, hw_addable) if hw_addable is not None else cap_free
 
     def place_on_remote(target_repo, start_agent=None, waiting_items=(), exclude_hosts=(), starting_heavy=False):
-        """Pick the first remote host with room and a repo mapping. Returns (placement, unmapped, agy_out, refusals)."""
+        """Pick the remote host passing every gate with the most free seats (ties keep config order, #3341)."""
         unmapped = agy_out = 0
         pending_refusals = []
         excluded = set(exclude_hosts or ())
-        for candidate in (remote_hosts or spill_hosts):
+        eligible = []
+        for idx, candidate in enumerate(remote_hosts or spill_hosts):
             if candidate in excluded:
                 continue
             waiting_there = sum(1 for item in waiting_items if item.placement and item.placement[0] == candidate)
-            if not host_has_room(
+            free = host_free_seats(
                 candidate, waiting_there, pending_refusals=pending_refusals,
                 waiting_items=waiting_items, starting_heavy=starting_heavy,
-            ):
+            )
+            if free is None:
                 continue
             if start_agent and not _agy_signin().usable(start_agent, candidate, config):
                 log_bits.append('issue_scan_agy_%s' % candidate)
@@ -19235,6 +19817,9 @@ def _issue_scan_pass(
                 log_bits.append('issue_scan_no_repo_%s' % candidate)
                 unmapped += 1
                 continue
+            eligible.append((free, idx, candidate))
+        eligible.sort(key=lambda entry: (-entry[0], entry[1]))
+        for _free, _idx, candidate in eligible:
             repo_id = cached_repo_id_lookup(candidate, target_repo)
             if not repo_id:
                 log_bits.append('issue_scan_no_repo_%s' % candidate)
@@ -19244,7 +19829,6 @@ def _issue_scan_pass(
             return (candidate, repo_id), unmapped, agy_out, pending_refusals
         return None, unmapped, agy_out, pending_refusals
 
-    repos = scan.get('repos') or []
     ready_issues_cache = {}
     ready_issues_pr_failed = set()
 
@@ -19278,15 +19862,10 @@ def _issue_scan_pass(
     needs_redesign = (config.get('worker_stall') or {}).get('needs_redesign_label', 'needs-redesign')
     ship_heads = state.setdefault('issue_scan_ship', {})
     ship_pending_map = state.setdefault('issue_scan_ship_pending', {})
-    rework_heads = state.setdefault('issue_scan_rework', {})
-    rework_pending = state.setdefault('issue_scan_rework_pending', {})
-    rework_pending_at_map = state.setdefault('issue_scan_rework_pending_at', {})
-    rework_rounds = state.setdefault('issue_scan_rework_rounds', {})
     rework_escalated = state.setdefault('issue_scan_rework_escalated', {})
     if workflow_watch_prior is None:
         workflow_watch_prior = state.get('workflow_watch') or {}
 
-    listed = {}
     rework_wave = []
     rework_waves_done = 0
 
@@ -19301,9 +19880,10 @@ def _issue_scan_pass(
         batch, rework_wave[:] = list(rework_wave), []
         ready = []
         max_cost = 0.0
+        shared_step = START_COST_DETACHED_SHARED if detached_mode else START_COST_SHARED
         for item in batch:
-            item_cost = start_cost(item['command'])
-            check_cost = item_cost if not ready else max(max_cost, item_cost) + START_COST_SHARED * len(ready)
+            item_cost = start_cost(item['command'], detached=detached_mode)
+            check_cost = item_cost if not ready else max(max_cost, item_cost) + shared_step * len(ready)
             if pr_close_start_fits(check_cost, config, workers, host_loads=effective_loads, waves_done=rework_waves_done):
                 ready.append(item)
                 max_cost = max(max_cost, item_cost)
@@ -19315,6 +19895,62 @@ def _issue_scan_pass(
         for item in ready:
             item['pending'][item['head']] = True
             item['pending_at'][item['head']] = now
+        if detached_mode:
+            detached_meta = state.setdefault('detached_starts', {})
+            for item in ready:
+                pr_row = item['pr_row']
+                root = item['root']
+                conflict_only = (
+                    pr_has_conflict(pr_row, repo_root=root)
+                    and not pr_has_unresolved_threads(pr_row)
+                    and not review_failed_at_head(pr_row)
+                    and not pr_red_check_in_diff(pr_row, workflow_watch_prior, item['repo'])
+                )
+                target_host = item['placement'][0] if item['placement'] else host
+                rec_key = start_record_key('rework', item['repo'], item['pr_num'], item['head'])
+                item['_rec_key'] = rec_key
+                item['_conflict_only'] = conflict_only
+                item['_target_host'] = target_host
+                detached_meta[rec_key] = {
+                    'kind': 'rework',
+                    'repo': item['repo'],
+                    'pr_num': item['pr_num'],
+                    'head': item['head'],
+                    'conflict_only': conflict_only,
+                    'park_key': item['park_key'],
+                    'placement': list(item['placement']) if item['placement'] else None,
+                    'host': target_host,
+                    'command': list(item['command']),
+                    'launched_at': now,
+                }
+            if persist_state:
+                persist_state()
+            with coordinator_handle_env(config):
+                for item in ready:
+                    res = _launch_detached_record(
+                        item['_rec_key'], item['command'],
+                        target_host=item['_target_host'], issue=item['pr_num'],
+                        kind='rework', repo=item['repo'],
+                    )
+                    l_code, _l_reason = start_result_parts(res)
+                    if l_code == 0:
+                        in_flight_keys.add(item['_rec_key'])
+                        in_flight_reworks.add((item['repo'].lower(), item['pr_num']))
+                        if item['placement']:
+                            pass_starts[item['placement'][0]] = pass_starts.get(item['placement'][0], 0) + 1
+                            count_host_started(item['placement'][0], config)
+                        else:
+                            extra_starts += 1
+                            count_host_started(host, config)
+                        count_worker_started()
+                        log_bits.append('rework_launch=%d' % item['pr_num'])
+                    else:
+                        (state.get('detached_starts') or {}).pop(item['_rec_key'], None)
+                        _settle_rework_result(
+                            item['repo'], item['pr_num'], item['head'], item['_conflict_only'],
+                            item['park_key'], item['placement'], item['command'], res,
+                        )
+            return
         if persist_state:
             persist_state()
         tried_by_pr = {}
@@ -19330,21 +19966,15 @@ def _issue_scan_pass(
                     item['pending_at'].pop(item['head'], None)
                     errors.append(error)
                     continue
-                code, reason = start_result_parts(started_worker)
+                code, res_reason = start_result_parts(started_worker)
                 pr_num = item['pr_num']
                 repo = item['repo']
                 head = item['head']
                 pr_row = item['pr_row']
                 root = item['root']
-                seen = item['seen']
-                pending = item['pending']
-                pending_at_repo = item['pending_at']
-                rounds = item['rounds']
-                pr_key = item['pr_key']
-                park_key = item['park_key']
                 rework_placement = item['placement']
                 command = item['command']
-                if code != 0 and pr_branch_checked_out_refusal(reason) and spill_hosts:
+                if code != 0 and pr_branch_checked_out_refusal(res_reason) and spill_hosts:
                     tried = tried_by_pr.setdefault((repo, pr_num), set())
                     tried.add(rework_placement[0] if rework_placement else host)
                     next_waiting = [
@@ -19362,49 +19992,15 @@ def _issue_scan_pass(
                         if start_fits_pass(start_cost(next_cmd)):
                             retry_batch.append(dict(item, command=next_cmd, placement=next_placement))
                             continue
-                if code in BABYSIT_DEFERRED_EXITS or (code != 0 and (
-                        refusal_token(reason) == 'usage_gate' or start_gate_refusal(reason)
-                        or transient_overlap_refusal(reason))):
-                    pending.pop(head, None)
-                    pending_at_repo.pop(head, None)
-                    if persist_state:
-                        persist_state()
-                    suffix = ':%s' % reason if reason else ''
-                    log_bits.append('rework_deferred=%d%s' % (pr_num, suffix))
-                    continue
-                if code == 0:
-                    remember_started_dispatch(state, started_worker, 'rework', repo)
-                    seen[head] = True
-                    pending.pop(head, None)
-                    pending_at_repo.pop(head, None)
-                    conflict_only = (
-                        pr_has_conflict(pr_row, repo_root=root)
-                        and not pr_has_unresolved_threads(pr_row)
-                        and not review_failed_at_head(pr_row)
-                        and not pr_red_check_in_diff(pr_row, workflow_watch_prior, repo)
-                    )
-                    if not conflict_only:
-                        rounds[pr_key] = rounds.get(pr_key, 0) + 1
-                    if rework_placement:
-                        pass_starts[rework_placement[0]] = pass_starts.get(rework_placement[0], 0) + 1
-                        count_host_started(rework_placement[0], config)
-                    else:
-                        extra_starts += 1
-                        count_host_started(host, config)
-                    notices.append('rework %s #%d %s' % (repo, pr_num, head[:8]))
-                    log_bits.append('rework_start=%s' % head[:8])
-                    count_worker_started()
-                    if persist_state:
-                        persist_state()
-                else:
-                    pending.pop(head, None)
-                    pending_at_repo.pop(head, None)
-                    if park_failure(state, park_key, reason, config, repo=repo, pr=pr_num, head=head):
-                        notices.append(handoff_notice(state, now, 'rework', repo, pr_num, reason, command, head))
-                    if persist_state:
-                        persist_state()
-                    suffix = ':%s' % reason if reason else ''
-                    log_bits.append('rework_fail=%d%s' % (pr_num, suffix))
+                conflict_only = (
+                    pr_has_conflict(pr_row, repo_root=root)
+                    and not pr_has_unresolved_threads(pr_row)
+                    and not review_failed_at_head(pr_row)
+                    and not pr_red_check_in_diff(pr_row, workflow_watch_prior, repo)
+                )
+                _settle_rework_result(
+                    repo, pr_num, head, conflict_only, item['park_key'], rework_placement, command, started_worker,
+                )
             if errors:
                 raise errors[0]
             active_batch = retry_batch
@@ -19709,6 +20305,11 @@ def _issue_scan_pass(
                 if not mailed:
                     log_bits.append('rework_fail_digest=%d' % pr_num)
                 continue
+            # Skip a rework whose detached start record is still in flight (#3341).
+            if (start_record_key('rework', repo, pr_num, head) in in_flight_keys
+                    or (repo.lower(), pr_num) in in_flight_reworks):
+                log_bits.append('rework_in_flight=%d' % pr_num)
+                continue
             # Self-heal a rework pending mark left by a killed pass after 10 minutes with no live fix worker (#3279).
             if pending.get(head):
                 rw_since = float(pending_at_repo.setdefault(head, now))
@@ -19774,7 +20375,7 @@ def _issue_scan_pass(
             if has_live_fix:
                 log_bits.append('rework_live=%d' % pr_num)
                 continue
-            if at_max_workers(config, workers, slack=-len(rework_wave), host_loads=effective_loads):
+            if at_max_workers(config, workers, slack=-(len(rework_wave) + prior_in_flight_total), host_loads=effective_loads):
                 log_bits.append('rework_max_workers=%d' % pr_num)
                 count_refused(MAX_WORKERS_REASON)
                 continue
@@ -19811,9 +20412,10 @@ def _issue_scan_pass(
             if live_start_title(command, workers):
                 log_bits.append('rework_live=%d' % pr_num)
                 continue
-            rework_cost = start_cost(command)
+            rework_cost = start_cost(command, detached=detached_mode)
+            rw_shared = START_COST_DETACHED_SHARED if detached_mode else START_COST_SHARED
             if rework_wave:
-                wave_cost = max([item['cost'] for item in rework_wave] + [rework_cost]) + START_COST_SHARED * len(rework_wave)
+                wave_cost = max([item['cost'] for item in rework_wave] + [rework_cost]) + rw_shared * len(rework_wave)
                 if len(rework_wave) >= ISSUE_START_WAVE or not start_fits_pass(wave_cost):
                     flush_rework_wave()
             # Exempt PR rework from START_FINISH_BY; gate only against PASS_HARD_END via start_fits_pass (#3279).
@@ -19850,9 +20452,6 @@ def _issue_scan_pass(
         issue_state = fetch_ref_state
     blocker_states = {}
 
-    started = state.setdefault('issue_scan_started', {})
-    issue_pending = state.setdefault('issue_scan_pending', {})
-    pending_at = state.setdefault('issue_scan_pending_at', {})
     for pending_repo, numbers in issue_pending.items():
         stamps = pending_at.setdefault(pending_repo, {})
         for number in list(numbers):
@@ -19871,7 +20470,11 @@ def _issue_scan_pass(
             persist_state()
 
     def issue_already_claimed(repo, number):
-        return number in issue_pending.get(repo, [])
+        return (
+            number in issue_pending.get(repo, [])
+            or start_record_key('issue', repo, number) in in_flight_keys
+            or (repo.lower(), number) in in_flight_issues
+        )
 
     def note_ineligible(repo, row):
         # A hold label means not ready by design and records nothing. Any other ineligible ready issue says why (#2260).
@@ -19918,8 +20521,6 @@ def _issue_scan_pass(
         if str(number) not in told:
             told[str(number)] = now
             notices.append(Relisted(bot_handoff_line(repo, number, target), 'bot_handoff|%s#%d' % (repo, number)))
-
-    started_at = state.setdefault('issue_scan_started_at', {})
 
     def started_is_stale(repo, number):
         # A start this recent may not show in the worker inventory or the label yet, so it still blocks (#1216).
@@ -20056,7 +20657,8 @@ def _issue_scan_pass(
                 defer_issue(state, now, repo, row['number'], 'overlap_held', deferred, notices, log_bits, persist_state)
                 continue
             overlap_blocker = cross_pass_overlap_blocker(
-                repo, row, claimed_by_repo.get(repo, []), listed.get(repo), config,
+                repo, row, list(claimed_by_repo.get(repo, [])) + list(in_flight_issue_rows.get(repo, [])),
+                listed.get(repo), config,
                 is_fix_round=fix_round_pr is not None,
             )
             if overlap_blocker is not None:
@@ -20184,13 +20786,14 @@ def _issue_scan_pass(
     def place_refill(agent, rooted, waiting_items=()):
         pending_refusals = []
         admitted_hosts = []
-        for candidate in spill_hosts:
+        for idx, candidate in enumerate(spill_hosts):
             waiting_there = sum(1 for item in waiting_items if item.placement and item.placement[0] == candidate)
-            if (host_has_room(candidate, waiting_there, pending_refusals=pending_refusals, waiting_items=waiting_items)
-                    and _agy_signin().usable(agent, candidate, config)):
-                admitted_hosts.append(candidate)
+            free = host_free_seats(candidate, waiting_there, pending_refusals=pending_refusals, waiting_items=waiting_items)
+            if free is not None and _agy_signin().usable(agent, candidate, config):
+                admitted_hosts.append((free, idx, candidate))
+        admitted_hosts.sort(key=lambda entry: (-entry[0], entry[1]))
         for repo in rooted:
-            for candidate in admitted_hosts:
+            for _free, _idx, candidate in admitted_hosts:
                 repo_id = cached_repo_id_lookup(candidate, repo) if cached_host_maps_repo(candidate, repo) else None
                 if repo_id:
                     return repo, (candidate, repo_id)
@@ -20200,6 +20803,7 @@ def _issue_scan_pass(
 
     def try_refill(triage_started=False):
         """One backlog refill when it did not already run in a wave (#2943, #3259). True when it started."""
+        nonlocal extra_starts, in_flight_refill
         supply, place_remote = ready_count, place_refill if spill_hosts else None
         if backlog_floor(config) is None:  # work_order null or false keeps the old trigger: nothing startable, this host only
             if candidates or remote_hosts:
@@ -20208,14 +20812,26 @@ def _issue_scan_pass(
         if attempts and not gate_check(config):
             log_bits.append('backlog_sweep_gate')
             return False
+        refill_launcher = (
+            (lambda rec_key, cmd, *, host, issue=None, kind='refill', repo='': _launch_detached_record(
+                rec_key, cmd, target_host=host, issue=issue, kind=kind, repo=repo,
+            ))
+            if detached_mode else None
+        )
         bits = issue_scan_try_backlog_sweep(
             config, state, now, repos, supply, host, admission, extra_starts, workers,
             start_worker, persist_state, pick_fn, triage_started, place_remote,
             host_loads=effective_loads, list_needs_triage=list_needs_triage, list_backlog=list_backlog,
             unexhausted_repos=refill_unexhausted_repos, supply_by_repo=supply_by_repo,
+            launch_detached=refill_launcher,
+            in_flight_local=prior_in_flight_local, in_flight_total=prior_in_flight_total,
+            in_flight_refill=in_flight_refill,
         )
         log_bits.extend(bits)
-        return any(bit.startswith('backlog_sweep_start=') for bit in bits)
+        launched = any(bit.startswith('backlog_sweep_launch=') for bit in bits)
+        if launched:
+            in_flight_refill = True
+        return launched or any(bit.startswith('backlog_sweep_start=') for bit in bits)
 
     if not candidates and remote_hosts:
         if not try_refill():
@@ -20252,7 +20868,7 @@ def _issue_scan_pass(
                 unblock_sources.setdefault((src_repo, int(src_row['number'])), dict(src_row, _repo=src_repo))
     unblock_counts = issue_unblock_counts(unblock_sources.values())
     candidates = order_candidates_multilane(candidates, config, repos, unblock_counts=unblock_counts)
-    if at_max_workers(config, workers, host_loads=effective_loads):
+    if at_max_workers(config, workers, slack=-prior_in_flight_total, host_loads=effective_loads):
         if supply_degraded and 'backlog_sweep_list_failed' not in log_bits:
             log_bits.append('backlog_sweep_list_failed')
         count_refused(MAX_WORKERS_REASON)
@@ -20275,8 +20891,6 @@ def _issue_scan_pass(
     per_pass = issue_starts_per_pass(config)
     # Starts prepared but not yet run. Every count below includes them, so a wave never goes over a cap.
     waiting = []
-    started_in_pass = collections.defaultdict(list)
-    dotfiles_started_this_pass = False
     refill_wave_tried = False
     refill_started_in_wave = False
     refill_interval = scan.get('backlog_sweep_interval_seconds', _BACKLOG_SWEEP_INTERVAL)
@@ -20289,6 +20903,7 @@ def _issue_scan_pass(
             and not refill_started_in_wave
             and bool(refill_unexhausted_repos)
             and not refill_live
+            and not in_flight_refill
             and floor is not None
             and ready_count is not None
             and ready_count < floor
@@ -20301,6 +20916,17 @@ def _issue_scan_pass(
         order = work_order_settings(config, now=now, host_loads=effective_loads, workers=workers)
         return order is not None and attempts == 0 and active_worker_count(workers) < order[0]
 
+    def _issue_launch_cost(command, floor_wave=False):
+        if detached_mode:
+            return START_COST_DETACHED
+        return floor_wave_start_cost(command) if floor_wave else start_cost(command)
+
+    def _min_launch_cost():
+        return START_COST_DETACHED if detached_mode else START_COST_OTHER
+
+    def _shared_launch_cost():
+        return START_COST_DETACHED_SHARED if detached_mode else START_COST_SHARED
+
     def hold_for_budget(repo, row):
         log_bits.append('issue_start_budget=%d' % row['number'])
         note_issue_skip(state, now, repo, row['number'], 'start_budget')
@@ -20312,9 +20938,13 @@ def _issue_scan_pass(
         order = work_order_settings(config, host_loads=effective_loads, workers=workers)
         if order is None:
             return False
-        tally = sum(1 for bit in log_bits if bit.startswith(('issue_start=', 'rework_start=', 'backlog_sweep_start=')))
+        tally = sum(
+            1 for bit in log_bits
+            if bit.startswith(('issue_start=', 'rework_start=', 'backlog_sweep_start=',
+                               'issue_launch=', 'rework_launch=', 'backlog_sweep_launch='))
+        )
         pass_total = _PASS.worker_starts if _PASS is not None else 0
-        return active_worker_count(workers) + max(tally, pass_total) + len(waiting) >= order[1]
+        return active_worker_count(workers) + prior_in_flight_total + max(tally, pass_total) + len(waiting) >= order[1]
 
     def local_is_full(starting_heavy=False):
         local_waiting = sum(1 for item in waiting if not item.placement)
@@ -20326,20 +20956,26 @@ def _issue_scan_pass(
         """True when the waiting starts have to finish before this issue is looked at."""
         labelled = issue_scan_route(row)
         picks_here = labelled is not None and not is_builder_scan_role(labelled[0])
+        is_p0 = _issue_is_p0(row)
         floor_wave = under_floor_first_wave()
         static_cap = ISSUE_START_WAVE - 1 if refill_can_join_wave() else ISSUE_START_WAVE
-        waiting_base = max(
-            (floor_wave_start_cost(item.command) if floor_wave else start_cost(item.command))
-            for item in waiting
-        )
-        dyn_cap = wave_size_cap(waiting_base, floor_wave=floor_wave, max_wave=static_cap)
-        wave_cap = max(1, dyn_cap) if dyn_cap else 1
+        waiting_base = max(_issue_launch_cost(item.command, floor_wave=floor_wave) for item in waiting)
+        if is_p0:
+            wave_cap = static_cap
+        else:
+            dyn_cap = wave_size_cap(waiting_base, floor_wave=floor_wave, max_wave=static_cap)
+            wave_cap = max(1, dyn_cap) if dyn_cap else 1
         issue_waiting = sum(1 for item in waiting if item.kind == 'issue')
-        return (len(waiting) >= wave_cap or attempts + issue_waiting >= per_pass
-                or at_max_workers(config, workers, slack=-len(waiting), host_loads=effective_loads) or at_target()
-                # Flush waiting starts immediately if no additional start can fit alongside them (#3272, #3279).
-                or (not floor_wave
-                    and not start_fits_pass(waiting_base + START_COST_SHARED, floor_wave=False))
+        budget_full = (
+            not is_p0
+            and (
+                attempts + issue_waiting >= per_pass
+                or (not floor_wave and not start_fits_pass(waiting_base + _shared_launch_cost(), floor_wave=False))
+            )
+        )
+        return (len(waiting) >= wave_cap or budget_full
+                or at_max_workers(config, workers, slack=-(len(waiting) + prior_in_flight_total), host_loads=effective_loads)
+                or at_target()
                 # With no remote hosts, flush a full local wave first so a failed start frees its seat in this pass.
                 or (not spill_hosts and local_is_full() and any(not item.placement for item in waiting))
                 # This pick reads the live Grok workers, which a waiting start may still add to.
@@ -20347,100 +20983,28 @@ def _issue_scan_pass(
 
     def settle(item, started_worker):
         # Record what one start did. Runs on the main thread, one start at a time.
-        nonlocal extra_starts, dotfiles_started_this_pass
         repo, row, command, placement, start_agent, _cost, fix_pr, _kind = item
-        code, reason = start_result_parts(started_worker)
-        pending_list = issue_pending.setdefault(repo, [])
-        if row['number'] in pending_list:
-            pending_list.remove(row['number'])
-        pending_at.get(repo, {}).pop(str(row['number']), None)
-        fix_head = (fix_pr.get('headRefOid') or '') if fix_pr else ''
-        suffix = ':%s' % reason if reason else ''
-        if code == AGY_SIGNIN_HELD_EXIT:
-            # The antigravity start was signed out and worker-startup undid it: the host is marked, the dispatch stopped and
-            # released, the labels back, the worktree gone. Nothing here changes, so the next pass starts the issue on claude (#1832).
-            held_host, notify = agy_signin_held(reason)
-            log_bits.append('issue_start_agy_signin=%d' % row['number'])
-            if notify:
-                notices.append(Urgent(
-                    _agy_signin_line(held_host)))
-            if persist_state:
-                persist_state()
-            return
-        delivered = start_delivered_refusal(reason) if code != 0 else None
-        if delivered:
-            # Refused as already delivered: elon closes the issue or starts it with --allow-delivered (#1811).
-            log_bits.append('issue_start_delivered=%d' % row['number'])
-            defer_issue(state, now, repo, row['number'], delivered, deferred, notices, log_bits, persist_state)
-            return
-        if code in BABYSIT_DEFERRED_EXITS or (code != 0 and (
-                refusal_token(reason) == 'usage_gate' or start_gate_refusal(reason)
-                or transient_overlap_refusal(reason))):
-            refused_prov = refused_provider_from_start(start_agent, reason)
-            if refused_prov and 'consumer_fenced' not in (reason or ''):
-                issue_provider_refused_mark(state, repo, row['number'], row.get('updatedAt') or '', refused_prov)
-            if persist_state:
-                persist_state()
-            log_bits.append('issue_start_deferred=%d%s' % (row['number'], suffix))
-            if 'overlaps other work in flight' in str(reason or '').lower():
-                state.setdefault('issue_scan_overlap', {}).setdefault(repo, {})[str(row['number'])] = {
-                    'fp': overlap_fingerprint(row, listed.get(repo)), 'passes': 0}
-                if persist_state:
-                    persist_state()
-            defer_issue(state, now, repo, row['number'], reason or 'start_deferred', deferred, notices, log_bits, persist_state)
-            return
-        if code == 0:
-            issue_provider_refused_clear(state, repo, row['number'])
-            state.get('issue_scan_overlap', {}).get(repo, {}).pop(str(row['number']), None)
-            clear_issue_deferral(state, repo, row['number'])
-            remember_started_dispatch(state, started_worker, 'issue', repo)
-            if _is_dotfiles_repo(repo):
-                dotfiles_started_this_pass = True
-            if placement:
-                pass_starts[placement[0]] = pass_starts.get(placement[0], 0) + 1
-                count_host_started(placement[0], config)
-            else:
-                extra_starts += 1
-                count_host_started(host, config)
-            if _issue_is_heavy(row):
-                pass_heavy_hosts.add(_host_start_key(placement[0] if placement else host, config).lower())
-            if fix_pr:
-                if fix_head:
-                    rework_heads.setdefault(repo, {})[fix_head] = True
-                pr_key = str(fix_pr['number'])
-                repo_rounds = rework_rounds.setdefault(repo, {})
-                repo_rounds[pr_key] = repo_rounds.get(pr_key, 0) + 1
-            repo_started = started.setdefault(repo, [])
-            if row['number'] not in repo_started:
-                repo_started.append(row['number'])
-            started_in_pass[repo].append(row)
-            started_at.setdefault(repo, {})[str(row['number'])] = now
-            move_issue_state(
-                repo, row['number'], ISSUE_CLAIM_LABEL, 'started worker holds claim',
-                act=act, current_labels=sorted(_issue_label_names(row) | {ISSUE_CLAIM_LABEL}),
-            )
-            notices.append('issue %s #%d' % (repo, row['number']))
-            log_bits.append('issue_start=%d' % row['number'])
-            count_worker_started()
-            if persist_state:
-                persist_state()
-        else:
-            updated = row.get('updatedAt') or ''
-            park_key = park_id('issue', repo, row['number'], updated)
-            if park_failure(state, park_key, reason, config, repo=repo, issue=row['number']):
-                notices.append(handoff_notice(state, now, 'issue', repo, row['number'], reason, command))
-            move_issue_state(
-                repo, row['number'], 'needs-triage', 'worker start failed',
-                act=act, current_labels=_issue_label_names(row) or ('ready-for-agent',),
-            )
-            if persist_state:
-                persist_state()
-            log_bits.append('issue_start_fail=%d%s' % (row['number'], suffix))
+        _settle_issue_result(
+            repo,
+            row['number'],
+            row.get('updatedAt') or '',
+            sorted(_issue_label_names(row)),
+            _issue_is_heavy(row),
+            command,
+            placement,
+            start_agent,
+            fix_pr,
+            None,
+            started_worker,
+            row_for_pass=row,
+            from_detached=False,
+        )
 
     def flush():
-        """Run the waiting starts at the same time, then record each result in queue order (#2702, #3259)."""
-        nonlocal attempts, extra_starts, refill_wave_tried, refill_started_in_wave
+        """Run the waiting starts at the same time, then record each result in queue order (#2702, #3259, #3341)."""
+        nonlocal attempts, extra_starts, refill_wave_tried, refill_started_in_wave, in_flight_refill, dotfiles_started_this_pass
         floor_wave = under_floor_first_wave()
+        shared_step = _shared_launch_cost()
         if (
             refill_can_join_wave()
             and len(waiting) < ISSUE_START_WAVE
@@ -20458,11 +21022,14 @@ def _issue_scan_pass(
                     pick_fn=pick_fn, triage_started=False,
                     place_remote=(lambda a, r: place_refill(a, r, waiting_items=waiting)) if spill_hosts else None,
                     host_loads=effective_loads, waiting_items=waiting,
-                    check_budget=True, extra_cost=(START_COST_SHARED if waiting else 0.0),
+                    check_budget=True, extra_cost=(shared_step if waiting else 0.0),
                     floor_wave=floor_wave,
                     list_needs_triage=list_needs_triage, list_backlog=list_backlog,
                     persist_state=persist_state, unexhausted_repos=refill_unexhausted_repos,
                     supply_by_repo=supply_by_repo,
+                    detached=detached_mode,
+                    in_flight_local=prior_in_flight_local, in_flight_total=prior_in_flight_total,
+                    in_flight_refill=in_flight_refill,
                 )
                 if plan is not None:
                     grok_conflict = False
@@ -20497,15 +21064,18 @@ def _issue_scan_pass(
         for item in wave:
             # Preparing the later starts of the wave took time, so check again. Cap dynamically so >=1 fits (#3279).
             if item.kind == 'refill':
-                base_cost = agent_start_cost(item.start_agent)
-                check_cost = base_cost if (floor_wave or not ready) else (base_cost + START_COST_SHARED)
+                base_cost = START_COST_DETACHED if detached_mode else agent_start_cost(item.start_agent)
+                check_cost = base_cost if (floor_wave or not ready) else (base_cost + shared_step)
                 if start_fits_pass(check_cost, floor_wave=floor_wave):
                     ready.append(item)
                 else:
                     log_bits.append('backlog_sweep_budget=%s' % item.repo)
             else:
-                base_cost = floor_wave_start_cost(item.command) if floor_wave else start_cost(item.command)
-                check_cost = base_cost if (floor_wave or not ready) else (base_cost + START_COST_SHARED)
+                if _issue_is_p0(item.row):
+                    ready.append(item)
+                    continue
+                base_cost = _issue_launch_cost(item.command, floor_wave=floor_wave)
+                check_cost = base_cost if (floor_wave or not ready) else (base_cost + shared_step)
                 if start_fits_pass(check_cost, floor_wave=floor_wave):
                     ready.append(item)
                 else:
@@ -20520,6 +21090,108 @@ def _issue_scan_pass(
             else:
                 issue_pending.setdefault(item.repo, []).append(item.row['number'])
                 pending_at.setdefault(item.repo, {})[str(item.row['number'])] = now
+        if detached_mode:
+            has_local = any(not item.placement for item in ready)
+            has_remote = any(item.placement for item in ready)
+            if has_local and has_remote:
+                ready = [
+                    item._replace(command=list(item.command) + ['--local-only'])
+                    if not item.placement and '--local-only' not in item.command and '--on' not in item.command
+                    else item
+                    for item in ready
+                ]
+            detached_meta = state.setdefault('detached_starts', {})
+            launch_specs = []
+            for item in ready:
+                target_host = item.placement[0] if item.placement else host
+                if item.kind == 'refill':
+                    rec_key = start_record_key('refill', item.repo)
+                    detached_meta[rec_key] = {
+                        'kind': 'refill',
+                        'repo': item.repo,
+                        'placement': list(item.placement) if item.placement else None,
+                        'host': target_host,
+                        'baseline': refill_baseline,
+                        'launched_at': now,
+                    }
+                    launch_specs.append((item, rec_key, target_host, None))
+                else:
+                    num = item.row['number']
+                    rec_key = start_record_key('issue', item.repo, num)
+                    fix_meta = (
+                        {'number': item.fix_pr['number'], 'headRefOid': item.fix_pr.get('headRefOid') or ''}
+                        if isinstance(item.fix_pr, dict) else None
+                    )
+                    overlap_row = {
+                        'number': num,
+                        'title': item.row.get('title') or '',
+                        'body': item.row.get('body') or '',
+                        'labels': item.row.get('labels') or [],
+                        'comments': item.row.get('comments') or [],
+                    }
+                    detached_meta[rec_key] = {
+                        'kind': 'issue',
+                        'repo': item.repo,
+                        'number': num,
+                        'updatedAt': item.row.get('updatedAt') or '',
+                        'labels': sorted(_issue_label_names(item.row)),
+                        'heavy': _issue_is_heavy(item.row),
+                        'command': list(item.command),
+                        'placement': list(item.placement) if item.placement else None,
+                        'host': target_host,
+                        'start_agent': item.start_agent,
+                        'fix_pr': fix_meta,
+                        'overlap_fp': overlap_fingerprint(item.row, listed.get(item.repo)),
+                        'overlap_row': overlap_row,
+                        'launched_at': now,
+                    }
+                    launch_specs.append((item, rec_key, target_host, num))
+            if persist_state:
+                persist_state()
+            dotfiles_scheduled = dotfiles_started_this_pass or any(
+                item.kind == 'issue' and _is_dotfiles_repo(item.repo) for item in ready
+            )
+            with agy_signin_exit_env(), coordinator_handle_env(config), dotfiles_lane_env(
+                dotfiles_scheduled, active_dotfiles_deferred(state, now),
+            ):
+                for item, rec_key, target_host, issue_num in launch_specs:
+                    res = _launch_detached_record(
+                        rec_key, item.command, target_host=target_host,
+                        issue=issue_num, kind=item.kind, repo=item.repo,
+                    )
+                    l_code, _l_reason = start_result_parts(res)
+                    if l_code == 0:
+                        in_flight_keys.add(rec_key)
+                        if item.placement:
+                            pass_starts[item.placement[0]] = pass_starts.get(item.placement[0], 0) + 1
+                            count_host_started(item.placement[0], config)
+                        else:
+                            extra_starts += 1
+                            count_host_started(host, config)
+                        count_worker_started()
+                        if item.kind == 'refill':
+                            in_flight_refill = True
+                            log_bits.append('backlog_sweep_launch=architect-pm')
+                        else:
+                            in_flight_issues.add((item.repo.lower(), issue_num))
+                            started_in_pass[item.repo].append(item.row)
+                            if _is_dotfiles_repo(item.repo):
+                                dotfiles_started_this_pass = True
+                            if _issue_is_heavy(item.row):
+                                pass_heavy_hosts.add(_host_start_key(target_host, config).lower())
+                            log_bits.append('issue_launch=%d' % issue_num)
+                    else:
+                        (state.get('detached_starts') or {}).pop(rec_key, None)
+                        if item.kind == 'refill':
+                            sweep_bits, _ok = settle_backlog_sweep(
+                                config, state, now, repos, host, item.placement, res,
+                                persist_state=persist_state, repo=item.repo, baseline=refill_baseline,
+                                notices=notices,
+                            )
+                            log_bits.extend(sweep_bits)
+                        else:
+                            settle(item, res)
+            return
         if persist_state:
             persist_state()
         tried_by_issue = {}
@@ -20563,8 +21235,8 @@ def _issue_scan_pass(
                         else:
                             extra_starts += 1
                     continue
-                code, reason = start_result_parts(result)
-                if item.fix_pr and code != 0 and pr_branch_checked_out_refusal(reason) and spill_hosts:
+                code, res_reason = start_result_parts(result)
+                if item.fix_pr and code != 0 and pr_branch_checked_out_refusal(res_reason) and spill_hosts:
                     key = (item.repo, item.row['number'])
                     tried = tried_by_issue.setdefault(key, set())
                     tried.add(item.placement[0] if item.placement else host)
@@ -20589,8 +21261,11 @@ def _issue_scan_pass(
         prev_attempts = attempts
         for index, (repo, row) in enumerate(queue):
             fix_pr = fix_round_prs.get((repo, row['number']))
-            # Reject same-pass concurrent starts when a locale/catalog issue overlaps one already started in an earlier wave (#3327).
-            if fix_pr is None and started_in_pass.get(repo) and (is_locale_issue(repo, row) or _has_locale_catalog_path(row)):
+            # Reject same-pass concurrent starts when an issue overlaps one already launched detached this pass (#3341)
+            # or when a locale/catalog issue overlaps one started in an earlier wave (#3327).
+            if fix_pr is None and started_in_pass.get(repo) and (
+                detached_mode or is_locale_issue(repo, row) or _has_locale_catalog_path(row)
+            ):
                 same_pass_blocker = cross_pass_overlap_blocker(
                     repo, row, claimed_issues=started_in_pass.get(repo), pr_rows=None, config=config, is_fix_round=False,
                 )
@@ -20620,12 +21295,13 @@ def _issue_scan_pass(
                 stop_all = True
                 break
             placement = None
+            is_p0 = _issue_is_p0(row)
 
             def defer_rest(reason, first=index):
                 for rest_repo, rest_row in queue[first:] + next_queue:
                     defer_issue(state, now, rest_repo, rest_row['number'], reason, deferred, notices, log_bits, persist_state)
 
-            if at_max_workers(config, workers, host_loads=effective_loads):
+            if at_max_workers(config, workers, slack=-prior_in_flight_total, host_loads=effective_loads):
                 count_refused(MAX_WORKERS_REASON)
                 defer_rest(MAX_WORKERS_REASON)
                 stop_all = True
@@ -20634,15 +21310,24 @@ def _issue_scan_pass(
                 defer_rest('target_workers')
                 stop_all = True
                 break
-            if attempts >= per_pass:
-                for rest_repo, rest_row in queue[index:] + next_queue:
+            # Permanent P0 exemption (owner 2026-12-31, #3341): P0 issues bypass per-pass issue_start_budget
+            # (both max_starts_per_pass and start_fits_pass), still respecting host caps, load ceilings,
+            # overlap locks, and provider gates.
+            if attempts >= per_pass and not is_p0:
+                hold_for_budget(repo, row)
+                if any(_issue_is_p0(r) for _rr, r in queue[index + 1:] + next_queue):
+                    continue
+                for rest_repo, rest_row in queue[index + 1:] + next_queue:
                     hold_for_budget(rest_repo, rest_row)
                 stop_all = True
                 break
             # Check pass time budget BEFORE shelling out to pick_fn, place_on_remote, or brief-lint (#3272).
             floor_wave = under_floor_first_wave()
-            if not start_fits_pass(START_COST_OTHER, floor_wave=floor_wave):
-                for rest_repo, rest_row in queue[index:] + next_queue:
+            if not is_p0 and not start_fits_pass(_min_launch_cost(), floor_wave=floor_wave):
+                hold_for_budget(repo, row)
+                if any(_issue_is_p0(r) for _rr, r in queue[index + 1:] + next_queue):
+                    continue
+                for rest_repo, rest_row in queue[index + 1:] + next_queue:
                     hold_for_budget(rest_repo, rest_row)
                 stop_all = True
                 break
@@ -20706,15 +21391,17 @@ def _issue_scan_pass(
                 planned_role = labelled[0] if labelled and is_builder_scan_role(labelled[0]) else (scan.get('role') or 'builder')
                 planned_agent = None if is_builder_scan_role(planned_role) else (scan.get('agent') or 'claude')
             # Under min_active, a builder with no explicit agent may still pick Antigravity (105s), so use START_COST_AGY (#3184, #3279).
-            if floor_wave:
+            if detached_mode:
+                base_pre_cost = START_COST_DETACHED
+            elif floor_wave:
                 base_pre_cost = agent_start_cost(planned_agent) if planned_agent else START_COST_AGY
             else:
                 base_pre_cost = agent_start_cost(planned_agent) if planned_agent else START_COST_OTHER
             if floor_wave:
                 pre_cost = base_pre_cost
             else:
-                pre_cost = base_pre_cost + (START_COST_SHARED if waiting else 0.0)
-            if not start_fits_pass(pre_cost, floor_wave=floor_wave):
+                pre_cost = base_pre_cost + (_shared_launch_cost() if waiting else 0.0)
+            if not is_p0 and not start_fits_pass(pre_cost, floor_wave=floor_wave):
                 if waiting:
                     # Launch already-prepared starts immediately instead of letting remaining candidates decay their clock (#3279).
                     flush()
@@ -20816,10 +21503,12 @@ def _issue_scan_pass(
             # PASS_HARD_END, not START_FINISH_BY: the notice, PR and scan steps before this use about 110 s, so no start
             # fit 140 s and the fleet filled at 0 or 1 per pass (#2009). Supply made the same change (#1889).
             floor_wave = under_floor_first_wave()
-            cost = floor_wave_start_cost(command) if floor_wave else start_cost(command) + (START_COST_SHARED if waiting else 0.0)
-            if not start_fits_pass(cost, floor_wave=floor_wave):
+            cost = _issue_launch_cost(command, floor_wave=floor_wave) + (0.0 if floor_wave else (_shared_launch_cost() if waiting else 0.0))
+            if not is_p0 and not start_fits_pass(cost, floor_wave=floor_wave):
                 hold_for_budget(repo, row)
-                if not start_fits_pass(START_COST_OTHER, floor_wave=floor_wave):
+                if not start_fits_pass(_min_launch_cost(), floor_wave=floor_wave):
+                    if any(_issue_is_p0(r) for _rr, r in queue[index + 1:] + next_queue):
+                        continue
                     for rest_repo, rest_row in queue[index + 1:] + next_queue:
                         hold_for_budget(rest_repo, rest_row)
                     stop_all = True
@@ -24265,6 +24954,7 @@ def _main():
                     terminal_titles=term_titles,
                     deadline=early_recovery_deadline,
                     changed_out=changed,
+                    records_dir=start_records_dir(config),
                 )
                 return bits
             except Exception as error:
@@ -24327,6 +25017,7 @@ def _main():
             messages=inv['messages'] if inventory_ok else None,
             read_full=read_full_inbox_bodies,
             list_open=fetch_open_issues_once,
+            records_dir=start_records_dir(config),
         ), ([], []))
         notices += scan_extra
 

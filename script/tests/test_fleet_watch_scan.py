@@ -1276,6 +1276,31 @@ class IssueScanAgySignin(unittest.TestCase):
         self.assertIn('--bounded', starts[0])
         self.assertEqual(starts[0][starts[0].index('--on') + 1], 'hostb')
 
+    def test_freest_remote_host_wins_and_tie_keeps_config_order(self):
+        config = {
+            'issue_scan': {'enabled': True, 'repos': [REPO], 'run': 'run_x', 'from_terminal': 'term_coord',
+                           'host': 'local', 'agent': 'claude', 'model': 'opus',
+                           'repo_roots': {REPO: '/tmp/app'}},
+            'host_caps': {'local': 1, 'hostb': 4, 'hostc': 4},
+            'worker_placement': {'repos': {'hostb': {REPO: 'id:b'}, 'hostc': {REPO: 'id:c'}}},
+        }
+        starts = []
+        fw.begin_pass_counts()
+        self.addCleanup(setattr, fw, '_PASS', None)
+        _notices, log = fw.issue_scan_pass(
+            config, {'issue_scan_backlog_sweep_at': NOW}, NOW, [],
+            list_issues=lambda _repo: [issue(1, ['ready-for-agent'], body=self.BRIEF)],
+            pr_fetch=lambda _repo: [], gate_check=lambda _c: True,
+            admit_fn=lambda host, _c, _w: (
+                {'admitted': False, 'occupied': 1, 'cap': 1, 'reason': 'host_cap'}
+                if host == 'local' else {'admitted': True, 'occupied': 3 if host == 'hostb' else 1, 'cap': 4}
+            ),
+            start_worker=lambda cmd: starts.append(cmd) or 0,
+            repo_id_lookup=lambda host, _repo: 'id-%s' % host,
+        )
+        self.assertEqual(len(starts), 1, log)
+        self.assertEqual(starts[0][starts[0].index('--on') + 1], 'hostc', log)
+
 
 class LiveDuplicateRefusalDefers(unittest.TestCase):
     """worker-startup refuse_live_duplicate exits 2 (#1839). The issue defers and keeps its labels, it is not parked (#1838)."""

@@ -77,7 +77,8 @@ class IssueScanRemoteHosts(unittest.TestCase):
         self.assertEqual(len(starts), 1)
         self.assertEqual(arg(starts[0], '--on'), 'hostC')
         self.assertEqual(arg(starts[0], '--repo'), 'id:id-hostC')
-        self.assertEqual(calls, ['local', 'hostC'])
+        # Freest-host placement checks all remote hosts; on a tie, config order picks hostC (#3341).
+        self.assertEqual(calls, ['local', 'hostC', 'hostB'])
         self.assertIn('issue_scan_placed=hostC', log)
         self.assertIn('issue_start=7', log)
 
@@ -175,8 +176,9 @@ class AdoptedConfigKeepsHosts(unittest.TestCase):
             start_worker=lambda cmd: starts.append(cmd) or 0,
             repo_id_lookup=lambda h, _r: {'hostA': 'idA', 'hostB': 'idB'}.get(h),
         )
-        self.assertEqual(arg(starts[0], '--on'), 'hostA')
-        self.assertEqual(arg(starts[0], '--repo'), 'id:idA')
+        # coord (5) is excluded as local_host; hostB (5 free) beats hostA (4 free) under freest-host placement (#3341).
+        self.assertEqual(arg(starts[0], '--on'), 'hostB')
+        self.assertEqual(arg(starts[0], '--repo'), 'id:idB')
 
 
 STUB_KEYS = {
