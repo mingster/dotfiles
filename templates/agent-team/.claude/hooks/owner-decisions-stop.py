@@ -30,10 +30,31 @@ PM_ROLE = re.compile(r"(?m)^(?:Worker role|Role):\s*architect-pm\b")
 QUOTA_LEAK_RE = re.compile(
     r"(?i)(?:\busage[-_]gate(?:\.py)?\b|"
     r"\b(?:claude|anthropic|antigravity|gemini|grok|provider|oauth)\b[^\n]{0,60}"
-    r"\b(?:quota|headroom|ceiling|weekly\s+(?:limit|usage|percent|cap)|usage\s+(?:gate|limit|pct|percent|reading)|9[059]%)\b|"
-    r"\b(?:quota|headroom|weekly\s+(?:limit|usage|percent|cap)|provider\s+ceiling)\b[^\n]{0,60}"
+    r"\b(?:quota|headroom|ceiling|cooldown|weekly\s+(?:limit|usage|percent|cap|pool)|usage\s+(?:gate|limit|pct|percent|reading)|9[059]%)\b|"
+    r"\b(?:quota|headroom|weekly\s+(?:limit|usage|percent|cap|pool)|provider\s+ceiling)\b[^\n]{0,60}"
     r"\b(?:claude|anthropic|antigravity|gemini|grok|reset|9[059]%|\d+%)\b|"
-    r"(?:配額|額度|用量上限)[^\n]{0,40}(?:claude|antigravity|grok|週上限|重置|%))"
+    r"(?:配額|額度|用量上限)[^\n]{0,40}(?:claude|antigravity|gemini|grok|週上限|重置|%))"
+)
+ROUTINE_QUOTA_RE = re.compile(
+    r"(?i)(?:\busage[-_]gate(?:\.py)?\b|"
+    r"\b(?:headroom|ceiling|cooldown|reset(?:s|ting)?)\b|"
+    r"\bweekly\s+(?:limit|usage|percent|cap|pool)\b|"
+    r"\busage\s+(?:gate|limit|pct|percent|reading)\b|"
+    r"\d+%|週上限|重置|冷卻|剩餘)"
+)
+RESOURCE_ASK_RE = re.compile(
+    r"(?i)(?:\b(?:please|kindly)\s+(?:add|provide|approve|upgrade|top\s*up|buy|get|give|enable|supply|grant|provision)\b|"
+    r"\b(?:could|can|would)\s+you\s+(?:please\s+)?(?:add|provide|approve|upgrade|top\s*up|buy|get|give|enable|supply|grant|provision)\b|"
+    r"\bneed(?:s)?\s+(?:you|your|the\s+owner|owner)\s+(?:help\s+)?to\s+(?:add|provide|approve|upgrade|top\s*up|buy|get|give|enable|supply|grant|provision)\b|"
+    r"\bask(?:ing)?\s+(?:you|the\s+owner)\s+(?:for|to\s+(?:add|provide|approve|upgrade|top\s*up|buy|get|give|enable|supply|grant|provision))\b|"
+    r"請(?:您|協助|幫(?:忙|我))?(?:提供|補充|新增|開啟|購買|核准|加購|申請|給予)|"
+    r"需要您(?:協助)?(?:提供|補充|新增|開啟|購買|核准|加購)|"
+    r"能否(?:協助)?(?:提供|補充|新增|開啟|購買|核准|加購))"
+)
+BLOCKING_SHORTAGE_RE = re.compile(
+    r"(?i)(?:\b(?:block(?:s|ed|ing)?|unblock(?:s|ed|ing)?|shortage|goal)\b|"
+    r"\b(?:cannot|can't|unable\s+to)\s+(?:continue|proceed|finish|ship|complete|run|build)\b|"
+    r"卡住|阻擋|阻塞|無法繼續|短缺|目標)"
 )
 FLEET_FULL_CLAIM_RE = re.compile(
     r"(?i)(?:\b(?:fleet|slots?|capacity|workers?|lanes?)\s+(?:is|are|now|currently|all\s+are|are\s+all|are\s+now|is\s+now|at)?\s*full\b|"
@@ -55,14 +76,20 @@ def is_architect_pm(first_user):
 
 
 def coordinator_reply_block_reason(reply):
-    """R21: block owner replies leaking provider quota/usage-gate details or claiming full without fleet-workers.py counts."""
+    """R21: block routine provider quota/usage-gate chatter (allowing explicit goal-blocking owner resource asks) or unproved fleet-full claims."""
     if not reply:
         return ""
-    if QUOTA_LEAK_RE.search(reply):
-        return (
-            "Do not report provider quota, headroom, or usage-gate details to the owner (R21; elon.md, Provider quota). "
-            "Remove quota and usage-gate details and rewrite the reply."
-        )
+    for para in re.split(r"\n\s*\n", reply):
+        if not QUOTA_LEAK_RE.search(para):
+            continue
+        if ROUTINE_QUOTA_RE.search(para) or not (
+            RESOURCE_ASK_RE.search(para) and BLOCKING_SHORTAGE_RE.search(para)
+        ):
+            return (
+                "Do not report routine provider quota, headroom, percentages, or usage-gate details to the owner "
+                "(R21; elon.md, Provider quota). Remove routine quota chatter and rewrite the reply. "
+                "Only an explicit ask for tools, subscriptions, or AI quota to unblock a goal is allowed."
+            )
     if FLEET_FULL_CLAIM_RE.search(reply) and not FLEET_WORKERS_PROOF_RE.search(reply):
         return (
             "Do not claim the fleet is full without exact counts from `~/dotfiles/script/fleet-workers.py` "
