@@ -8919,6 +8919,247 @@ def unlabeled_issues_notices(config, state, now, list_open=None, log_bits=None):
     return notices
 
 
+OWNER_GRILL_COOLDOWN_SECONDS = 4 * 60 * 60
+UX_SALES_UNBLOCK_COOLDOWN_SECONDS = 4 * 60 * 60
+UX_SALES_COMMENT_FETCH_LIMIT = 20
+
+_TRIAGE_EXCLUDE_LABELS = frozenset(('ready-for-agent', ISSUE_CLAIM_LABEL, 'owner', 'blocked', 'tracking', 'deferred'))
+_UI_MOCKUP_PASS_RE = re.compile(r'^UI-MOCKUP:\s*PASS(?:[\s.,;(]|$)', re.I)
+_UI_MOCKUP_PENDING_RE = re.compile(
+    r'^UI-MOCKUP:\s*(?:PASS\+|REVISE|FAIL|HOLD|PENDING|TBD|NEEDED|MISSING|NO\b)',
+    re.I,
+)
+_UX_REVIEWED_RE = re.compile(r'^UX reviewed:\s*(.*)$', re.I)
+_SALES_REVIEWED_RE = re.compile(r'^Sales reviewed:\s*(.*)$', re.I)
+_UX_REVIEWED_INVALID_RE = re.compile(r'^(?:no|not|none|n\s+a|tbd|todo|pending|waiting|needed|missing)(?:\s|$)', re.I)
+_EXEMPT_PAREN_RE = re.compile(r'^exempt\s*\((.*)\)\s*[.;]*$', re.I)
+_YES_PAREN_RE = re.compile(r'^yes\s*\((.*)\)\s*[.;]*$', re.I)
+_SALES_APPROVER_RE = re.compile(r'(?:^|[^a-z0-9_:-])(?:bot:sales-agent|sales-marketing)(?:[^a-z0-9_:-]|$)', re.I)
+_PLACEHOLDER_CLEAN_RE = re.compile(r'^(?:tbd|todo|pending|none|na|waiting|needed|missing|reason)$', re.I)
+_UX_CUE_RE = re.compile(r'(?:\bux-uat\b|\bui-mockup:\s*pass\b|\bux\s+review\b|\bui\s+mockup\b)', re.I)
+_SALES_CUE_RE = re.compile(r'(?:\bbot:sales-agent\b|\bsales-agent\b|\bsales-marketing\b|\bsales\s+review\b)', re.I)
+_PENDING_CUE_VERB_RE = re.compile(
+    r'\b(?:wait(?:ing|s)?|pending|need(?:s|ed)?|requir(?:e|es|ed)|must\s+be\s+reviewed|block(?:ed|ing)?|'
+    r'missing|review(?:ed|ing)?|mockup|sign-?off|approv(?:al|e|ed)|gate(?:d)?|dispatch|route(?:d)?|'
+    r'handoff|hand\s+off|unblock|tbd|not\s+yet)\b',
+    re.I,
+)
+
+
+def _issue_priority_rank(row):
+    return min(
+        (int(lbl[1]) for lbl in _issue_label_names(row) if len(lbl) == 2 and lbl[0] == 'P' and lbl[1].isdigit()),
+        default=9,
+    )
+
+
+def _iter_unfenced_lines(text):
+    in_fence = False
+    for line in (text or '').splitlines():
+        if line.lstrip().startswith('```'):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            yield line
+
+
+def _normalize_gate_line(line):
+    cleaned = line.replace('*', '').replace('`', '')
+    return re.sub(r'^\s*(?:-\s+)?', '', cleaned).strip()
+
+
+def _ux_reviewed_value_ok(raw):
+    exempt = _EXEMPT_PAREN_RE.match(raw.strip())
+    if exempt:
+        clean = re.sub(r'[\W_]+', '', exempt.group(1).lower())
+        return bool(clean) and not _PLACEHOLDER_CLEAN_RE.match(clean)
+    norm = re.sub(r'[^a-z0-9]+', ' ', raw.lower()).strip()
+    return bool(norm) and norm != 'exempt' and not _UX_REVIEWED_INVALID_RE.match(norm)
+
+
+def _sales_reviewed_value_ok(raw):
+    val = raw.strip().rstrip('.;')
+    yes = _YES_PAREN_RE.match(val)
+    if yes:
+        return bool(_SALES_APPROVER_RE.search(yes.group(1)))
+    exempt = _EXEMPT_PAREN_RE.match(val)
+    if exempt:
+        clean = re.sub(r'[\W_]+', '', exempt.group(1).lower())
+        return bool(clean) and not _PLACEHOLDER_CLEAN_RE.match(clean)
+    return False
+
+
+def _scan_ux_sales_texts(texts):
+    mockup_pass = False
+    ux_ok = False
+    sales_ok = False
+    ux_signal = False
+    sales_signal = False
+    for text in texts:
+        for raw_line in _iter_unfenced_lines(text):
+            norm = _normalize_gate_line(raw_line)
+            if not norm:
+                continue
+            if _UI_MOCKUP_PASS_RE.match(norm):
+                mockup_pass = True
+                continue
+            if _UI_MOCKUP_PENDING_RE.match(norm):
+                mockup_pass = False
+                ux_signal = True
+                continue
+            m_ux = _UX_REVIEWED_RE.match(norm)
+            if m_ux:
+                if _ux_reviewed_value_ok(m_ux.group(1)):
+                    ux_ok = True
+                else:
+                    ux_ok = False
+                    ux_signal = True
+                continue
+            m_sales = _SALES_REVIEWED_RE.match(norm)
+            if m_sales:
+                if _sales_reviewed_value_ok(m_sales.group(1)):
+                    sales_ok = True
+                else:
+                    sales_ok = False
+                    sales_signal = True
+                continue
+            if _PENDING_CUE_VERB_RE.search(norm):
+                if _UX_CUE_RE.search(norm):
+                    ux_signal = True
+                if _SALES_CUE_RE.search(norm):
+                    sales_signal = True
+    return mockup_pass, ux_ok, sales_ok, ux_signal, sales_signal
+
+
+def _valid_open_issue(row):
+    num = row.get('number') if isinstance(row, dict) else None
+    return isinstance(num, int) and not isinstance(num, bool) and 'pull_request' not in row
+
+
+def issue_waiting_on_ux_or_sales(issue, comments=None):
+    """True when a needs-triage issue waits on ux-uat or bot:sales-agent review (or role:ux without UI-MOCKUP: PASS) (#3425)."""
+    if not _valid_open_issue(issue):
+        return False
+    labels = _issue_label_names(issue)
+    if 'needs-triage' not in labels or labels & _TRIAGE_EXCLUDE_LABELS:
+        return False
+    raw_comments = comments if comments is not None else (issue.get('comments') or ())
+    texts = [str(issue.get('body') or '')]
+    for entry in raw_comments:
+        if isinstance(entry, dict):
+            texts.append(str(entry.get('body') or ''))
+        elif isinstance(entry, str):
+            texts.append(entry)
+    mockup_pass, ux_ok, sales_ok, ux_signal, sales_signal = _scan_ux_sales_texts(texts)
+    ux_pending = ('role:ux' in labels and not mockup_pass) or (ux_signal and not (mockup_pass or ux_ok))
+    sales_pending = sales_signal and not sales_ok
+    return ux_pending or sales_pending
+
+
+def _format_issue_ids(rows):
+    shown = ', '.join('#%d' % int(row['number']) for row in rows[:10])
+    more = ' (+%d more)' % (len(rows) - 10) if len(rows) > 10 else ''
+    return shown + more
+
+
+def _should_remind_issue_set(reminded_map, repo, issue_ids, now, cooldown):
+    prev = reminded_map.get(repo) if isinstance(reminded_map, dict) else None
+    if not isinstance(prev, dict) or prev.get('issues') != issue_ids:
+        return True
+    try:
+        return now - float(prev.get('at') or 0) >= cooldown
+    except (TypeError, ValueError):
+        return True
+
+
+def _clear_reminded_repo(state, key, repo):
+    reminded = state.get(key)
+    if isinstance(reminded, dict) and repo in reminded:
+        reminded.pop(repo, None)
+        if not reminded:
+            state.pop(key, None)
+
+
+def backlog_unblock_notices(
+    config, state, now, ready_count, open_rows_by_repo, fetch_comments=None, log_bits=None,
+):
+    """Emit grill-owner-needed and unblock-ux-sales digest notices when ready_supply < ready_floor (#3425)."""
+    floor = ready_floor(config)
+    if ready_count is None or floor is None or floor <= 0 or ready_count >= floor:
+        return []
+    notices = []
+    for repo in (config.get('issue_scan') or {}).get('repos') or []:
+        rows = (open_rows_by_repo or {}).get(repo)
+        if not isinstance(rows, list):
+            continue
+        owner_rows = [
+            row for row in rows
+            if _valid_open_issue(row) and 'owner' in _issue_label_names(row)
+        ]
+        owner_rows.sort(key=lambda r: (_issue_priority_rank(r), int(r['number'])))
+        if owner_rows:
+            owner_ids = sorted(int(r['number']) for r in owner_rows)
+            if _should_remind_issue_set(
+                state.get('owner_grill_reminded'), repo, owner_ids, now, OWNER_GRILL_COOLDOWN_SECONDS,
+            ):
+                state.setdefault('owner_grill_reminded', {})[repo] = {'at': now, 'issues': owner_ids}
+                line = (
+                    'grill-owner-needed: %s has %d open owner issue(s) (%s) '
+                    'while ready_supply=%d < floor=%d; batch-grill the owner on highest-unblock issues now'
+                    % (repo, len(owner_rows), _format_issue_ids(owner_rows), ready_count, floor)
+                )
+                notices.append(Relisted(line, 'grill_owner|%s' % repo))
+                if log_bits is not None:
+                    log_bits.append('grill_owner_needed=%s:%d' % (repo, len(owner_rows)))
+        else:
+            _clear_reminded_repo(state, 'owner_grill_reminded', repo)
+
+        triage_rows = [
+            row for row in rows
+            if _valid_open_issue(row)
+            and 'needs-triage' in _issue_label_names(row)
+            and not (_issue_label_names(row) & _TRIAGE_EXCLUDE_LABELS)
+        ]
+        triage_rows.sort(key=lambda r: (_issue_priority_rank(r), int(r['number'])))
+        ux_sales_rows = []
+        comment_fetches = 0
+        for row in triage_rows:
+            if isinstance(row.get('comments'), list):
+                comments = row['comments']
+            else:
+                labels = _issue_label_names(row)
+                _b_pass, b_ux_ok, b_sales_ok, _b_ux_sig, _b_sales_sig = _scan_ux_sales_texts([str(row.get('body') or '')])
+                if 'role:ux' not in labels and b_ux_ok and b_sales_ok:
+                    comments = []
+                elif (fetch_comments is not None and comment_fetches < UX_SALES_COMMENT_FETCH_LIMIT
+                      and not deadline_hit(log_bits, 'issue_scan_deadline')):
+                    comment_fetches += 1
+                    fetched = fetch_comments(repo, int(row['number']))
+                    comments = fetched if isinstance(fetched, list) else []
+                else:
+                    comments = []
+            if issue_waiting_on_ux_or_sales(row, comments):
+                ux_sales_rows.append(row)
+        ux_sales_rows.sort(key=lambda r: (_issue_priority_rank(r), int(r['number'])))
+        if ux_sales_rows:
+            ux_ids = sorted(int(r['number']) for r in ux_sales_rows)
+            if _should_remind_issue_set(
+                state.get('ux_sales_unblock_reminded'), repo, ux_ids, now, UX_SALES_UNBLOCK_COOLDOWN_SECONDS,
+            ):
+                state.setdefault('ux_sales_unblock_reminded', {})[repo] = {'at': now, 'issues': ux_ids}
+                line = (
+                    'unblock-ux-sales: %s has %d needs-triage issue(s) waiting on ux-uat/bot:sales-agent '
+                    '(%s); dispatch specialist review batch now'
+                    % (repo, len(ux_sales_rows), _format_issue_ids(ux_sales_rows))
+                )
+                notices.append(Relisted(line, 'unblock_ux_sales|%s' % repo))
+                if log_bits is not None:
+                    log_bits.append('unblock_ux_sales=%s:%d' % (repo, len(ux_sales_rows)))
+        else:
+            _clear_reminded_repo(state, 'ux_sales_unblock_reminded', repo)
+    return notices
+
+
 def fetch_open_issue_rows(repo, run=subprocess.run):
     return _fetch_all_open('issue', repo, 'number,body,labels,blockedBy', run)
 
@@ -20894,6 +21135,7 @@ def _issue_scan_pass(
     rate_limit_check=None, github_read_only=False, terminal_titles=None, host_loads=None,
     triage_activity=None, messages=None, read_full=None, list_needs_triage=None, list_open=None,
     records_dir=None, detached_starts=None, pid_alive_fn=None, actions_runs_fetch=None,
+    fetch_comments=None,
 ):
     """Start every eligible ready issue the host caps and the usage gate allow, and one rework worker per new failing review head."""
     notices = []
@@ -22066,6 +22308,8 @@ def _issue_scan_pass(
         fetch_issue = fetch_lint_issue if list_issues is None else (lambda _repo, _number: None)
     if list_open is None and list_issues is None:
         list_open = fetch_open_issue_rows
+    if fetch_comments is None and list_issues is None:
+        fetch_comments = fetch_issue_comments
     if list_issues is None:
         list_issues = fetch_ready_issues
     if issue_state is None:
@@ -22367,6 +22611,11 @@ def _issue_scan_pass(
         if low:
             notices.append(low)
             log_bits.append('backlog_floor_low=%d' % ready_count)
+            if open_rows_by_repo:
+                notices.extend(backlog_unblock_notices(
+                    config, state, now, ready_count, open_rows_by_repo,
+                    fetch_comments=fetch_comments, log_bits=log_bits,
+                ))
     elif supply_degraded:
         # Still emit supply/refill/alarm diagnostics when a repo, PR, or claimed list failed (#3280).
         floor_val = backlog_floor(config)
