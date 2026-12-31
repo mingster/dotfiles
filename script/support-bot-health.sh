@@ -10,6 +10,7 @@
 #   --host <host>            Run this check on a remote host via ssh stdin
 #   --auto-heal              Attempt at most one bounded recovery per recoverable fault, then re-check
 #   --alert                  Send one deduped direct alert per new P0/P1 fault and one recovery notice when cleared
+#                            (a P2 notice only opens or closes a GitHub issue, never the direct alert)
 #   --check-ai-quota         Include the zero-LLM AI provider quota check (usage-gate.py show --json)
 #   --ack-log <name>         Record verified current log offset and recovered_at after manual recovery (repeatable)
 #   --mark-recovered <name>  Alias for --ack-log <name>
@@ -135,6 +136,7 @@ import math
 import os
 import plistlib
 import re
+import shutil
 import socket
 import sys
 import tempfile
@@ -175,6 +177,8 @@ DEFAULT_FATAL_PATTERNS = [
     "operator_not_configured",
     "Send authorization required",
 ]
+# Internal drift the team fixes by PR: P2, reported and tracked as an issue, never sent to the owner push.
+OPS_ONLY_CODES = {"soul_drift"}
 
 clean = ha.clean
 run_cmd = ha.run_cmd
@@ -412,7 +416,7 @@ def make_result(kind, target, level, code, detail, heal_class="none", meta=None)
         "heal_class": heal_class,
         "detail": clean(detail),
     }
-    if level in ("P0", "P1"):
+    if level in ("P0", "P1", "P2"):
         item["fingerprint"] = fingerprint(HOST, kind, target, code)
     if meta:
         item["_meta"] = meta
@@ -889,6 +893,23 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def sync_soul_file(source, installed):
+    """Atomically replace installed with source, keeping the installed file mode and any symlink."""
+    target = os.path.realpath(installed)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".soul-sync.")
+    os.close(fd)
+    try:
+        shutil.copyfile(source, tmp)
+        shutil.copymode(target, tmp)
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def check_soul_files(cfg):
     items = cfg.get("soul_files") or []
     results = []
@@ -912,17 +933,21 @@ def check_soul_files(cfg):
             continue
         if inst_sha == src_sha:
             results.append(make_result("soul", name, "ok", "ok", f"{name}: SHA-256 matches source ({inst_sha[:12]})"))
+            continue
+        try:
+            source_newer = os.path.getmtime(source) > os.path.getmtime(installed)
+            if source_newer and AUTO_HEAL:
+                sync_soul_file(source, installed)
+                results.append(make_result("soul", name, "ok", "ok", f"{name}: healed: synced from newer repo source"))
+                continue
+        except OSError as exc:
+            detail = f"repo bot rules are newer but syncing the installed copy failed ({exc.strerror})"
         else:
-            results.append(
-                make_result(
-                    "soul",
-                    name,
-                    "P1",
-                    "soul_drift",
-                    f"{name}: SHA-256 drift (installed {inst_sha[:12]} != source {src_sha[:12]})",
-                    "escalate",
-                )
-            )
+            if source_newer:
+                detail = "repo bot rules are newer than the installed copy (auto-heal syncs them; no owner action needed)"
+            else:
+                detail = "local bot rules differ from repo source (sync via PR; no owner action needed)"
+        results.append(make_result("soul", name, "P2", "soul_drift", f"{name}: {detail}", "escalate"))
     return results
 
 
@@ -1810,23 +1835,41 @@ def save_state(state):
     ha.save_state(STATE_PATH, state, prefix=".support-bot-health-state.")
 
 
-def process_alerts(cfg, faults, state):
-    return ha.process_alerts(
+def process_alerts(cfg, faults, notices, state):
+    """Push P0/P1 faults to the owner; P2 notices only open or close a GitHub issue."""
+    alert_cfg = cfg.get("alert") or {}
+    common = {
+        "gh_bin": GH,
+        "env_prefix": "SUPPORT_BOT_HEALTH",
+        "marker_prefix": "support-bot-health-fp",
+        "default_prefix": "[support-bot-health]",
+        "label": "support-bot-health",
+        "timestamp": now_iso(),
+        "env": ENV,
+        "timeout": CALL_TIMEOUT,
+    }
+    sent, recovered = ha.process_alerts(
         HOST,
         faults,
         state,
-        cfg.get("alert") or {},
+        alert_cfg,
         alert_cmd_env=ALERT_CMD_ENV,
-        gh_bin=GH,
-        env_prefix="SUPPORT_BOT_HEALTH",
-        marker_prefix="support-bot-health-fp",
         default_labels=["P1", "support-bot-health"],
-        default_prefix="[support-bot-health]",
-        label="support-bot-health",
-        timestamp=now_iso(),
-        env=ENV,
-        timeout=CALL_TIMEOUT,
+        scope_filter=lambda prev: prev.get("code") not in OPS_ONLY_CODES,
+        **common,
     )
+    labels = alert_cfg.get("github_labels") or ["P2", "support-bot-health"]
+    ops_cfg = {**alert_cfg, "command": None, "github_labels": ["P2" if lbl == "P1" else lbl for lbl in labels]}
+    ops_sent, ops_recovered = ha.process_alerts(
+        HOST,
+        notices,
+        state,
+        ops_cfg,
+        scope_filter=lambda prev: prev.get("code") in OPS_ONLY_CODES,
+        warn_no_channel=False,
+        **common,
+    )
+    return sent + ops_sent, recovered + ops_recovered
 
 
 def main():
@@ -1912,10 +1955,11 @@ def main():
             apply_heal_policy(faults, heal_attempts, re_term_rows, re_la_states)
             confirm_heals(heals, faults)
 
+    notices = [c for c in checks if c["level"] == "P2"]
     alerts_sent = 0
     recoveries_sent = 0
     if DO_ALERT:
-        alerts_sent, recoveries_sent = process_alerts(cfg, faults, state)
+        alerts_sent, recoveries_sent = process_alerts(cfg, faults, notices, state)
         state_dirty = True
 
     if state_dirty:
@@ -1931,7 +1975,7 @@ def main():
         "host": HOST,
         "status": status,
         "checks": [strip_meta(c) for c in checks],
-        "faults": [strip_meta(f) for f in faults],
+        "faults": [strip_meta(f) for f in faults + notices],
         "heals": heals,
         "alerts_sent": alerts_sent,
         "recoveries_sent": recoveries_sent,
@@ -1940,14 +1984,14 @@ def main():
     if VIEW == "json":
         print(json.dumps(report, indent=2))
     elif VIEW == "check":
-        for f in report["faults"]:
+        for f in faults:
             print(f"{f['level']} {HOST} {f['kind']}/{f['target']}: {f['detail']}")
     else:
         for f in report["faults"]:
             print(f"{f['level']} {HOST} {f['kind']}/{f['target']}: {f['detail']} [action={f['heal_class']}]")
         for h in heals:
             print(f"{h['status']} {HOST} {h['kind']}/{h['target']}: {h['action']}, {h['detail']}")
-        print(f"support-bot-health: {status}, {len(report['checks'])} checks, {len(report['faults'])} faults")
+        print(f"support-bot-health: {status}, {len(report['checks'])} checks, {len(faults)} faults")
 
     sys.exit(1 if faults else 0)
 

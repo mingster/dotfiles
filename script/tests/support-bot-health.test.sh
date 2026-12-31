@@ -566,6 +566,152 @@ assert not missing, f"missing faults: {missing}"
 ' "$tmp/stdout" || fail "tail/stale/pattern/soul check failed"
 no_leak patterns-and-soul
 
+# --- SOUL.md drift stays off the owner push; a newer repo source is auto-synced (#3413).
+soul_config() { # <alert json>
+  cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "soul_files": [
+    {"name": "project-b-soul", "installed": "$FAKE_STATE/soul/dst.md", "source": "$FAKE_STATE/soul/src.md"}
+  ],
+  "alert": $1
+}
+EOF
+}
+soul_drift_fixture() { # <source age> <installed age>
+  reset_fake
+  rm -f "$tmp/state/state.json"
+  printf 'repo rules\n' > "$FAKE_STATE/soul/src.md"
+  printf 'owner edited rules\n' > "$FAKE_STATE/soul/dst.md"
+  chmod 640 "$FAKE_STATE/soul/dst.md"
+  touch_epoch "$FAKE_STATE/soul/src.md" "$((SUPPORT_BOT_HEALTH_NOW - $1))"
+  touch_epoch "$FAKE_STATE/soul/dst.md" "$((SUPPORT_BOT_HEALTH_NOW - $2))"
+}
+assert_soul_notice() { # <label> <expected detail>
+  python3 - "$tmp/stdout" "$2" <<'PY' || { cat "$tmp/stdout" >&2; fail "$1: wrong soul_drift notice"; }
+import json, re, sys
+d = json.load(open(sys.argv[1]))
+assert d["status"] == "healthy", d["status"]
+assert [(f["level"], f["code"], f["detail"]) for f in d["faults"]] == [("P2", "soul_drift", sys.argv[2])], d["faults"]
+assert not re.search(r"SHA-256|\b[0-9a-f]{12}\b", d["faults"][0]["detail"]), d["faults"]
+PY
+}
+assert_one_p1_push() { # <code>
+  [ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3413-$1: expected exit 1 (got $rc)"; }
+  python3 - "$FAKE_STATE/alerts.jsonl" "$1" <<'PY' || { cat "$FAKE_STATE/alerts.jsonl" >&2; fail "3413-$1: expected exactly 1 P1 push"; }
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1])]
+assert [(r["event"], r["level"], r["code"]) for r in rows] == [("alert", "P1", sys.argv[2])], rows
+PY
+}
+
+# 1. Source newer + --auto-heal: synced, mode kept, no temp file, healthy, no push and no issue.
+soul_config '{"github_repo": "example/ops", "github_labels": ["P1", "support-bot-health"]}'
+soul_drift_fixture 100 200
+run_check --auto-heal --alert --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3413-sync: expected exit 0 (got $rc)"; }
+cmp -s "$FAKE_STATE/soul/src.md" "$FAKE_STATE/soul/dst.md" || fail "3413-sync: source not copied to installed"
+[ "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$FAKE_STATE/soul/dst.md")" = 0o640 ] || fail "3413-sync: installed file mode changed"
+[ "$(find "$FAKE_STATE/soul" -type f | wc -l | tr -d ' ')" = 2 ] || fail "3413-sync: temp file left behind"
+python3 - "$tmp/stdout" <<'PY' || { cat "$tmp/stdout" >&2; fail "3413-sync: expected one ok healed check"; }
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["faults"] == [], d["faults"]
+assert [(c["level"], c["detail"]) for c in d["checks"]] == [("ok", "project-b-soul: healed: synced from newer repo source")], d["checks"]
+PY
+[ ! -s "$FAKE_STATE/alerts.jsonl" ] || fail "3413-sync: alert.command called"
+if grep -q '^issue create ' "$FAKE_STATE/gh.log"; then fail "3413-sync: opened an issue"; fi
+
+# 2. Source newer without --auto-heal: read only, P2 notice.
+soul_drift_fixture 100 200
+run_check --json
+[ "$rc" = 0 ] || fail "3413-readonly: expected exit 0 (got $rc)"
+grep -Fxq 'owner edited rules' "$FAKE_STATE/soul/dst.md" || fail "3413-readonly: installed changed without --auto-heal"
+assert_soul_notice 3413-readonly "project-b-soul: repo bot rules are newer than the installed copy (auto-heal syncs them; no owner action needed)"
+
+# 3. Installed newer, or the same age: never overwritten, P2 plain text, no push, one GitHub issue across runs.
+for ages in "200 100" "100 100"; do
+  soul_drift_fixture "${ages% *}" "${ages#* }"
+  run_check --auto-heal --alert --json
+  [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3413-local ($ages): expected exit 0 (got $rc)"; }
+  assert_soul_notice "3413-local ($ages)" "project-b-soul: local bot rules differ from repo source (sync via PR; no owner action needed)"
+  run_check --auto-heal --alert --json
+  grep -Fxq 'owner edited rules' "$FAKE_STATE/soul/dst.md" || fail "3413-local ($ages): installed rules overwritten"
+  [ ! -s "$FAKE_STATE/alerts.jsonl" ] || { cat "$FAKE_STATE/alerts.jsonl" >&2; fail "3413-local ($ages): alert.command called"; }
+  [ "$(grep -c '^issue create ' "$FAKE_STATE/gh.log")" = 1 ] || { cat "$FAKE_STATE/gh.log" >&2; fail "3413-local ($ages): expected 1 ops issue"; }
+  grep -Fq -- '--label P2' "$FAKE_STATE/gh.log" || fail "3413-local ($ages): ops issue not labeled P2"
+  if grep -Fq -- '--label P1' "$FAKE_STATE/gh.log"; then fail "3413-local ($ages): ops issue labeled P1"; fi
+done
+run_check --check
+[ "$rc" = 0 ] || fail "3413-local: --check exits $rc on P2"
+[ ! -s "$tmp/stdout" ] || fail "3413-local: --check printed a P2 notice"
+
+# 4. Drift cleared by a PR: the ops issue closes, still no owner push.
+cp "$FAKE_STATE/soul/dst.md" "$FAKE_STATE/soul/src.md"
+run_check --auto-heal --alert --json
+[ "$(grep -c '^issue close ' "$FAKE_STATE/gh.log")" = 1 ] || fail "3413-cleared: ops issue not closed"
+[ ! -s "$FAKE_STATE/alerts.jsonl" ] || fail "3413-cleared: recovery pushed to alert.command"
+
+# 5. State written before this change (drift already pushed as P1): no RECOVERED push while drifted or after.
+soul_config '{}'
+soul_drift_fixture 200 100
+python3 - "$tmp/state/state.json" <<'PY'
+import hashlib, json, sys
+fp = hashlib.sha256(b"test-host:soul:project-b-soul:soul_drift").hexdigest()[:16]
+entry = {"fingerprint": fp, "host": "test-host", "kind": "soul", "target": "project-b-soul", "code": "soul_drift",
+         "level": "P1", "alerted": True, "push_alerted": True, "github_issue": None}
+json.dump({"schema": 1, "heal_attempts": {}, "active": {fp: entry}}, open(sys.argv[1], "w"))
+PY
+run_check --auto-heal --alert --json
+[ ! -s "$FAKE_STATE/alerts.jsonl" ] || { cat "$FAKE_STATE/alerts.jsonl" >&2; fail "3413-legacy: pushed a recovery for persisting drift"; }
+cp "$FAKE_STATE/soul/dst.md" "$FAKE_STATE/soul/src.md"
+run_check --auto-heal --alert --json
+[ ! -s "$FAKE_STATE/alerts.jsonl" ] || fail "3413-legacy: pushed a recovery after drift cleared"
+python3 -c 'import json, sys; assert json.load(open(sys.argv[1]))["active"] == {}' "$tmp/state/state.json" || fail "3413-legacy: state not cleared"
+
+# 6. Negative paths: a missing or unreadable SOUL.md is still P1 and still pushed.
+soul_drift_fixture 100 200
+rm "$FAKE_STATE/soul/dst.md"
+run_check --auto-heal --alert --json
+assert_one_p1_push soul_missing_installed
+[ ! -e "$FAKE_STATE/soul/dst.md" ] || fail "3413-soul_missing_installed: file created"
+if [ "$(id -u)" != 0 ]; then
+  soul_drift_fixture 100 200
+  chmod 000 "$FAKE_STATE/soul/dst.md"
+  run_check --auto-heal --alert --json
+  assert_one_p1_push soul_unreadable
+
+  # A sync that cannot write keeps the installed file and stays P2.
+  soul_drift_fixture 100 200
+  chmod 500 "$FAKE_STATE/soul"
+  run_check --auto-heal --alert --json
+  chmod 700 "$FAKE_STATE/soul"
+  [ "$rc" = 0 ] || fail "3413-sync-fail: expected exit 0 (got $rc)"
+  assert_soul_notice 3413-sync-fail "project-b-soul: repo bot rules are newer but syncing the installed copy failed (Permission denied)"
+  grep -Fxq 'owner edited rules' "$FAKE_STATE/soul/dst.md" || fail "3413-sync-fail: installed changed"
+  [ ! -s "$FAKE_STATE/alerts.jsonl" ] || fail "3413-sync-fail: alert.command called"
+fi
+
+# 7. A dead LaunchAgent whose heal fails pushes P1; the P2 drift in the same run is reported but not pushed.
+soul_drift_fixture 200 100
+: > "$FAKE_STATE/bootstrap.fail"
+: > "$FAKE_STATE/plists/com.example.project-b.relay.plist"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "launchagents": [
+    {"label": "com.example.project-b.relay", "plist": "$FAKE_STATE/plists/com.example.project-b.relay.plist", "require_running": true}
+  ],
+  "soul_files": [
+    {"name": "project-b-soul", "installed": "$FAKE_STATE/soul/dst.md", "source": "$FAKE_STATE/soul/src.md"}
+  ]
+}
+EOF
+run_check --auto-heal --alert --json
+assert_one_p1_push unloaded
+grep -Fq '"code": "soul_drift"' "$tmp/stdout" || fail "3413-mixed: P2 drift missing from report"
+no_leak soul-drift
+
 # --- AI quota checks, bounded auto-pause, expired pause cleanup, corrupt file fail-closed, and alert dedupe (#3074).
 export SUPPORT_BOT_HEALTH_USAGE_GATE="$tmp/bin/usage-gate"
 export USAGE_GATE_RUNTIME_PAUSES="$tmp/state/usage-gate-runtime-pauses.json"

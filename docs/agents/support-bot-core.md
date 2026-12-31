@@ -269,9 +269,9 @@ Alerting does not depend on Elon or local SMTP.
 * The last `50` lines (configurable via `tail_lines`, capped at the last 256 KiB even from a saved offset) of each log file after its saved recovery byte offset for fatal patterns (`pass failed`, `no_sender_terminal`, `password authentication failed`, `returned error: 401`, `alert mail failed`, `operator_not_configured`, `Send authorization required`) and staleness beyond `max_age_seconds`. Saved cursors snap to the last complete newline boundary and reset cleanly to `0` on log truncation or inode rotation. Raw log lines are never printed.
 * Required Orca sender terminals appear in `orca terminal list --json`.
 * Required macOS Keychain service names exist via `security find-generic-password -s <service>` without `-w` or `-g` (presence only, output discarded).
-* Configured `SOUL.md` files match their repo source SHA-256 (reports drift using 12-char hash prefixes only).
+* Configured `SOUL.md` files match their repo source. A missing or unreadable file is `P1`. Different content (`soul_drift`) is an internal `P2` notice in plain words, without hashes (see Bot rule drift below).
 
-Exit `0` when all checks pass (or `--if-configured` with no config file), `1` when any P0/P1 fault remains after optional `--auto-heal`, and `2` on usage or config error.
+Exit `0` when no P0/P1 fault remains (a `P2` notice alone keeps exit `0` and status `healthy`, and so does `--if-configured` with no config file), `1` when any P0/P1 fault remains after optional `--auto-heal`, and `2` on usage or config error.
 
 ### Bounded auto-heal vs escalate
 
@@ -280,8 +280,19 @@ With `--auto-heal`, each recoverable fault fingerprint gets at most 1 attempt ac
 * Unloaded required plist: `launchctl bootstrap` once.
 * Loaded but stopped required plist: `launchctl kickstart -k` once.
 * Missing sender terminal or `no_sender_terminal`: `orca terminal create --keep-open` (if missing) and `launchctl kickstart -k` once. When the terminal is already present and the LaunchAgent is already running, kickstart is skipped. Only after the post-heal re-check verifies the terminal is present, the LaunchAgent is healthy, and no newer `no_sender_terminal` line was appended does state record the snapped log byte offset and `recovered_at` timestamp (per-pattern when another fatal error co-occurs in the same log). For out-of-band terminal restores on `--auto-heal` or `--alert` runs, `was_absent` and prior terminal handles are preserved across non-clearing runs until the LaunchAgent is healthy and no newer error arrives.
-* Auth and non-recoverable faults (`returned error: 401`, `password authentication failed`, missing Keychain send token, `operator_not_configured`, `Send authorization required`, `SOUL.md` drift, log staleness): marked `escalate` and never retried. Generic success lines (such as `poll ok` or `pass completed`) never clear escalate-only fatal errors. After manual recovery of an escalate-only log fault, run `script/support-bot-health.sh --ack-log <name>` (alias `--mark-recovered <name>`) to record the verified newline-snapped byte offset and `recovered_at` timestamp in state; any new fatal line appended afterward fires `P1` immediately. Read-only runs (`--json`, `--check`, default) never mutate state.
+* Auth and non-recoverable faults (`returned error: 401`, `password authentication failed`, missing Keychain send token, `operator_not_configured`, `Send authorization required`, missing or unreadable `SOUL.md`, log staleness): marked `escalate` and never retried. Generic success lines (such as `poll ok` or `pass completed`) never clear escalate-only fatal errors. After manual recovery of an escalate-only log fault, run `script/support-bot-health.sh --ack-log <name>` (alias `--mark-recovered <name>`) to record the verified newline-snapped byte offset and `recovered_at` timestamp in state; any new fatal line appended afterward fires `P1` immediately. Read-only runs (`--json`, `--check`, default) never mutate state.
 * Any fault whose fingerprint already appears in `heal_attempts` is reported as `escalate` so neither cron nor `script/fleet-health-check.sh` repeats the heal.
+
+### Bot rule drift (`soul_drift`)
+
+The file modification times decide what happens when the installed `SOUL.md` differs from its repo source:
+
+* Source strictly newer, with `--auto-heal`: the source atomically replaces the installed file (file mode kept) and the check reports `ok` with `healed: synced from newer repo source`. Without `--auto-heal`, or when the write fails, it stays a `P2` notice.
+* Installed newer or the same age: the installed file is never overwritten, so a rule edit the owner asked the bot to make survives. It stays a `P2` notice until the edit reaches the repo by PR.
+
+Bring an installed edit into the repo source soon. Git sets the source time at checkout, so a later pull that changes the source file makes it newer, and the next `--auto-heal` run replaces the installed edit.
+
+A `soul_drift` notice never calls `alert.command`, neither for the alert nor for the recovery. It appears in the JSON `faults` list, in the `support_bots` row of `script/fleet-health-check.sh`, and with `--alert` as 1 GitHub issue in `alert.github_repo` (a configured `P1` label becomes `P2`), closed when the drift clears.
 
 ### Direct owner alerting
 
@@ -291,7 +302,7 @@ With `--alert`, state is stored in `${XDG_STATE_HOME:-~/.local/state}/agent-team
 * Repeated runs with the same active fault do not re-alert.
 * When the fault clears, 1 recovery notice is sent, the GitHub issue is closed if present, and the fingerprint is removed from state.
 
-`script/fleet-health-check.sh` calls `script/support-bot-health.sh` when the config file exists on a host (gracefully skipped when absent) and folds any non-`ai_quota` P1 fault into `support_bots`. `script/fleet-health-heal.sh support_bots` runs `--auto-heal` only when at least one recoverable fault is present (`escalate` faults never trigger heal).
+`script/fleet-health-check.sh` calls `script/support-bot-health.sh` when the config file exists on a host (gracefully skipped when absent) and folds any non-`ai_quota` fault or `P2` notice into `support_bots`. `script/fleet-health-heal.sh support_bots` runs `--auto-heal` only when at least one recoverable fault is present (`escalate` faults never trigger heal).
 
 ### AI quota health check and runtime auto-pause
 
