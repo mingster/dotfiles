@@ -9472,21 +9472,36 @@ def ui_sweep(repo, pr_row, issue_of=None):
 
 # Low-risk fast-ship (#3331): shared fail-closed predicate for fleet-watch.py and ship.sh.
 # High-risk paths ALWAYS keep mandatory independent qa-sdet (and secops-finops when applicable) Verdict.
+_LOW_RISK_FORBIDDEN_TOKENS = frozenset((
+    'auth', 'authn', 'authz', 'oauth', 'login', 'logins', 'signin', 'session', 'sessions',
+    'security', 'permission', 'permissions', 'rbac', 'acl',
+    'tenant', 'tenants', 'tenancy', 'rls', 'cors', 'csrf', 'jwt', 'jwts', 'token', 'tokens',
+    'webhook', 'webhooks',
+    'money', 'payment', 'payments', 'stripe', 'wallet', 'wallets', 'ledger', 'ledgers',
+    'billing', 'subscription', 'subscriptions', 'payout', 'payouts',
+    'refund', 'refunds', 'invoice', 'invoices', 'pricing',
+    'deploy', 'deploys', 'deployment', 'deployments', 'prod', 'production',
+    'rollback', 'rollbacks', 'dockerfile',
+    'prisma', 'migration', 'migrations', 'schema', 'schemas',
+    'secret', 'secrets', 'credential', 'credentials',
+))
 _LOW_RISK_FORBIDDEN_RE = re.compile(
-    r'(?:^|[^a-z0-9])(?:'
-    r'auth|authn|authz|oauth|login|sign-?in|session|security|permissions?|rbac|acl'
-    r'|tenant|tenancy|multi-?tenant|rls|cors|csrf|jwt|token|webhooks?'
-    r'|money|payment|payments|stripe|wallet|ledger|billing|subscription|payout|refund|invoice|pricing'
-    r'|deploy|prod|production|rollback|dockerfile|docker-compose'
-    r')(?:[^a-z0-9]|$)'
-    r'|(?:^|/)prisma/|\.prisma$|(?:^|/)migrations?/|\.sql$'
+    r'(?:^|/)prisma/|\.prisma$|(?:^|/)migrations?/|\.sql$'
     r'|(?:^|/)api/|(?:^|/)routes?/|(?:^|/)route\.[cm]?[jt]sx?$'
     r'|(?:^|/)(?:ios|android)/|\.(?:swift|kt|kts|java|storyboard|xib|xcstrings|pbxproj)$|\.xcassets/'
     r'|(?:^|/)(?:\.claude|\.agents|\.github|\.orca|deploy|infra|terraform|k8s|helm|docker)/'
+    r'|(?:^|/)docker-compose(?:\.[^/]*)?$'
     r'|(?:^|/)(?:CLAUDE|AGENTS)\.md$'
     r'|(?:^|/)(?:money-paths|protected-paths)\.sh$',
     re.I,
 )
+_CAMEL_BOUNDARY_RE = re.compile(r'([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])')
+
+
+def _low_risk_path_tokens(path):
+    """Lowercase tokens from path split on both non-alphanumeric separators and camelCase boundaries."""
+    split_camel = _CAMEL_BOUNDARY_RE.sub(lambda m: (m.group(1) or m.group(3)) + '_' + (m.group(2) or m.group(4)), path)
+    return [tok for tok in re.split(r'[^a-z0-9]+', split_camel.lower()) if tok]
 _LOW_RISK_MD_RE = re.compile(r'\.mdx?$', re.I)
 _LOW_RISK_DOCS_RE = re.compile(
     r'^docs/.+\.(?:md|mdx|txt|rst|adoc|json|svg|png|jpe?g|webp|gif)$', re.I,
@@ -9538,6 +9553,7 @@ def low_risk_high_risk_path(path):
         tier.is_protected(path)
         or _DOTFILES_M_PROTECTED.match(path)
         or _LOW_RISK_FORBIDDEN_RE.search(path)
+        or any(tok in _LOW_RISK_FORBIDDEN_TOKENS for tok in _low_risk_path_tokens(path))
     )
 
 
@@ -10461,7 +10477,7 @@ def _repo_checks_workspace(repo_root):
     return os.path.expanduser(os.path.join('~', 'orca', 'workspaces', name))
 
 
-HEAD_CHECKS_IN_FLIGHT_TTL = 1800  # suppress duplicate head-checks launches for same (pr, head) (#3331)
+HEAD_CHECKS_IN_FLIGHT_TTL = 600  # suppress duplicate head-checks launches for same (pr, head) (#3331)
 
 
 def head_checks_lock_live(repo_root, lock_live=None):

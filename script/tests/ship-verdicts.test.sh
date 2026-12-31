@@ -980,7 +980,11 @@ lr_case '[{"filename":"web/src/locales/en.json","additions":2,"deletions":1}]' \
   antigravity/gemini-helium-high "Review: PASS head=@HEAD@ model=opus" 0 M refuse \
   "low_risk_fast_ship rejects locales copy PR without Checks: PASS receipt" \
   "missing Verdict comment"
-for hr_path in src/lib/auth/session.ts src/lib/payments/charge.ts web/src/app/api/orders/route.ts prisma/schema.prisma deploy/prod.sh; do
+for hr_path in src/lib/auth/session.ts src/lib/authService.ts src/lib/payments/charge.ts \
+    src/lib/refunds/process.ts src/lib/invoices/create.ts src/lib/processRefund.ts \
+    src/lib/sessions/store.ts src/lib/tokens/verify.ts src/lib/tenants/isolation.ts \
+    web/src/locales/en/invoices.json web/src/locales/en/refunds.json \
+    web/src/app/api/orders/route.ts prisma/schema.prisma deploy/prod.sh; do
   lr_case "$(jq -nc --arg p "$hr_path" '[{"filename":"web/src/locales/en.json","additions":1,"deletions":0},{"filename":$p,"additions":2,"deletions":1}]')" \
     antigravity/gemini-helium-high "Review: PASS head=@HEAD@ model=opus" 1 S refuse \
     "high-risk path $hr_path in size:S PR still requires Verdict: PASS" \

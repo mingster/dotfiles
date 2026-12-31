@@ -1411,9 +1411,10 @@ sys.exit(1)
 ' "$ship_dir/fleet-watch.py" "$size" "$files_money" <<<"$info"
 }
 
-# True when any changed path (old names included) is a high-risk path that must keep mandatory qa-sdet Verdict
-# on size:S (#3331). Owner-only paths still pass through to step 5 so check_owner_only_paths reports the owner gate.
-size_s_has_high_risk_path() {
+# Exit 3 ONLY when every non-owner-only changed path (old names included) is confirmed not high-risk (#3331).
+# Any other exit (missing fleet-watch.py, Python error, or a high-risk hit) fails closed so size:S keeps Verdict.
+# Owner-only paths still pass through to step 5 so check_owner_only_paths reports the owner gate.
+size_s_paths_safe() {
   local non_owner='[]' f
   [ -f "$ship_dir/fleet-watch.py" ] || return 1
   while IFS= read -r f; do
@@ -1421,13 +1422,17 @@ size_s_has_high_risk_path() {
     owner_only_path "$f" && continue
     non_owner=$(jq -c --arg p "$f" '. + [$p]' <<<"$non_owner")
   done < <(jq -r '.[]' <<<"$files_money")
-  [ "$non_owner" != '[]' ] || return 1
+  [ "$non_owner" != '[]' ] || return 3
   python3 - "$ship_dir/fleet-watch.py" "$non_owner" <<'PY'
 import importlib.util, json, sys
-spec = importlib.util.spec_from_file_location("fleet_watch", sys.argv[1])
-fw = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(fw)
-sys.exit(0 if any(fw.low_risk_high_risk_path(p) for p in json.loads(sys.argv[2])) else 1)
+try:
+    spec = importlib.util.spec_from_file_location("fleet_watch", sys.argv[1])
+    fw = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fw)
+    high = any(fw.low_risk_high_risk_path(p) for p in json.loads(sys.argv[2]))
+except Exception:
+    high = True
+sys.exit(0 if high else 3)
 PY
 }
 
@@ -1528,9 +1533,13 @@ else
     tier=$(jq -s . <<<"$file_pages" | python3 "$ship_dir/pr-tier.py") || tier=2
     if [ "$tier" = 0 ]; then lane=docs; echo "ship: tier 0 (tests and docs only), Review PASS and green Checks at the head"; fi
   fi
-  # size:S (#2259): every closing issue is size:S and touches no high-risk path (#3331).
-  if [ "$lane" = verdict ] && [ "$(closing_issue_size)" = S ] && ! size_s_has_high_risk_path; then
-    lane=small; echo "ship: size:S (#2259), Review PASS and green Checks at the head"
+  # size:S (#2259): every closing issue is size:S and confirmed to touch no high-risk path (exit 3, fail-closed, #3331).
+  if [ "$lane" = verdict ] && [ "$(closing_issue_size)" = S ]; then
+    size_s_rc=0
+    size_s_paths_safe || size_s_rc=$?
+    if [ "$size_s_rc" -eq 3 ]; then
+      lane=small; echo "ship: size:S (#2259), Review PASS and green Checks at the head"
+    fi
   fi
   # Non-protected dotfiles size:M: the cold Review PASS already read the same diff a qa verifier would, so no second review.
   if [ "$lane" = verdict ] && dotfiles_m_lane; then

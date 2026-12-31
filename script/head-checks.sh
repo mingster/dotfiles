@@ -22,6 +22,7 @@
 # HEAD_CHECKS_NM_CACHE=0 turns off the node_modules cache, which is keyed by the sha256 of the app dir's bun.lock.
 # HEAD_CHECKS_DB_TIMEOUT_MS (default 15000): the per-test timeout `bun test` gets in a database step, instead of Bun's own 5000 (#2897).
 # HEAD_CHECKS_DB_SLOTS (default 2): how many checkouts on the database host take database steps at the same time (#3039).
+# HEAD_CHECKS_FORCE_RECHECK=1: allow re-checking a PR head that already has Checks: PASS when main moved past the prior receipt (#3331).
 set -euo pipefail
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # Step output is arbitrary bytes. BSD sed aborts with "illegal byte sequence" when the locale cannot read them (#1633).
@@ -302,9 +303,8 @@ finish() {
   set +e
   [ -z "$db_lock" ] || rm -rf "$db_lock"
   [ -z "$browser_lock" ] || rm -rf "$browser_lock"
-  [ -z "$head_lock" ] || rm -rf "$head_lock"
-  [ -z "$refused" ] || { [ -z "$worktree" ] || checks_remove "$worktree"; rm -f "$log" "$receipt"; exit 1; }
-  [ -z "$dedup_skip" ] || { [ -z "$worktree" ] || checks_remove "$worktree"; rm -f "$log" "$receipt"; exit 0; }
+  [ -z "$refused" ] || { [ -z "$head_lock" ] || rm -rf "$head_lock"; [ -z "$worktree" ] || checks_remove "$worktree"; rm -f "$log" "$receipt"; exit 1; }
+  [ -z "$dedup_skip" ] || { [ -z "$head_lock" ] || rm -rf "$head_lock"; [ -z "$worktree" ] || checks_remove "$worktree"; rm -f "$log" "$receipt"; exit 0; }
   printf '\nTotal: %ss\n' "$SECONDS" >> "$log"
   [ "$status" -ne 0 ] || result=PASS
   # A broken gate gets one deduped `red gate: <tool>` issue; the receipt names it so the PR waits on it (#1746).
@@ -420,6 +420,7 @@ sys.stdout.write(text)
       fi
     fi
   fi
+  [ -z "$head_lock" ] || rm -rf "$head_lock"
   rm -f "$log" "$receipt"
   [ -z "$changed" ] || rm -f "$changed" "$changed.unchecked"
   # Last, so a slow delete never holds back the verdict. A run killed in here is swept by the next one.
@@ -644,7 +645,7 @@ mkdir -p "$HOME/orca/workspaces/$name"
 refused=1
 if [ -n "$pr" ]; then
   if pr_already_has_checks_pass "${info:-}" "$sha" "$main_sha"; then
-    echo "head-checks: PR #$pr head ${sha:0:12} already has Checks: PASS; skipping duplicate run" >&2
+    echo "head-checks: PR #$pr head ${sha:0:12} already has Checks: PASS; skipping duplicate run (set HEAD_CHECKS_FORCE_RECHECK=1 after main moves to re-check)" >&2
     refused=""
     dedup_skip=1
     exit 0
