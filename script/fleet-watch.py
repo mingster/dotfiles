@@ -16145,6 +16145,29 @@ def pr_needs_browser(repo, pr_row):
     return False
 
 
+def _verifier_green_checks_instructions(
+    head, prior_fail=None, multiline=True, post_verdict_cmd='script/post-verdict.sh --ship',
+):
+    """Concise 3-step Verify guidance for qa-sdet when GitHub Checks are green at head (#3412)."""
+    if prior_fail:
+        status_note = 'GitHub Checks are green and Review is green at head %s.' % head
+        step1 = '1. Check only the prior FAIL items and git diff %s..%s.' % (prior_fail[0], head)
+        target = 'those fixes'
+    else:
+        status_note = 'GitHub Checks are green at head %s.' % head
+        step1 = '1. Read the diff.'
+        target = 'the changed behavior'
+    parts = (
+        '%s Do not re-run full existing test suites already proven green by Checks: PASS at this head SHA.'
+        % status_note,
+        step1,
+        '2. Run targeted adversarial edge-case, concurrency, or live user-flow probes for %s '
+        '(and any new or changed test file only if needed).' % target,
+        '3. Post the Verdict via %s (on PASS or PASS+NOTES; omit --ship on FAIL).' % post_verdict_cmd,
+    )
+    return ('\n' if multiline else ' ').join(parts)
+
+
 def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standing=False):
     number = pr_row['number']
     head = pr_row.get('headRefOid') or ''
@@ -16173,18 +16196,9 @@ def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standi
             )
             if findings:
                 scope_line += '\n\nPrior FAIL items from head %s:\n%s' % (last_head, findings)
-            verify = (
-                'GitHub Checks are green and Review is green at head %s. Check only the prior FAIL items and git diff %s..%s.'
-                % (head, last_head, head)
-            )
         else:
             scope_line = ''
-            verify = (
-                'GitHub Checks are green at head %s. Review the diff and run the live checks this brief names.'
-                % head
-            )
-        if checks_local_applies(root):
-            verify += '\nbash script/checks-local.sh 2>&1 | tail -40'
+        verify = _verifier_green_checks_instructions(head, prior_fail=prior_fail, multiline=True)
         extra_scope = ('\n\n%s' % scope_line) if scope_line else ''
         text = (
             'Refs %s#%s%s\n\n'
@@ -17274,16 +17288,15 @@ def trial_fresh_housekeeping(state, open_prs, now):
 def standing_prompt(repo, pr_row, builder, root, dispatch_id, final):
     number, head = pr_row['number'], pr_row.get('headRefOid') or ''
     who = ('The builder is agent=%s model=%s. Use a different family.' % builder) if builder else 'The builder was not recorded.'
-    verify = 'GitHub Checks are green at head %s. Review the diff and run the live checks the PR names.' % head
     prior_fail = prior_verdict_fail(pr_row)
-    if prior_fail:
-        verify = 'Re-verify after a fix: check only the prior FAIL items and git diff %s..%s.' % (prior_fail[0], head)
-    elif checks_local_applies(root):
-        verify += ' Run: bash script/checks-local.sh 2>&1 | tail -40.'
+    post_cmd = 'script/post-verdict.sh --verifier %s --ship' % dispatch_id
+    verify = _verifier_green_checks_instructions(
+        head, prior_fail=prior_fail, multiline=False, post_verdict_cmd=post_cmd,
+    )
     text = (
         'Next PR to verify. Refs %s#%s. headRefOid %s. %s First run: git fetch origin pull/%s/head && git checkout --detach %s. '
-        '## Verify: %s Then post the Verdict: script/post-verdict.sh --verifier %s (add --ship on a PASS or PASS+NOTES). Stay at this prompt and do not send worker_done.'
-    ) % (repo, number, head, who, number, head, verify, dispatch_id)
+        '## Verify: %s Stay at this prompt and do not send worker_done.'
+    ) % (repo, number, head, who, number, head, verify)
     if final:
         text += (' This is your last PR: after posting the Verdict run orca worktree set --worktree active '
                  '--workspace-status completed and send worker_done.')

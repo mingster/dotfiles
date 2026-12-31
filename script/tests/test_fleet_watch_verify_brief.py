@@ -77,30 +77,96 @@ class VerifyBrief(unittest.TestCase):
         path.write_text(text, encoding='utf-8')
         return str(path)
 
-    def verifier_text(self, root, row):
-        return Path(fw.build_babysit_spec(REPO, row, 'verifier', ('claude', 'opus'), str(root))).read_text(encoding='utf-8')
+    def verifier_text(self, root, row, standing=False):
+        return Path(
+            fw.build_babysit_spec(REPO, row, 'verifier', ('claude', 'opus'), str(root), standing=standing)
+        ).read_text(encoding='utf-8')
 
-    def lint(self, text):
-        return subprocess.run(['bash', str(LINT), self._write(text)], capture_output=True, text=True)
+    def lint(self, text, repo_dir=None):
+        cmd = ['bash', str(LINT), self._write(text)]
+        if repo_dir is not None:
+            cmd.append(str(repo_dir))
+        return subprocess.run(cmd, capture_output=True, text=True)
 
-    def test_verifier_runs_checks_local_only_when_the_repo_has_it(self):
-        fresh = {'number': 4, 'headRefOid': HEAD}
+    def test_verifier_omits_checks_local_and_focuses_on_diff_and_probes_when_checks_green(self):
+        fresh = {
+            'number': 4,
+            'headRefOid': HEAD,
+            'comments': [{'body': 'Checks: PASS head=%s' % HEAD}],
+        }
         refail = {
             'number': 4,
             'headRefOid': HEAD,
-            'comments': [{'body': 'Verdict: FAIL head=%s\n- item one' % ('b' * 40)}],
+            'comments': [
+                {'body': 'Verdict: FAIL head=%s\n- item one' % ('b' * 40)},
+                {'body': 'Checks: PASS head=%s' % HEAD},
+            ],
+        }
+        for standing in (False, True):
+            for row in (fresh, refail):
+                for root in (self.present, self.absent):
+                    text = self.verifier_text(root, row, standing=standing)
+                    body = verify_body(text)
+                    self.assertNotIn('checks-local.sh', text)
+                    self.assertNotIn('check-pr-body.sh', text)
+                    self.assertNotIn('gh pr create', text)
+                    self.assertIn('Role: qa-sdet', text)
+                    self.assertIn('GitHub Checks are green', body)
+                    self.assertIn('Do not re-run full existing test suites already proven green by Checks: PASS', body)
+                    self.assertIn('1. ', body)
+                    self.assertIn('2. Run targeted adversarial edge-case, concurrency, or live user-flow probes', body)
+                    self.assertIn('3. Post the Verdict via script/post-verdict.sh --ship', body)
+                    lint = self.lint(text, repo_dir=root)
+                    self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
+
+    def test_standing_prompt_omits_checks_local_and_keeps_three_step_guidance(self):
+        fresh = {
+            'number': 4,
+            'headRefOid': HEAD,
+            'comments': [{'body': 'Checks: PASS head=%s' % HEAD}],
+        }
+        refail = {
+            'number': 4,
+            'headRefOid': HEAD,
+            'comments': [
+                {'body': 'Verdict: FAIL head=%s\n- item one' % ('b' * 40)},
+                {'body': 'Checks: PASS head=%s' % HEAD},
+            ],
         }
         for row in (fresh, refail):
-            present = self.verifier_text(self.present, row)
-            self.assertIn('bash script/checks-local.sh 2>&1 | tail -40', verify_body(present))
-            self.assertIn('Role: qa-sdet', present)
-            lint = self.lint(present)
-            self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
-            absent = self.verifier_text(self.absent, row)
-            self.assertNotIn('checks-local.sh', absent)
-            self.assertIn('GitHub Checks', verify_body(absent))
-            lint = self.lint(absent)
-            self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
+            for root in (self.present, self.absent):
+                prompt = fw.standing_prompt(REPO, row, ('claude', 'opus'), str(root), 'ctx_s1', final=False)
+                self.assertNotIn('\n', prompt)
+                self.assertNotIn('checks-local.sh', prompt)
+                self.assertIn('GitHub Checks are green', prompt)
+                self.assertIn('Do not re-run full existing test suites already proven green by Checks: PASS', prompt)
+                self.assertIn('2. Run targeted adversarial edge-case, concurrency, or live user-flow probes', prompt)
+                self.assertIn('script/post-verdict.sh --verifier ctx_s1 --ship', prompt)
+
+    def test_brief_lint_still_rejects_verify_brief_missing_verdict_or_green_checks(self):
+        no_verdict = (
+            'Refs %s#4\nType: verify\n\n'
+            'Role: qa-sdet. Check this PR.\n\n'
+            '## Acceptance\n- [ ] checked\n\n'
+            '## Out of scope\nNone.\n\n'
+            '## Allowed files\nNone\n\n'
+            '## Verify\nGitHub Checks are green at head %s.\n'
+        ) % (REPO, HEAD)
+        lint = self.lint(no_verdict, repo_dir=self.present)
+        self.assertNotEqual(lint.returncode, 0)
+        self.assertIn('post-verdict.sh', lint.stdout + lint.stderr)
+
+        no_green = (
+            'Refs %s#4\nType: verify\n\n'
+            'Role: qa-sdet. Post with script/post-verdict.sh --ship.\n\n'
+            '## Acceptance\n- [ ] checked\n\n'
+            '## Out of scope\nNone.\n\n'
+            '## Allowed files\nNone\n\n'
+            '## Verify\nRead the diff and run probes.\n'
+        ) % REPO
+        lint = self.lint(no_green, repo_dir=self.present)
+        self.assertNotEqual(lint.returncode, 0)
+        self.assertIn('checks-local.sh', lint.stdout + lint.stderr)
 
     def test_babysit_rework_names_checks_local_only_when_the_repo_has_it(self):
         row = {'number': 4, 'headRefOid': HEAD, 'files': [{'path': 'script/x.sh'}]}
