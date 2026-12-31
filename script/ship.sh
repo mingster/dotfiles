@@ -266,15 +266,27 @@ post_merge_schema_hook() { # <pr> <merge sha> <head sha> <changed files json>
   rm -f "$tmp"
 }
 
-# GitHub closes the issues but keeps their labels, so a merge takes status:進行中 off each one (#3059). A failure only warns.
+# GitHub closes the issues but keeps their labels, so a merge moves each closing issue carrying
+# status:進行中 to closed through issue_state.py (#3059, #3393). Issues without status:進行中 are
+# skipped quietly. A failure only warns and never fails the merge.
 clear_in_progress_after_merge() { # <refs, one #n or owner/repo#n per line>
-  local ref issue_repo
+  local ref issue_repo issue_num issue_json has_in_progress err
   while IFS= read -r ref; do
     [ -n "$ref" ] || continue
     issue_repo=${ref%#*}
     issue_repo=${issue_repo:-$repo}
-    gh issue edit "${ref##*#}" --repo "$issue_repo" --remove-label 'status:進行中' >/dev/null 2>&1 </dev/null \
-      || echo "ship: could not remove status:進行中 from $issue_repo#${ref##*#}" >&2
+    issue_num=${ref##*#}
+    if ! issue_json=$(bash "$gh_rest" get-issue --repo "$issue_repo" --number "$issue_num" 2>/dev/null) \
+      || ! has_in_progress=$(jq -r 'if type == "object" and (.labels | type) == "array" then (if any(.labels[]; .name == "status:進行中") then "yes" else "no" end) else error("bad labels") end' <<<"$issue_json" 2>/dev/null); then
+      echo "ship: could not read labels for $issue_repo#$issue_num" >&2
+      continue
+    fi
+    [ "$has_in_progress" = yes ] || continue
+    if ! err=$(ISSUE_STATE_READER=rest python3 "$ship_dir/issue_state.py" move \
+      --repo "$issue_repo" --issue "$issue_num" \
+      --to closed --actor ship --reason "merged" --apply 2>&1 >/dev/null </dev/null); then
+      echo "ship: could not remove status:進行中 from $issue_repo#$issue_num${err:+: $err}" >&2
+    fi
   done <<<"$1"
 }
 repo="" pr="" dry_run=false mechanical=false verdict_from="" ship_environment=""
