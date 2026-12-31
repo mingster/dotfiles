@@ -94,7 +94,7 @@ On macOS, claude_credentials() prefers the Keychain entry over the credentials f
 falls back to a same-org peer when SSH fails; account_mismatch is set when resets_at
 disagrees with same-org peers by >3600s (#2843).
 """
-import argparse, re, json, math, os, shlex, shutil, socket, subprocess, sys, tempfile, time
+import argparse, hashlib, re, json, math, os, shlex, shutil, socket, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
@@ -272,6 +272,8 @@ def carry_account_readings(readings):
 
 
 def _orca_list():
+    if not ORCA or ORCA == "false":
+        raise RuntimeError("orca disabled")
     response = subprocess.run([ORCA, "account", "list", "--json"], capture_output=True, text=True, timeout=5)
     return json.loads(response.stdout)["result"]
 
@@ -282,93 +284,269 @@ def _rate_limited(limits):
     return "ratelimit" in status
 
 
-def _account_readings(result):
-    """({account id: reading or None}, {account id: retryAtMs in seconds}, active key, active id, {ids Orca reports rate limited})."""
+_UNSET = object()
+
+
+def _claude_keychain_service(config_dir=None):
+    """macOS Keychain service name for Claude Code credentials (scoped when config_dir is set)."""
+    if config_dir:
+        digest = hashlib.sha256(config_dir.encode("utf-8")).hexdigest()[:8]
+        return f"Claude Code-credentials-{digest}"
+    return "Claude Code-credentials"
+
+
+def _active_orca_claude_account(result=None):
+    """Active managed Orca Claude account dict (id, home, organizationUuid, email), or None."""
+    try:
+        data = _orca_list() if result is None else result
+        claude = (data or {}).get("claude") or {}
+        active_id = claude.get("activeAccountId")
+        accounts = claude.get("accounts") or []
+        if not active_id or not isinstance(accounts, list):
+            return None
+        for acct in accounts:
+            if isinstance(acct, dict) and acct.get("id") == active_id:
+                return acct
+    except Exception:
+        return None
+    return None
+
+
+def _env_claude_config_dir():
+    """Return non-default CLAUDE_CONFIG_DIR from the environment, else None."""
+    env_home = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if env_home and os.path.normpath(env_home) != os.path.normpath(os.path.join(HOME, ".claude")):
+        return env_home
+    return None
+
+
+def _reset_elapsed(limits_or_reading, now):
+    """True when a weekly resetsAt/resets_at timestamp is present and at or before now."""
+    if not isinstance(limits_or_reading, dict):
+        return False
+    resets = limits_or_reading.get("resets_at")
+    if resets is None:
+        weekly = limits_or_reading.get("weekly") or {}
+        raw = weekly.get("resetsAt")
+        resets = raw / 1000 if isinstance(raw, (int, float)) else None
+    ts = epoch(resets)
+    return ts is not None and math.isfinite(ts) and ts <= now
+
+
+def _account_readings(result, now=None):
+    """Parse Orca account list into readings, retry times, active keys, rate-limited ids,
+    inactive accounts past resetsAt, and account metadata map."""
+    now = time.time() if now is None else now
     limits = result["rateLimits"]["claude"]
     observed = limits.get("updatedAt")
     observed = observed / 1000 if isinstance(observed, (int, float)) else None
-    active_id = result["claude"].get("activeAccountId")
+    claude = result["claude"]
+    active_id = claude.get("activeAccountId")
     key = active_id or "system"
-    readings, retry = {key: _orca_weekly(limits, observed)}, {}
-    limited = {key} if _rate_limited(limits) else set()
+    acct_meta = {a["id"]: a for a in claude.get("accounts") or [] if isinstance(a, dict) and a.get("id")}
+    readings, retry, reset_eligible = {key: _orca_weekly(limits, observed)}, {}, []
+    limited = {key} if _rate_limited(limits) and not _reset_elapsed(limits, now) else set()
+    try:
+        with open(STATE + "/claude-accounts.last-good.json") as f:
+            saved_accounts = json.load(f)
+    except (OSError, ValueError):
+        saved_accounts = {}
+    if not isinstance(saved_accounts, dict):
+        saved_accounts = {}
     for other in result["rateLimits"].get("inactiveClaudeAccounts") or []:
-        if other.get("accountId"):
-            readings[other["accountId"]] = _orca_weekly(other.get("rateLimits"), observed)
-            if _rate_limited(other.get("rateLimits")):
-                limited.add(other["accountId"])
-            at = ((other.get("rateLimits") or {}).get("usageMetadata") or {}).get("retryAtMs")
-            if isinstance(at, (int, float)):
-                retry[other["accountId"]] = at / 1000
-    return readings, retry, key, active_id, limited
+        other_id = other.get("accountId")
+        if not other_id:
+            continue
+        other_limits = other.get("rateLimits") or {}
+        other_obs = other.get("updatedAt") or other_limits.get("updatedAt")
+        other_obs = other_obs / 1000 if isinstance(other_obs, (int, float)) else observed
+        meta = acct_meta.get(other_id) or {}
+        failure_kind = (other_limits.get("usageMetadata") or {}).get("failureKind")
+        saved_entry = saved_accounts.get(other_id) if isinstance(saved_accounts.get(other_id), dict) else None
+        if _reset_elapsed(other_limits, now):
+            weekly = other_limits.get("weekly") or {}
+            raw_reset = weekly.get("resetsAt")
+            reset_eligible.append({
+                "id": other_id,
+                "resets_at": raw_reset / 1000 if isinstance(raw_reset, (int, float)) else None,
+                "home": meta.get("home"),
+                "org_uuid": meta.get("organizationUuid"),
+            })
+            continue
+        if (other_limits.get("weekly") is None and failure_kind == "stale-token"
+                and saved_entry and _reset_elapsed(saved_entry, now)):
+            reset_eligible.append({
+                "id": other_id,
+                "resets_at": epoch(saved_entry.get("resets_at")),
+                "home": meta.get("home"),
+                "org_uuid": meta.get("organizationUuid"),
+            })
+            continue
+        readings[other_id] = _orca_weekly(other_limits, other_obs)
+        if _rate_limited(other_limits):
+            limited.add(other_id)
+        at = (other_limits.get("usageMetadata") or {}).get("retryAtMs")
+        if isinstance(at, (int, float)):
+            retry[other_id] = at / 1000
+    return readings, retry, key, active_id, limited, reset_eligible, acct_meta
 
 
-def orca_claude_accounts():
-    """Managed Claude accounts from Orca: {"active": reading, "active_id", "others": [{"id", **reading}],
-    "unread": [ids with no reading yet], "out": {ids that ran out: weekly 100% or rate limited}}.
+def _org_for_account(acct_id, acct_meta, claude_block):
+    """Return organizationUuid for a managed Orca account id or the system default, without mixing homes."""
+    if acct_id:
+        meta = acct_meta.get(acct_id) or {}
+        org = meta.get("organizationUuid")
+        if isinstance(org, str) and org.strip():
+            return org.strip()
+        home = meta.get("home")
+        if isinstance(home, str) and home.strip():
+            return read_claude_json(home.strip()).get("org_uuid")
+        return None
+    sys_org = (claude_block or {}).get("systemDefaultOrganizationUuid")
+    return sys_org.strip() if isinstance(sys_org, str) and sys_org.strip() else None
+
+
+def orca_claude_accounts(now=None):
+    """Managed Claude accounts from Orca: {"active": reading or None, "active_id", "others": [{"id", **reading}],
+    "unread": [ids with no reading yet], "out": {ids that ran out: weekly 100% or rate limited},
+    "reset_eligible": [inactive accounts whose resetsAt <= now], "active_org_uuid", "active_home"}.
 
     An inactive account whose reading failed with a retryAtMs is listed again once that time has passed.
+    An inactive account whose weekly resetsAt <= now (including stale-token or rate_limited from the
+    previous window) is placed in reset_eligible instead of out so claude_switch() can switch and probe it.
     None when Orca lists no managed Claude accounts or the call fails, so callers keep the old reading.
     """
     try:
+        now = time.time() if now is None else now
         result = _orca_list()
-        if not result["claude"]["accounts"]:
+        claude_block = result["claude"]
+        if not claude_block["accounts"]:
             return None
-        readings, retry, key, active_id, limited = _account_readings(result)
-        if any(readings[k] is None and at <= time.time() for k, at in retry.items()):
-            again = _account_readings(_orca_list())[0]
-            readings.update({k: v for k, v in again.items() if readings.get(k) is None and v})
+        readings, retry, key, active_id, limited, reset_eligible, acct_meta = _account_readings(result, now=now)
+        if any(readings.get(k) is None and at <= now for k, at in retry.items()):
+            again = _account_readings(_orca_list(), now=now)[0]
+            readings.update({k: v for k, v in again.items() if k in readings and readings.get(k) is None and v})
         good = carry_account_readings(readings)
         for k in limited:
-            good[k] = {"pct": 100.0, "resets_at": (good.get(k) or {}).get("resets_at"), "observed_at": time.time()}
-        if key not in good:
-            return None
-        others = [{"id": k, **v} for k, v in good.items() if k != key]
+            good[k] = {"pct": 100.0, "resets_at": (good.get(k) or {}).get("resets_at"), "observed_at": now}
+        for acct_key, reading in list(good.items()):
+            aid = None if acct_key == "system" else acct_key
+            org = _org_for_account(aid, acct_meta, claude_block)
+            if org:
+                good[acct_key] = {**reading, "org_uuid": org}
+        active_meta = acct_meta.get(active_id) if active_id else None
+        active_org = _org_for_account(active_id, acct_meta, claude_block)
+        active_home = active_meta.get("home") if active_meta else None
+        reset_eligible.sort(key=lambda item: item["resets_at"] if item.get("resets_at") is not None else float("inf"))
+        others = []
+        for k, v in good.items():
+            if k == key:
+                continue
+            entry = {"id": k, **v}
+            meta = acct_meta.get(k) or {}
+            if meta.get("home"):
+                entry["home"] = meta["home"]
+            others.append(entry)
         out = {k for k, v in good.items() if v["pct"] >= 100} | limited
-        return {"active": good[key], "active_id": active_id, "others": others,
-                "unread": [k for k in readings if k not in good], "out": out}
+        has_candidate = any(k != key and k not in out for k in good) or bool(reset_eligible)
+        if key not in good and not has_candidate:
+            return None
+        return {
+            "active": good.get(key),
+            "active_id": active_id,
+            "active_org_uuid": active_org,
+            "active_home": active_home,
+            "others": others,
+            "unread": [k for k in readings if k not in good],
+            "out": out,
+            "reset_eligible": reset_eligible,
+        }
     except Exception:
         return None
 
 
-def claude_switch(ceiling=None):
+def _account_org_blocked(org_uuid, now):
+    """True when org_uuid has an active pool cooldown or org-scoped runtime pause."""
+    if not org_uuid:
+        return False
+    cooldowns, _ = load_claude_pool_cooldowns(now)
+    if org_uuid in cooldowns:
+        return True
+    pause = active_pause("claude", None, now, org_uuid=org_uuid)
+    return bool(pause and pause.get("org_uuid") == org_uuid)
+
+
+def claude_switch(ceiling=None, now=None):
     """Select another managed Claude account when the active one is at the Claude ceiling (weekly percent
     at or over it, 99 since owner 2026-11-29) or Orca reports it rate limited (owner 2026-11-23). The reserve
-    never switches. The new account is the least used one under the ceiling that has not run out.
-    This runs before any block.
+    never switches. Prefers the least used healthy account under the ceiling; when none is measured healthy,
+    switches to an inactive account whose resetsAt <= now and probes its scoped credentials.
 
     Returns the new account's reading, or None when nothing changed. Running workers keep their account.
     """
+    now = time.time() if now is None else now
     if ceiling is None:
         ceiling = ceiling_for("claude")
-    accounts = orca_claude_accounts()
-    if not accounts or ((accounts["active_id"] or "system") not in accounts["out"]
-                        and accounts["active"]["pct"] < ceiling):
+    accounts = orca_claude_accounts(now=now)
+    if not accounts:
         return None
-    free = [o for o in accounts["others"] if o["id"] not in accounts["out"] and o["pct"] < ceiling]
-    if not free:
+    active = accounts.get("active")
+    active_key = accounts["active_id"] or "system"
+    if active is not None and active_key not in accounts["out"] and active["pct"] < ceiling:
         return None
-    best = min(free, key=lambda o: o["pct"])
-    try:
-        done = subprocess.run([ORCA, "account", "select", "--agent", "claude", "--account", best["id"]],
-                              capture_output=True, text=True, timeout=5)
-    except Exception:
-        return None
-    if done.returncode:
-        return None
-    print(f"usage-gate: claude account {str(accounts['active_id'] or 'system')[:8]} reached the ceiling or ran out "
-          f"({accounts['active']['pct']:g}%), switched to {best['id'][:8]} at {best['pct']:g}%",
-          file=sys.stderr)
-    return {k: v for k, v in best.items() if k != "id"}
+    free = [o for o in accounts["others"]
+            if o["id"] not in accounts["out"] and o["pct"] < ceiling
+            and not _account_org_blocked(o.get("org_uuid"), now)]
+    if free:
+        best = min(free, key=lambda o: o["pct"])
+        try:
+            done = subprocess.run([ORCA, "account", "select", "--agent", "claude", "--account", best["id"]],
+                                  capture_output=True, text=True, timeout=5)
+        except Exception:
+            return None
+        if done.returncode:
+            return None
+        active_pct = f"{active['pct']:g}%" if active is not None else "unknown"
+        print(f"usage-gate: claude account {str(accounts['active_id'] or 'system')[:8]} reached the ceiling or ran out "
+              f"({active_pct}), switched to {best['id'][:8]} at {best['pct']:g}%",
+              file=sys.stderr)
+        return {k: v for k, v in best.items() if k not in ("id", "home")}
+    for cand in accounts.get("reset_eligible") or []:
+        if _account_org_blocked(cand.get("org_uuid"), now):
+            continue
+        try:
+            done = subprocess.run([ORCA, "account", "select", "--agent", "claude", "--account", cand["id"]],
+                                  capture_output=True, text=True, timeout=5)
+        except Exception:
+            return None
+        if done.returncode:
+            continue
+        print(f"usage-gate: claude account {str(accounts['active_id'] or 'system')[:8]} reached the ceiling or ran out, "
+              f"switched to {cand['id'][:8]} (past resetsAt) to probe",
+              file=sys.stderr)
+        try:
+            probed = claude_refresh(profile_home=cand.get("home") or "", org_uuid=cand.get("org_uuid"))
+        except Exception:
+            probed = None
+        if probed:
+            return probed
+        return {"pct": None, "observed_at": None, "resets_at": None,
+                "org_uuid": cand.get("org_uuid"), "stale": True}
+    return None
 
 
 def claude_combined(ceiling, reserve, now):
     """Headroom summed over every managed Claude account: weekly percent left (to the ceiling, less the
     reserve), and points per day left until each account's weekly reset. None without Orca accounts."""
-    accounts = orca_claude_accounts()
+    accounts = orca_claude_accounts(now=now)
     if not accounts:
         return None
     active_key = accounts["active_id"] or "system"
-    all_entries = [(active_key, accounts["active"]), *((o["id"], o) for o in accounts["others"])]
+    all_entries = ([(active_key, accounts["active"])] if accounts.get("active") is not None else []) + [
+        (o["id"], o) for o in accounts["others"]
+    ]
+    if not all_entries:
+        return None
     readings = [r for k, r in all_entries if k not in accounts["out"]]
     rooms = [max(ceiling - r["pct"], 0.0) for r in readings]
     per_day = sum(room / (max((float(r["resets_at"]) - now) / 86400, MIN_DAYS) if r.get("resets_at") else 7.0)
@@ -392,7 +570,7 @@ def claude_reading(path=None):
     if path is None:
         accounts = orca_claude_accounts()
         if accounts:
-            return accounts["active"]
+            return accounts.get("active")
     try:
         d = json.load(open(path or STATE + "/claude-rate-limits.json"))
         w = d["seven_day"]
@@ -1433,20 +1611,71 @@ def reading_source(provider, refresh=False):
     }.get(provider, "no reader for " + provider)
 
 
-def claude_credentials():
-    path = HOME + "/.claude/.credentials.json"
+def _save_claude_rate_limits(reading, org_uuid=None):
+    """Atomically write STATE/claude-rate-limits.json (numbers and org_uuid only, never tokens)."""
+    path = os.path.join(STATE, "claude-rate-limits.json")
+    body = {
+        "_written_at": int(reading["observed_at"]),
+        "seven_day": {"used_percentage": float(reading["pct"]), "resets_at": reading.get("resets_at")},
+    }
+    if org_uuid:
+        body["org_uuid"] = org_uuid
+    parent = os.path.dirname(path) or "."
+    try:
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".claude-rate-limits-", suffix=".tmp", dir=parent)
+        try:
+            os.chmod(tmp_path, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(body, f)
+                f.flush()
+            os.replace(tmp_path, path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        pass
+
+
+def claude_credentials(profile_home=None):
+    """Read Claude OAuth credentials for an explicit profile_home, CLAUDE_CONFIG_DIR, or the active
+    managed Orca profile on macOS. Never falls back to unscoped Keychain or HOME/.claude/.credentials.json
+    when a managed profile is active. On Linux without profile_home or CLAUDE_CONFIG_DIR, reads
+    HOME/.claude/.credentials.json with zero subprocess calls."""
+    if profile_home is None:
+        scoped_home = _env_claude_config_dir()
+        if scoped_home is None and sys.platform == "darwin":
+            acct = _active_orca_claude_account()
+            raw_home = (acct or {}).get("home")
+            if isinstance(raw_home, str) and raw_home.strip():
+                scoped_home = raw_home.strip()
+    elif isinstance(profile_home, str) and profile_home.strip():
+        scoped_home = profile_home.strip()
+    else:
+        scoped_home = None
+    path = os.path.join(scoped_home, ".credentials.json") if scoped_home else HOME + "/.claude/.credentials.json"
     if sys.platform == "darwin":
+        service = _claude_keychain_service(scoped_home)
         try:
             result = subprocess.run(
-                ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+                ["security", "find-generic-password", "-s", service, "-w"],
                 capture_output=True, text=True, timeout=2, check=True)
             creds = json.loads(result.stdout)
             if isinstance(creds, dict) and isinstance(creds.get("claudeAiOauth"), dict):
                 return creds  # Keychain available; expired token is handled by renew_claude_token
-        except subprocess.CalledProcessError:
-            pass  # Keychain entry absent or locked — fall through to file
-        except (subprocess.TimeoutExpired, OSError, ValueError):
-            pass  # Keychain unavailable — fall through to file
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
+            if scoped_home:
+                # Fail closed on missing scoped Keychain; never touch unscoped default or HOME/.claude.
+                if os.path.isfile(path):
+                    try:
+                        with open(path) as f:
+                            return json.load(f)
+                    except (OSError, ValueError):
+                        pass
+                return None
     if os.path.isfile(path):
         try:
             with open(path) as f:
@@ -1456,10 +1685,11 @@ def claude_credentials():
     return None
 
 
-def read_claude_json():
-    """Read ~/.claude.json for account metadata (org UUID and email). Never logs secrets."""
+def read_claude_json(profile_home=None):
+    """Read .claude.json for account metadata (org UUID and email). Never logs secrets."""
+    base = profile_home if profile_home else HOME
     try:
-        with open(HOME + "/.claude.json") as f:
+        with open(os.path.join(base, ".claude.json")) as f:
             data = json.load(f)
         account = data.get("oauthAccount") or {}
         org = account.get("organizationUuid")
@@ -1470,18 +1700,46 @@ def read_claude_json():
         return {}
 
 
-def claude_refresh():
+def _resolve_claude_profile_context(profile_home=_UNSET, org_uuid=None):
+    """Resolve (profile_home_or_None, org_uuid_or_None, managed_bool) for Claude credential reads."""
+    if profile_home is not _UNSET:
+        resolved_home = profile_home.strip() if isinstance(profile_home, str) and profile_home.strip() else None
+        managed = bool(resolved_home)
+        if org_uuid is None and resolved_home:
+            org_uuid = read_claude_json(resolved_home).get("org_uuid")
+        return resolved_home, org_uuid, managed
+    acct = _active_orca_claude_account()
+    if acct:
+        raw_home = acct.get("home")
+        resolved_home = raw_home.strip() if isinstance(raw_home, str) and raw_home.strip() else None
+        acct_org = acct.get("organizationUuid")
+        if not (isinstance(acct_org, str) and acct_org.strip()):
+            acct_org = read_claude_json(resolved_home).get("org_uuid") if resolved_home else None
+        else:
+            acct_org = acct_org.strip()
+        return resolved_home, (org_uuid or acct_org), True
+    env_home = _env_claude_config_dir()
+    if env_home:
+        return env_home, (org_uuid or read_claude_json(env_home).get("org_uuid")), True
+    return None, (org_uuid or read_claude_json().get("org_uuid")), False
+
+
+def claude_refresh(profile_home=_UNSET, org_uuid=None):
     """Use Claude's own OAuth credentials in memory; never log tokens or response bodies."""
     import urllib.request
-    credentials = claude_credentials()
+    resolved_home, resolved_org, _managed = _resolve_claude_profile_context(profile_home, org_uuid)
+    cred_arg = resolved_home if resolved_home else ""
+    credentials = claude_credentials(profile_home=cred_arg)
     if credentials is None:
         return None
     # The access token lasts hours and renews only when Claude runs. An idle host (no
     # keychain to fall back on) holds an expired one, and the usage call answers 401.
     expires_at = credentials["claudeAiOauth"].get("expiresAt")
     if expires_at and expires_at / 1000 < time.time():
-        renew_claude_token()
-        credentials = claude_credentials()
+        renew_claude_token(profile_home=cred_arg)
+        credentials = claude_credentials(profile_home=cred_arg)
+        if credentials is None:
+            return None
     token = credentials["claudeAiOauth"]["accessToken"]
     request = urllib.request.Request("https://api.anthropic.com/api/oauth/usage", headers={
         "Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20"})
@@ -1489,9 +1747,9 @@ def claude_refresh():
         weekly = json.load(response)["seven_day"]
     reading = {"pct": float(weekly["utilization"]), "resets_at": epoch(weekly.get("resets_at")),
                "observed_at": time.time()}
-    org = read_claude_json().get("org_uuid")
-    if org:
-        reading["org_uuid"] = org
+    if resolved_org:
+        reading["org_uuid"] = resolved_org
+    _save_claude_rate_limits(reading, org_uuid=resolved_org)
     return reading
 
 
@@ -1508,11 +1766,17 @@ def refresh_reading(provider):
     return reading
 
 
-def renew_claude_token():
+def renew_claude_token(profile_home=_UNSET):
     """The token renews only when Claude runs, so one minimal prompt keeps an idle host readable."""
-    expires_at = (claude_credentials() or {}).get("claudeAiOauth", {}).get("expiresAt")
+    if profile_home is _UNSET:
+        resolved_home, _org, _managed = _resolve_claude_profile_context()
+    else:
+        resolved_home = profile_home.strip() if isinstance(profile_home, str) and profile_home.strip() else None
+    cred_arg = resolved_home if resolved_home else ""
+    expires_at = (claude_credentials(profile_home=cred_arg) or {}).get("claudeAiOauth", {}).get("expiresAt")
     if expires_at and expires_at / 1000 - time.time() < 3600:
-        subprocess.run(["claude", "-p", "ok", "--model", "haiku"], capture_output=True, timeout=120)
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": resolved_home} if resolved_home else None
+        subprocess.run(["claude", "-p", "ok", "--model", "haiku"], capture_output=True, timeout=120, env=env)
 
 
 def publish(hosts):
@@ -1783,9 +2047,11 @@ def blocked_until(detail, now):
 
 
 def save_last_good(provider, reading):
-    """Keep the newest fresh reading (numbers only) so a later outage can fall back on it."""
+    """Keep the newest fresh reading (numbers and org_uuid only) so a later outage can fall back on it."""
     path = f"{STATE}/{provider}.last-good.json"
     keep = {k: reading.get(k) for k in ("pct", "resets_at", "observed_at", "began_at")}
+    if reading.get("org_uuid"):
+        keep["org_uuid"] = reading["org_uuid"]
     try:
         with open(path) as f:
             if json.load(f).get("observed_at") == keep["observed_at"]:
@@ -1992,10 +2258,15 @@ def _claude_pause_model(target):
     return claude_model(raw)
 
 
-def _pause_matches(pause, provider, model, pool=None):
+def _pause_matches(pause, provider, model, pool=None, org_uuid=None):
     target = pause.get("provider")
     if not isinstance(target, str) or not target:
         return False
+    pause_org = pause.get("org_uuid")
+    if isinstance(pause_org, str) and pause_org.strip():
+        if (provider == "claude" or provider.startswith("claude/")) and org_uuid is not None:
+            if pause_org.strip() != str(org_uuid).strip():
+                return False
     if target == provider:
         pause_pool = pause.get("pool")
         if pause_pool is None:
@@ -2068,11 +2339,13 @@ def _pause_is_active(pause, now):
     return until_ts
 
 
-def active_pause(provider, model, now, pool=None, include_runtime=True, include_local_claude_provider=True):
+def active_pause(provider, model, now, pool=None, include_runtime=True, include_local_claude_provider=True,
+                 org_uuid=None):
     """The active pause (merged from config, untracked fleet pauses, and optional host-local runtime
     pauses) covering this provider/pool/model (or its model family when match_family is true), or None.
     Fleet-wide pauses (from ~/agent-state/usage-gate-pauses.json or entries with scope='fleet' in
     the runtime pause file) apply even when include_runtime=False.
+    When org_uuid is supplied for Claude, pauses carrying a different org_uuid do not match.
     When multiple pauses match, returns the one expiring latest. Corrupt fleet or runtime pause JSON
     fails closed."""
     all_pauses, corrupt = _collect_pauses(
@@ -2087,7 +2360,7 @@ def active_pause(provider, model, now, pool=None, include_runtime=True, include_
         until_ts = _pause_is_active(pause, now)
         if until_ts is None:
             continue
-        if _pause_matches(pause, provider, model, pool=pool) and until_ts > best_until:
+        if _pause_matches(pause, provider, model, pool=pool, org_uuid=org_uuid) and until_ts > best_until:
             best = pause
             best_until = until_ts
     return best
@@ -2144,6 +2417,9 @@ def paused_result(provider, pause):
     reason = f"paused until {label}" + (f": {pause['reason']}" if pause.get("reason") else "")
     res = {"provider": provider, "verdict": "blocked", "reason": reason, "source": source,
            "reading_age_min": None, "paused": True, "blocked_until": until, "blocked_until_local": local(until)}
+    pause_org = pause.get("org_uuid")
+    if isinstance(pause_org, str) and pause_org.strip():
+        res["org_uuid"] = pause_org.strip()
     if pause_model:
         res["model"] = pause_model
     if is_runtime:
@@ -2470,21 +2746,49 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
         ceiling = ceiling_for(provider, role)
     remote_agy_status = None
     remote_agy_host = remote_host(host) if provider == "antigravity" and host else None
+    claude_accts = _UNSET
     if pause:
         remote_claude_host = remote_host(host) if provider == "claude" and host else None
         is_host_local = bool(pause.get("_source")) and not pause.get("_corrupt") and not _is_fleet_pause(pause)
         # Never let a host-local runtime pause block a remote Claude query (fleet/config pauses still do).
         if is_host_local and remote_claude_host:
             pause = active_pause(provider, model, now, include_runtime=False)
-        # Nor let a host-local provider-wide runtime pause block a multi-account Claude setup when another account has headroom.
+        # Nor let a host-local provider-wide runtime pause block a multi-account Claude setup when another
+        # account has headroom, is past resetsAt, or the active account switched to a healthy different org_uuid.
         # Model-scoped Claude pauses (e.g. claude/fable) are never bypassed by overall weekly pct headroom.
         elif is_host_local and provider == "claude" and _claude_pause_model(pause.get("provider")) is None:
-            accts = orca_claude_accounts()
-            if accts and accts["others"]:
-                active_key = accts["active_id"] or "system"
-                all_entries = [(active_key, accts["active"]), *((o["id"], o) for o in accts["others"])]
-                if any(k not in accts["out"] and r["pct"] < ceiling for k, r in all_entries):
-                    pause = active_pause(provider, model, now, include_local_claude_provider=False)
+            claude_accts = orca_claude_accounts()
+            active_org = (claude_accts.get("active_org_uuid") if claude_accts else None)
+            if not claude_accts:
+                active_org = read_claude_json().get("org_uuid")
+            pause_org = pause.get("org_uuid")
+            cache_data, _ = _read_claude_cache_file(os.path.join(STATE, "claude-rate-limits.json"))
+            cache_org = (cache_data or {}).get("org_uuid")
+            if claude_accts:
+                active_key = claude_accts["active_id"] or "system"
+                active_r = claude_accts.get("active")
+                all_entries = ([(active_key, active_r)] if active_r is not None else []) + [
+                    (o["id"], o) for o in claude_accts["others"]
+                ]
+                has_healthy_other = any(
+                    k != active_key and k not in claude_accts["out"] and r["pct"] < ceiling
+                    and (not pause_org or r.get("org_uuid") != pause_org)
+                    for k, r in all_entries
+                )
+                has_reset_other = any(
+                    not pause_org or c.get("org_uuid") != pause_org
+                    for c in claude_accts.get("reset_eligible") or []
+                )
+                active_healthy = active_r is not None and active_key not in claude_accts["out"] and active_r["pct"] < ceiling
+                active_different_org = bool(active_org and cache_org and active_org != cache_org and active_healthy)
+                if pause_org and active_org and active_org != pause_org:
+                    pause = active_pause(provider, model, now, org_uuid=active_org)
+                elif has_healthy_other or has_reset_other or (not pause_org and active_different_org):
+                    pause = active_pause(provider, model, now, include_local_claude_provider=False, org_uuid=active_org)
+                elif not pause_org and active_healthy and claude_accts["others"]:
+                    pause = active_pause(provider, model, now, include_local_claude_provider=False, org_uuid=active_org)
+            elif pause_org and active_org and active_org != pause_org:
+                pause = active_pause(provider, model, now, org_uuid=active_org)
         # Nor let a coordinator host-local runtime pause block a remote Antigravity host with its own fresh quota file.
         elif (is_host_local and provider == "antigravity" and remote_agy_host
               and READERS[provider] is antigravity_reading):
@@ -2506,9 +2810,23 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
     if provider == "claude" and (remote := remote_host(host)):
         return remote_claude_result(remote, cap, ceiling, now, per_worker=per_worker, auto=auto, role=role)
     if provider == "claude":
-        local_org = _host_org_uuid(host=None)
-        if local_org and local_org in claude_cooldowns:
-            return _claude_pool_block_result(local_org, claude_cooldowns[local_org])
+        if claude_cooldowns:
+            if claude_accts is _UNSET:
+                claude_accts = orca_claude_accounts(now=now)
+            if claude_accts:
+                local_org = claude_accts.get("active_org_uuid")
+                other_orgs_available = any(
+                    (o["id"] not in claude_accts["out"] and o["pct"] < ceiling and o.get("org_uuid") not in claude_cooldowns)
+                    for o in claude_accts["others"]
+                ) or any(
+                    c.get("org_uuid") not in claude_cooldowns
+                    for c in claude_accts.get("reset_eligible") or []
+                )
+            else:
+                local_org = _host_org_uuid(host=None)
+                other_orgs_available = False
+            if local_org and local_org in claude_cooldowns and not other_orgs_available:
+                return _claude_pool_block_result(local_org, claude_cooldowns[local_org])
     if provider == "antigravity":
         remote = remote_agy_host
         if READERS[provider] is antigravity_reading:
@@ -2540,9 +2858,9 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
     except (OSError, ValueError):
         state = None
     reader = READERS.get(provider)
-    switched = claude_switch(ceiling) if provider == "claude" else None
+    switched = claude_switch(ceiling, now=now) if provider == "claude" else None
     try:
-        raw = switched or (reader() if reader else None)
+        raw = switched if switched is not None else (reader() if reader else None)
     except Exception:
         raw = None
     now = time.time() if live_clock else now
@@ -2550,7 +2868,7 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
     reading = fresh(raw, now)
     source = (raw or {}).get("source") or reading_source(provider)
     failure = "no fresh provider reading"
-    if not reading and reader:
+    if not reading and reader and not (isinstance(switched, dict) and switched.get("stale")):
         try:
             raw = refresh_reading(provider)
             source = (raw or {}).get("source", reading_source(provider, refresh=True))
@@ -2617,7 +2935,10 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
             detail["blocked_until"], detail["blocked_until_local"] = until, local(until)
     result = {"provider": provider, "verdict": verdict, **detail}
     if provider == "claude":
-        org_uuid = (reading or {}).get("org_uuid") or read_claude_json().get("org_uuid")
+        if claude_accts is not _UNSET and claude_accts and claude_accts.get("active_id"):
+            org_uuid = (reading or {}).get("org_uuid") or (previous or {}).get("org_uuid") or claude_accts.get("active_org_uuid")
+        else:
+            org_uuid = (reading or {}).get("org_uuid") or (previous or {}).get("org_uuid") or read_claude_json().get("org_uuid")
         if org_uuid:  # also without a reading: the coordinator needs it to find a same-org peer
             result["org_uuid"] = org_uuid
         if org_uuid and org_uuid in claude_cooldowns:
