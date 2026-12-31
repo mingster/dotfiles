@@ -1,0 +1,1 @@
+- `clear_in_progress_after_merge` in `script/ship.sh` now removes `status:進行中` from closed issues through `script/issue_state.py move --to closed --actor ship --reason "merged" --apply` instead of a direct `gh issue edit`, skipping issues without `status:進行中` quietly (#3393).
