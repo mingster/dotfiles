@@ -1,0 +1,1 @@
+fleet-watch: the intent acceptance check reads only what the PR branch changed under `docs/intent/`, so an intent edit merged to main no longer flags unrelated open PRs as owner-only path and blocks their merge (#3428).
