@@ -699,6 +699,8 @@ def check_logs(cfg, uid, current_epoch, log_offsets=None):
             "has_no_sender_terminal": False,
             "no_sender_last_hit_end": None,
             "other_fault_patterns": set(),
+            "blocking_other_fault_patterns": set(),
+            "pass_failed_last_hit_end": None,
             "stale": False,
         }
         log_meta[name] = lm
@@ -729,7 +731,8 @@ def check_logs(cfg, uid, current_epoch, log_offsets=None):
                 pi = pinfo.get("inode")
                 if isinstance(po, int) and not isinstance(po, bool) and po > 0 and info["size"] >= po and (pi is None or pi == info["inode"]):
                     pat_floor = max(pat_floor, po)
-            matched_ends = [lend for lstart, lend, low in lowered_lines if lstart >= pat_floor and pat_low in low]
+            matched_lines = [(lend, low) for lstart, lend, low in lowered_lines if lstart >= pat_floor and pat_low in low]
+            matched_ends = [lend for lend, _ in matched_lines]
             hits = len(matched_ends)
             if hits == 0:
                 continue
@@ -776,6 +779,12 @@ def check_logs(cfg, uid, current_epoch, log_offsets=None):
                 )
             else:
                 lm["other_fault_patterns"].add(pat_low)
+                if pat_low == "pass failed":
+                    lm["pass_failed_last_hit_end"] = last_hit_end
+                    if not all("no_sender_terminal" in low for _, low in matched_lines):
+                        lm["blocking_other_fault_patterns"].add(pat_low)
+                else:
+                    lm["blocking_other_fault_patterns"].add(pat_low)
                 heal_class = "escalate"
                 results.append(
                     make_result(
@@ -1413,11 +1422,15 @@ def reconcile_no_sender_terminal(checks, log_meta, term_rows, la_healthy, la_sta
     return checks, state_changed
 
 
-def remove_cleared_no_sender_checks(checks, cleared_logs, log_meta):
+def remove_cleared_no_sender_checks(checks, cleared_logs, log_meta, full_cleared_logs=None):
+    full_set = full_cleared_logs or set()
     kept = []
     remaining_log_faults = set()
     for c in checks:
-        if c["kind"] == "log" and c["target"] in cleared_logs and c["code"].lower() == "no_sender_terminal":
+        code_low = c["code"].lower()
+        if c["kind"] == "log" and c["target"] in cleared_logs and code_low == "no_sender_terminal":
+            continue
+        if c["kind"] == "log" and c["target"] in full_set and code_low == "pass failed":
             continue
         kept.append(c)
         if c["kind"] == "log" and c["level"] in ("P0", "P1"):
@@ -1429,29 +1442,78 @@ def remove_cleared_no_sender_checks(checks, cleared_logs, log_meta):
     return kept
 
 
-def verify_healed_no_sender_logs(heals, pre_heal_no_sender, re_log_meta, re_term_rows, re_la_healthy, re_la_states, log_offsets, log_terminal_state):
+def verify_healed_no_sender_logs(
+    heals,
+    pre_heal_no_sender,
+    re_log_meta,
+    re_term_rows,
+    re_la_healthy,
+    re_la_states,
+    log_offsets,
+    log_terminal_state,
+    term_launchagents=None,
+):
     """After auto-heal re-check, record log offset only when terminal, LaunchAgent, and log state verify recovery."""
     verified = set()
+    verified_full = set()
     ts_iso = now_iso()
+    healed_logs = set()
+    failed_logs = set()
+    healed_terminals = set()
+    healed_launchagents = set()
     for h in heals:
-        if h.get("kind") != "log" or h.get("code", "").lower() != "no_sender_terminal" or h.get("status") != "healed":
+        kind = h.get("kind")
+        target = h.get("target") or ""
+        status = h.get("status")
+        code_low = (h.get("code") or "").lower()
+        if kind == "log" and code_low == "no_sender_terminal":
+            if status == "healed":
+                healed_logs.add(target)
+            elif status == "failed":
+                failed_logs.add(target)
+        elif kind == "terminal" and (h.get("action") or "").startswith("recreate_terminal ") and status == "healed":
+            healed_terminals.add(target)
+            if term_launchagents and term_launchagents.get(target):
+                healed_launchagents.add(term_launchagents[target])
+        elif kind == "launchagent" and code_low in ("unloaded", "not_running", "exit_nonzero") and status == "healed":
+            healed_launchagents.add(target)
+
+    for name, pre in pre_heal_no_sender.items():
+        if name in failed_logs:
             continue
-        name = h.get("target") or ""
-        pre = pre_heal_no_sender.get(name)
         lm = re_log_meta.get(name)
-        if not pre or not lm:
+        if not lm:
             continue
         term_name = lm.get("sender_terminal") or ""
         term_title = lm.get("terminal_title") or term_name
+        la_label = lm.get("launchagent") or ""
+        covered = (
+            name in healed_logs
+            or (term_name and (term_name in healed_terminals or term_title in healed_terminals))
+            or (la_label and la_label in healed_launchagents)
+        )
+        if not covered:
+            continue
         handles = matching_terminal_handles(re_term_rows, term_name, term_title) if term_name else []
         if term_name and (re_term_rows is None or not handles):
             continue
-        if not launchagent_is_healthy(lm.get("launchagent") or "", re_la_healthy, re_la_states):
+        if not launchagent_is_healthy(la_label, re_la_healthy, re_la_states):
             continue
         if lm.get("has_no_sender_terminal"):
-            if lm.get("inode") != pre["inode"] or (lm.get("no_sender_last_hit_end") or 0) > pre["end_offset"]:
+            if (
+                lm.get("truncated_reset")
+                or lm.get("inode") != pre["inode"]
+                or (lm.get("no_sender_last_hit_end") or 0) > pre["end_offset"]
+            ):
                 continue
-        other_faults = bool(lm.get("other_fault_patterns"))
+        blocking_other = bool(lm.get("blocking_other_fault_patterns"))
+        if not blocking_other and "pass failed" in (lm.get("other_fault_patterns") or ()):
+            if (
+                lm.get("truncated_reset")
+                or lm.get("inode") != pre["inode"]
+                or (lm.get("pass_failed_last_hit_end") or 0) > pre["end_offset"]
+            ):
+                blocking_other = True
         record_log_recovery(
             log_offsets,
             name,
@@ -1460,12 +1522,19 @@ def verify_healed_no_sender_logs(heals, pre_heal_no_sender, re_log_meta, re_term
             pre["inode"],
             ts_iso,
             "auto_heal",
-            pattern_only=("no_sender_terminal" if other_faults else None),
+            pattern_only=("no_sender_terminal" if blocking_other else None),
         )
         if term_name:
-            log_terminal_state[name] = {"was_absent": False, "prev_handles": handles, "last_error_end": None}
+            log_terminal_state[name] = {
+                "was_absent": False,
+                "prev_handles": handles,
+                "last_error_end": None,
+                "last_error_inode": None,
+            }
         verified.add(name)
-    return verified
+        if not blocking_other:
+            verified_full.add(name)
+    return verified, verified_full
 
 
 def handle_ack_logs(cfg):
@@ -1801,22 +1870,27 @@ def main():
     heals = []
     if AUTO_HEAL and faults:
         pre_heal_no_sender = {}
-        for f in faults:
-            if f["kind"] == "log" and f["code"].lower() == "no_sender_terminal" and f["heal_class"] == "recreate_terminal":
-                lm = log_meta.get(f["target"])
-                if lm:
-                    pre_heal_no_sender[f["target"]] = {
-                        "path": lm["path"],
-                        "end_offset": lm["end_offset"],
-                        "inode": lm["inode"],
-                    }
+        for name, lm in log_meta.items():
+            if lm.get("has_no_sender_terminal") and (lm.get("sender_terminal") or lm.get("launchagent")):
+                pre_heal_no_sender[name] = {
+                    "path": lm["path"],
+                    "end_offset": lm["end_offset"],
+                    "inode": lm["inode"],
+                }
+        term_launchagents = {}
+        for entry in cfg.get("terminals") or []:
+            if isinstance(entry, dict) and entry.get("launchagent"):
+                if entry.get("name"):
+                    term_launchagents[entry["name"]] = entry["launchagent"]
+                if entry.get("title"):
+                    term_launchagents[entry["title"]] = entry["launchagent"]
         heals, attempted = attempt_auto_heal(faults, term_rows, la_states, heal_attempts)
         if attempted:
             state_dirty = True
         did_mutate = any(h["action"] != "escalate" for h in heals)
         if did_mutate:
             checks, re_term_rows, re_la_states, re_la_healthy, re_log_meta = run_checks(cfg, log_offsets=log_offsets)
-            verified_logs = verify_healed_no_sender_logs(
+            verified_logs, verified_full = verify_healed_no_sender_logs(
                 heals,
                 pre_heal_no_sender,
                 re_log_meta,
@@ -1825,9 +1899,12 @@ def main():
                 re_la_states,
                 log_offsets,
                 log_terminal_state,
+                term_launchagents=term_launchagents,
             )
             if verified_logs:
-                checks = remove_cleared_no_sender_checks(checks, verified_logs, re_log_meta)
+                checks = remove_cleared_no_sender_checks(
+                    checks, verified_logs, re_log_meta, full_cleared_logs=verified_full
+                )
                 state_dirty = True
             faults = [c for c in checks if c["level"] in ("P0", "P1")]
             if ha.prune_cleared_attempts(heal_attempts, {f["fingerprint"] for f in faults}):

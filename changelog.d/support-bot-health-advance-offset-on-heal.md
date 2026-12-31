@@ -1,0 +1,1 @@
+- Fix `script/support-bot-health.sh` to advance `log_offsets[name]` after a verified auto-heal of a linked terminal or LaunchAgent (including when the log entry's own `no_sender_terminal` attempt was capped and when `pass failed` matched only `no_sender_terminal` lines), while refusing to advance on new fatal lines, rotation, or unrelated fatal errors (#3379).
