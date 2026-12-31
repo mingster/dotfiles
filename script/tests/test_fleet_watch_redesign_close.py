@@ -107,9 +107,12 @@ def run_reconcile(
     issue_by_key=None,
     act_rc=0,
     inventory_ok=True,
+    terminal_titles=None,
     terminal_branches=None,
+    terminal_list_ok=True,
     records_dir=None,
     pid_alive_fn=None,
+    persist_state=None,
 ):
     acts: list[list[str]] = []
     notices: list = []
@@ -146,13 +149,16 @@ def run_reconcile(
         list_prs=lambda _r: prs,
         act=act,
         inventory_ok=inventory_ok,
+        terminal_titles=terminal_titles,
         terminal_branches=terminal_branches,
+        terminal_list_ok=terminal_list_ok,
         notices_out=notices,
         records_dir=records_dir,
         pid_alive_fn=pid_alive_fn,
         fetch_timeline=fetch_tl,
         fetch_comments=fetch_cm,
         fetch_issue=fetch_iss,
+        persist_state=persist_state,
     )
     return bits, changed, acts, notices, st
 
@@ -338,22 +344,37 @@ class GuardTests(unittest.TestCase):
 
     def test_guard_live_worker_on_pr_or_branch_holds(self):
         cases = [
-            ('by_pr_number', [{'dispatchId': 'd1', 'dispatchStatus': 'running', 'terminalState': 'active', '_repo': REPO, 'githubPullRequestNumber': 50}], None),
-            ('by_branch', [{'dispatchId': 'd2', 'dispatchStatus': 'running', 'terminalState': 'active', '_repo': REPO, 'branch': 'dev/issue-42'}], None),
-            ('by_terminal_branch', [{'dispatchId': 'd3', 'dispatchStatus': 'running', 'terminalState': 'active', '_repo': REPO, 'terminal': 'term_9'}], {'term_9': 'dev/issue-42'}),
-            ('by_title', [{'dispatchId': 'd4', 'dispatchStatus': 'running', 'terminalState': 'active', '_repo': REPO, '_task_title': '#50|qa-sdet'}], None),
+            ('by_pr_number', [{'dispatchId': 'd1', 'dispatchStatus': 'running', 'terminalState': 'active', '_repo': REPO, 'githubPullRequestNumber': 50}], None, None),
+            ('by_branch', [{'dispatchId': 'd2', 'dispatchStatus': 'running', 'terminalState': 'active', '_repo': REPO, 'branch': 'dev/issue-42'}], None, None),
+            ('by_terminal_branch', [{'dispatchId': 'd3', 'dispatchStatus': 'running', 'terminalState': 'active', '_repo': REPO, 'terminal': 'term_9'}], {'term_9': 'dev/issue-42'}, None),
+            ('by_title', [{'dispatchId': 'd4', 'dispatchStatus': 'running', 'terminalState': 'active', '_repo': REPO, '_task_title': '#50|qa-sdet'}], None, None),
+            # Blocker 1: real remote builder rows carry no PR number, branch, or local terminal — only the issue title.
+            ('remote_issue_builder', [{'dispatchId': 'd5', 'dispatchStatus': 'running', 'workerState': 'running', 'server': {'id': 'remote-host'}, '_repo': REPO, '_task_title': '#42|fullstack-dev'}], None, None),
+            ('local_issue_builder_no_branch', [{'dispatchId': 'd6', 'dispatchStatus': 'running', 'terminalState': 'active', '_repo': REPO, '_task_title': '#42|fullstack-dev'}], None, None),
+            ('live_terminal_title_for_issue', [], None, {'#42|fullstack-dev'}),
         ]
-        for label, workers, term_branches in cases:
+        for label, workers, term_branches, term_titles in cases:
             with self.subTest(case=label):
                 bits, _ch, acts, _n, _st = run_reconcile(
                     prs=[redesign_pr(50, branch='dev/issue-42')],
                     issues=[issue(42, ['status:進行中', 'P1'], 'b')],
                     workers=workers,
+                    terminal_titles=term_titles,
                     terminal_branches=term_branches,
                     timeline_by_pr={50: labeled_timeline(NOW - 900)},
                     comments_by_key={50: default_pr_comments(50), 42: []},
                 )
                 self._assert_held(bits, acts, 50, 'live_worker')
+
+    def test_guard_unreadable_terminal_list_keeps_pr_open(self):
+        bits, _ch, acts, _n, _st = run_reconcile(
+            prs=[redesign_pr(50, branch='dev/issue-42')],
+            issues=[issue(42, ['status:進行中', 'P1'], 'b')],
+            terminal_list_ok=False,
+            timeline_by_pr={50: labeled_timeline(NOW - 900)},
+            comments_by_key={50: default_pr_comments(50), 42: []},
+        )
+        self._assert_held(bits, acts, 50, 'terminal_list_unreadable')
 
     def test_guard_in_flight_detached_rework_record_holds(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -381,7 +402,9 @@ class GuardTests(unittest.TestCase):
     def test_settled_or_other_repo_worker_does_not_hold(self):
         workers = [
             {'dispatchId': 'd_done', 'dispatchStatus': 'completed', 'terminalState': 'exited', '_repo': REPO, 'branch': 'dev/issue-42'},
+            {'dispatchId': 'd_done_remote', 'dispatchStatus': 'completed', 'workerState': 'succeeded', 'server': {'id': 'remote-host'}, '_repo': REPO, '_task_title': '#42|fullstack-dev'},
             {'dispatchId': 'd_other', 'dispatchStatus': 'running', 'terminalState': 'active', '_repo': OTHER_REPO, 'githubPullRequestNumber': 50},
+            {'dispatchId': 'd_other_issue', 'dispatchStatus': 'running', 'terminalState': 'active', '_repo': OTHER_REPO, '_task_title': '#42|fullstack-dev'},
         ]
         bits, _ch, acts, _n, _st = run_reconcile(
             prs=[redesign_pr(50, branch='dev/issue-42')],
@@ -593,6 +616,80 @@ class FailurePathTests(unittest.TestCase):
         self.assertEqual(apply_edits({'status:進行中', 'P1'}, acts2, 42), {'needs-triage', 'P1'})
         self.assertEqual(state['reconcile_redesign_closed']['%s#42' % REPO]['prs'], [50])
 
+    def test_failed_post_close_issue_update_persists_retries_and_blocks_orphan_requeue(self):
+        state = {}
+        persisted = []
+
+        # Pass 1: PR #50 closes, but both issue comment and issue label edit fail.
+        def fail_issue_ops(cmd):
+            if cmd[:3] in (['gh', 'issue', 'comment'], ['gh', 'issue', 'edit']):
+                return 1
+            return 0
+
+        bits1, _ch1, acts1, _n1, state = run_reconcile(
+            prs=[redesign_pr(50)],
+            issues=[issue(42, ['status:進行中', 'P1'], 'b')],
+            state=state,
+            timeline_by_pr={50: labeled_timeline(NOW - 900)},
+            comments_by_key={50: default_pr_comments(50), 42: []},
+            act_rc=fail_issue_ops,
+            persist_state=lambda: persisted.append(json.dumps(state, sort_keys=True)),
+        )
+        self.assertIn('redesign_closed=50', bits1)
+        self.assertIn('redesign_comment_fail=42', bits1)
+        self.assertIn('redesign_issue_move_fail=42', bits1)
+        self.assertGreaterEqual(len(persisted), 2)
+        pkey = '%s#42:50' % REPO
+        self.assertIn(pkey, state['reconcile_redesign_pending'])
+        self.assertTrue(state['reconcile_redesign_pending'][pkey]['needs_comment'])
+        self.assertTrue(state['reconcile_redesign_pending'][pkey]['needs_move'])
+
+        # Pass 2: PR #50 is now closed (prs=[]). Comment succeeds, edit still fails ->
+        # issue #42 MUST NOT be requeued to ready-for-agent by the orphan step!
+        bits2, _ch2, acts2, _n2, state = run_reconcile(
+            prs=[],
+            issues=[issue(42, ['status:進行中', 'P1'], 'b')],
+            state=state,
+            now=NOW + 300,
+            act_rc=lambda cmd: 1 if cmd[:3] == ['gh', 'issue', 'edit'] else 0,
+            persist_state=lambda: persisted.append(json.dumps(state, sort_keys=True)),
+        )
+        self.assertIn('redesign_issue_move_fail=42', bits2)
+        self.assertFalse(any('ready-for-agent' in c for c in acts2), acts2)
+        self.assertEqual([c[:4] for c in acts2 if c[:3] == ['gh', 'issue', 'comment']], [['gh', 'issue', 'comment', '42']])
+        self.assertFalse(state['reconcile_redesign_pending'][pkey]['needs_comment'])
+        self.assertTrue(state['reconcile_redesign_pending'][pkey]['needs_move'])
+
+        # Pass 3: still no open PR; edit succeeds -> moves to needs-triage WITHOUT re-commenting and clears pending.
+        bits3, ch3, acts3, _n3, state = run_reconcile(
+            prs=[],
+            issues=[issue(42, ['status:進行中', 'P1'], 'b')],
+            state=state,
+            now=NOW + 600,
+            act_rc=0,
+            persist_state=lambda: persisted.append(json.dumps(state, sort_keys=True)),
+        )
+        self.assertIn('redesign_pending_done=42', bits3)
+        self.assertIn(REPO, ch3)
+        self.assertFalse(any(c[:3] == ['gh', 'issue', 'comment'] for c in acts3), acts3)
+        self.assertEqual(apply_edits({'status:進行中', 'P1'}, acts3, 42), {'needs-triage', 'P1'})
+        self.assertEqual(state['reconcile_redesign_pending'], {})
+
+    def test_tracking_refs_parent_logs_move_refused_and_clears_pending(self):
+        state = {}
+        bits, _ch, acts, _n, state = run_reconcile(
+            prs=[redesign_pr(55, body='Refs #10\n')],
+            issues=[issue(10, ['tracking', 'P1'], 'Parent\n')],
+            state=state,
+            timeline_by_pr={55: labeled_timeline(NOW - 900)},
+            comments_by_key={55: default_pr_comments(55), 10: []},
+        )
+        self.assertIn('redesign_closed=55', bits)
+        self.assertIn('redesign_issue_move_refused=10', bits)
+        self.assertTrue(any(c[:4] == ['gh', 'issue', 'comment', '10'] for c in acts))
+        self.assertFalse(any(c[:4] == ['gh', 'issue', 'edit', '10'] for c in acts))
+        self.assertEqual(state['reconcile_redesign_pending'], {})
+
 
 class ThreeStrikesTests(unittest.TestCase):
     def setUp(self):
@@ -696,6 +793,58 @@ class FetcherAndLegacyNoticeTests(unittest.TestCase):
         self.assertIn('rework_cap=10', bits)
         self.assertFalse(any('needs redesign' in str(n) for n in notices))
 
+    def test_rework_cap_label_failure_retries_on_next_pass_until_labeled(self):
+        state = {'issue_scan_rework_rounds': {REPO: {'10': 2}}}
+        pr_row = {
+            'number': 10, 'state': 'OPEN', 'isDraft': False,
+            'headRefOid': HEAD_A, 'headRefName': 'dev/issue-42',
+            'body': 'Closes #42\n', 'labels': [],
+            'comments': [{'body': 'Checks: FAIL head=%s' % HEAD_A}],
+            'statusCheckRollup': [],
+        }
+        edits1, starts1 = [], []
+        notices1, bits1 = fw.issue_scan_pass(
+            make_config(), state, NOW, [],
+            pr_fetch=lambda _r: [pr_row],
+            gate_check=lambda _c: True,
+            admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0},
+            start_worker=lambda c: starts1.append(c) or 0,
+            act=lambda c: edits1.append(c) or 1,
+        )
+        self.assertEqual(starts1, [])
+        self.assertEqual(len(edits1), 1)
+        self.assertIn('rework_cap_label_fail=10', bits1)
+        self.assertFalse(state.get('issue_scan_rework_escalated', {}).get(REPO, {}).get('10'))
+        self.assertFalse(any('needs redesign' in str(n) for n in notices1))
+
+        # Pass 2: label write succeeds -> escalated is now recorded.
+        edits2, starts2 = [], []
+        _notices2, bits2 = fw.issue_scan_pass(
+            make_config(), state, NOW + 300, [],
+            pr_fetch=lambda _r: [pr_row],
+            gate_check=lambda _c: True,
+            admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0},
+            start_worker=lambda c: starts2.append(c) or 0,
+            act=lambda c: edits2.append(c) or 0,
+        )
+        self.assertEqual(starts2, [])
+        self.assertEqual(len(edits2), 1)
+        self.assertIn('needs-redesign', edits2[0])
+        self.assertNotIn('rework_cap_label_fail=10', bits2)
+        self.assertTrue(state['issue_scan_rework_escalated'][REPO]['10'])
+
+        # Pass 3: already escalated -> no duplicate edit.
+        edits3 = []
+        fw.issue_scan_pass(
+            make_config(), state, NOW + 600, [],
+            pr_fetch=lambda _r: [pr_row],
+            gate_check=lambda _c: True,
+            admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0},
+            start_worker=lambda _c: 1,
+            act=lambda c: edits3.append(c) or 0,
+        )
+        self.assertEqual(edits3, [])
+
     def test_main_forwards_reconcile_three_strikes_notice_to_deliver_notices(self):
         with tempfile.TemporaryDirectory() as directory:
             cfg_path = Path(directory) / 'cfg.json'
@@ -707,8 +856,10 @@ class FetcherAndLegacyNoticeTests(unittest.TestCase):
                 'worker_stall': {'label_repo': REPO},
             }))
             delivered = []
+            seen_kwargs = {}
 
             def rec_stub(*_a, **kwargs):
+                seen_kwargs.update(kwargs)
                 if kwargs.get('notices_out') is not None:
                     kwargs['notices_out'].append(fw.Urgent('Three strikes (needs-redesign): %s#42' % REPO))
                 if kwargs.get('changed_out') is not None:
@@ -751,6 +902,8 @@ class FetcherAndLegacyNoticeTests(unittest.TestCase):
                 self.assertEqual(fw.main(), 0)
 
             self.assertTrue(any('Three strikes (needs-redesign)' in str(n) for n in delivered))
+            self.assertIs(seen_kwargs.get('terminal_list_ok'), True)
+            self.assertTrue(callable(seen_kwargs.get('persist_state')))
 
 
 if __name__ == '__main__':
