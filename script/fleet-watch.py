@@ -3633,9 +3633,97 @@ def start_gate_refusal(reason):
             or 'is already checked out' in text)
 
 
+PR_BRANCH_EXCLUDED_TTL_SECONDS = 900  # exclude a host whose worktree holds the PR branch for 15 minutes (#3341)
+
+
 def pr_branch_checked_out_refusal(reason):
     """True when worker-startup refused --pr because a worktree on that host already holds the branch (#3239)."""
     return 'is already checked out' in str(reason or '').lower()
+
+
+def _pr_branch_head_matches(stored_head, head):
+    if not stored_head or not head:
+        return True
+    return head.startswith(stored_head) or stored_head.startswith(head)
+
+
+def pr_branch_excluded_clear(state, repo, pr_num):
+    book = (state.get('issue_scan_pr_branch_excluded') or {}).get(repo)
+    if isinstance(book, dict):
+        book.pop(str(pr_num), None)
+        if not book:
+            state['issue_scan_pr_branch_excluded'].pop(repo, None)
+    if 'issue_scan_pr_branch_excluded' in state and not state['issue_scan_pr_branch_excluded']:
+        state.pop('issue_scan_pr_branch_excluded', None)
+
+
+def pr_branch_excluded_hosts(state, repo, pr_num, head='', branch='', now=None, config=None):
+    """Active host keys excluded for ``repo`` PR ``pr_num`` after a detached checked-out refusal (#3341)."""
+    entry = (state.get('issue_scan_pr_branch_excluded') or {}).get(repo, {}).get(str(pr_num))
+    if not isinstance(entry, dict):
+        return set()
+    stored_head = str(entry.get('head') or '')
+    stored_branch = str(entry.get('branch') or '')
+    if not _pr_branch_head_matches(stored_head, str(head or '')) or (
+        branch and stored_branch and stored_branch != str(branch)
+    ):
+        pr_branch_excluded_clear(state, repo, pr_num)
+        return set()
+    raw_hosts = entry.get('hosts')
+    if not isinstance(raw_hosts, dict) or not raw_hosts:
+        pr_branch_excluded_clear(state, repo, pr_num)
+        return set()
+    active = set()
+    for host_name, ts in list(raw_hosts.items()):
+        try:
+            age = None if now is None else float(now) - float(ts)
+        except (TypeError, ValueError):
+            raw_hosts.pop(host_name, None)
+            continue
+        if age is not None and age >= PR_BRANCH_EXCLUDED_TTL_SECONDS:
+            raw_hosts.pop(host_name, None)
+            continue
+        norm = _host_start_key(host_name, config)
+        if norm:
+            active.add(norm)
+    if not raw_hosts:
+        pr_branch_excluded_clear(state, repo, pr_num)
+    return active
+
+
+def pr_branch_excluded_mark(state, repo, pr_num, refused_host, head='', branch='', now=None, config=None):
+    """Remember ``refused_host`` as holding ``repo`` PR ``pr_num``'s branch so the next pass tries another host (#3341)."""
+    norm_host = _host_start_key(refused_host, config)
+    if not norm_host:
+        return
+    now_ts = time.time() if now is None else float(now)
+    book = state.setdefault('issue_scan_pr_branch_excluded', {}).setdefault(repo, {})
+    existing = book.get(str(pr_num))
+    hosts = {}
+    stored_head = ''
+    stored_branch = ''
+    if isinstance(existing, dict):
+        stored_head = str(existing.get('head') or '')
+        stored_branch = str(existing.get('branch') or '')
+        same_ref = _pr_branch_head_matches(stored_head, str(head or '')) and not (
+            branch and stored_branch and stored_branch != str(branch)
+        )
+        if same_ref and isinstance(existing.get('hosts'), dict):
+            for h_name, ts in existing['hosts'].items():
+                try:
+                    if now_ts - float(ts) < PR_BRANCH_EXCLUDED_TTL_SECONDS:
+                        hosts[_host_start_key(h_name, config)] = float(ts)
+                except (TypeError, ValueError):
+                    continue
+        else:
+            stored_head = ''
+            stored_branch = ''
+    hosts[norm_host] = now_ts
+    book[str(pr_num)] = {
+        'head': str(head or '') or stored_head,
+        'branch': str(branch or '') or stored_branch,
+        'hosts': hosts,
+    }
 
 
 def _command_for_remote_pr_host(command, repo, candidate):
@@ -15938,6 +16026,16 @@ def _drop_closed_prs(state, repo, numbers):
         for task, value in list(stopped.items()):
             if _matches_pr(value, repo, numbers):
                 stopped.pop(task, None)
+    pr_excluded = state.get('issue_scan_pr_branch_excluded')
+    if isinstance(pr_excluded, dict):
+        repo_excluded = pr_excluded.get(repo)
+        if isinstance(repo_excluded, dict):
+            for number in numbers:
+                repo_excluded.pop(str(number), None)
+            if not repo_excluded:
+                pr_excluded.pop(repo, None)
+        if not pr_excluded:
+            state.pop('issue_scan_pr_branch_excluded', None)
 
 
 def _drop_closed_issues(state, repo, numbers):
@@ -19422,7 +19520,7 @@ def _issue_scan_pass(
 
     def _settle_rework_result(
         repo, pr_num, head, conflict_only, park_key, rework_placement, command, started_worker, *,
-        from_detached=False,
+        branch='', from_detached=False,
     ):
         nonlocal extra_starts
         code, res_reason = start_result_parts(started_worker)
@@ -19436,12 +19534,18 @@ def _issue_scan_pass(
                 or transient_overlap_refusal(res_reason))):
             pending.pop(head, None)
             pending_at_repo.pop(head, None)
+            if from_detached and code != 0 and pr_branch_checked_out_refusal(res_reason):
+                refused_host = rework_placement[0] if rework_placement else host
+                pr_branch_excluded_mark(
+                    state, repo, pr_num, refused_host, head=head, branch=branch, now=now, config=config,
+                )
             if persist_state:
                 persist_state()
             suffix = ':%s' % res_reason if res_reason else ''
             log_bits.append('rework_deferred=%d%s' % (pr_num, suffix))
             return
         if code == 0:
+            pr_branch_excluded_clear(state, repo, pr_num)
             remember_started_dispatch(state, started_worker, 'rework', repo)
             seen[head] = True
             pending.pop(head, None)
@@ -19504,6 +19608,14 @@ def _issue_scan_pass(
             refused_prov = refused_provider_from_start(start_agent, res_reason)
             if refused_prov and 'consumer_fenced' not in (res_reason or ''):
                 issue_provider_refused_mark(state, repo, number, updated_at, refused_prov)
+            if from_detached and isinstance(fix_pr, dict) and code != 0 and pr_branch_checked_out_refusal(res_reason):
+                refused_host = placement[0] if placement else host
+                pr_branch_excluded_mark(
+                    state, repo, fix_pr['number'], refused_host,
+                    head=fix_pr.get('headRefOid') or '',
+                    branch=fix_pr.get('headRefName') or '',
+                    now=now, config=config,
+                )
             if persist_state:
                 persist_state()
             log_bits.append('issue_start_deferred=%d%s' % (number, suffix))
@@ -19519,6 +19631,8 @@ def _issue_scan_pass(
             return
         if code == 0:
             issue_provider_refused_clear(state, repo, number)
+            if isinstance(fix_pr, dict):
+                pr_branch_excluded_clear(state, repo, fix_pr['number'])
             state.get('issue_scan_overlap', {}).get(repo, {}).pop(str(number), None)
             clear_issue_deferral(state, repo, number)
             remember_started_dispatch(state, started_worker, 'issue', repo)
@@ -19629,6 +19743,7 @@ def _issue_scan_pass(
                     r_placement,
                     meta.get('command') or [],
                     res,
+                    branch=str(meta.get('branch') or ''),
                     from_detached=True,
                 )
             elif r_kind == 'refill':
@@ -19797,10 +19912,11 @@ def _issue_scan_pass(
         """Pick the remote host passing every gate with the most free seats (ties keep config order, #3341)."""
         unmapped = agy_out = 0
         pending_refusals = []
-        excluded = set(exclude_hosts or ())
+        raw_excluded = set(exclude_hosts or ())
+        excluded = raw_excluded | {_host_start_key(h, config) for h in raw_excluded}
         eligible = []
         for idx, candidate in enumerate(remote_hosts or spill_hosts):
-            if candidate in excluded:
+            if candidate in excluded or _host_start_key(candidate, config) in excluded:
                 continue
             waiting_there = sum(1 for item in waiting_items if item.placement and item.placement[0] == candidate)
             free = host_free_seats(
@@ -19916,6 +20032,7 @@ def _issue_scan_pass(
                     'repo': item['repo'],
                     'pr_num': item['pr_num'],
                     'head': item['head'],
+                    'branch': pr_row.get('headRefName') or '',
                     'conflict_only': conflict_only,
                     'park_key': item['park_key'],
                     'placement': list(item['placement']) if item['placement'] else None,
@@ -20288,16 +20405,16 @@ def _issue_scan_pass(
                             can_start = 'host_cap'
                     else:
                         can_start = True
-                    line, started, terminal = start_fail_pm(
+                    line, fail_pm_started, terminal = start_fail_pm(
                         config, repo, pr_row, workers, start_worker, pick_fn=pick_fn, can_start=can_start)
-                    if not (mailed and not started and (fail_pm_skip_reason(pr_row)
-                                                         or not _CLOSING_REF.findall(pr_row.get('body') or ''))):
+                    if not (mailed and not fail_pm_started and (fail_pm_skip_reason(pr_row)
+                                                                or not _CLOSING_REF.findall(pr_row.get('body') or ''))):
                         notices.append(line)
-                    if started or terminal:
+                    if fail_pm_started or terminal:
                         fail_noted[head] = True
                         if persist_state:
                             persist_state()
-                    if started:
+                    if fail_pm_started:
                         if not local_blocked:
                             extra_starts += 1
                             count_host_started(host, config)
@@ -20379,23 +20496,32 @@ def _issue_scan_pass(
                 log_bits.append('rework_max_workers=%d' % pr_num)
                 count_refused(MAX_WORKERS_REASON)
                 continue
+            pr_excluded = pr_branch_excluded_hosts(
+                state, repo, pr_num, head=head, branch=pr_row.get('headRefName') or '', now=now, config=config,
+            )
+            local_excluded = host_key in pr_excluded
             rework_placement = None
             rework_local_waiting = sum(1 for item in rework_wave if not item['placement'])
-            local_why = local_block_reason(rework_local_waiting)
+            local_why = 'branch_checked_out' if local_excluded else local_block_reason(rework_local_waiting)
             if local_why is not None:
                 if spill_hosts:
                     rework_placement, _rw_unmapped, _rw_agy, rw_refusals = place_on_remote(
-                        repo, waiting_items=_rework_waiting_items(),
+                        repo, waiting_items=_rework_waiting_items(), exclude_hosts=pr_excluded,
                     )
                     if rework_placement is None:
-                        count_local_refusal_once()
-                        for tok in rw_refusals:
-                            count_refused(tok)
-                        if not refused and not rw_refusals:
-                            count_refused(local_why)
+                        if local_excluded or (pr_excluded and not rw_refusals):
+                            log_bits.append('rework_deferred=%d:branch_checked_out' % pr_num)
+                        else:
+                            count_local_refusal_once()
+                            for tok in rw_refusals:
+                                count_refused(tok)
+                            if not refused and not rw_refusals:
+                                count_refused(local_why)
                         continue
                 else:
-                    if refused:
+                    if local_excluded:
+                        log_bits.append('rework_deferred=%d:branch_checked_out' % pr_num)
+                    elif refused:
                         count_local_refusal_once()
                     else:
                         count_refused(local_why)
@@ -21119,7 +21245,11 @@ def _issue_scan_pass(
                     num = item.row['number']
                     rec_key = start_record_key('issue', item.repo, num)
                     fix_meta = (
-                        {'number': item.fix_pr['number'], 'headRefOid': item.fix_pr.get('headRefOid') or ''}
+                        {
+                            'number': item.fix_pr['number'],
+                            'headRefOid': item.fix_pr.get('headRefOid') or '',
+                            'headRefName': item.fix_pr.get('headRefName') or '',
+                        }
                         if isinstance(item.fix_pr, dict) else None
                     )
                     overlap_row = {
@@ -21343,6 +21473,19 @@ def _issue_scan_pass(
                 defer_rest('host_cap')
                 stop_all = True
                 break
+            pr_excluded = (
+                pr_branch_excluded_hosts(
+                    state, repo, fix_pr['number'],
+                    head=fix_pr.get('headRefOid') or '',
+                    branch=fix_pr.get('headRefName') or '',
+                    now=now, config=config,
+                )
+                if isinstance(fix_pr, dict) else set()
+            )
+            local_excluded = host_key in pr_excluded
+            if local_excluded and not spill_hosts:
+                defer_issue(state, now, repo, row['number'], 'branch_checked_out', deferred, notices, log_bits, persist_state)
+                continue
             # Builders leave provider picking to worker-startup.sh after placement (#2374).
             # Non-builder role labels (pm, qa, ops, secops, growth, support) keep their current pick path.
             route = None
@@ -21412,26 +21555,33 @@ def _issue_scan_pass(
                 else:
                     hold_for_budget(repo, row)
                     continue
-            if remote_hosts or local_full:
+            if remote_hosts or local_full or local_excluded:
                 placement, unmapped, agy_out, cand_refusals = place_on_remote(
-                    repo, start_agent=start_agent, waiting_items=waiting, starting_heavy=cand_heavy,
+                    repo, start_agent=start_agent, waiting_items=waiting,
+                    exclude_hosts=pr_excluded, starting_heavy=cand_heavy,
                 )
                 if not placement:
-                    count_local_refusal_once()
+                    if not local_excluded:
+                        count_local_refusal_once()
                     for tok in cand_refusals:
                         count_refused(tok)
                     # A repo no free host maps defers only this issue: the rest of the queue still starts (#1778).
                     # When every host was refused or full, nothing else fits either.
                     if unmapped:
-                        if not refused and not cand_refusals:
+                        if not refused and not cand_refusals and not local_excluded:
                             count_refused('placement')
                         defer_issue(state, now, repo, row['number'], 'placement', deferred, notices, log_bits, persist_state)
                         continue
                     # Hosts signed out of agy refuse only antigravity starts: a later issue on another agent may still start.
                     if agy_out:
-                        if not refused and not cand_refusals:
+                        if not refused and not cand_refusals and not local_excluded:
                             count_refused('agy_signin')
                         defer_issue(state, now, repo, row['number'], 'agy_signin', deferred, notices, log_bits, persist_state)
+                        continue
+                    # A PR branch checked out on an excluded host defers only this fix round so other issues keep starting (#3341).
+                    if pr_excluded:
+                        why = cand_refusals[0] if cand_refusals else 'branch_checked_out'
+                        defer_issue(state, now, repo, row['number'], why, deferred, notices, log_bits, persist_state)
                         continue
                     # A Heavy: yes start that cannot be placed defers only this issue so light starts behind it can still
                     # use the coordinator or a remote host that is running a heavy job with free light capacity (#3280).

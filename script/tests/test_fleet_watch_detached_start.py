@@ -515,6 +515,319 @@ class DetachedStartsTests(unittest.TestCase):
             self.assertEqual(len(starts2), 1, bits2)
             self.assertEqual(starts2[0][starts2[0].index('--on') + 1], 'host-b', bits2)
 
+    def test_unhandled_review_fail_pr_does_not_block_ready_issues_or_p0(self):
+        """Blocker 1: start_fail_pm must not shadow the issue_scan_started dict."""
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir = Path(tmp) / 'records'
+            stub = write_stub_script(
+                tmp, 'ok-startup.sh',
+                'echo \'{"dispatchId": "ctx_ok", "terminalId": "term_ok"}\'\n',
+            )
+            cfg = scan_config(tmp, stub, host_caps={'local': 6})
+            head = 'c' * 40
+            failed_pr = {
+                'number': 90,
+                'state': 'OPEN',
+                'isDraft': False,
+                'headRefOid': head,
+                'headRefName': 'dev/pr-90',
+                'body': 'Closes #900',
+                'statusCheckRollup': [],
+                'comments': [{
+                    'body': 'Review: FAIL head=%s\nmissing check' % head,
+                    'createdAt': '2026-12-30T01:00:00Z',
+                    'url': 'https://github.com/%s/pull/90#issuecomment-1' % REPO,
+                }],
+                'labels': [],
+            }
+            p0_issue = make_issue(21, path='src/p0.py', labels=('ready-for-agent', 'P0'))
+            p2_issue = make_issue(22, path='src/p2.py', labels=('ready-for-agent', 'P2'))
+            state = {'issue_scan_backlog_sweep_at': NOW}
+
+            fw.begin_pass_counts()
+            _notices, bits = fw.issue_scan_pass(
+                cfg, state, NOW, [],
+                list_issues=lambda _r: [p0_issue, p2_issue],
+                pr_fetch=lambda _r: [failed_pr],
+                list_claimed=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0, 'cap': 6},
+                act=lambda _c: 0,
+                pick_fn=lambda _role, **_kw: {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}},
+                records_dir=rec_dir,
+            )
+            self.assertIn('issue_launch=21', bits, bits)
+            self.assertIn('issue_launch=22', bits, bits)
+            self.assertIsInstance(state.get('issue_scan_started'), dict)
+            self.assertTrue(
+                wait_for(lambda: len(rs.list_records(rec_dir)) == 2 and all(
+                    rs.record_is_finished(r) for _p, r in rs.list_records(rec_dir)
+                )),
+                'both detached starts should finish',
+            )
+
+    def test_detached_rework_branch_checked_out_on_host_a_retries_on_host_b(self):
+        """Blocker 2 (rework): checked-out refusal on host-a excludes host-a and retries on host-b."""
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir = Path(tmp) / 'records'
+            log_file = Path(tmp) / 'calls.log'
+            stub = write_stub_script(
+                tmp, 'rework-startup.sh',
+                'echo "$*" >> %s\n'
+                'case " $* " in\n'
+                '  *" --on host-a "*) echo "worker-startup: refused: PR #9 branch dev/pr-9 is already checked out at /work/wt" >&2; exit 2 ;;\n'
+                '  *) echo \'{"dispatchId": "ctx_rw_b", "terminalId": "term_rw_b"}\'; exit 0 ;;\n'
+                'esac\n' % json.dumps(str(log_file)),
+            )
+            cfg = scan_config(tmp, stub, host_caps={'local': 2, 'host-a': 4, 'host-b': 4})
+            head = 'd' * 40
+            prs = [make_pr(9, head=head, branch='dev/pr-9')]
+            state = {'issue_scan_backlog_sweep_at': NOW}
+
+            def admit(h, _c, _w):
+                if h == 'local':
+                    return {'admitted': False, 'occupied': 2, 'cap': 2, 'reason': 'load 12.0 >= 8.0'}
+                return {'admitted': True, 'occupied': 0, 'cap': 4}
+
+            # Pass 1: tie between host-a and host-b picks host-a first (config order), fails with checked-out.
+            fw.begin_pass_counts()
+            _n1, bits1 = fw.issue_scan_pass(
+                cfg, state, NOW, [],
+                list_issues=lambda _r: [],
+                pr_fetch=lambda _r: prs,
+                list_claimed=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=admit,
+                repo_id_lookup=lambda h, _r: 'id-' + h,
+                act=lambda _c: 0,
+                records_dir=rec_dir,
+            )
+            self.assertIn('rework_launch=9', bits1, bits1)
+            self.assertIn('issue_scan_placed=host-a', bits1, bits1)
+            rec_file = rs.record_path(rec_dir, fw.start_record_key('rework', REPO, 9, head))
+            self.assertTrue(
+                wait_for(lambda: rs.record_is_finished(rs.read_record(rec_file) or {})),
+                'host-a rework record did not finish',
+            )
+
+            # Pass 2: settles host-a refusal, remembers host-a excluded, and places retry on host-b.
+            fw.begin_pass_counts()
+            _n2, bits2 = fw.issue_scan_pass(
+                cfg, state, NOW + 60, [],
+                list_issues=lambda _r: [],
+                pr_fetch=lambda _r: prs,
+                list_claimed=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=admit,
+                repo_id_lookup=lambda h, _r: 'id-' + h,
+                act=lambda _c: 0,
+                records_dir=rec_dir,
+            )
+            self.assertTrue(any(b.startswith('rework_deferred=9:') and 'already checked out' in b for b in bits2), bits2)
+            self.assertIn('issue_scan_placed=host-b', bits2, bits2)
+            self.assertIn('rework_launch=9', bits2, bits2)
+            self.assertFalse(state.get('parked'))
+            self.assertEqual(state.get('issue_scan_rework_rounds', {}).get(REPO, {}).get('9', 0), 0)
+            self.assertTrue(
+                wait_for(lambda: (rs.read_record(rec_file) or {}).get('exit_code') == 0),
+                'host-b rework record did not finish with exit 0',
+            )
+
+            # Pass 3: settles host-b success and prunes the exclusion entry.
+            fw.begin_pass_counts()
+            _n3, bits3 = fw.issue_scan_pass(
+                cfg, state, NOW + 120, [],
+                list_issues=lambda _r: [],
+                pr_fetch=lambda _r: prs,
+                list_claimed=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=admit,
+                repo_id_lookup=lambda h, _r: 'id-' + h,
+                act=lambda _c: 0,
+                records_dir=rec_dir,
+            )
+            self.assertIn('rework_start=%s' % head[:8], bits3, bits3)
+            self.assertEqual(state['issue_scan_rework_rounds'][REPO]['9'], 1)
+            self.assertFalse(state.get('issue_scan_pr_branch_excluded'))
+            calls = log_file.read_text(encoding='utf-8').splitlines()
+            self.assertEqual(len(calls), 2, calls)
+            self.assertIn('--on host-a', calls[0])
+            self.assertIn('--on host-b', calls[1])
+
+    def test_detached_fix_round_branch_checked_out_on_local_retries_on_host_b(self):
+        """Blocker 2 (fix-round): checked-out refusal on local excludes local and retries on host-b."""
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir = Path(tmp) / 'records'
+            log_file = Path(tmp) / 'calls.log'
+            stub = write_stub_script(
+                tmp, 'fix-startup.sh',
+                'echo "$*" >> %s\n'
+                'case " $* " in\n'
+                '  *" --on host-b "*) echo \'{"dispatchId": "ctx_fix_b", "terminalId": "term_fix_b"}\'; exit 0 ;;\n'
+                '  *) echo "worker-startup: refused: PR #9 branch dev/pr-9 is already checked out at /work/wt" >&2; exit 2 ;;\n'
+                'esac\n' % json.dumps(str(log_file)),
+            )
+            cfg = scan_config(tmp, stub, host_caps={'local': 4, 'host-b': 4})
+            head = 'e' * 40
+            fix_pr = {
+                'number': 9,
+                'state': 'OPEN',
+                'isDraft': False,
+                'headRefOid': head,
+                'headRefName': 'dev/pr-9',
+                'body': 'Closes #5\nBuilder: agent=claude model=opus',
+                'statusCheckRollup': [],
+                'comments': [{
+                    'body': 'Review: FAIL head=%s\nmissing check' % head,
+                    'createdAt': '2026-12-30T01:00:00Z',
+                    'url': 'https://github.com/%s/pull/9#issuecomment-1' % REPO,
+                }],
+                'labels': [],
+            }
+            fix_issue = make_issue(5, path='src/fix.py', labels=('ready-for-agent', 'P1'))
+            fix_issue['body'] = fix_issue['body'] + '\n## Fix round\n- [ ] fix review blocker\n'
+            state = {'issue_scan_backlog_sweep_at': NOW}
+            acts = []
+
+            def admit(_h, _c, _w):
+                return {'admitted': True, 'occupied': 0, 'cap': 4}
+
+            # Pass 1: local is free, launches fix-round locally, fails with already checked out.
+            fw.begin_pass_counts()
+            _n1, bits1 = fw.issue_scan_pass(
+                cfg, state, NOW, [],
+                list_issues=lambda _r: [fix_issue],
+                pr_fetch=lambda _r: [fix_pr],
+                list_claimed=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=admit,
+                repo_id_lookup=lambda h, _r: 'id-' + h,
+                act=lambda cmd: acts.append(list(cmd)) or 0,
+                records_dir=rec_dir,
+            )
+            self.assertIn('issue_launch=5', bits1, bits1)
+            rec_file = rs.record_path(rec_dir, fw.start_record_key('issue', REPO, 5))
+            self.assertTrue(
+                wait_for(lambda: rs.record_is_finished(rs.read_record(rec_file) or {})),
+                'local fix-round record did not finish',
+            )
+
+            # Pass 2: settles local refusal without parking or needs-triage, excludes local, launches on host-b.
+            fw.begin_pass_counts()
+            _n2, bits2 = fw.issue_scan_pass(
+                cfg, state, NOW + 60, [],
+                list_issues=lambda _r: [fix_issue],
+                pr_fetch=lambda _r: [fix_pr],
+                list_claimed=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=admit,
+                repo_id_lookup=lambda h, _r: 'id-' + h,
+                act=lambda cmd: acts.append(list(cmd)) or 0,
+                records_dir=rec_dir,
+            )
+            self.assertTrue(any(b.startswith('issue_start_deferred=5:') and 'already checked out' in b for b in bits2), bits2)
+            self.assertIn('issue_scan_placed=host-b', bits2, bits2)
+            self.assertIn('issue_launch=5', bits2, bits2)
+            self.assertFalse(any('needs-triage' in cmd for cmd in acts), acts)
+            self.assertFalse(state.get('parked'))
+            self.assertEqual(state.get('issue_scan_rework_rounds', {}).get(REPO, {}).get('9', 0), 0)
+            self.assertTrue(
+                wait_for(lambda: (rs.read_record(rec_file) or {}).get('exit_code') == 0),
+                'host-b fix-round record did not finish with exit 0',
+            )
+
+            # Pass 3: settles host-b success, counts round, and clears exclusion.
+            fw.begin_pass_counts()
+            _n3, bits3 = fw.issue_scan_pass(
+                cfg, state, NOW + 120, [],
+                list_issues=lambda _r: [fix_issue],
+                pr_fetch=lambda _r: [fix_pr],
+                list_claimed=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=admit,
+                repo_id_lookup=lambda h, _r: 'id-' + h,
+                act=lambda cmd: acts.append(list(cmd)) or 0,
+                records_dir=rec_dir,
+            )
+            self.assertIn('issue_start=5', bits3, bits3)
+            self.assertEqual(state['issue_scan_rework_rounds'][REPO]['9'], 1)
+            self.assertTrue(state['issue_scan_rework'][REPO][head])
+            self.assertFalse(state.get('issue_scan_pr_branch_excluded'))
+            calls = log_file.read_text(encoding='utf-8').splitlines()
+            self.assertEqual(len(calls), 2, calls)
+            self.assertNotIn('--on', calls[0])
+            self.assertIn('--on host-b', calls[1])
+            self.assertIn('--pr 9', calls[1])
+            self.assertIn('--repo %s' % REPO, calls[1])
+
+    def test_pr_branch_exclusion_expires_prunes_on_head_or_close_and_does_not_block_other_issues(self):
+        """Exclusion prunes on expiry/head change/PR close, and an unplaceable fix-round never blocks other issues."""
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir = Path(tmp) / 'records'
+            stub = write_stub_script(
+                tmp, 'ok-startup.sh',
+                'echo \'{"dispatchId": "ctx_ok", "terminalId": "term_ok"}\'\n',
+            )
+            head = 'f' * 40
+            state = {'issue_scan_backlog_sweep_at': NOW}
+            fw.pr_branch_excluded_mark(state, REPO, 9, 'local', head=head, branch='dev/pr-9', now=NOW)
+            self.assertEqual(
+                fw.pr_branch_excluded_hosts(state, REPO, 9, head=head, branch='dev/pr-9', now=NOW + 10),
+                {'local'},
+            )
+            # Only local exists and it is excluded for PR #9: fix-round #5 defers, but unrelated issue #6 still launches!
+            cfg = scan_config(tmp, stub, host_caps={'local': 4})
+            fix_pr = {
+                'number': 9, 'state': 'OPEN', 'isDraft': False, 'headRefOid': head, 'headRefName': 'dev/pr-9',
+                'body': 'Closes #5', 'statusCheckRollup': [], 'labels': [],
+                'comments': [{'body': 'Review: FAIL head=%s\nfix' % head, 'createdAt': '2026-12-30T01:00:00Z',
+                              'url': 'https://github.com/%s/pull/9#issuecomment-1' % REPO}],
+            }
+            fix_issue = make_issue(5, path='src/fix.py', labels=('ready-for-agent', 'P0'))
+            fix_issue['body'] = fix_issue['body'] + '\n## Fix round\n- [ ] fix\n'
+            other_issue = make_issue(6, path='src/other.py', labels=('ready-for-agent', 'P2'))
+            fw.begin_pass_counts()
+            _n, bits = fw.issue_scan_pass(
+                cfg, state, NOW + 10, [],
+                list_issues=lambda _r: [fix_issue, other_issue],
+                pr_fetch=lambda _r: [fix_pr],
+                list_claimed=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0, 'cap': 4},
+                act=lambda _c: 0,
+                records_dir=rec_dir,
+            )
+            self.assertIn('issue_deferred=5:branch_checked_out', bits, bits)
+            self.assertIn('issue_launch=6', bits, bits)
+            self.assertTrue(
+                wait_for(lambda: len(rs.list_records(rec_dir)) == 1 and all(
+                    rs.record_is_finished(r) for _p, r in rs.list_records(rec_dir)
+                )),
+            )
+
+            # Expiry prunes the exclusion.
+            self.assertEqual(
+                fw.pr_branch_excluded_hosts(
+                    state, REPO, 9, head=head, branch='dev/pr-9',
+                    now=NOW + fw.PR_BRANCH_EXCLUDED_TTL_SECONDS + 1,
+                ),
+                set(),
+            )
+            self.assertFalse(state.get('issue_scan_pr_branch_excluded'))
+
+            # Head change prunes the exclusion.
+            fw.pr_branch_excluded_mark(state, REPO, 9, 'host-a', head=head, branch='dev/pr-9', now=NOW)
+            self.assertEqual(
+                fw.pr_branch_excluded_hosts(state, REPO, 9, head='1' * 40, branch='dev/pr-9', now=NOW + 5),
+                set(),
+            )
+            self.assertFalse(state.get('issue_scan_pr_branch_excluded'))
+
+            # PR close prunes the exclusion via prune_closed_maps.
+            fw.pr_branch_excluded_mark(state, REPO, 9, 'host-a', head=head, branch='dev/pr-9', now=NOW)
+            fw.prune_closed_maps(state, {REPO: [{'number': 9, 'state': 'MERGED'}]}, {})
+            self.assertFalse(state.get('issue_scan_pr_branch_excluded'))
+
 
 class FreestHostPlacementTests(unittest.TestCase):
     def setUp(self):
