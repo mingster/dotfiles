@@ -3971,6 +3971,8 @@ def unanswered_ask_notices(state, now, messages, workers, answered=(), read_thre
                 m['type'], mid, dispatch, asked, utc_stamp(now), (now - row['at']) // 60)
             log_fleet_watch(line)
             state.setdefault('ask_reply_lines', []).append(line)
+        if row.get('answered') and not was_answered:
+            row['answered_at'] = now
         if row.get('answered') or row.get('notified') or now - row['at'] < ASK_REPLY_SECONDS:
             continue
         row['notified'] = True
@@ -3978,8 +3980,21 @@ def unanswered_ask_notices(state, now, messages, workers, answered=(), read_thre
             m['type'], mid, dispatch, (now - row['at']) // 60, asked, m.get('subject') or '(no subject)')))
     for mid in list(book):
         if mid not in seen:
-            book.pop(mid)
+            row = book.pop(mid)
+            waits = state.setdefault('ask_wait_seconds', {})
+            waits[row['dispatch']] = waits.get(row['dispatch'], 0) + _ask_row_wait(row, now)
     return notices
+
+
+def _ask_row_wait(row, now):
+    # A row answered before answered_at existed (#3419) has no known wait, so it counts 0.
+    return row.get('answered_at', row['at'] if row.get('answered') else now) - row['at']
+
+
+def ask_wait_seconds(state, dispatch, now):
+    """Seconds the dispatch waited over all its asks: rows already dropped from open_asks plus the rows in it (#3419)."""
+    return state.get('ask_wait_seconds', {}).get(dispatch, 0) + sum(
+        _ask_row_wait(row, now) for row in state.get('open_asks', {}).values() if row.get('dispatch') == dispatch)
 
 
 def take_ask_reply_lines(state):
@@ -8266,6 +8281,103 @@ def worker_duration_pass(config, state, now, workers, messages, repo_of=None, la
         if did not in live:
             flagged.pop(did)
     return notices, log_bits
+
+
+LONG_RUN_REVIEW_MINUTES = 40
+LONG_RUN_RECENT_SECONDS = 60 * 60  # an older end is history: the first pass with this check must not list it
+LONG_RUN_KEEP_SECONDS = 7 * 24 * 3600
+LONG_RUN_EXEMPT_TITLES = ('deploy-staging', 'deploy-prod', 'regression')
+
+
+def long_run_reviews_path(config=None):
+    return Path(os.environ.get('LONG_RUN_REVIEWS_PATH') or (config or {}).get('long_run_reviews_path')
+                or Path.home() / '.local/state/agent-team/long-run-reviews.jsonl').expanduser()
+
+
+def _append_long_run_review(record, path):
+    """Append once per dispatchId: a pass killed before its state save runs again with the record already written."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = '"dispatchId": %s,' % json.dumps(record['dispatchId'])
+    if path.exists() and key in path.read_text(encoding='utf-8'):
+        return
+    with path.open('a', encoding='utf-8') as handle:
+        handle.write(json.dumps(record) + '\n')
+
+
+def _long_run_pr(w, number, prs):
+    """The worker's open PR: by PR number or branch, else the one for its title's issue. The worker may have ended."""
+    numbers, branch = {worker_pr_number(w), number} - {None}, worker_branch_name(w)
+    for pr in prs or ():
+        if pr_open_for_dispatch(pr) and (pr.get('number') in numbers or (branch and pr.get('headRefName') == branch)):
+            return pr
+    return open_pr_for_issue(prs, number) if number else None
+
+
+def _checks_fail_count(pr):
+    matches = [rs.HEAD_RECEIPT_RE.match(rs.receipt_first_line(c.get('body'))) for c in pr.get('comments') or ()]
+    return sum(1 for m in matches if m and m.group('label') == 'Checks' and m.group('status') == 'FAIL')
+
+
+def long_run_review_pass(state, now, workers, prs_by_repo, config=None, started_rows=None, path=None):
+    """One digest line and one JSONL record per worker run over long_run_review_min minutes (#3419).
+
+    Runs after worker_duration_pass, whose log holds the start and end times. checks_fail_count is null when no open
+    PR matched or the PRs were not read, never 0."""
+    config = config or {}
+    rows = worker_durations().read() if started_rows is None else started_rows
+    path = path or long_run_reviews_path(config)
+    limit = config.get('long_run_review_min', LONG_RUN_REVIEW_MINUTES)
+    reviewed = state.setdefault('long_run_reviewed', {})
+    notices, listed = [], set()
+    for w in workers:
+        did = w.get('dispatchId')
+        listed.add(did)
+        row = rows.get(did) or {}
+        ended = row.get('ended')
+        if did in reviewed or 'started' not in row:
+            continue
+        if ended is None and not worker_row_is_live(w):
+            continue
+        if ended is not None and now - ended > LONG_RUN_RECENT_SECONDS:
+            continue
+        minutes = ((now if ended is None else ended) - row['started']) / 60
+        title = str(w.get('_task_title') or w.get('title') or row.get('title') or '').strip()
+        role = _builder_role(dict(w, _task_title=title)) or 'unknown'
+        if minutes <= limit or role in EXEMPT_WORKER_ROLES or any(t in title.lower() for t in LONG_RUN_EXEMPT_TITLES):
+            continue
+        repo = w.get('_repo') or repo_for_worker(w, config) or ''
+        match = _NEW_TITLE_RE.match(title)
+        number = int(match.group(1)) if match else None
+        pr = _long_run_pr(w, number, prs_by_repo.get(repo))
+        number = number or (pr['number'] if pr else worker_pr_number(w))
+        host = w.get('_host') or ''
+        agent = worker_agent_id(w) or row.get('agent') or 'unknown'
+        fails = _checks_fail_count(pr) if pr else None
+        record = {
+            'ts': utc_stamp(now), 'dispatchId': did, 'role': role, 'repo': repo,
+            'target': '#%s' % number if number else '', 'elapsed_min': int(minutes),
+            'host': host_cap_name(host, config, environment_name_by_id() if host else None),
+            'model': worker_model_id(w) or agent.rpartition('/')[2],
+            'checks_fail_count': fails,
+            'open_ask_wait_min': int(ask_wait_seconds(state, did, now) // 60),
+        }
+        try:
+            _append_long_run_review(record, path)
+        except OSError as error:
+            print('fleet-watch: long run review log failed: %s' % (repr(error),), file=sys.stderr)
+        reviewed[did] = now
+        notices.append(
+            'long-run-review: %s %s%s %s ran %d min (over %d), checks_fail=%s, ask_wait=%d min. Inspect it with '
+            '`orca orchestration worker-read --dispatch %s`, then file a concrete dotfiles tune-up or record why the '
+            'work was legitimately heavy.' % (
+                did, repo, record['target'], role, minutes, limit, 'n/a' if fails is None else fails,
+                record['open_ask_wait_min'], did))
+    for did in [d for d, at in reviewed.items() if d not in listed and now - at > LONG_RUN_KEEP_SECONDS]:
+        reviewed.pop(did)
+    waits = state.get('ask_wait_seconds', {})
+    for did in set(waits) - listed:
+        waits.pop(did)
+    return notices
 
 
 def ci_job_limit_seconds(prs, check_name):
@@ -26806,6 +26918,15 @@ def _main():
             print('fleet-watch: worker limit check skipped: %s' % (repr(error),), file=sys.stderr)
             return [], []
 
+    def long_run_review():
+        if not inventory_ok:
+            return []
+        try:
+            return long_run_review_pass(state, now, workers, open_prs_cache, config=config)
+        except Exception as error:
+            print('fleet-watch: long run review skipped: %s' % (repr(error),), file=sys.stderr)
+            return []
+
     def ci_hang():
         if gh_read_only:
             return [], []
@@ -26816,6 +26937,7 @@ def _main():
             return [], []
 
     limit_extra, limit_log = run_phase('limits', durations, ([], []))
+    notices += run_phase('long_run_review', long_run_review, [])
     hang_extra, hang_log = run_phase('ci_hang', ci_hang, ([], []))
     notices += limit_extra + hang_extra
 

@@ -26,7 +26,7 @@ CEO of {{PROJECT_NAME}}, sole user contact; teammates implement while you coordi
 
 ## Musts
 1. Work rules 2 order (`~/dotfiles/docs/agents/labels.md`; `--skip-dotfiles-first REASON` overrides); label at filing (`needs-triage`, `P2`, `~/dotfiles/script/issue-label-gate.sh --apply`); `~/dotfiles/script/task-sweep.sh --run <run> --apply` at start/merges.
-2. Move approved work every wake; <3 active or empty ready: cross-family `architect-pm` triage. Re-check `~/dotfiles/script/owner-decisions.sh <owner/repo> <issue>` before `needs-owner`.
+2. Move approved work every wake; <3 active or empty ready: cross-family `architect-pm` triage. Re-check `~/dotfiles/script/owner-decisions.sh <owner/repo> <issue>` before `needs-owner`. `long-run-review:`: MUST review it (`coordinator-operations.md`).
 3. Route host/env/SQL/secret/deploy to `release-manager` (`Checked stores:` before RM asks); mockups to `ux-uat` (`UI-MOCKUP: PASS`), walks/audits to `muggle`+`qa-sdet`, wording/locale/sales (even `tw`) to `bot:sales-agent` (`<sales-bot-host>`) pre-build (`tw`/`en`/`jp`,`vi`/`id`/`th`; no hand-translate/`Sales reviewed:`).
 4. Prove fleet via `~/dotfiles/script/fleet-workers.py` (`min_active` 12; `target_workers`/`max_workers` `"auto"` by host load); <`ready_floor` ready (`~/dotfiles/script/check-backlog-floor.sh`): refill; add `status:進行中` before dispatch; no dashes in docs; encode owner rules same session.
 
