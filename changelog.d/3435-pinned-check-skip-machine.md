@@ -1,0 +1,1 @@
+- **agent-team:** Skip host-level machine link and rendered-copy checks during `agent-team.sh check --pinned` so runner home state never fails pinned project PR checks; plain `agent-team.sh check` still enforces both host checks (#3435).

@@ -2901,7 +2901,7 @@ cmd_check() {
     fi
     [ "$rc" -le "$status" ] || status=$rc
   done
-  if [ "$project_only" -eq 0 ]; then
+  if [ "$project_only" -eq 0 ] && [ "$pinned" -eq 0 ]; then
     check_machine_links || status=$(( status > 1 ? status : 1 ))
     check_machine_copies || status=$(( status > 1 ? status : 1 ))
   fi
