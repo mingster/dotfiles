@@ -692,5 +692,102 @@ class ProposedIntentDrafts(GuardTest):
         self.assertAllowed('git commit -m "draft"')
 
 
+class UnreadMailBeforePush(GuardTest):
+    """#3417: a worker with unread coordinator mail reads it before `git push` or `gh pr create`."""
+    PUSH = "git push origin HEAD:refs/heads/work"
+    SHIPS = (PUSH, "git push -u origin HEAD", "git -C . push origin work", "gh pr create --title t --body b",
+             "git add -A && git push origin work")
+    UNREAD = "unread coordinator message"
+
+    def setUp(self):
+        super().setUp()
+        self.bin = os.path.join(self.home, "bin")
+        os.makedirs(self.bin)
+        self.calls = os.path.join(self.home, "orca-calls")
+        self.transcript = os.path.join(self.home, "transcript.jsonl")
+        self.brief("Finish with `orca orchestration send --from term_w --type worker_done --dispatch-id ctx_w`.")
+        self.worker()
+
+    def brief(self, text):
+        with open(self.transcript, "w") as f:
+            f.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
+
+    def worker(self, handle="term_w", dispatch="ctx_w", path=None):
+        self.extra_env = {"PATH": path or self.bin + os.pathsep + os.environ["PATH"],
+                          "ORCA_TERMINAL_HANDLE": handle, "ORCA_DISPATCH_ID": dispatch}
+
+    def fake_orca(self, body):
+        path = os.path.join(self.bin, "orca")
+        with open(path, "w") as f:
+            f.write(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{self.calls}"\n{body}\n')
+        os.chmod(path, 0o755)
+
+    def inbox(self, *messages):
+        self.fake_orca("cat <<'JSON'\n" + json.dumps({"ok": True, "result": {"messages": list(messages)}}) + "\nJSON")
+
+    def test_unread_mail_blocks_push_and_pr_create(self):
+        self.inbox({"id": "msg_1", "from": "run:r1", "type": "status", "subject": "stop: design replaced"})
+        for command in self.SHIPS:
+            with self.subTest(command=command):
+                reason = self.assertDenied(command, self.UNREAD)
+                self.assertIn("orca orchestration check", reason)
+
+    def test_empty_inbox_allows_push_and_pr_create(self):
+        self.inbox()
+        for command in self.SHIPS:
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_peek_is_read_only_and_names_this_worker(self):
+        self.inbox()
+        self.assertAllowed(self.PUSH)
+        with open(self.calls) as f:
+            self.assertEqual(f.read().splitlines(), ["orchestration check --peek --json --terminal term_w"])
+        os.remove(self.calls)
+        self.worker(handle="")
+        self.assertAllowed(self.PUSH)
+        with open(self.calls) as f:
+            self.assertEqual(f.read().splitlines(), ["orchestration check --peek --json --dispatch ctx_w"])
+
+    def test_fails_open_when_the_inbox_cannot_be_read(self):
+        for name, body in (("exit 1", "echo '{\"ok\":false}'; exit 1"), ("not json", "echo oops"),
+                           ("no messages key", "echo '{\"ok\":true,\"result\":{}}'"),
+                           ("failed with messages", "echo '{\"result\":{\"messages\":[{\"id\":\"m\"}]}}'; exit 3"),
+                           ("slower than the bound", "exec sleep 30")):
+            with self.subTest(orca=name):
+                self.fake_orca(body)
+                started = time.monotonic()
+                self.assertAllowed(self.PUSH)
+                self.assertLess(time.monotonic() - started, 10)
+
+    def test_fails_open_without_orca_on_path(self):
+        self.inbox({"id": "msg_1"})
+        clean = os.pathsep.join(d for d in os.environ["PATH"].split(os.pathsep)
+                                if d and not os.path.exists(os.path.join(d, "orca")))
+        self.worker(path=clean)
+        self.assertAllowed(self.PUSH)
+        self.assertAllowed("gh pr create --title t --body b")
+
+    def test_only_the_session_the_brief_was_sent_to_is_asked(self):
+        # The suite itself may run inside an Orca terminal: an inherited identity must never reach the live inbox.
+        self.inbox({"id": "msg_1"})
+        for name, setup in (("no Orca identity", lambda: self.worker(handle="", dispatch="")),
+                            ("brief names another terminal", lambda: self.worker(handle="term_x", dispatch="ctx_x")),
+                            ("brief names no terminal", lambda: self.brief("Worker role: fullstack-dev\n\n# task\n")),
+                            ("no brief", lambda: setattr(self, "transcript", None))):
+            with self.subTest(session=name):
+                setup()
+                self.assertAllowed(self.PUSH)
+                self.assertFalse(os.path.exists(self.calls))
+
+    def test_other_commands_do_not_peek(self):
+        self.inbox({"id": "msg_1"})
+        for command in ("git status", "git commit -m x", "git fetch origin", "gh pr view 1", "gh pr edit 1 --title t",
+                        "echo git push", "orca orchestration check"):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+        self.assertFalse(os.path.exists(self.calls))
+
+
 if __name__ == "__main__":
     unittest.main()

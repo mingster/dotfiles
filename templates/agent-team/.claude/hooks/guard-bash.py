@@ -33,7 +33,8 @@ Blocks these kinds of accident:
    outside `dotfiles` when `AGENT_TEAM_SYNC` is not `1`.
 7. Running Playwright or production builds outside the shared heavy job gate, or type checks outside measure mode.
    Gate wrappers execute their children outside PreToolUse, so no environment
-   escape hatch is needed.
+   escape hatch is needed. A line inside a quoted heredoc that Python, Node, Perl, Ruby or PHP
+   reads is data to the type check rule.
 8. Feeding commands to a shell or interpreter where the guard cannot read them
    (`check_indirection`): a shell reading a pipe, here-string or heredoc, `bash -c "$(...)"`,
    or `python3 -c` / `perl -e` / `node -e` code that starts a process.
@@ -3781,6 +3782,38 @@ def check_test_identity(base, args):
              "Unset GIT_AUTHOR_EMAIL and GIT_COMMITTER_EMAIL (and any `-c user.email=`), or fix `git config user.email`, then retry.")
 
 
+def check_unread_mail(base, args):
+    """Refuse `git push` and `gh pr create` while this worker has unread coordinator mail (#3417): a course
+    correction that arrived mid turn has to be read before the work it replaces ships. One bounded read-only
+    peek, which fails open when `orca` is missing, slow or unreadable.
+
+    It runs only when the session's brief names the terminal or dispatch in the environment. That is what a
+    dispatched worker looks like, and it keeps a coordinator, and a test run inside an Orca terminal, off the
+    live inbox."""
+    if base == "git":
+        if git_verb(args)[0] != "push":
+            return
+    elif not (base == "gh" and args[:2] == ["pr", "create"]):
+        return
+    brief = first_brief(HOOK_INPUT.get("transcript_path") if isinstance(HOOK_INPUT, dict) else "")
+    for flag, name in (("--terminal", "ORCA_TERMINAL_HANDLE"), ("--dispatch", "ORCA_DISPATCH_ID")):
+        value = (os.environ.get(name) or "").strip()
+        if value and value in brief:
+            target = [flag, value]
+            break
+    else:
+        return
+    try:
+        out = subprocess.run(["orca", "orchestration", "check", "--peek", "--json", *target],
+                             capture_output=True, text=True, timeout=3)
+        unread = json.loads(out.stdout)["result"]["messages"]
+    except Exception:
+        return
+    if out.returncode == 0 and isinstance(unread, list) and unread:
+        deny(f"This worker has {len(unread)} unread coordinator message(s), and one may replace the work you are "
+             "about to ship. Run `orca orchestration check` and act on them first, then push or open the PR.")
+
+
 SETTLED_STATES = ("succeeded", "failed", "stopped", "abandoned", "rejected")
 
 
@@ -4484,6 +4517,30 @@ def check_no_prose_bash(segment, base, args, cwd=None):
                         )
 
 
+SCRATCH_ASSIGN = re.compile(
+    r"(?m)(?:^|[;&])[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)="
+    r"(\"?)((?:~|\$HOME|\$\{HOME\})/\.cache/agent-team/tmp(?:/[A-Za-z0-9_.+-]+)*/?)\2[ \t]*(?=$|[;&])")
+SCRATCH_REF = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?")
+
+
+def scratch_variables(command):
+    """{name: path} for each `NAME=~/.cache/agent-team/tmp/...` step of the command (#3417). A name counts only
+    when the command sets it once, to a plain path, and names it nowhere else without a `$`. Any other
+    variable keeps its text, so the write is still refused."""
+    found = {}
+    for m in SCRATCH_ASSIGN.finditer(command):
+        name, quoted, value = m[1], m[2], m[3]
+        if (quoted and value.startswith("~")) or ".." in value.split("/"):
+            continue
+        if len(re.findall(rf"(?<![A-Za-z0-9_${{]){name}(?![A-Za-z0-9_])", command)) != 1:
+            continue
+        # segments() cuts a target at the `}` of `${NAME}`, so what follows the brace is read here.
+        if re.search(rf"\$\{{{name}\}}[^\s;&|<>()]*\.\.", command):
+            continue
+        found[name] = os.path.expanduser("~" + value[value.index("/"):])
+    return found
+
+
 def check_tmp_and_role_bash_writes(segment, base, args, cwd=None):
     """R5 bash write redirects/in-place edits/removals and R8 ad-hoc /tmp/ scratch writes & mv node_modules to /tmp.
     Runs after check_secrets_dir so secrets-dir denials keep their higher-priority message."""
@@ -4548,7 +4605,9 @@ def check_tmp_and_role_bash_writes(segment, base, args, cwd=None):
             if base == "mv":
                 removal_targets.extend(operands[:-1])
 
+    scratch = scratch_variables(RAW_COMMAND)
     for target, content_write in write_targets:
+        target = SCRATCH_REF.sub(lambda m: scratch.get(m[1], m[0]), target)
         if _is_tmp_scratch_path(target, eff_cwd):
             deny_tmp_scratch(target)
         full = os.path.normpath(os.path.join(eff_cwd, os.path.expanduser(target.strip("'\""))))
@@ -4566,6 +4625,7 @@ def check_team_gates(base, args):
     check_test_identity(base, args)
     check_role_file_gate(base, args)
     check_settled_recipient(base, args)
+    check_unread_mail(base, args)
     script_base, script_args = _shell_wrapped_script(base, args)
     if base in ("orca", "orca-dev") and args[:2] == ["orchestration", "worker-start"]:
         extra = " (`--no-parent` is forbidden; worktrees must attach to a repo parent)" if "--no-parent" in args else ""
@@ -4683,7 +4743,7 @@ def check_indirection(base, args):
                             "run that file.")
 
 
-def check_segment(segment, depth=0, cwd=None):
+def check_segment(segment, depth=0, cwd=None, data=False):
     if depth > 3:
         deny("Shell command nesting exceeds the guard inspection limit. Split the command into separate calls.")
     tokens = words(segment)
@@ -4750,14 +4810,14 @@ def check_segment(segment, depth=0, cwd=None):
             weight = 2
         elif len(heavy_args) > 1 and heavy_args[0] == "run" and heavy_args[1].startswith("test:regression"):
             weight = 2
-        elif heavy_args[:2] == ["run", "tsc"]:
+        elif heavy_args[:2] in (["run", "tsc"], ["run", "typecheck"]):
             measure = True
     elif heavy_base in {"bunx", "npx"}:
         if heavy_args[:1] == ["tsc"]:
             measure = True
         elif heavy_args[:1] == ["playwright"] or heavy_args[:2] == ["next", "build"]:
             weight = 2
-    if measure:
+    if measure and not data:
         deny("Type checks must run through the shared gate in measure mode (no slot wait). "
              f"Run: ~/dotfiles/script/heavy-gate.sh --measure -- {segment}")
     elif weight:
@@ -4960,7 +5020,15 @@ TEXT_SINK = re.compile(
 )
 
 
-def text_sink_heredoc(line):
+# A quoted heredoc that one interpreter (never a shell) reads, with its output going nowhere but a file (#3417).
+# No shell runs that body, and check_indirection still refuses interpreter code that starts a process.
+INTERPRETER_STDIN = re.compile(
+    rf"(?:{_WORD}(?:[ \t]+{_WORD})*[ \t]*(?:&&|;)[ \t]*)*"
+    rf"(?:[A-Za-z0-9_.~-]*/)*{INTERPRETERS.pattern.strip('^$')}(?:[ \t]+{_WORD})*(?:[ \t]*>>?[ \t]*{_PATH})?"
+)
+
+
+def text_sink_heredoc(line, sink=TEXT_SINK):
     """The heredoc operator match when `line` only feeds a quoted heredoc to a text sink, else None."""
     ops = list(QUOTED_HEREDOC.finditer(line))
     if len(ops) != 1:
@@ -4970,7 +5038,7 @@ def text_sink_heredoc(line):
         if not re.fullmatch(rf">>?[ \t]*{_PATH}", tail):
             return None
         rest += " " + tail
-    if "<<" in rest or not TEXT_SINK.fullmatch(" ".join(rest.split())):
+    if "<<" in rest or not sink.fullmatch(" ".join(rest.split())):
         return None
     return ops[0]
 
@@ -5097,14 +5165,14 @@ class ShellLines:
             i += 1
 
 
-def _strip_report_heredocs(command):
+def _strip_report_heredocs(command, sink):
     lines = command.splitlines(keepends=True)
     shell, out, i = ShellLines(), [], 0
     while i < len(lines):
         line = lines[i]
         i += 1
         bare = line.rstrip("\r\n")
-        match = text_sink_heredoc(bare) if shell.at_top_level() else None
+        match = text_sink_heredoc(bare, sink) if shell.at_top_level() else None
         if match:
             end = i
             while end < len(lines):
@@ -5137,11 +5205,11 @@ def _strip_report_heredocs(command):
     return "".join(out)
 
 
-def report_command_text(command):
+def report_command_text(command, sink=TEXT_SINK):
     """Remove each closed quoted heredoc that feeds a text sink, at a top level line. Any exception or
     unsure parser state falls back to returning `command` unstripped (fail closed)."""
     try:
-        return _strip_report_heredocs(command)
+        return _strip_report_heredocs(command, sink)
     except Exception:
         return command
 
@@ -6951,10 +7019,15 @@ def check_command(command):
     check_exact_only_scripts(command, GATE_CWD)
     check_polling_loop(command)
     texts = [command, *substitutions(command)]
+    # #3417: a line found only inside a quoted heredoc that an interpreter reads is data to the type check gate.
+    shell_text = report_command_text(command, INTERPRETER_STDIN)
+    shell_segments = None
+    if shell_text != command:
+        shell_segments = {seg for text in (shell_text, *substitutions(shell_text)) for seg in segments(text)}
     for text in texts:
         cur_cwd = GATE_CWD
         for seg in segments(text):
-            check_segment(seg, cwd=cur_cwd)
+            check_segment(seg, cwd=cur_cwd, data=shell_segments is not None and seg not in shell_segments)
             prog, args = program_and_args(words(seg))
             if prog in ("cd", "pushd") and args:
                 dest = next((a for a in args if not a.startswith("-")), None)

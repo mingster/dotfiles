@@ -916,5 +916,106 @@ class DenyMessagesNameRewrite(ProjectConfigGuardTest):
                 self.assertAllowed(command)
 
 
+class ScratchVariableWrites(GuardTest):
+    """#3417: a write through `T=~/.cache/agent-team/tmp/...` is a scratch write, not a repo write outside Allowed files."""
+    OUTSIDE = "outside this brief's Allowed files"
+
+    def setUp(self):
+        super().setUp()
+        self.repo = os.path.join(self.home, "repo")
+        os.makedirs(os.path.join(self.repo, ".git"))
+        self.transcript = os.path.join(self.home, "transcript.jsonl")
+        brief = "Worker role: fullstack-dev\n\n# task\n\nRefs #1\n\n## Allowed files\n- `src/ok.txt`\n"
+        with open(self.transcript, "w") as f:
+            f.write(json.dumps({"type": "user", "message": {"role": "user", "content": brief}}) + "\n")
+
+    def bash(self, command):
+        payload = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": self.repo,
+                   "transcript_path": self.transcript}
+        out = subprocess.run([sys.executable, HOOK], input=json.dumps(payload), text=True, capture_output=True,
+                             env=dict(os.environ, HOME=self.home), cwd=self.repo, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)["hookSpecificOutput"]["permissionDecisionReason"] if out.stdout.strip() else None
+
+    def test_scratch_variable_writes_allowed(self):
+        for command in ("T=~/.cache/agent-team/tmp/issue-1; mkdir -p $T; echo hi > $T/out.txt",
+                        'T=~/.cache/agent-team/tmp/issue-1 && echo hi > "$T/out.txt"',
+                        'T="$HOME/.cache/agent-team/tmp/issue-1"\necho hi >> ${T}/out.txt',
+                        "export T=~/.cache/agent-team/tmp/issue-1; cp src/ok.txt $T/copy.txt",
+                        "OUT_DIR=~/.cache/agent-team/tmp; echo hi | tee $OUT_DIR/log.txt"):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_repo_writes_outside_allowed_files_still_denied(self):
+        for command in ("echo hi > src/other.txt",
+                        "T=~/.cache/agent-team/tmp/issue-1; echo hi > $T/out.txt; echo hi > src/other.txt",
+                        "T=src; echo hi > $T/other.txt",
+                        "T=~/.cache/agent-team/tmp/a; echo hi > $U/other.txt",
+                        "T=~/.cache/agent-team/tmp/a; T=src; echo hi > $T/other.txt",
+                        "T=~/.cache/agent-team/tmp/a; read T; echo hi > $T/other.txt",
+                        "for T in src; do echo hi > $T/other.txt; done; T=~/.cache/agent-team/tmp/a",
+                        "T=~/.cache/agent-team/tmp/a echo hi > $T/other.txt",
+                        "T='~/.cache/agent-team/tmp/a'; echo hi > $T/other.txt",
+                        "T=~/.cache/agent-team/tmpx; echo hi > $T/other.txt",
+                        "T=~/.cache/agent-team/tmp/../../../repo/src; echo hi > $T/other.txt",
+                        "T=~/.cache/agent-team/tmp/a; echo hi > $T/../../../../repo/src/other.txt",
+                        "T=~/.cache/agent-team/tmp/a; echo hi > ${T}/../../../../repo/src/other.txt"):
+            with self.subTest(command=command):
+                self.assertDenied(command, self.OUTSIDE)
+
+    def test_allowed_file_still_writable(self):
+        self.assertAllowed("T=~/.cache/agent-team/tmp/a; echo hi > src/ok.txt")
+
+
+class LiteralTypeCheckText(GuardTest):
+    """#3417: `tsc` and `typecheck` text that no shell runs is data; a direct type check still needs the gate."""
+    MEASURE = "heavy-gate.sh --measure"
+
+    def test_direct_type_checks_denied(self):
+        for command in ("bun run typecheck", "bunx tsc --noEmit", "bun run tsc", "tsc --noEmit", "npx tsc -p .",
+                        "cd web && bun run typecheck", 'bash -c "bun run typecheck"', 'echo "$(bunx tsc --noEmit)"'):
+            with self.subTest(command=command):
+                self.assertDenied(command, self.MEASURE)
+
+    def test_gated_type_checks_allowed(self):
+        for command in ("~/dotfiles/script/heavy-gate.sh --measure -- bun run typecheck",
+                        "~/dotfiles/script/heavy-gate.sh --measure -- bunx tsc --noEmit"):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_quoted_fixture_text_allowed(self):
+        for command in ("python3 -m unittest tests.test_x -k 'bun run typecheck'",
+                        'grep -n "bunx tsc --noEmit" tests/test_x.py',
+                        "python3 -c 'print(\"bunx tsc --noEmit\")'"):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_quoted_heredoc_read_by_an_interpreter_allowed(self):
+        for command in ("python3 - <<'PY'\ntsc = 'bunx tsc --noEmit'\nprint(tsc)\nPY",
+                        "python3 - <<'PY'\ncases = '''\nbunx tsc --noEmit\nbun run typecheck\n'''\nprint(cases)\nPY",
+                        "cd web && python3 - <<'PY'\ntsc = 1\nPY",
+                        "python3 fixtures.py <<'EOF' > ~/.cache/agent-team/tmp/out.txt\nbun run typecheck\nEOF",
+                        "node <<\"JS\"\nconst tsc = 'tsc --noEmit'\nJS"):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_heredoc_a_shell_could_run_still_denied(self):
+        for command in ("python3 - <<'PY'\nprint(1)\nPY\nbunx tsc --noEmit",
+                        "python3 - <<'PY'\nbunx tsc --noEmit\nPY\nbunx tsc --noEmit",
+                        "python3 - <<PY\nbunx tsc --noEmit\nPY",
+                        "python3 - <<'PY'\nbunx tsc --noEmit",
+                        "bash <<'EOF'\nbunx tsc --noEmit\nEOF",
+                        "python3 - <<'PY' | bash\nbunx tsc --noEmit\nPY",
+                        "cat <<'EOF' | bash\nbun run typecheck\nEOF",
+                        "ssh host python3 - <<'PY'\nbunx tsc --noEmit\nPY",
+                        "echo $(\npython3 - <<'PY'\nbunx tsc --noEmit\nPY\n)"):
+            with self.subTest(command=command):
+                self.assertDenied(command, self.MEASURE)
+
+    def test_interpreter_heredoc_that_starts_a_process_still_denied(self):
+        self.assertDenied("python3 - <<'PY'\nimport subprocess\nsubprocess.run(['bunx', 'tsc', '--noEmit'])\nPY",
+                          "starts a process")
+
+
 if __name__ == "__main__":
     unittest.main()

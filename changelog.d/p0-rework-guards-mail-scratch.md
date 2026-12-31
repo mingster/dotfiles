@@ -1,0 +1,4 @@
+- Worker start: a `fullstack-dev` builder or rework worker is refused while an `architect-pm` worker is still live on the same issue, or on one the brief bundles (`--allow-overlap REASON` starts it anyway) (#3417).
+- Bash guard: a dispatched worker with unread coordinator mail is told to run `orca orchestration check` before `git push` or `gh pr create`. The inbox peek is read only, capped at 3 seconds, and lets the command through when `orca` is missing or slow (#3417).
+- Bash guard: a write through a variable set to a folder under `~/.cache/agent-team/tmp/` counts as a scratch write, not a write outside `Allowed files` (#3417).
+- Bash guard: `tsc` or `typecheck` text inside a quoted heredoc that Python, Node, Perl, Ruby or PHP reads no longer trips the type check gate. A direct `bun run typecheck` now needs `heavy-gate.sh --measure`, like `tsc` (#3417).
