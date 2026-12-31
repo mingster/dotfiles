@@ -8936,14 +8936,26 @@ _EXEMPT_PAREN_RE = re.compile(r'^exempt\s*\((.*)\)\s*[.;]*$', re.I)
 _YES_PAREN_RE = re.compile(r'^yes\s*\((.*)\)\s*[.;]*$', re.I)
 _SALES_APPROVER_RE = re.compile(r'(?:^|[^a-z0-9_:-])(?:bot:sales-agent|sales-marketing)(?:[^a-z0-9_:-]|$)', re.I)
 _PLACEHOLDER_CLEAN_RE = re.compile(r'^(?:tbd|todo|pending|none|na|waiting|needed|missing|reason)$', re.I)
-_UX_CUE_RE = re.compile(r'(?:\bux-uat\b|\bui-mockup:\s*pass\b|\bux\s+review\b|\bui\s+mockup\b)', re.I)
-_SALES_CUE_RE = re.compile(r'(?:\bbot:sales-agent\b|\bsales-agent\b|\bsales-marketing\b|\bsales\s+review\b)', re.I)
-_PENDING_CUE_VERB_RE = re.compile(
-    r'\b(?:wait(?:ing|s)?|pending|need(?:s|ed)?|requir(?:e|es|ed)|must\s+be\s+reviewed|block(?:ed|ing)?|'
-    r'missing|review(?:ed|ing)?|mockup|sign-?off|approv(?:al|e|ed)|gate(?:d)?|dispatch|route(?:d)?|'
-    r'handoff|hand\s+off|unblock|tbd|not\s+yet)\b',
-    re.I,
-)
+_UX_ACTOR = r'(?:ux-uat|ui-mockup:\s*pass|ux\s+review|ui\s+mockup)\b'
+_SALES_ACTOR = r'(?:(?:bot:)?sales-agent|sales-marketing|sales\s+review)\b'
+
+
+def _pending_review_re(actor):
+    """Match only wording that says this reviewer is still owed, not any line that names the reviewer (#3425)."""
+    not_negated = r"(?<!\bno longer )(?<!\bnot )(?<!n't )(?<!\bnever )"
+    few_words = r'(?:(?!no\b)[^\s.;()|]+\s+){0,4}?'
+    return re.compile(
+        not_negated + r'\b(?:wait(?:s|ing)?\s+(?:on|for)|awaiting|pending|needs?|requires?|missing|'
+        r'block(?:ed|ing)\s+(?:on|by)|must\s+be\s+reviewed\s+by|not\s+yet\s+(?:been\s+)?reviewed\s+by)\s+'
+        + few_words + actor
+        + r'|(?<!\bno )\b' + actor + r':?\s+' + few_words + not_negated
+        + r'\b(?:pending|needed|required|missing|tbd|not\s+yet)\b',
+        re.I,
+    )
+
+
+_UX_PENDING_RE = _pending_review_re(_UX_ACTOR)
+_SALES_PENDING_RE = _pending_review_re(_SALES_ACTOR)
 
 
 def _issue_priority_rank(row):
@@ -9023,11 +9035,12 @@ def _scan_ux_sales_texts(texts):
                     sales_ok = False
                     sales_signal = True
                 continue
-            if _PENDING_CUE_VERB_RE.search(norm):
-                if _UX_CUE_RE.search(norm):
-                    ux_signal = True
-                if _SALES_CUE_RE.search(norm):
-                    sales_signal = True
+            if norm.startswith('|'):  # result table rows report a walk, they do not ask for a review
+                continue
+            if _UX_PENDING_RE.search(norm):
+                ux_signal = True
+            if _SALES_PENDING_RE.search(norm):
+                sales_signal = True
     return mockup_pass, ux_ok, sales_ok, ux_signal, sales_signal
 
 

@@ -26,9 +26,9 @@ Read before status, dispatch, or wake loops. Follow `.agents/skills/poteto-mode/
   4. Keep live PR owner on open PRs; handle `needs-redesign`, `needs-elon`, split review, unstarted `FAIL: send to architect-pm:` (`fail-to-pm-brief.md`, #2506).
   5. Run `worker-watch.sh`; replace stalled workers/verifiers. Inspect `unverifiable` (`3+2?`) remote screens (`orca terminal read --environment <id>`); wake idle prompts via `script/orca-reply.sh`.
   6. Empty ready + free seat: cross-family `architect-pm` triage; drop `needs-triage` same wake (#2347). Answer read-only prompts at once; `wrap-up.sh --scheduled` sweeps finished workers.
-  7. **Owner grill & UX/Sales unblock (mandatory):** with open `owner` issues (especially on `grill-owner-needed:` or `ready_supply < floor`), MUST proactively batch-grill owner with concise lettered questions (recommended option first, highest-unblock first), never wait to be asked. On `unblock-ux-sales:` with idle seats, MUST immediately dispatch a `ux-uat` / `bot:sales-agent` batch instead of waiting for releases.
+  7. **Owner grill & UX/Sales unblock (mandatory):** with open `owner` issues (e.g. on `grill-owner-needed:` or `ready_supply < floor`), MUST proactively batch-grill owner with lettered questions (recommended option first, highest-unblock first), never wait to be asked. On `unblock-ux-sales:` with idle seats, MUST immediately dispatch a `ux-uat` / `bot:sales-agent` batch instead of waiting for releases.
 
 ## Production job order and coordinator takeover
 
-- **Production job order:** `release-manager` reads before moving `production`. Inside user approval, run project SQL apply (dry run then apply), secret script, and data steps from `docs/agents/deploy-facts.md`; pass schema rehearsal at exact SHA before promote.
+- **Production job order:** `release-manager` reads before moving `production`. Inside matching user approval, run project SQL apply (dry run then apply), secret script, and data steps from `docs/agents/deploy-facts.md`; pass schema rehearsal at exact SHA before promote.
 - **Takeover:** user direction only. Run `bash script/take-over-coordinator.sh --yes` (`--dry-run` first) to fence old host via `coordinator.conf` in `agent-state`. User pairs Orca and starts coordinator; unlisted hosts refuse `sync.sh push`.

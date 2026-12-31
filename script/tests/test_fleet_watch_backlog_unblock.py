@@ -257,6 +257,44 @@ class NegativePaths(unittest.TestCase):
         self.assertEqual(notices_with_prefix(notices, 'grill-owner-needed:'), [], notices)
         self.assertEqual(notices_with_prefix(notices, 'unblock-ux-sales:'), [], notices)
 
+    def test_finished_review_notes_and_qa_table_rows_emit_no_unblock_notice(self):
+        finished = [
+            'Backlog review 2026-10-21 (architect-pm, sales-marketing, Elon ruling). KEEP.',
+            'Elon 2026-10-23, blocked backlog grill (architect-pm and sales-marketing, two rounds).',
+            'Owner decision (A): wait for 6 weeks of #301 data; then sales-marketing reports.',
+            '| E 3 second glance | HOLD | Design review by ux-uat is separate. iPad not walked |',
+            '| T1 Status honesty | PASS | Unpaid on both screens; ux-uat review pending from manifest.tsv |',
+            'This is no longer waiting on ux-uat.',
+            'It does not need bot:sales-agent wording.',
+            'This needs no ux-uat review.',
+            'No ux-uat review needed.',
+            'A bot:sales-agent review is not required.',
+        ]
+        open_rows = [
+            make_open(700 + i, ('needs-triage', 'P2'), '## Problem\nSlow query.', comments=[line])
+            for i, line in enumerate(finished)
+        ]
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        notices, _bits = run_scan([make_ready(1)], open_rows, state, now=NOW)
+        self.assertEqual(notices_with_prefix(notices, 'unblock-ux-sales:'), [], notices)
+        self.assertNotIn('ux_sales_unblock_reminded', state)
+
+    def test_explicit_pending_review_lines_are_still_flagged(self):
+        for line in (
+            'Backlog review 2026-10-21 (architect-pm). Needs a sales-marketing review.',
+            'It is a new screen element, so it needs a mockup and UI-MOCKUP: PASS from ux-uat.',
+            'The court words need bot:sales-agent wording for tw, en and jp.',
+            'Final strings wait for bot:sales-agent approval on this ticket.',
+            'Blocked on UX review.',
+            'Not yet reviewed by ux-uat.',
+            'ux-uat sign-off is still pending.',
+            'Sales review required before build.',
+            'UI-MOCKUP: REVISE',
+        ):
+            with self.subTest(line=line):
+                row = make_open(801, ('needs-triage', 'P2'), '## Problem\nNew card.', comments=[line])
+                self.assertTrue(fw.issue_waiting_on_ux_or_sales(row))
+
     def test_floor_disabled_or_unreadable_open_list_emits_neither_notice(self):
         owner_row = make_open(601, ('owner', 'P0'), 'Need owner.')
         ux_row = make_open(602, ('needs-triage', 'role:ux', 'P1'), 'Pending mockup.')
