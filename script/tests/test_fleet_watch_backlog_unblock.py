@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""#3425: emit grill-owner-needed and unblock-ux-sales notices when ready_supply < ready_floor."""
+"""#3425, #3426: grill-owner-needed, unblock-ux-sales and idle-capacity-unblock notices when ready_supply < ready_floor."""
 from __future__ import annotations
 
 import importlib.util
@@ -305,6 +305,89 @@ class NegativePaths(unittest.TestCase):
         n_none, _ = run_scan([make_ready(1)], None, {'issue_scan_backlog_sweep_at': NOW}, floor=12)
         self.assertEqual(notices_with_prefix(n_none, 'grill-owner-needed:'), [])
         self.assertEqual(notices_with_prefix(n_none, 'unblock-ux-sales:'), [])
+
+
+class IdleCapacityUnblock(unittest.TestCase):
+    CAPS = {'local': 4, 'host-b': 3}
+
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+        fw.end_pass_clock()
+        self.state = {}
+
+    def idle(self, free, ready=0, now=NOW, workers=(), floor=12, readable=True, prs_readable=True):
+        """The idle-capacity-unblock lines of one issue scan pass with `free` seats left on a 7 seat fleet."""
+        self.state['issue_scan_backlog_sweep_at'] = now  # no refill start, so seats change only by `free`
+        cfg = scan_config('/work/app')
+        cfg['work_order'] = {'ready_floor': floor, 'max_starts_per_pass': 1}
+        cfg['host_caps'] = self.CAPS
+        cfg['issue_scan'].update({'repos': [REPO], 'pr_repos': [REPO], 'repo_roots': {REPO: '/work/app'}})
+        busy = sum(self.CAPS.values()) - free
+        occupied = {'local': min(busy, 4), 'host-b': max(busy - 4, 0)}
+        rows = [make_ready(n) for n in range(1, ready + 1)]
+
+        def admit(host, *_a):
+            return {'admitted': occupied[host] < self.CAPS[host], 'occupied': occupied[host]}
+
+        with patch.object(fw, 'rpc', side_effect=fake_rpc), \
+                patch.object(fw, 'admit', side_effect=admit), \
+                patch.object(fw, 'brief_lint_missing', return_value=[]):
+            fw.begin_pass_counts()
+            notices, _bits = fw.issue_scan_pass(
+                cfg, self.state, now, list(workers),
+                pr_fetch=lambda _r: [] if prs_readable else None,
+                list_issues=lambda _r: rows if readable else None,
+                list_open=lambda _r: [],
+                gate_check=lambda _c: True,
+                start_worker=lambda _c: 1,  # a refused start takes no seat
+                act=lambda _c: 0,
+                repo_id_lookup=lambda _h, _r: 'repo-id',
+                pick_fn=triage.pick,
+                list_backlog=lambda _r: 0,
+            )
+        return notices_with_prefix(notices, 'idle-capacity-unblock:')
+
+    def test_names_the_free_seats_and_tells_the_coordinator_to_dispatch_now(self):
+        self.assertEqual(self.idle(free=5, ready=2), [
+            'idle-capacity-unblock: 5 free slots (at pass start: local 2, host-b 3; started since: 0) while '
+            'ready_supply=2 < floor=12; dispatch parallel specialist reviews (ux-uat/bot:sales-agent), triage and '
+            'Area Gate work this wake, do not wait for any active release candidate'])
+
+    def test_live_deploy_and_regression_workers_do_not_hold_it_back(self):
+        for title in ('deploy-staging|release-manager', 'dev/regression|qa-sdet', 'ux-ui-walk|muggle'):
+            with self.subTest(title=title):
+                self.state = {}
+                live = triage.TriageWorker.live(None, 1, title=title)
+                self.assertEqual(len(self.idle(free=4, workers=live)), 1)
+
+    def test_three_free_seats_are_quiet_and_four_are_not(self):
+        self.assertEqual(self.idle(free=3), [])
+        self.assertEqual(len(self.idle(free=4)), 1)
+
+    def test_supply_at_the_floor_or_a_floor_of_zero_is_quiet(self):
+        self.assertEqual(self.idle(free=7, ready=12), [])
+        self.assertEqual(self.idle(free=7, floor=0), [])
+        self.assertEqual(len(self.idle(free=7, ready=11)), 1)
+
+    def test_repeats_only_after_the_cooldown_even_when_the_counts_move(self):
+        self.assertEqual(len(self.idle(free=5)), 1)
+        self.assertEqual(self.idle(free=5, now=NOW + 300), [])
+        self.assertEqual(self.idle(free=6, ready=2, now=NOW + 600), [])
+        self.assertEqual(self.idle(free=5, now=NOW + fw.IDLE_CAPACITY_COOLDOWN_SECONDS - 1), [])
+        self.assertEqual(len(self.idle(free=5, now=NOW + fw.IDLE_CAPACITY_COOLDOWN_SECONDS)), 1)
+
+    def test_fires_again_at_once_after_the_seats_filled(self):
+        self.assertEqual(len(self.idle(free=5)), 1)
+        self.assertEqual(self.idle(free=2, now=NOW + 300), [])
+        self.assertEqual(len(self.idle(free=5, now=NOW + 600)), 1)
+
+    def test_an_unreadable_queue_is_quiet_and_keeps_the_cooldown(self):
+        self.assertEqual(self.idle(free=5, readable=False), [])
+        self.assertEqual(self.idle(free=5, prs_readable=False), [])
+        self.assertEqual(len(self.idle(free=5)), 1)
+        self.assertEqual(self.idle(free=5, readable=False, now=NOW + 300), [])
+        self.assertEqual(self.idle(free=5, prs_readable=False, now=NOW + 600), [])
+        self.assertEqual(self.idle(free=5, now=NOW + 900), [])
 
 
 if __name__ == '__main__':

@@ -19808,6 +19808,12 @@ def _deferred_reasons(deferred):
     return ', '.join('%s x%d' % (r, n) for r, n in sorted(reasons.items()))
 
 
+class FreeSlots(str):
+    """The `free slots:` line. ``total`` is the seats left now, ``detail`` the per host seats and this pass's starts."""
+    total = 0
+    detail = ''
+
+
 def free_slots_line(config, workers, log_bits, host_loads=None):
     """`free slots: N under target T (...)` while hosts can still take workers under target_workers, else None (#2920).
 
@@ -19837,13 +19843,40 @@ def free_slots_line(config, workers, log_bits, host_loads=None):
     total = min(sum(free.values()), order[1] - active_worker_count(workers)) - started
     if total <= 0:
         return None
-    return 'free slots: %d under target %d (at pass start: %s; started since: %d), backfill now in queue order' % (
-        total, order[1], ', '.join('%s %d' % pair for pair in free.items()), started)
+    detail = 'at pass start: %s; started since: %d' % (', '.join('%s %d' % pair for pair in free.items()), started)
+    line = FreeSlots('free slots: %d under target %d (%s), backfill now in queue order' % (total, order[1], detail))
+    line.total, line.detail = total, detail
+    return line
 
 
 # Log bits of a pass that could not read the queue. It proves neither health nor starvation.
 _SCAN_BLIND_BITS = ('issue_scan_off', 'github_budget_read_only', 'issue_scan_inventory_failed', 'issue_scan_gate=',
                     'issue_scan_list_failed', 'issue_scan_deadline')
+
+
+IDLE_CAPACITY_MIN_SLOTS = 4
+IDLE_CAPACITY_COOLDOWN_SECONDS = 60 * 60
+
+
+def idle_capacity_notice(config, state, now, log_bits, slots):
+    """One `idle-capacity-unblock:` line an hour while 4 or more seats are free and ready supply is under ready_floor (#3426).
+
+    slots is this pass's free-slots line. Live deploy or regression workers never hold the line back. A pass that could
+    not read the queue leaves the reminder as it was; any other pass without the condition clears it."""
+    supply = next((bit.partition('=')[2] for bit in log_bits if bit.startswith('backlog_floor_low=')), None)
+    if supply is None or slots is None or slots.total < IDLE_CAPACITY_MIN_SLOTS:
+        if not any(bit.startswith(_SCAN_BLIND_BITS + ('ready_supply_partial=',)) for bit in log_bits):
+            state.pop('idle_capacity_reminded_at', None)
+        return None
+    last = state.get('idle_capacity_reminded_at')
+    if last is not None and now - last < IDLE_CAPACITY_COOLDOWN_SECONDS:
+        return None
+    state['idle_capacity_reminded_at'] = now
+    log_bits.append('idle_capacity_unblock=%d' % slots.total)
+    return Relisted(
+        'idle-capacity-unblock: %d free slots (%s) while ready_supply=%s < floor=%d; dispatch parallel specialist reviews '
+        '(ux-uat/bot:sales-agent), triage and Area Gate work this wake, do not wait for any active release candidate'
+        % (slots.total, slots.detail, supply, ready_floor(config)), 'idle_capacity_unblock')
 
 
 def _starvation_causes(log_bits, prefixes, deferred):
@@ -19884,7 +19917,7 @@ def starvation_notice(config, state, workers, log_bits, deferred, floor, slots, 
 
 def issue_scan_pass(config, state, now, workers, *args, **kwargs):
     """The pass of `_issue_scan_pass`, plus fill-gap, under-floor and free-slot lines when starts fell short (#1778, #2454, #2920),
-    and an URGENT line when it stays starved (#3273)."""
+    an idle-capacity line when supply is low too (#3426), and an URGENT line when it stays starved (#3273)."""
     deferred = []
     effective_loads = pass_host_loads(kwargs.get('host_loads'))
     if effective_loads is not None:
@@ -19899,6 +19932,9 @@ def issue_scan_pass(config, state, now, workers, *args, **kwargs):
     slots = free_slots_line(config, workers, log_bits, host_loads=effective_loads)
     if slots:
         notices.append(slots)
+    idle = idle_capacity_notice(config, state, now, log_bits, slots)
+    if idle:
+        notices.append(idle)
     starved = starvation_notice(config, state, workers, log_bits, deferred, floor, slots, host_loads=effective_loads)
     if starved:
         notices.append(starved)

@@ -17,9 +17,22 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, `.agents/skills/orca-adapter
 ## Commands
 
 - `/elon <objective>`: run the current pstack playbooks (`autopilot-full.md`, `autopilot-stack.md`, `babysit.md`, `shipping.md`, and `worker.md` for workers), with the `.agents/skills/orca-adapter/playbooks/orchestrate.md` overlay.
-- `/elon watch` (the 5 minute watch): every time, run `bash ~/.claude/skills/orca-team/worker-pane-close.sh --sweep-settled <run_id>` (closes finished workers, hides empty muggle folders), then `bash ~/dotfiles/script/elon-tick.sh --run <run_id>`, check open `owner` issues across watched repos (never let unanswered `owner` issues sit invisible), and act on each ACTION line. Whenever any unanswered `owner` issue exists (especially when `grill-owner-needed:` fires or `ready_supply < floor`), immediately surface and proactively batch-grill the owner with a concise round of lettered questions (recommended option first, highest-unblock issues first) rather than waiting to be asked. Whenever `unblock-ux-sales:` fires and seats are idle, immediately dispatch a `ux-uat` / `bot:sales-agent` batch instead of waiting for other releases to finish. End the turn after acting; `OK nothing to do` with no unanswered `owner` issues needs no reply.
+- `/elon watch` (the 5 minute watch): every time, run `bash ~/.claude/skills/orca-team/worker-pane-close.sh --sweep-settled <run_id>` (closes finished workers, hides empty muggle folders), then `bash ~/dotfiles/script/elon-tick.sh --run <run_id>`, check open `owner` issues across watched repos (never let unanswered `owner` issues sit invisible), and act on each ACTION line. Whenever any unanswered `owner` issue exists (especially when `grill-owner-needed:` fires or `ready_supply < floor`), immediately surface and proactively batch-grill the owner with a concise round of lettered questions (recommended option first, highest-unblock issues first) rather than waiting to be asked. Whenever `unblock-ux-sales:` fires and seats are idle, immediately dispatch a `ux-uat` / `bot:sales-agent` batch instead of waiting for other releases to finish. Whenever `idle-capacity-unblock:` fires, dispatch parallel specialist reviews, triage, or Area Gate work that same wake, even while a release candidate is live (Deploy-Parallelism, below). End the turn after acting; `OK nothing to do` with no unanswered `owner` issues needs no reply.
 - `/elon status` (Mingster also says "what now"), only when Mingster asks: run `ketchup`, read only; start no workers. Reply as Now, Needs user, Running.
 - A plain "status", "recap" or a question about a worker counts as `/elon status`: read the run's task list and worker list first, then name a worker's state. Never answer from memory or from a fleet-watch log line.
+
+## Deploy-Parallelism
+
+- A running `deploy-staging`, `dev/regression`, or `ux-ui-walk` pins one commit SHA. It **never** blocks parallel backlog refill, triage, `ux-uat` / `bot:sales-agent` reviews, Area Gate prep, or non-schema PRs on `main`.
+- Only `dbpush` schema-changing PRs and live staging-host operations wait for the active staging/regression window to clear.
+
+## Autopilot (5 minutes) and morning brief
+
+1. Whenever you ask the owner reversible, non-destructive questions, give each a recommended option and arm a 5 minute one-shot timer in the same turn. Antigravity: `schedule` with `DurationSeconds: 300` and `TimerCondition: "never"`, so background wakes do not cancel it early. Claude Code: `CronCreate` with `recurring: false`, pinned to the minute 5 minutes ahead.
+2. When it fires and the owner has not replied, proceed with the recommended option on every reversible, non-destructive item. Do not ask again.
+3. Never auto-decide an owner-gated item: `bin/owner-approve.sh`, production promote, host passwords, owner-path PR merges, or any other Owner pause in `~/dotfiles/templates/agent-team/docs/agents/team.md`. It waits for the owner, and everything else keeps moving.
+4. Log to `~/.local/state/agent-team/morning-brief.md` as you go, under three headings: auto-decisions (question, option taken, how to undo it), overnight progress, and items waiting on the owner. Keep recording asks and answers in `~/.claude/state/elon-owner-asks.md`, which `owner-decisions.sh` reads.
+5. When the owner returns, brief them from that file first (items waiting on them at the top), then clear what was briefed.
 
 ## Honest feedback
 
