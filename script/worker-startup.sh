@@ -3225,6 +3225,7 @@ refuse_overlapping_issue() { # <spec_file> <title> <allow_reason> [<run> <repo_s
 # Single-writer per (repo, issue) across all implementation roles (builder + ops: fullstack-dev, release-manager,
 # role:dev, role:ops) and per non-writer role (#1839, #3185). Also scans live Orca terminals (`#N|...`) and checks
 # whether the issue already carries status:進行中 with a live fleet dispatch atomically before worktree creation.
+# A fullstack-dev start is also refused while an architect-pm worker is live on the same issue or one it bundles (#3417).
 # Fails closed (exit 2) on any hit or unreadable task/worker list. --allow-overlap REASON overrides on a hand start.
 # A muggle is never refused here (#2878): the Audit runs two on one issue and a Walk one per platform, each in its own folder.
 refuse_live_duplicate() { # <spec_file> <title> <run> <allow_reason> [<repo_sel> <worktree> <environment>]
@@ -3458,13 +3459,21 @@ for w, is_cross in workers:
             sys.exit(0)
         continue
     trole = tm.group(1)
-    if klass(trole) != kind:
+    plans_mine = trole == 'architect-pm' and role.startswith('fullstack-dev')
+    if klass(trole) != kind and not plans_mine:
         continue
     tnum, trepo, theirs = parse(ttitle, t.get('spec') or '')
     if not trepo and w_repo:
         trepo = w_repo
         theirs = {(r or trepo, x) for r, x in theirs}
     if not same_repo_compat(repo, trepo, ws_str, allow_unknown=True):
+        continue
+    if plans_mine:
+        # #3417: a builder that starts while architect-pm still plans the issue builds a design the Fix round replaces.
+        # A "#0|architect-pm" backlog sweep holds no single issue.
+        if tnum != '0' and covers(mine, trepo, tnum):
+            print('%s\tarchitect-pm\t%s\tpm\t' % ((repo or trepo or '') + '#' + tnum, w.get('dispatchId') or w.get('taskId') or '?'))
+            sys.exit(0)
         continue
     if (num and covers(theirs, repo, num)) or (tnum and covers(mine, trepo, tnum)):
         label = (repo or trepo or '') + '#' + (num or tnum)
@@ -3524,6 +3533,7 @@ PY
   if [ -n "$allow" ]; then
     case "$hit_kind" in
       terminal) echo "worker-startup: --allow-overlap: $hit_ref already has live terminal $dispatch ($term_title), starting anyway ($allow)" >&2 ;;
+      pm) echo "worker-startup: --allow-overlap: architect-pm is still live for #${hit_ref##*#} ($dispatch), starting anyway ($allow)" >&2 ;;
       claimed) echo "worker-startup: --allow-overlap: $hit_ref carries status:進行中 and already has live $live_role dispatch $dispatch, starting anyway ($allow)" >&2 ;;
       *) echo "worker-startup: --allow-overlap: $hit_ref already has live $live_role worker $dispatch, starting anyway ($allow)" >&2 ;;
     esac
@@ -3531,6 +3541,7 @@ PY
   fi
   case "$hit_kind" in
     terminal) echo "worker-startup: refused: $hit_ref already has live terminal $dispatch ($term_title)" >&2 ;;
+    pm) echo "worker-startup: refused: architect-pm is still live for #${hit_ref##*#}; wait for its Fix round before starting rework (live dispatch $dispatch in $hit_ref; --allow-overlap REASON starts anyway)" >&2 ;;
     claimed) echo "worker-startup: refused: $hit_ref carries status:進行中 and already has live $live_role dispatch $dispatch" >&2 ;;
     *) echo "worker-startup: refused: $hit_ref already has live $live_role worker $dispatch" >&2 ;;
   esac
