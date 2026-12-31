@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location('fleet_watch', Path(__file__).parent.parent / 'fleet-watch.py')
 fw = importlib.util.module_from_spec(spec)
@@ -480,6 +481,395 @@ class CancelledChecksRerun(unittest.TestCase):
         notices, _ = self.run_cancelled(state, [pr], branch_runs=branch_runs)
         self.assertEqual(self.commands, [])
         self.assertEqual(notices, [])
+
+
+class StaleMainReworkStarvation(unittest.TestCase):
+    """#3410: PR-diff Checks: FAIL skips stale-main reruns; unrelated main failures cap at 2 per (repo, pr, head)."""
+
+    APP_REPO = 'acme/app'
+
+    def setUp(self):
+        fleet_env.guard_gh_writes(self)
+
+    @staticmethod
+    def _iso(epoch):
+        return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
+
+    @staticmethod
+    def _init_remote_and_clones(base_dir):
+        base = Path(base_dir)
+        remote = str(base / 'origin.git')
+        pusher = str(base / 'pusher')
+        local = str(base / 'local')
+        subprocess.run(['git', 'init', '--bare', '-q', '-b', 'main', remote], check=True)
+        subprocess.run(['git', 'clone', '-q', remote, pusher], check=True)
+        subprocess.run(['git', '-C', pusher, 'config', 'user.email', 'test@example.com'], check=True)
+        subprocess.run(['git', '-C', pusher, 'config', 'user.name', 'Test'], check=True)
+        subprocess.run(['git', '-C', pusher, 'commit', '--allow-empty', '-m', 'main-0', '-q'], check=True)
+        subprocess.run(['git', '-C', pusher, 'push', '-q', 'origin', 'main'], check=True)
+        sha0 = subprocess.run(
+            ['git', '-C', pusher, 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        subprocess.run(['git', 'clone', '-q', remote, local], check=True)
+        return pusher, local, sha0
+
+    @staticmethod
+    def _push_main(pusher, message):
+        subprocess.run(['git', '-C', pusher, 'commit', '--allow-empty', '-m', message, '-q'], check=True)
+        subprocess.run(['git', '-C', pusher, 'push', '-q', 'origin', 'main'], check=True)
+        return subprocess.run(
+            ['git', '-C', pusher, 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+    @classmethod
+    def _failing_pr(cls, number, head, main_sha, diff_paths, failure_body):
+        return {
+            'number': number,
+            'state': 'OPEN',
+            'isDraft': False,
+            'headRefOid': head,
+            'headRefName': 'issue-%d' % number,
+            'statusCheckRollup': [],
+            'comments': [{
+                'body': 'Checks: FAIL head=%s main=%s\n\n%s' % (head, main_sha, failure_body),
+                'createdAt': cls._iso(NOW - 600),
+            }],
+            'labels': [],
+            'mergeable': 'MERGEABLE',
+            'files': [{'path': p, 'additions': 5, 'deletions': 1} for p in diff_paths],
+            'body': '## Verification\n$ pytest\nexit 0\nBuilder: agent=antigravity model=gemini-helium-high',
+        }
+
+    @classmethod
+    def _config(cls, root):
+        return {
+            'work_order': None,
+            'issue_scan': {
+                'enabled': True,
+                'repos': [cls.APP_REPO],
+                'pr_repos': [cls.APP_REPO],
+                'run': 'run_3410',
+                'from_terminal': 'term_coord',
+                'host': 'local',
+                'agent': 'cursor',
+                'model': 'm1',
+                'rework_agent': 'cursor',
+                'rework_model': 'm1',
+                'repo_roots': {cls.APP_REPO: root},
+            },
+            'host_caps': {'local': 4},
+            'worker_stall': {'needs_elon_label': 'needs-elon', 'needs_redesign_label': 'needs-redesign'},
+        }
+
+    def _scan(self, pr, state, root, now=NOW, checks_lock_live=None, detached_rc=0):
+        worker_starts = []
+        detached_starts = []
+        if 'issue_scan_backlog_sweep_at' not in state:
+            state['issue_scan_backlog_sweep_at'] = now + 300
+        notices, log_bits = fw.issue_scan_pass(
+            self._config(root),
+            state,
+            now,
+            [],
+            list_issues=lambda _r: [],
+            pr_fetch=lambda _r: [pr],
+            gate_check=lambda _c: True,
+            admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0},
+            start_worker=lambda cmd: (worker_starts.append(cmd), 0)[1],
+            start_detached=lambda cmd, extra_env=None: (detached_starts.append(cmd), detached_rc)[1],
+            checks_lock_live=checks_lock_live or (lambda _r: False),
+        )
+        return worker_starts, detached_starts, notices, log_bits
+
+    def test_pr_diff_failure_dispatches_rework_instead_of_stale_main_rerun(self):
+        with tempfile.TemporaryDirectory() as td:
+            pusher, local, old_main = self._init_remote_and_clones(td)
+            self._push_main(pusher, 'advance main')
+            pr = self._failing_pr(
+                19089,
+                HEAD,
+                old_main,
+                diff_paths=['web/src/components/CartDrawer.tsx'],
+                failure_body='check-ux-scar failed:\nweb/src/components/CartDrawer.tsx: missing regression test',
+            )
+            self.assertTrue(fw.pr_red_check_in_diff(pr))
+
+            state = {}
+            workers, detached, _notices, bits = self._scan(pr, state, local)
+            self.assertEqual(detached, [], bits)
+            self.assertEqual(len(workers), 1, bits)
+            self.assertIn('rework', ' '.join(workers[0]).lower())
+            self.assertNotIn('head_checks_stale_main=' + HEAD[:8], bits)
+            self.assertNotIn('head_checks_stale_main_running=' + HEAD[:8], bits)
+            self.assertEqual(state.get('head_checks_stale_main_reruns', {}).get(self.APP_REPO, {}), {})
+
+    def test_unrelated_main_failure_reruns_stale_main_up_to_cap_of_two_per_head(self):
+        with tempfile.TemporaryDirectory() as td:
+            pusher, local, m0 = self._init_remote_and_clones(td)
+            pr = self._failing_pr(
+                19090,
+                HEAD,
+                m0,
+                diff_paths=['web/src/components/CartDrawer.tsx'],
+                failure_body='FAIL api/tests/unrelated_main_suite.test.ts\nAssertionError: expected 1 to be 2',
+            )
+            self.assertFalse(fw.pr_red_check_in_diff(pr))
+
+            state = {}
+            # First main advance: failed start must not burn a cap slot; subsequent success takes slot 1.
+            m1 = self._push_main(pusher, 'main-1')
+            workers_fail, detached_fail, _, bits_fail = self._scan(pr, state, local, now=NOW, detached_rc=1)
+            self.assertEqual(workers_fail, [], bits_fail)
+            self.assertEqual(len(detached_fail), 1, bits_fail)
+            # Clear park so the retry against m1 can succeed and consume slot 1.
+            state.pop('parked', None)
+
+            workers_1, detached_1, _, bits_1 = self._scan(pr, state, local, now=NOW + 60)
+            self.assertEqual(workers_1, [], bits_1)
+            self.assertEqual(len(detached_1), 1, bits_1)
+            self.assertIn('head_checks_stale_main=' + HEAD[:8], bits_1)
+            self.assertIn(fw.stale_main_rerun_key(HEAD, m1), state['head_checks_stale_main_reruns'][self.APP_REPO])
+
+            # Second main advance: consumes slot 2.
+            m2 = self._push_main(pusher, 'main-2')
+            workers_2, detached_2, _, bits_2 = self._scan(pr, state, local, now=NOW + 120)
+            self.assertEqual(workers_2, [], bits_2)
+            self.assertEqual(len(detached_2), 1, bits_2)
+            self.assertIn('head_checks_stale_main=' + HEAD[:8], bits_2)
+            self.assertIn(fw.stale_main_rerun_key(HEAD, m2), state['head_checks_stale_main_reruns'][self.APP_REPO])
+
+            # Third main advance: cap of 2 reached for (repo, pr 19090, HEAD), no 3rd rerun.
+            m3 = self._push_main(pusher, 'main-3')
+            workers_3, detached_3, _, bits_3 = self._scan(pr, state, local, now=NOW + 180)
+            self.assertEqual(workers_3, [], bits_3)
+            self.assertEqual(detached_3, [], bits_3)
+            self.assertNotIn('head_checks_stale_main=' + HEAD[:8], bits_3)
+            self.assertIn('head_checks_stale_main_capped=' + HEAD[:8], bits_3)
+            self.assertNotIn(fw.stale_main_rerun_key(HEAD, m3), state['head_checks_stale_main_reruns'][self.APP_REPO])
+
+            # Same PR on a new head gets a fresh cap of 2.
+            new_head_pr = self._failing_pr(
+                19090,
+                OTHER,
+                m0,
+                diff_paths=['web/src/components/CartDrawer.tsx'],
+                failure_body='FAIL api/tests/unrelated_main_suite.test.ts',
+            )
+            _, detached_new_head, _, bits_new_head = self._scan(new_head_pr, state, local, now=NOW + 240)
+            self.assertEqual(len(detached_new_head), 1, bits_new_head)
+            self.assertIn('head_checks_stale_main=' + OTHER[:8], bits_new_head)
+
+            # Different PR number in the same repo with HEAD has its own per-(repo, pr_num, head) cap.
+            other_pr = self._failing_pr(
+                19091,
+                HEAD,
+                m0,
+                diff_paths=['web/src/components/CartDrawer.tsx'],
+                failure_body='FAIL api/tests/unrelated_main_suite.test.ts',
+            )
+            _, detached_other_pr, _, bits_other_pr = self._scan(other_pr, state, local, now=NOW + 300)
+            self.assertEqual(len(detached_other_pr), 1, bits_other_pr)
+            self.assertIn('head_checks_stale_main=' + HEAD[:8], bits_other_pr)
+
+
+    DOTFILES_PATHS = ['changelog.d/fix-stale-main-rework-starvation.md', 'script/tests/test_fleet_watch_red_checks.py']
+    SELECTOR_STEP = 'SELECT_SCRIPT_TESTS_SKIP=/dev/null bash script/select-changed-script-tests.sh ' + ' '.join(DOTFILES_PATHS)
+    # The PR's own test file passes; the one failure is a test that is already red on main.
+    SELECTOR_OUTPUT = (
+        'Selected: script/tests/test_fleet_watch_red_checks.py\n'
+        'Selected: script/tests/test_fleet_watch_routing.py\n'
+        'Script tests: 2\n'
+        'Pool order (4 jobs): script/tests/test_fleet_watch_routing.py script/tests/test_fleet_watch_red_checks.py\n'
+        '======================================================================\n'
+        'FAIL: test_failed_fable_worker_restarts_once (test_fleet_watch_routing.FleetPause)\n'
+        '----------------------------------------------------------------------\n'
+        'Traceback (most recent call last):\n'
+        '  File "script/tests/test_fleet_watch_routing.py", line 412, in test_failed_fable_worker_restarts_once\n'
+        '    self.assertEqual(len(starts), 1)\n'
+        'AssertionError: 0 != 1\n'
+        '\n'
+        'Ran 108 tests in 15.253s\n'
+        '\n'
+        'FAILED (failures=1)\n'
+        'Timed script/tests/test_fleet_watch_routing.py: 16s, exit 1\n'
+        '....................................\n'
+        '----------------------------------------------------------------------\n'
+        'Ran 36 tests in 2.847s\n'
+        '\n'
+        'OK\n'
+        'Timed script/tests/test_fleet_watch_red_checks.py: 3s, exit 0'
+    )
+    LOCALE_PATHS = ['web/src/app/x/client.tsx', 'web/src/lib/cart.test.ts']
+    LOCALE_STEP = 'cd web && bun run check:locales'
+    LOCALE_OUTPUT = (
+        '$ bun bin/check-locales.ts\n'
+        'locale sync: 3 keys missing in zh-TW\n'
+        'error: script "check:locales" exited with code 1'
+    )
+
+    @staticmethod
+    def _head_checks_receipt(diff_paths, failing_command, failing_output, cut=False):
+        """The comment under its `Checks: FAIL` line, in the head-checks.sh shape: passing steps whose Command
+        lists the diff files, then the failing step, then Total. cut=True is the shape past the comment cap,
+        where head-checks.sh lifts the failing Result above every step."""
+        steps = (
+            'Command: files=( %s); targets=(); for f in ${files[@]+"${files[@]}"}; do case "$f" in *.sh)'
+            ' targets+=("$f") ;; esac; done; shellcheck -s bash --severity=error "${targets[@]}"\n'
+            'Result: exit 0\n'
+            'Duration: 0s\n'
+            '\n'
+            'Command: bash script/tests/no-project-names.test.sh\n'
+            '2760 checked, 0 problems\n'
+            'ok: no project names in tracked text files\n'
+            'Result: exit 0\n'
+            'Duration: 8s\n'
+            '\n'
+            'Command: %s\n'
+            '%s\n'
+        ) % (' '.join(diff_paths), failing_command, failing_output)
+        failed = 'Result: exit 1; remaining checks stopped\nDuration: 44s\n'
+        if cut:
+            return (failed + steps + '[... 318 lines omitted]\n\n'
+                    'Receipt cut to fit 60000 characters. Full log: /tmp/head-checks.Xq2f1.log\nTotal: 53s')
+        return steps + failed + '\nTotal: 53s'
+
+    def _assert_one_recheck_and_no_worker(self, number, diff_paths, receipt):
+        with tempfile.TemporaryDirectory() as td:
+            pusher, local, old_main = self._init_remote_and_clones(td)
+            self._push_main(pusher, 'advance main')
+            pr = self._failing_pr(number, HEAD, old_main, diff_paths, receipt)
+            workers, detached, _notices, bits = self._scan(pr, {}, local)
+            self.assertEqual(workers, [], bits)
+            self.assertEqual(len(detached), 1, bits)
+            self.assertIn('head_checks_stale_main=' + HEAD[:8], bits)
+
+    def test_selected_diff_test_with_unrelated_failure_reruns_stale_main(self):
+        self._assert_one_recheck_and_no_worker(
+            19092, self.DOTFILES_PATHS,
+            self._head_checks_receipt(self.DOTFILES_PATHS, self.SELECTOR_STEP, self.SELECTOR_OUTPUT))
+
+    def test_cut_receipt_with_unrelated_failure_reruns_stale_main(self):
+        self._assert_one_recheck_and_no_worker(
+            19093, self.DOTFILES_PATHS,
+            self._head_checks_receipt(self.DOTFILES_PATHS, self.SELECTOR_STEP, self.SELECTOR_OUTPUT, cut=True))
+
+    def test_passing_bun_header_for_diff_file_reruns_stale_main(self):
+        output = (
+            'bun test v1.2.19 (aad3abea)\n'
+            '\n'
+            'web/src/lib/cart.test.ts:\n'
+            '(pass) cart > adds an item [0.42ms]\n'
+            '(pass) cart > removes an item [0.11ms]\n'
+            '\n'
+            'web/src/lib/locale-sync.test.ts:\n'
+            '(pass) locale sync > reads every locale file [0.31ms]\n'
+            '(fail) locale sync > every key exists in zh-TW [1.20ms]\n'
+            '\n'
+            ' 3 pass\n'
+            ' 1 fail\n'
+            'Failing tests:\n'
+            'locale sync > every key exists in zh-TW [1.20ms]'
+        )
+        self._assert_one_recheck_and_no_worker(
+            19094, self.LOCALE_PATHS, self._head_checks_receipt(self.LOCALE_PATHS, 'bun test web/src/lib', output))
+
+    def test_failure_naming_no_diff_file_reworks_after_cap(self):
+        with tempfile.TemporaryDirectory() as td:
+            pusher, local, m0 = self._init_remote_and_clones(td)
+            pr = self._failing_pr(
+                19095, HEAD, m0, self.LOCALE_PATHS,
+                self._head_checks_receipt(self.LOCALE_PATHS, self.LOCALE_STEP, self.LOCALE_OUTPUT))
+            state = {}
+            for move in (1, 2):
+                self._push_main(pusher, 'main-%d' % move)
+                workers, detached, _, bits = self._scan(pr, state, local, now=NOW + 60 * move)
+                self.assertEqual(workers, [], bits)
+                self.assertEqual(len(detached), 1, bits)
+                self.assertIn('head_checks_stale_main=' + HEAD[:8], bits)
+
+            self._push_main(pusher, 'main-3')
+            workers, detached, _, bits = self._scan(pr, state, local, now=NOW + 180)
+            self.assertEqual(detached, [], bits)
+            self.assertEqual(len(workers), 1, bits)
+            self.assertIn('rework', ' '.join(workers[0]).lower())
+            self.assertIn('head_checks_stale_main_capped=' + HEAD[:8], bits)
+
+    def test_capped_failure_waits_for_its_own_running_recheck_before_rework(self):
+        with tempfile.TemporaryDirectory() as td:
+            pusher, local, m0 = self._init_remote_and_clones(td)
+            pr = self._failing_pr(
+                19099, HEAD, m0, self.LOCALE_PATHS,
+                self._head_checks_receipt(self.LOCALE_PATHS, self.LOCALE_STEP, self.LOCALE_OUTPUT))
+            state = {}
+            for move in (1, 2):
+                self._push_main(pusher, 'main-%d' % move)
+                _, detached, _, bits = self._scan(pr, state, local, now=NOW + 60 * move)
+                self.assertEqual(len(detached), 1, bits)
+
+            self._push_main(pusher, 'main-3')
+            own_lock = []
+
+            def own_recheck_running(_root, pr_num, head):
+                own_lock.append((pr_num, head))
+                return True
+
+            with mock.patch.object(fw, 'head_checks_head_lock_live', own_recheck_running):
+                workers, detached, _, bits = self._scan(pr, state, local, now=NOW + 180)
+            self.assertEqual(workers, [], bits)
+            self.assertEqual(detached, [], bits)
+            self.assertIn('head_checks_stale_main_running=' + HEAD[:8], bits)
+            self.assertIn((19099, HEAD), own_lock)
+
+            workers, detached, _, bits = self._scan(pr, state, local, now=NOW + 240)
+            self.assertEqual(detached, [], bits)
+            self.assertEqual(len(workers), 1, bits)
+            self.assertIn('rework', ' '.join(workers[0]).lower())
+
+    def test_app_relative_path_in_failing_step_dispatches_rework(self):
+        with tempfile.TemporaryDirectory() as td:
+            pusher, local, old_main = self._init_remote_and_clones(td)
+            self._push_main(pusher, 'advance main')
+            output = "src/app/x/client.tsx:109:7 - error TS2322: Type 'string' is not assignable to type 'number'."
+            pr = self._failing_pr(
+                19096, HEAD, old_main, self.LOCALE_PATHS,
+                self._head_checks_receipt(self.LOCALE_PATHS, 'cd web && bunx tsc --noEmit', output))
+            workers, detached, _notices, bits = self._scan(pr, {}, local)
+            self.assertEqual(detached, [], bits)
+            self.assertEqual(len(workers), 1, bits)
+            self.assertIn('rework', ' '.join(workers[0]).lower())
+
+    def test_failure_naming_no_diff_file_reworks_when_main_has_not_moved(self):
+        with tempfile.TemporaryDirectory() as td:
+            _pusher, local, main = self._init_remote_and_clones(td)
+            pr = self._failing_pr(
+                19097, HEAD, main, self.LOCALE_PATHS,
+                self._head_checks_receipt(self.LOCALE_PATHS, self.LOCALE_STEP, self.LOCALE_OUTPUT))
+            workers, detached, _notices, bits = self._scan(pr, {}, local)
+            self.assertEqual(detached, [], bits)
+            self.assertEqual(len(workers), 1, bits)
+            self.assertIn('rework', ' '.join(workers[0]).lower())
+
+
+    def test_failing_step_matches_a_diff_file_by_whole_path_only(self):
+        diff = ['web/src/a.ts']
+        cases = (
+            ('web/src/a.ts(12,3): error TS2322', True),
+            ('src/a.ts:12:3 - error TS2322', True),
+            ('./src/a.ts:12:3 - error TS2322', True),
+            ('/Users/ci/_checks-run-35330-7mQDlY/web/src/a.ts\n  55:5  error  prefer-const', True),
+            ('src/a.tsx:12:3 - error TS2322', False),
+            ('other/src/a.ts:12:3 - error TS2322', False),
+            ('/Users/ci/_checks-run-35330-7mQDlY/other/src/a.ts\n  55:5  error  prefer-const', False),
+            ('src/a.ts.snap does not match', False),
+        )
+        for output, named in cases:
+            with self.subTest(output=output):
+                pr = self._failing_pr(
+                    19098, HEAD, OTHER, diff, self._head_checks_receipt(diff, 'cd web && bun run typecheck', output))
+                self.assertEqual(fw.pr_failing_step_names_diff_file(pr), named)
+        no_file_list = self._failing_pr(19098, HEAD, OTHER, [], self._head_checks_receipt(diff, 'true', 'boom'))
+        del no_file_list['files']
+        self.assertTrue(fw.pr_failing_step_names_diff_file(no_file_list))
 
 
 class GhWriteGuardTrips(unittest.TestCase):
