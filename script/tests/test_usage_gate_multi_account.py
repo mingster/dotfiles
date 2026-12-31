@@ -550,6 +550,248 @@ class InactiveResetAndSwitchingTest(unittest.TestCase):
             res = ug.run("claude", None, 99.0, now=NOW)
         self.assertEqual((res["verdict"], res["fleet_pause"]), ("blocked", True))
 
+    def test_missing_scoped_keychain_on_b_ignores_fresh_last_good_for_a(self):
+        # Blocker 1: fresh claude.last-good.json for org-a must never allow managed account B.
+        with open(os.path.join(self.state, "claude.last-good.json"), "w", encoding="utf-8") as f:
+            json.dump({"pct": 6.0, "resets_at": FUT, "observed_at": NOW - 60, "org_uuid": "org-a"}, f)
+        receipt_b = _orca_receipt(
+            accounts=self.accounts,
+            active_id="acct-b",
+            active_limits=_weekly(None, PAST, status="error", failure_kind="stale-token"),
+            inactive=[{"accountId": "acct-a", "rateLimits": _weekly(99.0, FUT)}],
+        )
+        with self._patch_env(), \
+                mock.patch.object(ug, "STATE", self.state), \
+                mock.patch.object(ug, "HOME", self.home), \
+                mock.patch.object(ug, "CONFIG", CONFIG_PATH), \
+                mock.patch.object(ug.time, "time", return_value=NOW), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug, "_orca_list", return_value=receipt_b), \
+                mock.patch.object(ug, "claude_refresh", return_value=None):
+            res_mismatch = ug.run("claude", None, 99.0, now=NOW)
+        self.assertEqual(res_mismatch["verdict"], "unknown")
+        self.assertEqual(res_mismatch.get("org_uuid"), "org-b")
+        self.assertNotIn("last_good_pct", res_mismatch)
+
+        # Untagged legacy claude.last-good.json must also fail closed for managed account B.
+        with open(os.path.join(self.state, "claude.last-good.json"), "w", encoding="utf-8") as f:
+            json.dump({"pct": 6.0, "resets_at": FUT, "observed_at": NOW - 60}, f)
+        with self._patch_env(), \
+                mock.patch.object(ug, "STATE", self.state), \
+                mock.patch.object(ug, "HOME", self.home), \
+                mock.patch.object(ug, "CONFIG", CONFIG_PATH), \
+                mock.patch.object(ug.time, "time", return_value=NOW), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug, "_orca_list", return_value=receipt_b), \
+                mock.patch.object(ug, "claude_refresh", return_value=None):
+            res_untagged = ug.run("claude", None, 99.0, now=NOW)
+        self.assertEqual(res_untagged["verdict"], "unknown")
+        self.assertEqual(res_untagged.get("org_uuid"), "org-b")
+
+        # Matching org-b reading in last-good.json remains usable when fresh and under margin.
+        with open(os.path.join(self.state, "claude.last-good.json"), "w", encoding="utf-8") as f:
+            json.dump({"pct": 6.0, "resets_at": FUT, "observed_at": NOW - 60, "org_uuid": "org-b"}, f)
+        with self._patch_env(), \
+                mock.patch.object(ug, "STATE", self.state), \
+                mock.patch.object(ug, "HOME", self.home), \
+                mock.patch.object(ug, "CONFIG", CONFIG_PATH), \
+                mock.patch.object(ug.time, "time", return_value=NOW), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug, "_orca_list", return_value=receipt_b), \
+                mock.patch.object(ug, "claude_refresh", return_value=None):
+            res_match = ug.run("claude", None, 99.0, now=NOW)
+        self.assertEqual((res_match["verdict"], res_match["weekly_used"], res_match["carried"]),
+                         ("allowed", 6.0, True))
+
+    def test_stale_token_inactive_account_keeps_expired_reset_across_calls(self):
+        # Blocker 2: carry_account_readings() must not erase B's expired resets_at across calls.
+        saved_path = os.path.join(self.state, "claude-accounts.last-good.json")
+        with open(saved_path, "w", encoding="utf-8") as f:
+            json.dump({"acct-b": {"pct": 100.0, "resets_at": PAST, "observed_at": PAST - 60}}, f)
+        receipt = _orca_receipt(
+            accounts=self.accounts,
+            active_id="acct-a",
+            active_limits=_weekly(99.0, FUT),
+            inactive=[{
+                "accountId": "acct-b",
+                "rateLimits": _weekly(None, PAST, status="error", failure_kind="stale-token"),
+            }],
+        )
+        with mock.patch.object(ug, "STATE", self.state), \
+                mock.patch.object(ug.time, "time", return_value=NOW), \
+                mock.patch.object(ug, "_orca_list", return_value=receipt):
+            for call_no in (1, 2, 3):
+                accts = ug.orca_claude_accounts(now=NOW)
+                self.assertEqual([c["id"] for c in accts["reset_eligible"]], ["acct-b"], f"call {call_no}")
+                self.assertNotIn("acct-b", accts["out"], f"call {call_no}")
+                with open(saved_path, encoding="utf-8") as f:
+                    saved = json.load(f)
+                self.assertIn("acct-b", saved, f"call {call_no} dropped acct-b from last-good")
+                self.assertEqual(saved["acct-b"]["resets_at"], PAST, f"call {call_no}")
+
+    def test_active_stale_token_account_refreshes_self_before_switching(self):
+        # Blocker 3: do not abandon active healthy A merely because its token is stale (active is None).
+        receipt = _orca_receipt(
+            accounts=self.accounts,
+            active_id="acct-a",
+            active_limits=_weekly(None, FUT, status="error", failure_kind="stale-token"),
+            inactive=[{"accountId": "acct-b", "rateLimits": _weekly(20.0, FUT)}],
+        )
+        select_calls = []
+        refresh_calls = []
+
+        def fake_run(args, **kwargs):
+            if args[1:3] == ["account", "list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": receipt}))
+            if args[1:3] == ["account", "select"]:
+                select_calls.append(args)
+                return mock.Mock(returncode=0, stdout="")
+            raise AssertionError(f"unexpected call: {args}")
+
+        def fake_refresh_healthy(profile_home=None, org_uuid=None):
+            refresh_calls.append((profile_home, org_uuid))
+            return {"pct": 12.0, "resets_at": FUT, "observed_at": NOW, "org_uuid": org_uuid}
+
+        with self._patch_env(), \
+                mock.patch.object(ug, "STATE", self.state), \
+                mock.patch.object(ug, "HOME", self.home), \
+                mock.patch.object(ug, "CONFIG", CONFIG_PATH), \
+                mock.patch.object(ug.time, "time", return_value=NOW), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(ug, "claude_refresh", side_effect=fake_refresh_healthy):
+            res = ug.run("claude", None, 99.0, now=NOW)
+        self.assertEqual(refresh_calls, [(self.profile_a, "org-a")])
+        self.assertEqual(select_calls, [])
+        self.assertEqual((res["verdict"], res["weekly_used"], res["org_uuid"]), ("allowed", 12.0, "org-a"))
+
+        # When A's own refresh fails, switching to B is allowed and stderr must not claim A ran out.
+        stderr_buf = io.StringIO()
+        select_calls.clear()
+        refresh_calls.clear()
+
+        def fake_refresh_fail(profile_home=None, org_uuid=None):
+            refresh_calls.append((profile_home, org_uuid))
+            return None
+
+        with self._patch_env(), \
+                mock.patch.object(ug, "STATE", self.state), \
+                mock.patch.object(ug, "HOME", self.home), \
+                mock.patch.object(ug, "CONFIG", CONFIG_PATH), \
+                mock.patch.object(ug.time, "time", return_value=NOW), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(ug, "claude_refresh", side_effect=fake_refresh_fail), \
+                contextlib.redirect_stderr(stderr_buf):
+            res_fail = ug.run("claude", None, 99.0, now=NOW)
+        self.assertEqual(refresh_calls, [(self.profile_a, "org-a")])
+        self.assertEqual(select_calls, [[ug.ORCA, "account", "select", "--agent", "claude", "--account", "acct-b"]])
+        self.assertEqual((res_fail["verdict"], res_fail["weekly_used"], res_fail["org_uuid"]),
+                         ("allowed", 20.0, "org-b"))
+        self.assertNotIn("ran out", stderr_buf.getvalue())
+        self.assertNotIn("reached the ceiling", stderr_buf.getvalue())
+
+    def test_untagged_pause_ignored_when_active_b_fresh_healthy_after_refresh_and_a_unreadable(self):
+        # Blocker 4: untagged pause from support-bot-health.sh must not keep blocking healthy B
+        # even after claude_refresh() updated claude-rate-limits.json with org-b and A is unreadable.
+        future = datetime.fromtimestamp(FUT, tz=timezone.utc).isoformat(timespec="seconds")
+        created = datetime.fromtimestamp(NOW - 600, tz=timezone.utc).isoformat(timespec="seconds")
+        for include_created in (True, False):
+            with self.subTest(include_created=include_created):
+                entry = {"provider": "claude", "until": future, "reason": "legacy untagged pause"}
+                if include_created:
+                    entry["created_at"] = created
+                with open(self.pauses_path, "w", encoding="utf-8") as f:
+                    json.dump({"schema": 1, "pauses": [entry]}, f)
+                # claude-rate-limits.json already holds B's org_uuid (matching active_org).
+                with open(os.path.join(self.state, "claude-rate-limits.json"), "w", encoding="utf-8") as f:
+                    json.dump({"_written_at": int(NOW), "org_uuid": "org-b",
+                               "seven_day": {"used_percentage": 6.0, "resets_at": FUT}}, f)
+                receipt_b_a_unreadable = _orca_receipt(
+                    accounts=self.accounts,
+                    active_id="acct-b",
+                    active_limits=_weekly(6.0, FUT),
+                    inactive=[{
+                        "accountId": "acct-a",
+                        "rateLimits": _weekly(None, FUT, status="error", failure_kind="stale-token"),
+                    }],
+                )
+                with self._patch_env(), \
+                        mock.patch.object(ug, "STATE", self.state), \
+                        mock.patch.object(ug, "HOME", self.home), \
+                        mock.patch.object(ug, "CONFIG", CONFIG_PATH), \
+                        mock.patch.object(ug.time, "time", return_value=NOW), \
+                        mock.patch.object(ug, "live_workers", return_value=[]), \
+                        mock.patch.object(ug, "_orca_list", return_value=receipt_b_a_unreadable):
+                    res = ug.run("claude", None, 99.0, now=NOW)
+                self.assertEqual((res["verdict"], res["org_uuid"]), ("allowed", "org-b"))
+
+    def test_org_tagged_pause_never_allows_work_while_paused_org_is_active(self):
+        # Blocker 5: an org-a-tagged host-local pause must never be dropped while org-a stays active.
+        future = datetime.fromtimestamp(FUT, tz=timezone.utc).isoformat(timespec="seconds")
+        with open(self.pauses_path, "w", encoding="utf-8") as f:
+            json.dump({"schema": 1, "pauses": [
+                {"provider": "claude", "org_uuid": "org-a", "until": future, "reason": "org-a paused"},
+            ]}, f)
+        receipt = _orca_receipt(
+            accounts=self.accounts,
+            active_id="acct-a",
+            active_limits=_weekly(20.0, FUT),
+            inactive=[{"accountId": "acct-b", "rateLimits": _weekly(10.0, FUT)}],
+        )
+        select_calls = []
+
+        # Subcase A: healthy B available and switch succeeds -> moves off org-a to org-b.
+        def fake_run_switch_ok(args, **kwargs):
+            if args[1:3] == ["account", "list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": receipt}))
+            if args[1:3] == ["account", "select"]:
+                select_calls.append(args)
+                return mock.Mock(returncode=0, stdout="")
+            raise AssertionError(f"unexpected call: {args}")
+
+        with self._patch_env(), \
+                mock.patch.object(ug, "STATE", self.state), \
+                mock.patch.object(ug, "HOME", self.home), \
+                mock.patch.object(ug, "CONFIG", CONFIG_PATH), \
+                mock.patch.object(ug.time, "time", return_value=NOW), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_run_switch_ok), \
+                contextlib.redirect_stderr(io.StringIO()):
+            res_switched = ug.run("claude", None, 99.0, now=NOW)
+        self.assertEqual(select_calls, [[ug.ORCA, "account", "select", "--agent", "claude", "--account", "acct-b"]])
+        self.assertEqual((res_switched["verdict"], res_switched["org_uuid"]), ("allowed", "org-b"))
+
+        # Subcase B: switch fails -> stays on org-a, MUST remain blocked (never allow org-a).
+        def fake_run_switch_fail(args, **kwargs):
+            if args[1:3] == ["account", "list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": receipt}))
+            if args[1:3] == ["account", "select"]:
+                return mock.Mock(returncode=1, stdout="")
+            raise AssertionError(f"unexpected call: {args}")
+
+        with self._patch_env(), \
+                mock.patch.object(ug, "STATE", self.state), \
+                mock.patch.object(ug, "HOME", self.home), \
+                mock.patch.object(ug, "CONFIG", CONFIG_PATH), \
+                mock.patch.object(ug.time, "time", return_value=NOW), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_run_switch_fail):
+            res_blocked = ug.run("claude", None, 99.0, now=NOW)
+        self.assertEqual((res_blocked["verdict"], res_blocked.get("org_uuid")), ("blocked", "org-a"))
+
+        # Subcase C: longer untagged pause alongside org-a pause must not mask _account_org_blocked("org-a").
+        longer = datetime.fromtimestamp(FUT + 86400, tz=timezone.utc).isoformat(timespec="seconds")
+        with open(self.pauses_path, "w", encoding="utf-8") as f:
+            json.dump({"schema": 1, "pauses": [
+                {"provider": "claude", "org_uuid": "org-a", "until": future, "reason": "org-a paused"},
+                {"provider": "claude", "until": longer, "reason": "legacy untagged pause"},
+            ]}, f)
+        with self._patch_env(), mock.patch.object(ug, "CONFIG", CONFIG_PATH):
+            self.assertTrue(ug._account_org_blocked("org-a", NOW))
+            self.assertFalse(ug._account_org_blocked("org-b", NOW))
+
+
 
 if __name__ == "__main__":
     unittest.main()
