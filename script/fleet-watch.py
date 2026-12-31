@@ -10670,44 +10670,154 @@ def head_checks_head_lock_live(repo_root, pr_num, head):
     return _lock_holder_live(lock)
 
 
+def _is_actions_head_checks_name(name, workflow=''):
+    name_lc = (name or '').strip().lower()
+    wf_lc = (workflow or '').strip().lower()
+    if name_lc == 'review' or (not name_lc and wf_lc == 'review'):
+        return False
+    if 'head-checks' in name_lc or 'head_checks' in name_lc or name_lc in _HEAD_CHECK_NAMES:
+        return True
+    if 'head-checks' in wf_lc or 'head_checks' in wf_lc or wf_lc == 'checks':
+        return True
+    return False
+
+
+def fetch_actions_head_checks_runs(repo, head_sha, run=None):
+    """GitHub Actions workflow runs for an exact commit SHA in `repo`, or None on error (#3372)."""
+    sha = (head_sha or '').strip()
+    if not repo or not sha:
+        return []
+    if _use_gh_rest(run):
+        try:
+            owner, name = gh_rest.validate_repo(repo)
+            data = _gh_rest_client().get_json(
+                '/repos/%s/%s/actions/runs' % (owner, name),
+                [('head_sha', sha), ('per_page', '50')],
+            )
+            runs = data.get('workflow_runs') if isinstance(data, dict) else None
+            if not isinstance(runs, list):
+                return None
+            return [
+                {
+                    'databaseId': r.get('id'),
+                    'workflowName': str(r.get('name') or ''),
+                    'status': str(r.get('status') or ''),
+                    'conclusion': str(r.get('conclusion') or ''),
+                    'headSha': str(r.get('head_sha') or ''),
+                    'headBranch': str(r.get('head_branch') or ''),
+                }
+                for r in runs if isinstance(r, dict)
+            ]
+        except _GH_REST_ERRORS:
+            return None
+    if run is None:
+        run = subprocess.run
+    command = [
+        'gh', 'run', 'list', '--repo', repo, '--commit', sha, '--limit', '20',
+        '--json', 'databaseId,workflowName,status,conclusion,headSha,headBranch',
+    ]
+    try:
+        output = run(command, capture_output=True, text=True, timeout=30, check=True)
+        data = json.loads(output.stdout)
+        return data if isinstance(data, list) else None
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+
+
+def actions_head_checks_active(pr_row, actions_runs=None):
+    """True when GitHub Actions already has a queued or in_progress head-checks run at this exact PR head (#3372)."""
+    head = (pr_row.get('headRefOid') or '').strip() if isinstance(pr_row, dict) else ''
+    if not head:
+        return False
+    for check in (pr_row.get('statusCheckRollup') or []):
+        if not isinstance(check, dict):
+            continue
+        if not _is_actions_head_checks_name(check.get('context') or check.get('name'), check.get('workflowName')):
+            continue
+        check_head = (check.get('headSha') or '').strip()
+        if check_head and check_head != head:
+            continue
+        status = (check.get('status') or '').strip().lower()
+        conclusion = (check.get('conclusion') or '').strip().lower()
+        state = (check.get('state') or '').strip().lower()
+        if status in REVIEW_RUN_ACTIVE_STATUSES and not conclusion:
+            return True
+        if not status and not conclusion and state in ('pending', 'queued', 'in_progress'):
+            return True
+    for run in (actions_runs or ()):
+        if not isinstance(run, dict):
+            continue
+        if not _is_actions_head_checks_name(run.get('name') or '', run.get('workflowName') or ''):
+            continue
+        run_head = (run.get('headSha') or '').strip()
+        if run_head != head:
+            continue
+        status = (run.get('status') or '').strip().lower()
+        conclusion = (run.get('conclusion') or '').strip().lower()
+        if status in REVIEW_RUN_ACTIVE_STATUSES and not conclusion:
+            return True
+    return False
+
+
+def _head_checks_dispatch_in_flight(state, repo, pr_row, now, stale_main_key=None):
+    """True when fleet-watch dispatched head-checks for (repo, pr, head, stale_main_key) within TTL
+    and no newer Checks: INFRA receipt landed since dispatch (#3331, #3372)."""
+    head = (pr_row.get('headRefOid') or '').strip() if isinstance(pr_row, dict) else ''
+    pr_num = pr_row.get('number') if isinstance(pr_row, dict) else None
+    if not head or pr_num is None:
+        return False
+    dispatched = ((state.get('head_checks_dispatched') or {}).get(repo) or {}).get(str(pr_num))
+    if not (isinstance(dispatched, dict)
+            and dispatched.get('head') == head
+            and (dispatched.get('stale_main_key') or '') == (stale_main_key or '')):
+        return False
+    disp_at = float(dispatched.get('at') or 0)
+    if now - disp_at >= HEAD_CHECKS_IN_FLIGHT_TTL:
+        return False
+    comments = pr_row.get('comments') or []
+    newest_checks = rs.newest_comment_receipt(comments, 'Checks', head)
+    newest_at = _iso_epoch(newest_checks.get('createdAt')) if isinstance(newest_checks, dict) else None
+    newest_first = _receipt_first_line(newest_checks.get('body')) if isinstance(newest_checks, dict) else ''
+    settled_infra = (
+        newest_at is not None
+        and newest_at > disp_at
+        and newest_first.startswith('Checks: INFRA')
+    )
+    return not settled_infra
+
+
 def head_checks_duplicate_suppressed(
     state, repo, pr_row, now, root=None, stale_main_key=None, head_lock_live=None,
+    actions_runs=None,
 ):
-    """(True, reason) when head-checks for this PR head must not be re-queued (#3331).
+    """(True, reason) when head-checks for this PR head must not be re-queued (#3331, #3372).
 
     Suppresses duplicate runs when:
       1. an unflagged Checks: PASS comment already exists for this exact head_sha,
-      2. a local per-(pr, head_sha) head-checks lock is live, or
-      3. fleet-watch already dispatched head-checks for this exact (head_sha, stale_main_key) within TTL
-         and no newer Checks: FAIL/INFRA receipt landed since dispatch.
+      2. a Checks: FAIL comment already exists for this exact head_sha without a stale_main rerun key,
+      3. a local per-(pr, head_sha) head-checks lock is live,
+      4. GitHub Actions already has a queued or in_progress head-checks run at this exact head_sha, or
+      5. fleet-watch already dispatched head-checks for this exact (head_sha, stale_main_key) within TTL
+         and no newer Checks: INFRA receipt landed since dispatch.
     """
     head = (pr_row.get('headRefOid') or '').strip() if isinstance(pr_row, dict) else ''
     pr_num = pr_row.get('number') if isinstance(pr_row, dict) else None
     if not head:
         return False, ''
     comments = pr_row.get('comments') or []
-    if rs.newest_receipt_kind(rs.counted_receipt_comments(comments), 'Checks', head) == 'PASS':
+    newest_kind = rs.newest_receipt_kind(rs.counted_receipt_comments(comments), 'Checks', head)
+    if newest_kind == 'PASS':
         return True, 'checks_pass_exists'
+    if newest_kind == 'FAIL' and not stale_main_key and not _rollup_supersedes_checks_fail(pr_row):
+        return True, 'checks_fail_exists'
     if root and pr_num is not None:
         checker = head_lock_live or head_checks_head_lock_live
         if checker(root, pr_num, head):
             return True, 'in_flight_lock'
-    dispatched = ((state.get('head_checks_dispatched') or {}).get(repo) or {}).get(str(pr_num))
-    if (isinstance(dispatched, dict)
-            and dispatched.get('head') == head
-            and (dispatched.get('stale_main_key') or '') == (stale_main_key or '')):
-        disp_at = float(dispatched.get('at') or 0)
-        if now - disp_at < HEAD_CHECKS_IN_FLIGHT_TTL:
-            newest_checks = rs.newest_comment_receipt(comments, 'Checks', head)
-            newest_at = _iso_epoch(newest_checks.get('createdAt')) if isinstance(newest_checks, dict) else None
-            newest_first = _receipt_first_line(newest_checks.get('body')) if isinstance(newest_checks, dict) else ''
-            settled_bad = (
-                newest_at is not None
-                and newest_at > disp_at
-                and (newest_first.startswith('Checks: INFRA') or newest_first.startswith('Checks: FAIL'))
-            )
-            if not settled_bad:
-                return True, 'already_dispatched'
+    if actions_head_checks_active(pr_row, actions_runs=actions_runs):
+        return True, 'actions_in_flight'
+    if _head_checks_dispatch_in_flight(state, repo, pr_row, now, stale_main_key=stale_main_key):
+        return True, 'already_dispatched'
     return False, ''
 
 
@@ -20658,7 +20768,7 @@ def _issue_scan_pass(
     deferred=None, list_claimed=None, notify_worker=None, fetch_issue=None, list_blocked=None,
     rate_limit_check=None, github_read_only=False, terminal_titles=None, host_loads=None,
     triage_activity=None, messages=None, read_full=None, list_needs_triage=None, list_open=None,
-    records_dir=None, detached_starts=None, pid_alive_fn=None,
+    records_dir=None, detached_starts=None, pid_alive_fn=None, actions_runs_fetch=None,
 ):
     """Start every eligible ready issue the host caps and the usage gate allow, and one rework worker per new failing review head."""
     notices = []
@@ -21467,32 +21577,38 @@ def _issue_scan_pass(
                 else:
                     command = build_head_checks_command(config, repo, pr_row)
                     if command:
-                        code, reason = start_result_parts(start_detached(command))
-                        if code == 0:
-                            state.setdefault('head_checks_dispatched', {}).setdefault(repo, {})[str(pr_num)] = {
-                                'head': head,
-                                'at': now,
-                                'stale_main_key': stale_main_key or '',
-                            }
-                            if stale_main_key:
-                                stale_main_reruns[stale_main_key] = now
-                                stale_main_counts[stale_main_head_key] = (
-                                    int(stale_main_counts.get(stale_main_head_key) or 0) + 1
-                                )
-                                log_bits.append('head_checks_stale_main=%s' % head[:8])
-                            log_bits.append('head_checks_start=%s' % head[:8])
-                            count_started()
-                            if persist_state:
-                                persist_state()
+                        actions_runs = actions_runs_fetch(repo, head) if actions_runs_fetch is not None else None
+                        if actions_head_checks_active(pr_row, actions_runs=actions_runs):
+                            log_bits.append('head_checks_dedup=%s:actions_in_flight' % head[:8])
                             if stale_main_key:
                                 continue
                         else:
-                            if park_failure(state, hc_key, reason, config, repo=repo, pr=pr_num, head=head):
-                                notices.append(park_notice('head checks', '%s#%s' % (repo, pr_num), reason))
-                            if persist_state:
-                                persist_state()
-                            suffix = ':%s' % reason if reason else ''
-                            log_bits.append('head_checks_fail=%s%s' % (head[:8], suffix))
+                            code, reason = start_result_parts(start_detached(command))
+                            if code == 0:
+                                state.setdefault('head_checks_dispatched', {}).setdefault(repo, {})[str(pr_num)] = {
+                                    'head': head,
+                                    'at': now,
+                                    'stale_main_key': stale_main_key or '',
+                                }
+                                if stale_main_key:
+                                    stale_main_reruns[stale_main_key] = now
+                                    stale_main_counts[stale_main_head_key] = (
+                                        int(stale_main_counts.get(stale_main_head_key) or 0) + 1
+                                    )
+                                    log_bits.append('head_checks_stale_main=%s' % head[:8])
+                                log_bits.append('head_checks_start=%s' % head[:8])
+                                count_started()
+                                if persist_state:
+                                    persist_state()
+                                if stale_main_key:
+                                    continue
+                            else:
+                                if park_failure(state, hc_key, reason, config, repo=repo, pr=pr_num, head=head):
+                                    notices.append(park_notice('head checks', '%s#%s' % (repo, pr_num), reason))
+                                if persist_state:
+                                    persist_state()
+                                suffix = ':%s' % reason if reason else ''
+                                log_bits.append('head_checks_fail=%s%s' % (head[:8], suffix))
             if repo in babysit_owned:
                 owner_reason = pr_owner_only_reason(
                     pr_row, repo_root=root if root and os.path.isdir(root) else None,
@@ -23085,9 +23201,12 @@ def cancelled_checks_pass(config, state, now, fetch=None, runs_fetch=None, act=N
     return notices, log_bits
 
 
-def workflow_notices(config, state, now, fetch=None, act=None):
+def workflow_notices(config, state, now, fetch=None, act=None, pr_fetch=None):
     """Rerun one failed workflow once per head. Never open a failed-twice issue.
 
+    When pr_fetch is supplied, skips runs whose headSha does not match any open non-draft PR's
+    current headRefOid (superseded commits) and skips blind retries of real Checks: FAIL receipts
+    (Owner Option A: only Checks: INFRA or runs without Checks: FAIL/PASS get a 1x retry, #3372).
     A head that is still red on a later pass is rework input via workflow_watch.
     Red checks on main stay with main_red_notices. A repo whose fetch failed keeps its state.
     """
@@ -23106,6 +23225,20 @@ def workflow_notices(config, state, now, fetch=None, act=None):
         runs = fetch(repo)
         if runs is None:
             continue
+        prs_by_head = None
+        if pr_fetch is not None:
+            prs = pr_fetch(repo)
+            if prs is None:
+                continue
+            prs_by_head = {}
+            for pr in prs:
+                if not isinstance(pr, dict):
+                    continue
+                if (pr.get('state') or 'OPEN').upper() != 'OPEN' or pr.get('isDraft'):
+                    continue
+                pr_head = (pr.get('headRefOid') or '').strip()
+                if pr_head:
+                    prs_by_head.setdefault(pr_head, []).append(pr)
         old = handled.get(repo, {})
         spent_heads = spent.setdefault(repo, {})
         done = {}
@@ -23117,7 +23250,19 @@ def workflow_notices(config, state, now, fetch=None, act=None):
             if now - created > RUN_WINDOW:
                 continue
             key = str(run['databaseId'])
-            head = run.get('headSha') or ''
+            head = (run.get('headSha') or '').strip()
+            if prs_by_head is not None:
+                matched_prs = prs_by_head.get(head) if head else None
+                if not matched_prs:
+                    continue
+                is_review_wf = (run.get('workflowName') or '').strip().lower() == 'review'
+                if not is_review_wf and any(
+                    checks_fail_at_head(pr)
+                    or checks_pass_at_head(pr)
+                    or _head_checks_dispatch_in_flight(state, repo, pr, now)
+                    for pr in matched_prs
+                ):
+                    continue
             step = old.get(key)
             already = step in ('rerun', 'issue') or run['attempt'] >= 2 or (head and head in spent_heads)
             if already:
@@ -23128,7 +23273,7 @@ def workflow_notices(config, state, now, fetch=None, act=None):
             fresh.append(run)
         for run in fresh:
             key = str(run['databaseId'])
-            head = run.get('headSha') or ''
+            head = (run.get('headSha') or '').strip()
             if head and head in spent_heads:
                 done[key] = 'rerun'
                 continue
@@ -26452,6 +26597,7 @@ def _main():
             read_full=read_full_inbox_bodies,
             list_open=fetch_open_issues_once,
             records_dir=start_records_dir(config),
+            actions_runs_fetch=fetch_actions_head_checks_runs,
         ), ([], []))
         notices += scan_extra
 
@@ -26501,7 +26647,11 @@ def _main():
             ([], []),
         )
         notices += c_extra
-        notices += run_phase('workflow_notices', lambda: workflow_notices(config, state, now), [])
+        notices += run_phase(
+            'workflow_notices',
+            lambda: workflow_notices(config, state, now, pr_fetch=fetch_once),
+            [],
+        )
     h_extra, heavy_log = run_phase('heavy_gate', lambda: heavy_gate_notices(config, state, now), ([], []))
     w_extra, wrap_log = run_phase('wrap_up', lambda: wrap_up_notices(config, state, now), ([], []))
     notices += h_extra + w_extra
