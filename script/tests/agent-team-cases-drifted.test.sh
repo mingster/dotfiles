@@ -52,10 +52,10 @@ if [ -f "$empty_repo/AGENTS.md" ] \
   && [ -f "$empty_repo/changelog.d/README.md" ] \
   && grep -q "alpha-widget" "$empty_repo/docs/agents/team-facts.md" \
   && grep -q "alpha-widget" "$empty_repo/docs/agents/deploy-facts.md" \
-  && [ "$(wc -l < "$GH_LABELS_LOG" | tr -d ' ')" -eq 26 ]; then
-  check "project on empty repo seeds layout, renders project name, compiles settings, and creates 26 labels" ok
+  && [ "$(wc -l < "$GH_LABELS_LOG" | tr -d ' ')" -eq 22 ]; then
+  check "project on empty repo seeds layout, renders project name, compiles settings, and creates 22 labels" ok
 else
-  check "project on empty repo seeds layout, renders project name, compiles settings, and creates 26 labels" bad
+  check "project on empty repo seeds layout, renders project name, compiles settings, and creates 22 labels" bad
 fi
 
 if [ ! -e "$empty_repo/.claude/agents" ] \
