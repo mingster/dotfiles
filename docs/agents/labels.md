@@ -1,6 +1,6 @@
 # Labels
 
-Every label the team uses, in one place. One set of 22 issue labels serves every repo of the team. `script/fleet-watch.py` reads it to pick, order and route work without a coordinator turn. A normal ready issue carries only `ready-for-agent` and `P2`, and every open issue carries a state and a P label (Gate at filing). The script code is the source of truth: when a script and this page disagree, the script wins and this page is the bug.
+Every label the team uses, in one place. One set of 22 labels serves every repo of the team (6 state including `status:進行中`, 4 priority, 10 routing, `needs-redesign` for PRs, and `status:ideas` for closed issues). `script/fleet-watch.py` reads it to pick, order and route work without a coordinator turn. A normal ready issue carries only `ready-for-agent` and `P2`, and every open issue carries a state and a P label (Gate at filing). The script code is the source of truth: when a script and this page disagree, the script wins and this page is the bug.
 
 Each table row names the label, what it means, who sets it (a role or a script, with the file), when, and what happens next.
 
@@ -101,7 +101,7 @@ Every `ready-for-agent` issue carries one of these. fleet-watch ranks them in `i
 
 | Label | Meaning | Set by and when | What happens next |
 | ----- | ------- | --------------- | ----------------- |
-| `P0` | Production down, security hole, wrong money amount, or broken trunk. Replaces `hotfix` and `incident`. | architect-pm at triage. `script/issue-labels-migrate.py` gives it to an issue that had `bug`, `hotfix` or `incident`, and drops its other P labels. | Starts first. `script/team-audit-metrics.ts` counts the P0 issues filed this month, and counts a PR titled or labeled `hotfix` as a bad merge. |
+| `P0` | Production down, security hole, wrong money amount, or broken trunk. Replaces `hotfix` and `incident`. | architect-pm at triage. `script/issue-labels-migrate.py` keeps the existing P label on an issue that had `bug`, `hotfix` or `incident` and drops the old label; an issue with no P label is printed for the PM to choose. | Starts first. `script/team-audit-metrics.ts` counts the P0 issues filed this month, and counts a PR titled or labeled `hotfix` as a bad merge. |
 | `P1` | Core workflow broken without a workaround, or a release blocking slice. | architect-pm at triage. | Starts after every `P0`. Counted by `script/team-audit-metrics.ts`. |
 | `P2` | Standard unit of work. The default. | architect-pm at triage. | Starts after `P1`. |
 | `P3` | Minor polish or cleanup. | architect-pm at triage. | Starts last. |
@@ -128,16 +128,15 @@ No routing label means `fullstack-dev` on the Workhorse tier. The role picks the
 
 An issue that already needed a second PR or a second Verdict FAIL is resized or split before its next start, whatever its size label.
 
-## Hold (4)
+## Hold states (3)
 
-A hold label keeps fleet-watch from starting the issue (`ISSUE_HOLD_LABELS` in `script/fleet-watch.py`) and never sits with `ready-for-agent`. When `script/issue-labels-migrate.py` finds both on an issue it removes `ready-for-agent`.
+`blocked`, `owner` and `tracking` are three of the six state labels above (and `deferred` is retired). A hold state keeps fleet-watch from starting the issue (`ISSUE_HOLD_LABELS` in `script/fleet-watch.py`) and never sits with `ready-for-agent`. Every state write goes through `script/issue_state.py`, which removes every other state label in the same edit.
 
 | Label | Meaning | Set by and when | What happens next |
 | ----- | ------- | --------------- | ----------------- |
 | `blocked` | Waits on an external dependency, another repo or reporter detail. The issue names what and who. | architect-pm or the coordinator. | The issue waits until the blocker clears, then the hold label comes off and `ready-for-agent` goes on. fleet-watch makes that change when every blocker is named as `Blocked by: #<n>`, all of them are closed and the body passes brief lint (`fleet-watch.md`, Unblock step). Any other blocker is cleared by hand. |
 | `owner` | Waits on the owner: pause decisions, personal accounts, new page screenshots. | architect-pm or the coordinator. Reserved for owner work only. | The owner acts, then the hold label comes off. |
-| `deferred` | Parked until a later milestone. | architect-pm or the coordinator. | Reviewed when the milestone arrives. |
-| `tracking` | Umbrella issue that tracks child slices. | architect-pm when slicing a spec. | Never dispatched to one builder, so it does not need `deferred` (which is only for parked work). The child slices carry the work, and each names the epic (`#<n>`) in its body. An open epic with no live worker and no open PR on it or a slice is flagged by `elon-tick.sh` (W4) and, at most every 6 hours, by a fleet-watch digest line: audit the remaining slices or close it. `deferred` or `blocked` silences it. |
+| `tracking` | Umbrella issue that tracks child slices. | architect-pm when slicing a spec. | Never dispatched to one builder. The child slices carry the work, and each names the epic (`#<n>`) in its body. An open epic with no live worker and no open PR on it or a slice is flagged by `elon-tick.sh` (W4) and, at most every 6 hours, by a fleet-watch digest line: audit the remaining slices or close it. `blocked` silences it. |
 
 ## Gate at filing
 
@@ -184,6 +183,6 @@ These are not issue labels, but scripts read or create them.
 
 ## Setting up and migrating labels
 
-- `script/agent-team.sh project <dir> --labels` creates the 22 labels and the four `status:` labels on the GitHub remote of a new project. The names come from `issue-labels-migrate.py --print-labels`, so the two scripts never drift. It does not relabel issues; run `issue-labels-migrate.py OWNER/REPO --apply` for that.
-- `script/issue-labels-migrate.py OWNER/REPO` prints counts as a dry run. `--apply` creates the 22 labels and relabels open issues. `--delete-old` then deletes the retired labels (`design:architect`, `design:arena`, `review-strong`, `area:e2e`, `secops`, `needs-info`, `owner-action`, `ready-for-human`, `bug`, `hotfix`, `incident` and the rest listed in its `RETIRED` table).
+- `script/agent-team.sh project <dir> --labels` creates the 22 labels (6 state including `status:進行中`, 4 priority, 10 routing, `needs-redesign` for PRs, and `status:ideas` for closed issues; none of the retired `needs-elon`, `deferred`, `status:接下來`, `status:等你決定`) on the GitHub remote of a new project. The names come from `issue-labels-migrate.py --print-labels`, so the two scripts never drift. It does not relabel issues; run `issue-labels-migrate.py OWNER/REPO --apply` for that.
+- `script/issue-labels-migrate.py OWNER/REPO` prints counts, manual-choice issues (`deferred`/`after-go-live`/`phase-2`/`backlog` with no other state, `ready-for-human` alone or with `needs-triage`, `needs-info`, and `bug`/`hotfix`/`incident` with no P label), and `tracking`-replaces-`blocked` blocker-move notices as a dry run. `--apply` creates the missing labels and writes every state change through `move_issue` in `script/issue_state.py` (`cron` and `pm` moves only, e.g. `status:等你決定` alone moves `cron` to `needs-triage`, then `pm` to `owner`). `--delete-old` (with `--apply`) deletes retired labels (`needs-elon`, `deferred`, `status:接下來`, `status:等你決定`, `role:dev`, `design:architect`, `design:arena`, `review-strong`, `area:e2e`, `secops`, `needs-info`, `owner-action`, `ready-for-human`, `bug`, `hotfix`, `incident` and the rest listed in its `RETIRED` table) only when no open issue or open PR carries them; any label still in use is kept with a reason printed and exit 1, and any failed move or unreadable issue/PR list deletes nothing.
 - `docs/agents/triage-labels.md` is a pointer to this page. `agent-team.sh` and a project's own `docs/agents/` expect that path, so it stays.
