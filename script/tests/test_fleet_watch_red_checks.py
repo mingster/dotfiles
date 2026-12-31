@@ -818,6 +818,25 @@ class StaleMainReworkStarvation(unittest.TestCase):
             self.assertIn('rework', ' '.join(workers[0]).lower())
 
 
+    def test_failing_step_matches_a_diff_file_by_whole_path_only(self):
+        diff = ['web/src/a.ts']
+        cases = (
+            ('web/src/a.ts(12,3): error TS2322', True),
+            ('src/a.ts:12:3 - error TS2322', True),
+            ('src/a.tsx:12:3 - error TS2322', False),
+            ('other/src/a.ts:12:3 - error TS2322', False),
+            ('src/a.ts.snap does not match', False),
+        )
+        for output, named in cases:
+            with self.subTest(output=output):
+                pr = self._failing_pr(
+                    19098, HEAD, OTHER, diff, self._head_checks_receipt(diff, 'cd web && bun run typecheck', output))
+                self.assertEqual(fw.pr_failing_step_names_diff_file(pr), named)
+        no_file_list = self._failing_pr(19098, HEAD, OTHER, [], self._head_checks_receipt(diff, 'true', 'boom'))
+        del no_file_list['files']
+        self.assertTrue(fw.pr_failing_step_names_diff_file(no_file_list))
+
+
 class GhWriteGuardTrips(unittest.TestCase):
     """The gh guard fails a test that writes to GitHub and lets a read through."""
 

@@ -10356,6 +10356,48 @@ def pr_red_check_in_diff(pr_row, workflow_watch_state=None, repo=''):
     return False
 
 
+_CHECKS_RAN_LINE_RE = re.compile(
+    r'(?:Command|Selected|Scoped tests|Unchecked paths): |Pool order \(|Timed .*: \d+s, exit 0$'
+)
+_BUN_FILE_HEADER_RE = re.compile(r'\S+:')
+
+
+def pr_failing_step_names_diff_file(pr_row):
+    """True when the failing step of the newest Checks receipt at the head names a file in the PR's diff (#3410).
+
+    Narrower than pr_red_check_in_diff and only for the stale_main guard, which must not take a failure on main
+    for the PR's own. Lines that list what ran (Command, Selected, Scoped tests, Unchecked paths, Pool order, a
+    passing Timed line) do not count, nor does a bun file header with no (fail) line under it. A diff file matches
+    as a whole path, with or without its first folder (`src/app/x.tsx` for `web/src/app/x.tsx`).
+    True when the PR's file list is missing, as pr_red_check_in_diff answers.
+    """
+    if pr_row.get('files') is None:
+        return True
+    comment = newest_comment_receipt(pr_row.get('comments') or [], 'Checks', pr_row.get('headRefOid') or '')
+    body = (comment or {}).get('body') or ''
+    step = checks_failing_step(body)
+    kept = []
+    header = None
+    for line in (step[1] if step else '\n'.join(body.splitlines()[1:])).splitlines():
+        if _CHECKS_RAN_LINE_RE.match(line):
+            continue
+        if _BUN_FILE_HEADER_RE.fullmatch(line.strip()):
+            header = line
+            continue
+        if header and line.lstrip().startswith('(fail)'):
+            kept.append(header)
+            header = None
+        kept.append(line)
+    text = '\n'.join(kept)
+    names = set()
+    for path in _file_set(pr_row['files']):
+        names.add(path)
+        without_first_folder = path.split('/', 1)[-1]
+        if '/' in without_first_folder:
+            names.add(without_first_folder)
+    return any(re.search(r'(?<![\w./-])%s(?![\w/-]|\.\w)' % re.escape(name), text) for name in names)
+
+
 def rework_needed_at_head(pr, workflow_watch_state=None, repo='', repo_root=None):
     return (
         pr_has_conflict(pr, repo_root=repo_root)
@@ -21365,7 +21407,7 @@ def _issue_scan_pass(
                     and not checks_skipped_at_head(pr_row)
                     and not review_failed_at_head(pr_row)
                     and not pr_checks_all_success(pr_row)
-                    and not pr_red_check_in_diff(pr_row, workflow_watch_prior, repo)):
+                    and not pr_failing_step_names_diff_file(pr_row)):
                 old_main = checks_fail_main_sha(pr_row)
                 if old_main and build_head_checks_command(config, repo, pr_row):
                     if not repo_main_loaded:
