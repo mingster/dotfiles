@@ -205,8 +205,7 @@ class RedCheckLadder(unittest.TestCase):
             starts.extend(round_starts)
         self.assertEqual(len(starts), 2)
         redesign = [notice for notice in notices if isinstance(notice, fw.Urgent)]
-        self.assertEqual(len(redesign), 1)
-        self.assertNotIn('failed twice', redesign[0])
+        self.assertEqual(redesign, [])
         labels = [command for command in self.commands if command[:3] == ['gh', 'pr', 'edit']]
         self.assertEqual(len(labels), 1)
         self.assertIn('needs-redesign', labels[0])

@@ -1115,7 +1115,7 @@ class IssueScanPass(unittest.TestCase):
         )
         self.assertTrue(any(c[:3] == ['gh', 'pr', 'edit'] for c in edits))
         self.assertIn('needs-redesign', edits[0])
-        self.assertTrue(any(isinstance(n, fw.Urgent) for n in notices))
+        self.assertFalse(any('needs redesign' in str(n) for n in notices))
 
     def test_rework_cap_label_failure_still_escalates(self):
         state = {'issue_scan_rework_rounds': {REPO: {'10': 2}}}
@@ -1123,7 +1123,7 @@ class IssueScanPass(unittest.TestCase):
         prs = {REPO: [pr(10, head=head, comments=[
             {'body': 'Checks: FAIL head=%s' % head},
         ])]}
-        notices, _ = fw.issue_scan_pass(
+        notices, bits = fw.issue_scan_pass(
             self.CONFIG, state, NOW, [],
             pr_fetch=lambda repo: prs.get(repo, []),
             gate_check=lambda _c: True,
@@ -1131,7 +1131,9 @@ class IssueScanPass(unittest.TestCase):
             start_worker=lambda _c: 1,
             act=lambda _c: 1,
         )
-        self.assertTrue(any(isinstance(n, fw.Urgent) for n in notices))
+        self.assertFalse(any('needs redesign' in str(n) for n in notices))
+        self.assertIn('rework_cap_label_fail=10', bits)
+        self.assertIn('rework_cap=10', bits)
         self.assertTrue(state['issue_scan_rework_escalated'][REPO]['10'])
 
     def test_needs_redesign_label_skips_rework(self):
