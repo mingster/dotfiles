@@ -1,0 +1,1 @@
+- `fleet-watch.py`: skip `stale_main` `head-checks` reruns when `pr_red_check_in_diff(pr_row)` is true so PR-diff failures dispatch rework immediately instead of starving on busy `main` branches, and cap unrelated base/main stale-main reruns at 2 per `(repo, pr_num, head)`. (#3410)

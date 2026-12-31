@@ -9978,8 +9978,15 @@ def repo_origin_main_sha(repo_root):
     return sha if re.fullmatch(r'[0-9a-f]{40}', sha) else None
 
 
+HEAD_CHECKS_STALE_MAIN_CAP = 2
+
+
 def stale_main_rerun_key(head, current_main):
     return '%s:%s' % (head, current_main)
+
+
+def stale_main_rerun_head_key(pr_num, head):
+    return '%s:%s' % (pr_num, head)
 
 
 def checks_receipt_at_head(pr):
@@ -21313,6 +21320,7 @@ def _issue_scan_pass(
         ship_pending = ship_pending_map.setdefault(repo, {})
         ship_retries = state.setdefault('issue_scan_ship_retry', {}).setdefault(repo, {})
         stale_main_reruns = state.setdefault('head_checks_stale_main_reruns', {}).setdefault(repo, {})
+        stale_main_counts = state.setdefault('head_checks_stale_main_counts', {}).setdefault(repo, {})
         repo_main_loaded = False
         repo_main_sha = None
         seen = rework_heads.setdefault(repo, {})
@@ -21350,12 +21358,14 @@ def _issue_scan_pass(
                 and not pr_checks_all_success(pr_row)
             )
             stale_main_key = None
+            stale_main_head_key = None
             stale_main_in_flight = False
             if (not needs_head_checks and bool(root)
                     and not checks_pass_at_head(pr_row)
                     and not checks_skipped_at_head(pr_row)
                     and not review_failed_at_head(pr_row)
-                    and not pr_checks_all_success(pr_row)):
+                    and not pr_checks_all_success(pr_row)
+                    and not pr_red_check_in_diff(pr_row, workflow_watch_prior, repo)):
                 old_main = checks_fail_main_sha(pr_row)
                 if old_main and build_head_checks_command(config, repo, pr_row):
                     if not repo_main_loaded:
@@ -21363,11 +21373,16 @@ def _issue_scan_pass(
                         repo_main_loaded = True
                     if repo_main_sha and repo_main_sha != old_main:
                         candidate_key = stale_main_rerun_key(head, repo_main_sha)
-                        if not stale_main_reruns.get(candidate_key):
+                        head_count_key = stale_main_rerun_head_key(pr_num, head)
+                        if stale_main_reruns.get(candidate_key):
+                            if head_checks_lock_live(root, lock_live=checks_lock_live):
+                                stale_main_in_flight = True
+                        elif int(stale_main_counts.get(head_count_key) or 0) < HEAD_CHECKS_STALE_MAIN_CAP:
                             needs_head_checks = True
                             stale_main_key = candidate_key
-                        elif head_checks_lock_live(root, lock_live=checks_lock_live):
-                            stale_main_in_flight = True
+                            stale_main_head_key = head_count_key
+                        else:
+                            log_bits.append('head_checks_stale_main_capped=%s' % head[:8])
             if stale_main_in_flight:
                 log_bits.append('head_checks_stale_main_running=%s' % head[:8])
                 continue
@@ -21414,6 +21429,9 @@ def _issue_scan_pass(
                             }
                             if stale_main_key:
                                 stale_main_reruns[stale_main_key] = now
+                                stale_main_counts[stale_main_head_key] = (
+                                    int(stale_main_counts.get(stale_main_head_key) or 0) + 1
+                                )
                                 log_bits.append('head_checks_stale_main=%s' % head[:8])
                             log_bits.append('head_checks_start=%s' % head[:8])
                             count_started()
