@@ -29,15 +29,33 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 python3_bin=${PYTHON:-python3}
 overlap_py="$here/lib/overlap_paths.py"
 cfg=${FLEET_WATCH_CONFIG:-$HOME/.config/fleet-watch/config.json}
+if [ ! -f "$overlap_py" ]; then
+  echo "check-issue-overlap: check could not run: missing $overlap_py" >&2
+  exit 2
+fi
+
+tmp_dir=$(mktemp -d)
+trap 'rm -rf "$tmp_dir"' EXIT
+issue_body_file="$tmp_dir/issue-body.txt"
+mine_file="$tmp_dir/mine.txt"
+inflight_file="$tmp_dir/inflight.json"
+prs_file="$tmp_dir/prs.json"
 
 # The brief may omit the issue's Allowed files, so use both.
-mine=$(gh issue view "$issue" ${r[@]+"${r[@]}"} --json body -q .body 2>/dev/null | "$python3_bin" "$overlap_py" extract) || mine=""
+gh issue view "$issue" ${r[@]+"${r[@]}"} --json body -q .body >"$issue_body_file" 2>/dev/null || : >"$issue_body_file"
+if ! "$python3_bin" "$overlap_py" extract --file "$issue_body_file" >"$mine_file"; then
+  echo "check-issue-overlap: check could not run: failed to extract issue Allowed files" >&2
+  exit 2
+fi
 if [ -n "$spec" ]; then
   [ -f "$spec" ] || usage
-  spec_paths=$("$python3_bin" "$overlap_py" extract --file "$spec")
-  mine=$(printf '%s\n%s\n' "$mine" "$spec_paths" | awk 'NF && !seen[$0]++')
+  if ! "$python3_bin" "$overlap_py" extract --file "$spec" >>"$mine_file"; then
+    echo "check-issue-overlap: check could not run: failed to extract spec Allowed files" >&2
+    exit 2
+  fi
 fi
-[ -n "$mine" ] || exit 0
+awk 'NF && !seen[$0]++' "$mine_file" >"$mine_file.dedup" && mv "$mine_file.dedup" "$mine_file"
+[ -s "$mine_file" ] || exit 0
 
 # Owner-reviewed paths come from the ship.sh path rules, so the two cannot drift.
 # shellcheck source=lib/protected-paths.sh
@@ -50,41 +68,43 @@ while IFS= read -r a; do
   [ -n "$a" ] || continue
   if owner_path "$a"; then owner_files+="$a "
   else case "$a" in */|*.md|changelog.d/*) ;; *) code_files+="$a " ;; esac; fi
-done <<<"$mine"
+done <"$mine_file"
 if [ -n "$owner_files" ] && [ -n "$code_files" ]; then
   echo "warning: Allowed files mix owner-reviewed files (${owner_files% }) with code (${code_files% })." >&2
   echo "warning: File two issues: the code one first, the owner-reviewed one blocked by it (team.md, Issue budget)." >&2
 fi
 
-inflight=$(gh issue list ${r[@]+"${r[@]}"} --state open --label 'status:進行中' --limit 100 --json number,body,labels 2>/dev/null) || inflight='[]'
-prs=$(gh pr list ${r[@]+"${r[@]}"} --state open --limit 100 --json number,body,files 2>/dev/null) || prs='[]'
+gh issue list ${r[@]+"${r[@]}"} --state open --label 'status:進行中' --limit 100 --json number,body,labels >"$inflight_file" 2>/dev/null || printf '[]\n' >"$inflight_file"
+gh pr list ${r[@]+"${r[@]}"} --state open --limit 100 --json number,body,files >"$prs_file" 2>/dev/null || printf '[]\n' >"$prs_file"
 
-MINE_PATHS="$mine" INFLIGHT_JSON="$inflight" PRS_JSON="$prs" \
-  ISSUE_NUM="$issue" LIVE_KNOWN="$live_known" LIVE_CSV="$live" CFG_PATH="$cfg" OVERLAP_PY="$overlap_py" \
-  "$python3_bin" - <<'PY'
+rc=0
+"$python3_bin" - "$overlap_py" "$issue" "$live_known" "$live" "$cfg" "$mine_file" "$inflight_file" "$prs_file" <<'PY' || rc=$?
 import importlib.util
 import json
-import os
 import re
 import sys
 
-spec = importlib.util.spec_from_file_location('_overlap_paths', os.environ['OVERLAP_PY'])
+overlap_py, issue_s, live_known_s, live_csv, cfg_path, mine_path, inflight_path, prs_path = sys.argv[1:9]
+spec = importlib.util.spec_from_file_location('_overlap_paths', overlap_py)
 op = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(op)
 
-issue = int(os.environ['ISSUE_NUM'])
-live_known = os.environ['LIVE_KNOWN'] == '1'
-live_set = {tok.strip() for tok in os.environ['LIVE_CSV'].split(',') if tok.strip()}
-mine = [line for line in os.environ['MINE_PATHS'].splitlines() if line.strip()]
-globs = op.load_shared_paths(config_path=os.environ['CFG_PATH'] or None)
+issue = int(issue_s)
+live_known = live_known_s == '1'
+live_set = {tok.strip() for tok in live_csv.split(',') if tok.strip()}
+with open(mine_path, encoding='utf-8') as fh:
+    mine = [line for line in fh.read().splitlines() if line.strip()]
+globs = op.load_shared_paths(config_path=cfg_path or None)
 
 try:
-    inflight = json.loads(os.environ['INFLIGHT_JSON'] or '[]')
-except ValueError:
+    with open(inflight_path, encoding='utf-8') as fh:
+        inflight = json.loads(fh.read() or '[]')
+except (OSError, ValueError):
     inflight = []
 try:
-    prs = json.loads(os.environ['PRS_JSON'] or '[]')
-except ValueError:
+    with open(prs_path, encoding='utf-8') as fh:
+        prs = json.loads(fh.read() or '[]')
+except (OSError, ValueError):
     prs = []
 
 ignored_seen = set()
@@ -148,3 +168,9 @@ if found:
     )
     sys.exit(1)
 PY
+if [ "$rc" -eq 1 ]; then
+  exit 1
+elif [ "$rc" -ne 0 ]; then
+  echo "check-issue-overlap: check could not run (exit $rc)" >&2
+  exit 2
+fi

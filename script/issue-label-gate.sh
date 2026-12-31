@@ -142,18 +142,27 @@ if [ -n "$issue" ]; then
     done
     final_labels_csv=$(join_csv ${final_labels[@]+"${final_labels[@]}"})
 
-    body_file=$(mktemp)
-    overlap_err=$(mktemp)
-    trap 'rm -f "$body_file" "$overlap_err"' EXIT
+    tmp_dir=$(mktemp -d)
+    body_file="$tmp_dir/body.txt"
+    overlap_err="$tmp_dir/overlap.err"
+    mine_file="$tmp_dir/mine.txt"
+    ready_file="$tmp_dir/ready.json"
+    trap 'rm -rf "$tmp_dir"' EXIT
     printf '%s' "$issue_json" | jq -r '.body' >"$body_file"
 
-    if ! bash "$here/check-issue-overlap.sh" --repo "$repo" "$issue" 2>"$overlap_err"; then
+    overlap_rc=0
+    bash "$here/check-issue-overlap.sh" --repo "$repo" "$issue" 2>"$overlap_err" || overlap_rc=$?
+    if [ "$overlap_rc" -ne 0 ]; then
       cat "$overlap_err" >&2
-      blocker=$(grep -oE '#[0-9]+' "$overlap_err" | head -n1 || true)
-      if [ -n "$blocker" ]; then
-        echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check-issue-overlap.sh failed (overlaps $blocker. Narrow Allowed files to disjoint paths, fold into $blocker, or leave needs-triage until $blocker lands; do not use 'blocked' for file overlap alone.)" >&2
+      if [ "$overlap_rc" -ne 1 ] || grep -q 'check could not run' "$overlap_err"; then
+        echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check-issue-overlap.sh could not run (exit $overlap_rc)" >&2
       else
-        echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check-issue-overlap.sh failed" >&2
+        blocker=$(grep -oE '#[0-9]+' "$overlap_err" | head -n1 || true)
+        if [ -n "$blocker" ]; then
+          echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check-issue-overlap.sh failed (overlaps $blocker. Narrow Allowed files to disjoint paths, fold into $blocker, or leave needs-triage until $blocker lands; do not use 'blocked' for file overlap alone.)" >&2
+        else
+          echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check-issue-overlap.sh failed" >&2
+        fi
       fi
       exit 1
     fi
@@ -161,32 +170,40 @@ if [ -n "$issue" ]; then
     # Also check open ready-for-agent issues in the same repo so two overlapping queued issues never both become ready.
     overlap_py="$here/lib/overlap_paths.py"
     fw_cfg=${FLEET_WATCH_CONFIG:-$HOME/.config/fleet-watch/config.json}
-    mine_files=$("$python3_bin" "$overlap_py" extract --file "$body_file")
-    if [ -n "$mine_files" ]; then
-      ready_list=$(gh issue list --repo "$repo" --state open --label ready-for-agent --limit 100 --json number,body,labels 2>/dev/null) || {
+    if [ ! -f "$overlap_py" ]; then
+      echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check could not run (missing $overlap_py)" >&2
+      exit 1
+    fi
+    if ! "$python3_bin" "$overlap_py" extract --file "$body_file" >"$mine_file"; then
+      echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check could not run (extract failed)" >&2
+      exit 1
+    fi
+    if [ -s "$mine_file" ]; then
+      if ! gh issue list --repo "$repo" --state open --label ready-for-agent --limit 100 --json number,body,labels >"$ready_file" 2>/dev/null; then
         echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: could not list ready-for-agent issues" >&2
         exit 1
-      }
-      if ! printf '%s' "$ready_list" | jq -e 'type == "array"' >/dev/null 2>&1; then
+      fi
+      if ! jq -e 'type == "array"' "$ready_file" >/dev/null 2>&1; then
         echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: malformed ready-for-agent list JSON" >&2
         exit 1
       fi
-      if ! MINE_PATHS="$mine_files" READY_JSON="$ready_list" ISSUE_NUM="$issue" REPO_NAME="$repo" \
-        CFG_PATH="$fw_cfg" OVERLAP_PY="$overlap_py" "$python3_bin" - <<'PY'; then
+      ready_rc=0
+      "$python3_bin" - "$overlap_py" "$issue" "$repo" "$fw_cfg" "$mine_file" "$ready_file" <<'PY' || ready_rc=$?
 import importlib.util
 import json
-import os
 import sys
 
-spec = importlib.util.spec_from_file_location('_overlap_paths', os.environ['OVERLAP_PY'])
+overlap_py, issue_s, repo, cfg_path, mine_path, ready_path = sys.argv[1:7]
+spec = importlib.util.spec_from_file_location('_overlap_paths', overlap_py)
 op = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(op)
 
-issue = int(os.environ['ISSUE_NUM'])
-repo = os.environ['REPO_NAME']
-mine = [line for line in os.environ['MINE_PATHS'].splitlines() if line.strip()]
-globs = op.load_shared_paths(config_path=os.environ['CFG_PATH'] or None)
-ready_list = json.loads(os.environ['READY_JSON'] or '[]')
+issue = int(issue_s)
+with open(mine_path, encoding='utf-8') as fh:
+    mine = [line for line in fh.read().splitlines() if line.strip()]
+globs = op.load_shared_paths(config_path=cfg_path or None)
+with open(ready_path, encoding='utf-8') as fh:
+    ready_list = json.loads(fh.read() or '[]')
 
 for row in ready_list if isinstance(ready_list, list) else []:
     if not isinstance(row, dict):
@@ -216,6 +233,10 @@ for row in ready_list if isinstance(ready_list, list) else []:
         )
         sys.exit(1)
 PY
+      if [ "$ready_rc" -ne 0 ]; then
+        if [ "$ready_rc" -ne 1 ]; then
+          echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: ready-overlap check could not run (exit $ready_rc)" >&2
+        fi
         exit 1
       fi
     fi

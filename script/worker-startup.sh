@@ -3199,16 +3199,26 @@ refuse_overlapping_issue() { # <spec_file> <title> <allow_reason> [<run> <repo_s
   [ -f "$overlap_cli" ] || return 0
   command -v gh >/dev/null 2>&1 || return 0
   if [ -n "$run" ] && live=$(live_issue_numbers "$run"); then live_args=(--live-issues "$live"); fi
-  if out=$(bash "$overlap_cli" ${repo:+--repo "$repo"} ${live_args[@]+"${live_args[@]}"} --spec "$spec_file" "$num" 2>&1); then
+  local overlap_rc=0
+  out=$(bash "$overlap_cli" ${repo:+--repo "$repo"} ${live_args[@]+"${live_args[@]}"} --spec "$spec_file" "$num" 2>&1) || overlap_rc=$?
+  if [ "$overlap_rc" -eq 0 ]; then
     return 0
   fi
   if [ -n "$allow" ]; then
     printf '%s\n' "$out" >&2
-    echo "worker-startup: warning: --allow-overlap: $ref starts despite the overlap ($allow)" >&2
+    if [ "$overlap_rc" -eq 1 ]; then
+      echo "worker-startup: warning: --allow-overlap: $ref starts despite the overlap ($allow)" >&2
+    else
+      echo "worker-startup: warning: --allow-overlap: $ref starts despite overlap check error exit $overlap_rc ($allow)" >&2
+    fi
     return 0
   fi
   printf '%s\n' "$out" >&2
-  echo "worker-startup: refused: $ref overlaps other work in flight; bundle it into one issue, or pass --allow-overlap REASON" >&2
+  if [ "$overlap_rc" -eq 1 ]; then
+    echo "worker-startup: refused: $ref overlaps other work in flight; bundle it into one issue, or pass --allow-overlap REASON" >&2
+  else
+    echo "worker-startup: refused: overlap check for $ref could not run (exit $overlap_rc); fix the check, or pass --allow-overlap REASON" >&2
+  fi
   exit 2
 }
 

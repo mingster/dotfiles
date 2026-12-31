@@ -235,6 +235,9 @@ def is_shared_path(path, config=None, shared_globs=None):
             if fnmatch.fnmatchcase(c_norm, glob):
                 matched = True
                 break
+            if glob.endswith('/') and c_norm.endswith('/*') and fnmatch.fnmatchcase(c_norm[:-1], glob):
+                matched = True
+                break
         if not matched:
             return False
     return bool(expanded)

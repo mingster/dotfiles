@@ -346,6 +346,29 @@ class CrossCallerOverlapParityTests(unittest.TestCase):
                 else:
                     self.assertNotIn('overlaps #101', gate_res.stderr, (label, gate_res.stderr))
 
+    def test_large_pr_and_issue_lists_avoid_env_arg_max_and_missing_lib_reports_error(self):
+        # >200 KB JSON payload (exceeds Linux 128 KB single-env-var limit) must succeed via temp files, not env vars.
+        big_pad = 'x' * 12000
+        big_prs = [
+            {'number': 200 + i, 'body': f'Closes #{900 + i}\n{big_pad}', 'files': [{'path': f'src/unrelated_{i}.py'}]}
+            for i in range(20)
+        ]
+        res = run_overlap(allowed_body('src/target.py'), prs=big_prs)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        # changelog.d/* wildcard is treated as shared, while exact fragment collision still blocks.
+        wild = run_overlap(allowed_body('changelog.d/*', 'src/a.py'), prs=[{'number': 7, 'body': '', 'files': [{'path': 'changelog.d/7-other.md'}]}])
+        self.assertEqual(wild.returncode, 0, wild.stderr)
+
+        # Copied script without lib/overlap_paths.py exits 2 with "check could not run", never lying about overlaps.
+        with tempfile.TemporaryDirectory() as tmp:
+            copied = Path(tmp) / 'check-issue-overlap.sh'
+            copied.write_text(SCRIPT.read_text(encoding='utf-8'), encoding='utf-8')
+            r = subprocess.run(['bash', str(copied), '100'], capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn('check could not run', r.stderr)
+            self.assertNotIn('overlap found', r.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

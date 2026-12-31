@@ -153,7 +153,7 @@ def resolve_ready_floor(config=None):
         if msg not in _LEGACY_FLOOR_WARNED:
             _LEGACY_FLOOR_WARNED.add(msg)
             print(msg, file=sys.stderr)
-    if wo is False:
+    if "work_order" in config and (wo is None or wo is False):
         return 0
     if isinstance(wo, dict) and "ready_floor" in wo:
         raw = wo.get("ready_floor")
