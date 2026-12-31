@@ -1010,5 +1010,100 @@ class DotfilesFirstExemptionCompleteness(unittest.TestCase):
         self.assertNotIn('1', st.get('dotfiles_deferred') or {})
 
 
+class DotfilesFirstCooldownExemption(unittest.TestCase):
+    """#3431: a dotfiles issue skipped by the scan, or held for an Antigravity sign-in, never blocks the other repos."""
+
+    READY_ONE = {'number': 1, 'labels': [{'name': 'ready-for-agent'}], 'title': 'dot1', 'body': '## Acceptance\n- x', 'comments': []}
+    READY_TWO = dict(READY_ONE, number=2, title='dot2')
+
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+        fw.end_pass_clock()
+        self.now = time.time()
+        self.persisted = []
+
+    def _skip_cases(self):
+        """(skip reason, seeded state, dotfiles PR list) for each scan skip of dotfiles #1."""
+        park_key = fw.park_id('issue', DOTFILES, 1, make_issue(1).get('updatedAt') or '')
+        recent = {'issue_scan_started': {DOTFILES: [1]}, 'issue_scan_started_at': {DOTFILES: {'1': self.now - 60}}}
+        return (
+            ('starting', recent, []),
+            ('parked', {'parked': {park_key: {'kind': 'issue', 'repo': DOTFILES, 'issue': 1}}}, []),
+            ('pr_list_unreadable', recent, None),
+        )
+
+    def _wave(self, state, dotfiles_prs=(), dotfiles=(1,), **kwargs):
+        cfg = kwargs.pop('config', None) or fleet_config(repos=(DOTFILES, REPO), host_caps={'coord': 2, 'host-a': 4})
+        state.setdefault('issue_scan_backlog_sweep_at', self.now)
+        return run_wave(
+            {DOTFILES: [make_issue(n, 'docs/%d.md' % n) for n in dotfiles], REPO: [make_issue(10, 'src/x.sh')]},
+            config=cfg, state=state, now=self.now, elapsed=20.0, start_seconds=20.0,
+            pr_fetch=lambda r: dotfiles_prs if r == DOTFILES else [],
+            persist_state=lambda: self.persisted.append(dict(state.get('dotfiles_deferred') or {})),
+            **kwargs,
+        )
+
+    def _refuse(self, ready, state):
+        # Only the exemption record, so a start this pass made cannot be what lets the other repo through.
+        return run_refuse_before_dotfiles(ready, state_data={'dotfiles_deferred': state.get('dotfiles_deferred') or {}})
+
+    def test_scan_skip_writes_exemption_and_other_repo_starts(self):
+        for reason, seeded, prs in self._skip_cases():
+            with self.subTest(skip=reason):
+                self.persisted.clear()
+                st = json.loads(json.dumps(seeded))
+                rec = self._wave(st, prs)
+                self.assertEqual(st['issue_scan_skips'][DOTFILES]['1']['reason'], reason)
+                self.assertEqual(st.get('dotfiles_deferred'), {'1': self.now})
+                self.assertIn({'1': self.now}, self.persisted)
+                self.assertNotIn('issue_start=1', rec['bits'])
+                self.assertIn('issue_start=10', rec['bits'])
+                self.assertEqual(rec['envs'][0]['FLEET_WATCH_DOTFILES_DEFERRED'], '1')
+                allowed = self._refuse([self.READY_ONE], st)
+                self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_agy_signin_hold_writes_exemption_and_other_repo_starts(self):
+        # One local seat, so the other repo starts in a later wave than the held dotfiles start.
+        cfg = fleet_config(repos=(DOTFILES, REPO), host_caps={'coord': 1})
+        st = {}
+        rec = self._wave(
+            st, config=cfg,
+            reply=lambda cmd: fw.BabysitStartResult(fw.AGY_SIGNIN_HELD_EXIT, 'agy-signin: host=coord notify')
+            if flag(cmd, '--title').startswith('#1|') else 0,
+        )
+        self.assertIn('issue_start_agy_signin=1', rec['bits'])
+        self.assertEqual(st.get('dotfiles_deferred'), {'1': self.now})
+        self.assertIn({'1': self.now}, self.persisted)
+        self.assertIn('issue_start=10', rec['bits'])
+        self.assertIsNone(rec['envs'][1]['FLEET_WATCH_DOTFILES_LANE'])
+        self.assertEqual(rec['envs'][1]['FLEET_WATCH_DOTFILES_DEFERRED'], '1')
+        allowed = self._refuse([self.READY_ONE], st)
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_negative_path_eligible_dotfiles_issue_gets_no_exemption_and_goes_first(self):
+        # The restart grace is over, so the same started record no longer skips the issue.
+        started_at = self.now - fw.ISSUE_RESTART_GRACE_SECONDS
+        st = {'issue_scan_started': {DOTFILES: [1]}, 'issue_scan_started_at': {DOTFILES: {'1': started_at}}}
+        rec = self._wave(st, config=fleet_config(repos=(DOTFILES, REPO), host_caps={'coord': 1}))
+        self.assertTrue(flag(rec['commands'][0], '--title').startswith('#1|'), rec['commands'])
+        self.assertIn('issue_start=1', rec['bits'])
+        self.assertFalse(st.get('dotfiles_deferred'))
+        self.assertFalse(any(self.persisted), self.persisted)
+        refused = self._refuse([self.READY_ONE], st)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('dotfiles issue #1 is ready and not started', refused.stderr)
+
+    def test_negative_path_runnable_dotfiles_issue_still_blocks_beside_a_skipped_one(self):
+        for reason, seeded, prs in self._skip_cases():
+            with self.subTest(skip=reason):
+                st = json.loads(json.dumps(seeded))
+                rec = self._wave(st, prs, dotfiles=(1, 2))
+                self.assertEqual(st.get('dotfiles_deferred'), {'1': self.now})
+                self.assertTrue(flag(rec['commands'][0], '--title').startswith('#2|'), rec['commands'])
+                refused = self._refuse([self.READY_ONE, self.READY_TWO], st)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn('dotfiles issue #2 is ready and not started', refused.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()
