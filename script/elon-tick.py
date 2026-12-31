@@ -1007,16 +1007,19 @@ def check_backlog_floor(snap):
 
 
 def check_queues(snap):
-    """W4: needs-triage and ready-for-human issues waiting."""
+    """W4: needs-triage and owner (or retired ready-for-human) issues waiting."""
     out = []
     for repo, entry in snap['repos'].items():
         if isinstance(entry['issues'], Unreadable):
             out += not_checked('W4', entry['issues'])
             continue
-        for label, act in (('needs-triage', 'triage them (architect-pm)'), ('ready-for-human', 'batch them to the owner')):
-            n = sum(1 for i in entry['issues'] if label in label_names(i))
+        for name, labels, act in (
+            ('needs-triage', {'needs-triage'}, 'triage them (architect-pm)'),
+            ('owner', {'owner', 'ready-for-human'}, 'batch them to the owner'),
+        ):
+            n = sum(1 for i in entry['issues'] if label_names(i) & labels)
             if n:
-                out.append('[W4] %s has %d %s issue(s); %s' % (repo, n, label, act))
+                out.append('[W4] %s has %d %s issue(s); %s' % (repo, n, name, act))
     return out
 
 

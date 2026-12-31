@@ -3,13 +3,23 @@ The rest of the tick is tested in elon-tick.test.sh."""
 import contextlib
 import importlib.util
 import io
+import os
+import re
+import shlex
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-spec = importlib.util.spec_from_file_location('elon_tick', Path(__file__).resolve().parent.parent / 'elon-tick.py')
+ROOT = Path(__file__).resolve().parent.parent.parent
+spec = importlib.util.spec_from_file_location('elon_tick', ROOT / 'script' / 'elon-tick.py')
 tick = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tick)
+
+state_spec = importlib.util.spec_from_file_location('issue_state', ROOT / 'script' / 'issue_state.py')
+issue_state = importlib.util.module_from_spec(state_spec)
+state_spec.loader.exec_module(issue_state)
 
 RELEASE = 'bash ~/.claude/skills/orca-team/worker-pane-close.sh --release '
 
@@ -235,6 +245,160 @@ class CleanupCheck(unittest.TestCase):
         self.orca.down.add(('orchestration worker-list', 'coordinator'))
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(tick.main(['--run', 'run_t', '--sweep-plan']), 1)
+
+
+def _issue(number, *labels):
+    return {'number': number, 'title': f'issue {number}', 'labels': [{'name': lbl} for lbl in labels]}
+
+
+def _bash_blocks(path):
+    return re.findall(r'```bash\n(.*?)```', path.read_text(encoding='utf-8'), re.DOTALL)
+
+
+class OwnerQueueReaders(unittest.TestCase):
+    def test_owner_only_issue_shows_in_w4_output(self):
+        snap = {'repos': {'o/proj': {'issues': [_issue(10, 'owner')]}}}
+        self.assertEqual(
+            tick.check_queues(snap),
+            ['[W4] o/proj has 1 owner issue(s); batch them to the owner'],
+        )
+
+    def test_owner_and_ready_for_human_counts_once_on_one_owner_line(self):
+        snap = {'repos': {'o/proj': {'issues': [
+            _issue(10, 'owner', 'ready-for-human'),
+            _issue(11, 'ready-for-human'),
+            _issue(12, 'owner'),
+            _issue(13, 'needs-triage'),
+        ]}}}
+        self.assertEqual(
+            tick.check_queues(snap),
+            [
+                '[W4] o/proj has 1 needs-triage issue(s); triage them (architect-pm)',
+                '[W4] o/proj has 3 owner issue(s); batch them to the owner',
+            ],
+        )
+
+    def test_unreadable_issue_list_prints_w4_not_checked(self):
+        snap = {'repos': {
+            'o/bad': {'issues': tick.Unreadable('gh issue list failed')},
+            'o/good': {'issues': [_issue(20, 'owner')]},
+        }}
+        out = tick.check_queues(snap)
+        self.assertEqual(
+            out,
+            [
+                '[W4] NOT CHECKED: gh issue list failed',
+                '[W4] o/good has 1 owner issue(s); batch them to the owner',
+            ],
+        )
+
+    def test_grill_backlog_command_lists_owner_and_deduplicates_dual_labels(self):
+        skill = ROOT / 'templates' / 'agent-team' / '.agents' / 'skills' / 'grill-backlog' / 'SKILL.md'
+        blocks = _bash_blocks(skill)
+        self.assertEqual(len(blocks), 1, 'expected one bash block in grill-backlog SKILL.md')
+        cmd = blocks[0].strip()
+
+        fake_gh = (
+            '#!/usr/bin/env python3\n'
+            'import sys\n'
+            'args = sys.argv[1:]\n'
+            'lbl = args[args.index("--label") + 1]\n'
+            'issues = [\n'
+            '    (101, "owner only", {"owner"}),\n'
+            '    (102, "both labels", {"owner", "ready-for-human"}),\n'
+            '    (103, "retired only", {"ready-for-human"}),\n'
+            '    (104, "triage only", {"needs-triage"}),\n'
+            '    (105, "owner and triage", {"owner", "needs-triage"}),\n'
+            ']\n'
+            'for num, title, labels in issues:\n'
+            '    if lbl in labels:\n'
+            '        print(f"{num} {title}")\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_bin = Path(tmp) / 'gh'
+            gh_bin.write_text(fake_gh, encoding='utf-8')
+            gh_bin.chmod(0o755)
+            env = dict(os.environ, PATH=f'{tmp}:{os.environ.get("PATH", "")}')
+            proc = subprocess.run(['bash', '-c', cmd], capture_output=True, text=True, env=env, check=True)
+
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(
+            lines,
+            [
+                '101 owner only',
+                '102 both labels',
+                '105 owner and triage',
+                '103 retired only',
+                '104 triage only',
+            ],
+        )
+
+    def test_grilling_skill_moves_are_allowed_for_pm_and_match_patch(self):
+        skill_path = ROOT / '.agents' / 'skills' / 'grilling' / 'SKILL.md'
+        text = skill_path.read_text(encoding='utf-8')
+        self.assertNotIn('gh issue edit', text)
+
+        moves = []
+        for block in _bash_blocks(skill_path):
+            for raw_line in block.splitlines():
+                line = raw_line.strip()
+                if 'issue-label-gate.sh' not in line:
+                    continue
+                tokens = shlex.split(line)
+                add_labels, rm_labels = [], []
+                i = 0
+                while i < len(tokens):
+                    if tokens[i] == '--add-label' and i + 1 < len(tokens):
+                        add_labels.extend(p.strip() for p in tokens[i + 1].split(',') if p.strip())
+                        i += 2
+                    elif tokens[i] == '--remove-label' and i + 1 < len(tokens):
+                        rm_labels.extend(p.strip() for p in tokens[i + 1].split(',') if p.strip())
+                        i += 2
+                    else:
+                        i += 1
+                self.assertEqual(len(add_labels), 1, f'expected one target state in {line!r}')
+                moves.append((add_labels[0], rm_labels))
+
+        self.assertEqual([to for to, _ in moves], ['needs-triage', 'ready-for-agent'])
+
+        # Direct owner -> ready-for-agent must stay refused for pm.
+        direct_ok, _ = issue_state.check_transition(['owner'], 'ready-for-agent', 'pm')
+        self.assertFalse(direct_ok)
+
+        for start in (['owner'], ['owner', 'ready-for-human'], ['ready-for-human'], ['needs-triage']):
+            with self.subTest(start=start):
+                cur = list(start)
+                for to_state, rm_labels in moves:
+                    ok, note = issue_state.check_transition(cur, to_state, 'pm')
+                    self.assertTrue(ok, f'pm move {cur} -> {to_state} refused: {note}')
+                    to_add, to_remove = issue_state.plan_edit(cur, to_state, remove_labels=rm_labels)
+                    cur = [lbl for lbl in cur if lbl not in to_remove] + [lbl for lbl in to_add if lbl not in cur]
+                self.assertEqual(cur, ['ready-for-agent'])
+
+        # Park/defer move mentioned in prose is also allowed for pm after needs-triage.
+        self.assertTrue(issue_state.check_transition(['needs-triage'], 'blocked', 'pm')[0])
+        self.assertTrue(issue_state.check_transition(['needs-triage'], 'closed', 'pm')[0])
+
+        # Local patch stays aligned with grilling/SKILL.md so sync-mattpocock-skills.sh preserves it.
+        patch_text = (ROOT / '.agents' / 'skills' / '.mattpocock-local.patch').read_text(encoding='utf-8')
+        m = re.search(r'(?ms)^--- a/grilling/SKILL\.md\n.*?(?=^--- a/|\Z)', patch_text)
+        self.assertIsNotNone(m, 'grilling/SKILL.md hunk missing from .mattpocock-local.patch')
+        base_text = text.split('\n\n## Grilling on tracker issues\n', 1)[0] + '\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / 'grilling'
+            stage.mkdir()
+            target = stage / 'SKILL.md'
+            target.write_text(base_text, encoding='utf-8')
+            proc = subprocess.run(
+                ['patch', '-s', '-p1', '-f'],
+                input=m.group(0),
+                text=True,
+                cwd=tmp,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            self.assertEqual(target.read_text(encoding='utf-8'), text)
 
 
 if __name__ == '__main__':

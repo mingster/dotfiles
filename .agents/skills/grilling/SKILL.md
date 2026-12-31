@@ -31,11 +31,12 @@ The session is done when the frontier is empty: every branch of the design tree 
 
 ## Grilling on tracker issues
 
-When the grill covers issues that wait on a human (labels `needs-triage` or `ready-for-human`), the orchestrator (Elon, or whoever runs the grill) owns the labels. As each answer settles an issue, record it and relabel it at once, without asking again:
+When the grill covers issues that wait on a human (labels `owner`, `ready-for-human`, or `needs-triage`), the orchestrator (Elon, or whoever runs the grill) owns the labels. As each answer settles an issue, record it and relabel it at once through `~/dotfiles/script/issue-label-gate.sh`, without asking again. Move `owner` (or retired `ready-for-human`) to `needs-triage` first, then `needs-triage` to `ready-for-agent` (the state table refuses the direct `owner` to `ready-for-agent` move for `pm`):
 
 ```bash
 gh issue comment <n> --body "Owner decision <date> (grill Q<k>, <option>): <what was decided, who does what>."
-gh issue edit <n> --remove-label needs-triage --remove-label ready-for-human --add-label ready-for-agent
+bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo> --issue <n> --add-label needs-triage --remove-label ready-for-human --reason "Owner decision recorded in grill"
+bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo> --issue <n> --add-label ready-for-agent --reason "Owner decision recorded in grill"
 ```
 
-Keep `ready-for-human` only when the owner still has to act with his own hands or accounts; name that action and its exact command on the issue. A decision to park or defer gets `blocked` (or is closed) with the reason, not `ready-for-agent`. Relabelled issues go into the normal dispatch queue. For a full backlog sweep use `grill-backlog`.
+Keep `owner` only when the owner still has to act with his own hands or accounts; name that action and its exact command on the issue. A decision to park or defer moves `needs-triage` to `blocked` (with a typed blocker line) or closes the issue with the reason, not `ready-for-agent`. Relabelled issues go into the normal dispatch queue. For a full backlog sweep use `grill-backlog`.
