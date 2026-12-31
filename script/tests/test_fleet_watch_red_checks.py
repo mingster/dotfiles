@@ -671,16 +671,19 @@ class StaleMainReworkStarvation(unittest.TestCase):
             self.assertIn('head_checks_stale_main=' + HEAD[:8], bits_other_pr)
 
 
-    # Shaped like the head-checks.sh receipt on a dotfiles PR: every PR path sits in the files=( ... ) and selector
-    # Command lines, in Unchecked paths, and in the Selected, Pool order and Timed lines of the step that fails.
-    PR_PATHS = ['changelog.d/fix-stale-main-rework-starvation.md', 'script/tests/test_fleet_watch_red_checks.py']
-    MAIN_FAILURE = (
+    DOTFILES_PATHS = ['changelog.d/fix-stale-main-rework-starvation.md', 'script/tests/test_fleet_watch_red_checks.py']
+    SELECTOR_STEP = 'SELECT_SCRIPT_TESTS_SKIP=/dev/null bash script/select-changed-script-tests.sh ' + ' '.join(DOTFILES_PATHS)
+    # The PR's own test file passes; the one failure is a test that is already red on main.
+    SELECTOR_OUTPUT = (
+        'Selected: script/tests/test_fleet_watch_red_checks.py\n'
+        'Selected: script/tests/test_fleet_watch_routing.py\n'
+        'Script tests: 2\n'
+        'Pool order (4 jobs): script/tests/test_fleet_watch_routing.py script/tests/test_fleet_watch_red_checks.py\n'
         '======================================================================\n'
         'FAIL: test_failed_fable_worker_restarts_once (test_fleet_watch_routing.FleetPause)\n'
         '----------------------------------------------------------------------\n'
         'Traceback (most recent call last):\n'
-        '  File "/Users/ci/_checks-run-61598-tkSVvx/script/tests/test_fleet_watch_routing.py", line 412, in'
-        ' test_failed_fable_worker_restarts_once\n'
+        '  File "script/tests/test_fleet_watch_routing.py", line 412, in test_failed_fable_worker_restarts_once\n'
         '    self.assertEqual(len(starts), 1)\n'
         'AssertionError: 0 != 1\n'
         '\n'
@@ -690,40 +693,25 @@ class StaleMainReworkStarvation(unittest.TestCase):
         'Timed script/tests/test_fleet_watch_routing.py: 16s, exit 1\n'
         '....................................\n'
         '----------------------------------------------------------------------\n'
-        'Ran 36 tests in 16.847s\n'
+        'Ran 36 tests in 2.847s\n'
         '\n'
         'OK\n'
-        'Timed script/tests/test_fleet_watch_red_checks.py: 17s, exit 0'
+        'Timed script/tests/test_fleet_watch_red_checks.py: 3s, exit 0'
     )
-    PR_FAILURE = (
-        '======================================================================\n'
-        'FAIL: test_one_rerun_per_head_and_a_new_head_reruns (test_fleet_watch_red_checks.RedCheckLadder)\n'
-        '----------------------------------------------------------------------\n'
-        'Traceback (most recent call last):\n'
-        '  File "/Users/ci/_checks-run-61598-tkSVvx/script/tests/test_fleet_watch_red_checks.py", line 151, in'
-        ' test_one_rerun_per_head_and_a_new_head_reruns\n'
-        '    self.assertEqual(self.verbs(), [])\n'
-        'AssertionError: Lists differ\n'
-        '\n'
-        'Ran 36 tests in 16.847s\n'
-        '\n'
-        'FAILED (failures=1)\n'
-        'Timed script/tests/test_fleet_watch_red_checks.py: 17s, exit 1\n'
-        '----------------------------------------------------------------------\n'
-        'Ran 108 tests in 15.253s\n'
-        '\n'
-        'OK\n'
-        'Timed script/tests/test_fleet_watch_routing.py: 16s, exit 0'
+    LOCALE_PATHS = ['web/src/app/x/client.tsx', 'web/src/lib/cart.test.ts']
+    LOCALE_STEP = 'cd web && bun run check:locales'
+    LOCALE_OUTPUT = (
+        '$ bun bin/check-locales.ts\n'
+        'locale sync: 3 keys missing in zh-TW\n'
+        'error: script "check:locales" exited with code 1'
     )
 
-    @classmethod
-    def _receipt_steps(cls, failing_output):
-        files = ' '.join(cls.PR_PATHS)
-        return (
-            'Preparing worktree (detached HEAD aaaaaaaa)\n'
-            'Trial merge: head %s with main %s\n'
-            'Checklist: 56036efa66b6  /Users/ci/_checks-run-61598-tkSVvx/.agents/head-checks.conf\n'
-            '\n'
+    @staticmethod
+    def _head_checks_receipt(diff_paths, failing_command, failing_output, cut=False):
+        """The comment under its `Checks: FAIL` line, in the head-checks.sh shape: passing steps whose Command
+        lists the diff files, then the failing step, then Total. cut=True is the shape past the comment cap,
+        where head-checks.sh lifts the failing Result above every step."""
+        steps = (
             'Command: files=( %s); targets=(); for f in ${files[@]+"${files[@]}"}; do case "$f" in *.sh)'
             ' targets+=("$f") ;; esac; done; shellcheck -s bash --severity=error "${targets[@]}"\n'
             'Result: exit 0\n'
@@ -735,73 +723,99 @@ class StaleMainReworkStarvation(unittest.TestCase):
             'Result: exit 0\n'
             'Duration: 8s\n'
             '\n'
-            'Command: SELECT_SCRIPT_TESTS_SKIP=/dev/null bash script/select-changed-script-tests.sh %s\n'
-            'Scoped tests: 2 of 61\n'
-            'Selected: script/tests/test_fleet_watch_red_checks.py\n'
-            'Selected: script/tests/test_fleet_watch_routing.py\n'
-            'Script tests: 2\n'
-            'Pool order (4 jobs): script/tests/test_fleet_watch_routing.py script/tests/test_fleet_watch_red_checks.py\n'
+            'Command: %s\n'
             '%s\n'
-        ) % (HEAD, OTHER, files, files, failing_output)
+        ) % (' '.join(diff_paths), failing_command, failing_output)
+        failed = 'Result: exit 1; remaining checks stopped\nDuration: 44s\n'
+        if cut:
+            return (failed + steps + '[... 318 lines omitted]\n\n'
+                    'Receipt cut to fit 60000 characters. Full log: /tmp/head-checks.Xq2f1.log\nTotal: 53s')
+        return steps + failed + '\nTotal: 53s'
 
-    @classmethod
-    def _receipt(cls, failing_output):
-        """The comment body under its `Checks: FAIL` line when the log fits the comment cap."""
-        return (
-            'Unchecked paths: %s\n'
-            '\n'
-            'Skipped, not failed: the unchecked paths above did not run, so they did not cause this FAIL.'
-            ' See the Result line that is not exit 0.\n'
-            '\n'
-            '%s'
-            'Result: exit 1; remaining checks stopped\n'
-            'Duration: 44s\n'
-            '\n'
-            'Total: 53s'
-        ) % (cls.PR_PATHS[0], cls._receipt_steps(failing_output))
+    def _assert_one_recheck_and_no_worker(self, number, diff_paths, receipt):
+        with tempfile.TemporaryDirectory() as td:
+            pusher, local, old_main = self._init_remote_and_clones(td)
+            self._push_main(pusher, 'advance main')
+            pr = self._failing_pr(number, HEAD, old_main, diff_paths, receipt)
+            workers, detached, _notices, bits = self._scan(pr, {}, local)
+            self.assertEqual(workers, [], bits)
+            self.assertEqual(len(detached), 1, bits)
+            self.assertIn('head_checks_stale_main=' + HEAD[:8], bits)
 
-    @classmethod
-    def _cut_receipt(cls, failing_output):
-        """The same log past the comment cap: head-checks.sh lifts the failing Result above every step."""
-        return (
-            'Result: exit 1; remaining checks stopped\n'
-            'Duration: 44s\n'
-            'Unchecked paths: %s\n'
-            '%s'
-            '[... 318 lines omitted]\n'
+    def test_selected_diff_test_with_unrelated_failure_reruns_stale_main(self):
+        self._assert_one_recheck_and_no_worker(
+            19092, self.DOTFILES_PATHS,
+            self._head_checks_receipt(self.DOTFILES_PATHS, self.SELECTOR_STEP, self.SELECTOR_OUTPUT))
+
+    def test_cut_receipt_with_unrelated_failure_reruns_stale_main(self):
+        self._assert_one_recheck_and_no_worker(
+            19093, self.DOTFILES_PATHS,
+            self._head_checks_receipt(self.DOTFILES_PATHS, self.SELECTOR_STEP, self.SELECTOR_OUTPUT, cut=True))
+
+    def test_passing_bun_header_for_diff_file_reruns_stale_main(self):
+        output = (
+            'bun test v1.2.19 (aad3abea)\n'
             '\n'
-            'Receipt cut to fit 60000 characters. Full log: /tmp/head-checks.Xq2f1.log\n'
-            'Total: 53s'
-        ) % (cls.PR_PATHS[0], cls._receipt_steps(failing_output))
+            'web/src/lib/cart.test.ts:\n'
+            '(pass) cart > adds an item [0.42ms]\n'
+            '(pass) cart > removes an item [0.11ms]\n'
+            '\n'
+            'web/src/lib/locale-sync.test.ts:\n'
+            '(pass) locale sync > reads every locale file [0.31ms]\n'
+            '(fail) locale sync > every key exists in zh-TW [1.20ms]\n'
+            '\n'
+            ' 3 pass\n'
+            ' 1 fail\n'
+            'Failing tests:\n'
+            'locale sync > every key exists in zh-TW [1.20ms]'
+        )
+        self._assert_one_recheck_and_no_worker(
+            19094, self.LOCALE_PATHS, self._head_checks_receipt(self.LOCALE_PATHS, 'bun test web/src/lib', output))
 
-    def test_real_receipt_naming_pr_files_only_outside_the_failing_output_still_reruns_stale_main(self):
-        for layout in (self._receipt, self._cut_receipt):
-            with self.subTest(layout=layout.__name__), tempfile.TemporaryDirectory() as td:
-                pusher, local, old_main = self._init_remote_and_clones(td)
-                self._push_main(pusher, 'main fixes test_fleet_watch_routing.py')
-                pr = self._failing_pr(19092, HEAD, old_main, self.PR_PATHS, layout(self.MAIN_FAILURE))
-                self.assertFalse(fw.pr_red_check_in_diff(pr))
-
-                state = {}
-                workers, detached, _notices, bits = self._scan(pr, state, local)
+    def test_failure_naming_no_diff_file_reworks_after_cap(self):
+        with tempfile.TemporaryDirectory() as td:
+            pusher, local, m0 = self._init_remote_and_clones(td)
+            pr = self._failing_pr(
+                19095, HEAD, m0, self.LOCALE_PATHS,
+                self._head_checks_receipt(self.LOCALE_PATHS, self.LOCALE_STEP, self.LOCALE_OUTPUT))
+            state = {}
+            for move in (1, 2):
+                self._push_main(pusher, 'main-%d' % move)
+                workers, detached, _, bits = self._scan(pr, state, local, now=NOW + 60 * move)
                 self.assertEqual(workers, [], bits)
                 self.assertEqual(len(detached), 1, bits)
                 self.assertIn('head_checks_stale_main=' + HEAD[:8], bits)
 
-    def test_real_receipt_naming_a_pr_file_in_the_failing_output_dispatches_rework(self):
-        for layout in (self._receipt, self._cut_receipt):
-            with self.subTest(layout=layout.__name__), tempfile.TemporaryDirectory() as td:
-                pusher, local, old_main = self._init_remote_and_clones(td)
-                self._push_main(pusher, 'advance main')
-                pr = self._failing_pr(19093, HEAD, old_main, self.PR_PATHS, layout(self.PR_FAILURE))
-                self.assertTrue(fw.pr_red_check_in_diff(pr))
+            self._push_main(pusher, 'main-3')
+            workers, detached, _, bits = self._scan(pr, state, local, now=NOW + 180)
+            self.assertEqual(detached, [], bits)
+            self.assertEqual(len(workers), 1, bits)
+            self.assertIn('rework', ' '.join(workers[0]).lower())
+            self.assertIn('head_checks_stale_main_capped=' + HEAD[:8], bits)
 
-                state = {}
-                workers, detached, _notices, bits = self._scan(pr, state, local)
-                self.assertEqual(detached, [], bits)
-                self.assertEqual(len(workers), 1, bits)
-                self.assertIn('rework', ' '.join(workers[0]).lower())
-                self.assertNotIn('head_checks_stale_main=' + HEAD[:8], bits)
+    def test_app_relative_path_in_failing_step_dispatches_rework(self):
+        with tempfile.TemporaryDirectory() as td:
+            pusher, local, old_main = self._init_remote_and_clones(td)
+            self._push_main(pusher, 'advance main')
+            output = "src/app/x/client.tsx:109:7 - error TS2322: Type 'string' is not assignable to type 'number'."
+            pr = self._failing_pr(
+                19096, HEAD, old_main, self.LOCALE_PATHS,
+                self._head_checks_receipt(self.LOCALE_PATHS, 'cd web && bunx tsc --noEmit', output))
+            workers, detached, _notices, bits = self._scan(pr, {}, local)
+            self.assertEqual(detached, [], bits)
+            self.assertEqual(len(workers), 1, bits)
+            self.assertIn('rework', ' '.join(workers[0]).lower())
+
+    def test_failure_naming_no_diff_file_reworks_when_main_has_not_moved(self):
+        with tempfile.TemporaryDirectory() as td:
+            _pusher, local, main = self._init_remote_and_clones(td)
+            pr = self._failing_pr(
+                19097, HEAD, main, self.LOCALE_PATHS,
+                self._head_checks_receipt(self.LOCALE_PATHS, self.LOCALE_STEP, self.LOCALE_OUTPUT))
+            workers, detached, _notices, bits = self._scan(pr, {}, local)
+            self.assertEqual(detached, [], bits)
+            self.assertEqual(len(workers), 1, bits)
+            self.assertIn('rework', ' '.join(workers[0]).lower())
 
 
 class GhWriteGuardTrips(unittest.TestCase):
