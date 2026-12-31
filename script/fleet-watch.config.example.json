@@ -4,10 +4,10 @@
   "runs": [],
   "go_live_date": "2099-01-01",
   "work_order": {
+    "ready_floor": 12,
     "min_active": 12,
     "target_workers": "auto",
     "max_workers": "auto",
-    "backlog_floor": 15,
     "max_starts_per_pass": 10,
     "keep_target_until_go_live": false,
     "queue_groups": [
@@ -97,8 +97,7 @@
     "model": "grok-4.7-high",
     "sweep_agent": "claude",
     "sweep_model": "sonnet",
-    "backlog_sweep_interval_seconds": 1800,
-    "backlog_refill_target": 24
+    "backlog_sweep_interval_seconds": 600
   },
   "deploy_build_urls": {
     "owner/app": "https://example.invalid/api/build"

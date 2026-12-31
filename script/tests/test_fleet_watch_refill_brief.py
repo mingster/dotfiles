@@ -61,7 +61,7 @@ class BacklogRefillBrief(unittest.TestCase):
         self.assertIsNone(re.search(r'\b(15|24)\b', raw), 'template must not hardcode 15 or 24')
         for placeholder in ('{supply}', '{target}', '{room}', '{floor}'):
             self.assertIn(placeholder, raw)
-        built = fw.backlog_sweep_brief({'work_order': {'backlog_floor': 12}, 'issue_scan': {'backlog_refill_target': 20}}, 4)
+        built = fw.backlog_sweep_brief({'work_order': {'ready_floor': 12, 'min_active': 8}}, 4)
         self.assertIsNotNone(built)
         self.assertNotIn('{', built)
         self.assertNotIn('}', built)
@@ -73,7 +73,7 @@ class BacklogRefillBrief(unittest.TestCase):
         self.assertNotIn('{', fallback)
 
     def test_built_brief_passes_brief_lint_and_has_jobs_1a_1b_1c_2_and_fold(self):
-        built = fw.backlog_sweep_brief({'work_order': {'backlog_floor': 12}}, 3)
+        built = fw.backlog_sweep_brief({'work_order': {'ready_floor': 12}}, 3)
         self.assertIsNotNone(built)
         with tempfile.TemporaryDirectory() as tmp:
             brief_path = Path(tmp) / 'refill.md'

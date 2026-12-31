@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check unassigned ready-for-agent supply against the fleet floor (work_order.backlog_floor, default 15)
+# Check unassigned ready-for-agent supply against the fleet floor (work_order.ready_floor, default 12; refill target = ready_floor + min_active)
 # and list merged docs/intent/*/tickets.md files ready to convert with /to-tickets (#2744).
 # Usage: check-backlog-floor.sh [-h | --help] [--config FILE] [--repo owner/name]... [--root owner/name=/path]... [--floor N] [--target N]
 # Config discovery: --config, $FLEET_WATCH_CONFIG, ~/.claude/state/fleet-watch-elon.json,
@@ -12,7 +12,7 @@ usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit "${1:-2}"; }
 cfg=""
 cfg_set=0
 floor=""
-target=24
+target=""
 repos=()
 roots=()
 
@@ -345,13 +345,30 @@ else:
 if not repos:
     die("no repos configured; pass --repo owner/name or configure repo_roots / issue_scan.repos / pr_watch.repos")
 
+if "backlog_floor" in work_order_cfg:
+    warn("work_order.backlog_floor is removed; use work_order.ready_floor instead (ignoring old value)")
+if "backlog_refill_target" in issue_scan_cfg:
+    warn("issue_scan.backlog_refill_target is removed; refill target is ready_floor + min_active (ignoring old value)")
+
+raw_floor = work_order_cfg.get("ready_floor")
+if "ready_floor" in work_order_cfg and (isinstance(raw_floor, bool) or not isinstance(raw_floor, int) or raw_floor < 0):
+    warn(f"work_order.ready_floor={raw_floor!r} is not zero or a positive integer; ignored")
+cfg_floor = raw_floor if isinstance(raw_floor, int) and not isinstance(raw_floor, bool) and raw_floor >= 0 else 12
+
 floor_arg = os.environ.get("FLOOR_ARG") or ""
-if floor_arg:
-    floor = int(floor_arg)
+floor = int(floor_arg) if floor_arg else cfg_floor
+
+raw_min_active = work_order_cfg.get("min_active")
+if isinstance(raw_min_active, int) and not isinstance(raw_min_active, bool) and raw_min_active >= 1:
+    min_active = raw_min_active
 else:
-    raw_floor = work_order_cfg.get("backlog_floor")
-    floor = raw_floor if isinstance(raw_floor, int) and not isinstance(raw_floor, bool) and raw_floor >= 0 else 15
-target = int(os.environ.get("TARGET_ARG") or "24")
+    min_active = cfg_floor if cfg_floor > 0 else 12
+
+target_arg = os.environ.get("TARGET_ARG") or ""
+if target_arg:
+    target = int(target_arg)
+else:
+    target = 0 if floor == 0 else (floor + min_active)
 
 def load_fleet_watch():
     script_dir = os.environ.get("SCRIPT_DIR") or ""

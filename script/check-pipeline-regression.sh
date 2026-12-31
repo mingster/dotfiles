@@ -5,7 +5,7 @@
 #   2. checks-pass-triggers-review: Checks: PASS launches detached pr-review.sh once per head.
 #   3. cross-family-strong-review: enforces cross-family Strong review and blocks duplicate runs.
 #   4. fleet-watch-wake-and-unpark: routes FAIL to needs_fix, dedupes live fix workers, clears overlap holds.
-#   5. backlog-supply-floor: flags unassigned ready-for-agent supply < 15 and passes >= 15.
+#   5. backlog-supply-floor: flags unassigned ready-for-agent supply < ready_floor (12) and passes >= 12.
 #   6. issue-scan-no-budget-death-spiral: a late pass starts workers instead of spending its time on placement.
 #   7. backlog-sweep-pending-self-heal: a stale refill pending flag with no live worker clears itself.
 #   8. auto-scale-and-starvation-alarm: "auto" follows host load, and the second starved pass sends URGENT.
@@ -552,7 +552,7 @@ def check_fleet_watch_wake_and_unpark():
 
 
 # ---------------------------------------------------------------------------
-# Invariant 5: check-backlog-floor flags supply < 15 and passes >= 15
+# Invariant 5: check-backlog-floor flags supply < ready_floor (12) and passes >= 12
 # ---------------------------------------------------------------------------
 def check_backlog_supply_floor():
     name = "backlog-supply-floor"
@@ -593,7 +593,7 @@ def check_backlog_supply_floor():
 
     cfg = work / "config.json"
     cfg.write_text(
-        json.dumps({"work_order": {"min_active": 12}, "repo_roots": {"owner/app": str(repo)}}),
+        json.dumps({"work_order": {}, "repo_roots": {"owner/app": str(repo)}}),
         encoding="utf-8",
     )
 
@@ -610,19 +610,19 @@ def check_backlog_supply_floor():
             check=False,
         )
 
-    under = run_floor(14)
+    under = run_floor(11)
     if under.returncode != 1 or "UNDER FLOOR" not in under.stdout:
-        return record(name, False, f"supply=14 expected exit 1 UNDER FLOOR, got rc={under.returncode}")
+        return record(name, False, f"supply=11 expected exit 1 UNDER FLOOR, got rc={under.returncode}")
 
-    ok = run_floor(15)
+    ok = run_floor(12)
     if ok.returncode != 0 or "STATUS: OK" not in ok.stdout:
-        return record(name, False, f"supply=15 expected exit 0 STATUS: OK, got rc={ok.returncode}")
+        return record(name, False, f"supply=12 expected exit 0 STATUS: OK, got rc={ok.returncode}")
 
-    collapsed = run_floor(15, shared="src/shared.py")
-    if collapsed.returncode != 1 or "supply 1 < floor 15" not in collapsed.stdout:
-        return record(name, False, f"15 overlapping issues should collapse to 1 UNDER FLOOR, got rc={collapsed.returncode}: {collapsed.stdout.strip()[:160]}")
+    collapsed = run_floor(12, shared="src/shared.py")
+    if collapsed.returncode != 1 or "supply 1 < floor 12" not in collapsed.stdout:
+        return record(name, False, f"12 overlapping issues should collapse to 1 UNDER FLOOR, got rc={collapsed.returncode}: {collapsed.stdout.strip()[:160]}")
 
-    record(name, True, "flagged supply=14 (< 15), passed disjoint supply=15 (with changelog.d/), collapsed 15 overlapping to 1")
+    record(name, True, "flagged supply=11 (< 12), passed disjoint supply=12 (with changelog.d/), collapsed 12 overlapping to 1")
 
 
 # ---------------------------------------------------------------------------
@@ -779,7 +779,7 @@ def check_auto_scale_and_starvation_alarm():
         return [n for n in notices if isinstance(n, fw.Urgent) and "fleet starved" in n]
 
     for label, issues, order, cause in (
-        ("ready work, no start", [ready_issue(1)], {"min_active": 3, "target_workers": 8, "backlog_floor": 0},
+        ("ready work, no start", [ready_issue(1)], {"min_active": 3, "target_workers": 8, "ready_floor": 0},
          "0 of 3 active"),
         ("low supply, no architect-pm", [], {"min_active": 1, "target_workers": 8}, "backlog_sweep_skip_recent"),
     ):

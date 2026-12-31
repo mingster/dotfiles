@@ -183,7 +183,7 @@ expect_break alarm-on-first-pass fleet-watch.py "state['issue_scan_starved_passe
   "state['issue_scan_starved_passes'] < 1" auto-scale-and-starvation-alarm & pids+=($!)
 expect_break auto-is-static fleet-watch.py "    return total if seen_data else None" "    return None" \
   auto-scale-and-starvation-alarm & pids+=($!)
-expect_break floor-back-to-12 check-backlog-floor.sh "raw_floor >= 0 else 15" "raw_floor >= 0 else 12" \
+expect_break floor-below-12 check-backlog-floor.sh "raw_floor >= 0 else 12" "raw_floor >= 0 else 9" \
   backlog-supply-floor & pids+=($!)
 expect_break ship-cap-back-to-3 fleet-watch.py "SHIP_PER_PASS = 8" "SHIP_PER_PASS = 3" \
   pr-close-priority-and-caps & pids+=($!)

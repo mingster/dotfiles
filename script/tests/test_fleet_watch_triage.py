@@ -455,7 +455,7 @@ class ExhaustedRefillRearms(unittest.TestCase):
 
 class StarvationAlarm(unittest.TestCase):
     """Two passes in a row with idle seats, or a low queue nobody refills, send one URGENT line with the cause (#3273)."""
-    ORDER = {'min_active': 3, 'target_workers': 8, 'backlog_floor': 0}
+    ORDER = {'min_active': 3, 'target_workers': 8, 'ready_floor': 0}
     REPO = scan_config('/w')['issue_scan']['repos'][0]
 
     def setUp(self):  # a busy test machine must not read as a host with no free slot
@@ -504,7 +504,7 @@ class StarvationAlarm(unittest.TestCase):
         self.assertEqual(self.low_supply(state, NOW), [])
         second = self.low_supply(state, NOW + 300)
         self.assertEqual(len(second), 1)
-        self.assertIn('ready supply 0 of 15', second[0])
+        self.assertIn('ready supply 0 of 12', second[0])
         self.assertIn('backlog_sweep_skip_recent', second[0])
 
     def test_low_supply_is_no_alarm_when_the_fleet_is_full(self):
