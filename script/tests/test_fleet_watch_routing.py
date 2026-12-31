@@ -4233,6 +4233,58 @@ class CiChurnInfraOnlyRetryAndActionsDedup(unittest.TestCase):
                 self.assertEqual(len(detached), 1, (label, log_bits))
                 self.assertIn('head_checks_start=' + self.NEW_HEAD[:8], log_bits)
 
+    def test_workflow_notices_keeps_main_schedule_draft_and_local_pass_github_failures(self):
+        # 1. Non-PR runs (main push and scheduled runs) still get their 1x rerun.
+        main_run = dict(self._failed_run(run_id=701, head=self.MAIN_SHA), headBranch='main', event='push')
+        sched_run = dict(self._failed_run(run_id=702, head='3' * 40), headBranch='release', event='schedule')
+        pr_old_run = dict(self._failed_run(run_id=703, head=self.OLD_HEAD), headBranch='mingster/issue-42', event='pull_request')
+        commands = []
+        fw.workflow_notices(
+            self._config('/tmp/app'),
+            {},
+            self.NOW,
+            fetch=lambda _r: [main_run, sched_run, pr_old_run],
+            act=lambda cmd: (commands.append(cmd), 0)[1],
+            pr_fetch=lambda _r: [self._pr(head=self.NEW_HEAD)],
+        )
+        self.assertEqual(
+            commands,
+            [
+                ['gh', 'run', 'rerun', '701', '--repo', self.APP_REPO, '--failed'],
+                ['gh', 'run', 'rerun', '702', '--repo', self.APP_REPO, '--failed'],
+            ],
+        )
+
+        # 2. A PR with local Checks: PASS still gets a 1x rerun when a GitHub Actions workflow fails.
+        pass_comment = {'body': 'Checks: PASS head=%s main=%s' % (self.NEW_HEAD, self.MAIN_SHA), 'createdAt': self._iso(self.NOW - 60)}
+        pr_local_pass = self._pr(head=self.NEW_HEAD, comments=[pass_comment])
+        commands_pass = []
+        fw.workflow_notices(
+            self._config('/tmp/app'),
+            {},
+            self.NOW,
+            fetch=lambda _r: [self._failed_run(run_id=704, head=self.NEW_HEAD)],
+            act=lambda cmd: (commands_pass.append(cmd), 0)[1],
+            pr_fetch=lambda _r: [pr_local_pass],
+        )
+        self.assertEqual(commands_pass, [['gh', 'run', 'rerun', '704', '--repo', self.APP_REPO, '--failed']])
+
+        # 3. Draft PR current head keeps its 1x rerun; superseded draft commit is skipped.
+        draft_pr = dict(self._pr(head=self.NEW_HEAD), isDraft=True)
+        commands_draft = []
+        fw.workflow_notices(
+            self._config('/tmp/app'),
+            {},
+            self.NOW,
+            fetch=lambda _r: [
+                self._failed_run(run_id=705, head=self.OLD_HEAD),
+                self._failed_run(run_id=706, head=self.NEW_HEAD),
+            ],
+            act=lambda cmd: (commands_draft.append(cmd), 0)[1],
+            pr_fetch=lambda _r: [draft_pr],
+        )
+        self.assertEqual(commands_draft, [['gh', 'run', 'rerun', '706', '--repo', self.APP_REPO, '--failed']])
+
 
 if __name__ == '__main__':
     unittest.main()

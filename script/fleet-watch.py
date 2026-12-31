@@ -3163,7 +3163,7 @@ def wrap_up_notices(config, state, now, stamp_age=None, act=None, issue_exists=N
 def fetch_failed_runs(repo):
     """Recent failed runs in one gh call, or None when gh fails."""
     command = ['gh', 'run', 'list', '--repo', repo, '--status', 'failure', '--limit', '30',
-               '--json', 'databaseId,workflowName,attempt,headSha,url,createdAt']
+               '--json', 'databaseId,workflowName,attempt,headSha,headBranch,event,url,createdAt']
     try:
         output = subprocess.run(command, capture_output=True, text=True, timeout=30, check=True)
         return json.loads(output.stdout)
@@ -23201,12 +23201,16 @@ def cancelled_checks_pass(config, state, now, fetch=None, runs_fetch=None, act=N
     return notices, log_bits
 
 
+_PR_WORKFLOW_EVENTS = frozenset(('pull_request', 'pull_request_target', 'pull_request_review'))
+
+
 def workflow_notices(config, state, now, fetch=None, act=None, pr_fetch=None):
     """Rerun one failed workflow once per head. Never open a failed-twice issue.
 
-    When pr_fetch is supplied, skips runs whose headSha does not match any open non-draft PR's
-    current headRefOid (superseded commits) and skips blind retries of real Checks: FAIL receipts
-    (Owner Option A: only Checks: INFRA or runs without Checks: FAIL/PASS get a 1x retry, #3372).
+    When pr_fetch is supplied, skips PR runs whose headSha does not match any open PR's
+    current headRefOid (superseded commits) while keeping non-PR runs (main, schedule, deploy)
+    and skips blind retries of real Checks: FAIL receipts (Owner Option A: only Checks: INFRA
+    or runs without Checks: FAIL get a 1x retry, #3372).
     A head that is still red on a later pass is rework input via workflow_watch.
     Red checks on main stay with main_red_notices. A repo whose fetch failed keeps its state.
     """
@@ -23225,20 +23229,10 @@ def workflow_notices(config, state, now, fetch=None, act=None, pr_fetch=None):
         runs = fetch(repo)
         if runs is None:
             continue
+        pr_loaded = False
         prs_by_head = None
-        if pr_fetch is not None:
-            prs = pr_fetch(repo)
-            if prs is None:
-                continue
-            prs_by_head = {}
-            for pr in prs:
-                if not isinstance(pr, dict):
-                    continue
-                if (pr.get('state') or 'OPEN').upper() != 'OPEN' or pr.get('isDraft'):
-                    continue
-                pr_head = (pr.get('headRefOid') or '').strip()
-                if pr_head:
-                    prs_by_head.setdefault(pr_head, []).append(pr)
+        prs_by_branch = {}
+        pr_fetch_failed = False
         old = handled.get(repo, {})
         spent_heads = spent.setdefault(repo, {})
         done = {}
@@ -23251,18 +23245,47 @@ def workflow_notices(config, state, now, fetch=None, act=None, pr_fetch=None):
                 continue
             key = str(run['databaseId'])
             head = (run.get('headSha') or '').strip()
+            if pr_fetch is not None and not pr_loaded:
+                pr_loaded = True
+                prs = pr_fetch(repo)
+                if prs is None:
+                    pr_fetch_failed = True
+                    break
+                prs_by_head = {}
+                for pr in prs:
+                    if not isinstance(pr, dict):
+                        continue
+                    if (pr.get('state') or 'OPEN').upper() != 'OPEN':
+                        continue
+                    pr_head = (pr.get('headRefOid') or '').strip()
+                    if pr_head:
+                        prs_by_head.setdefault(pr_head, []).append(pr)
+                    pr_branch = (pr.get('headRefName') or '').strip()
+                    if pr_branch:
+                        prs_by_branch.setdefault(pr_branch, []).append(pr)
             if prs_by_head is not None:
                 matched_prs = prs_by_head.get(head) if head else None
+                run_event = (run.get('event') or '').strip().lower()
+                run_branch = (run.get('headBranch') or '').strip()
+                non_pr_run = (
+                    run_branch in ('main', 'master')
+                    or (
+                        bool(run_event)
+                        and run_event not in _PR_WORKFLOW_EVENTS
+                        and (not run_branch or run_branch not in prs_by_branch)
+                    )
+                )
                 if not matched_prs:
-                    continue
-                is_review_wf = (run.get('workflowName') or '').strip().lower() == 'review'
-                if not is_review_wf and any(
-                    checks_fail_at_head(pr)
-                    or checks_pass_at_head(pr)
-                    or _head_checks_dispatch_in_flight(state, repo, pr, now)
-                    for pr in matched_prs
-                ):
-                    continue
+                    if not non_pr_run:
+                        continue
+                else:
+                    is_review_wf = (run.get('workflowName') or '').strip().lower() == 'review'
+                    if not is_review_wf and any(
+                        checks_fail_at_head(pr)
+                        or _head_checks_dispatch_in_flight(state, repo, pr, now)
+                        for pr in matched_prs
+                    ):
+                        continue
             step = old.get(key)
             already = step in ('rerun', 'issue') or run['attempt'] >= 2 or (head and head in spent_heads)
             if already:
@@ -23271,6 +23294,8 @@ def workflow_notices(config, state, now, fetch=None, act=None, pr_fetch=None):
                     spent_heads[head] = key
                 continue
             fresh.append(run)
+        if pr_fetch_failed:
+            continue
         for run in fresh:
             key = str(run['databaseId'])
             head = (run.get('headSha') or '').strip()
@@ -26344,6 +26369,7 @@ def _main():
     pass_loads = read_fleet_host_loads(config, read_sensor=True) if (auto_target or auto_max) else None
     set_pass_host_loads(pass_loads)
     pass_prs = {}
+    pass_open_prs = {}
 
     def fetch_once(repo):
         if gh_read_only:
@@ -26351,6 +26377,13 @@ def _main():
         if repo not in pass_prs:
             pass_prs[repo] = fetch_prs(repo)
         return pass_prs[repo]
+
+    def fetch_open_once(repo):
+        if gh_read_only:
+            return None
+        if repo not in pass_open_prs:
+            pass_open_prs[repo] = fetch_open_prs(repo)
+        return pass_open_prs[repo]
 
     def closed_from_pass(repo):
         rows = fetch_once(repo)
@@ -26649,7 +26682,7 @@ def _main():
         notices += c_extra
         notices += run_phase(
             'workflow_notices',
-            lambda: workflow_notices(config, state, now, pr_fetch=fetch_once),
+            lambda: workflow_notices(config, state, now, pr_fetch=fetch_open_once),
             [],
         )
     h_extra, heavy_log = run_phase('heavy_gate', lambda: heavy_gate_notices(config, state, now), ([], []))
