@@ -10368,8 +10368,8 @@ def pr_failing_step_names_diff_file(pr_row):
     Narrower than pr_red_check_in_diff and only for the stale_main guard, which must not take a failure on main
     for the PR's own. Lines that list what ran (Command, Selected, Scoped tests, Unchecked paths, Pool order, a
     passing Timed line) do not count, nor does a bun file header with no (fail) line under it. A diff file matches
-    as a whole path, with or without its first folder (`src/app/x.tsx` for `web/src/app/x.tsx`).
-    True when the PR's file list is missing, as pr_red_check_in_diff answers.
+    as a whole path, with or without its first folder (`src/app/x.tsx` for `web/src/app/x.tsx`), or as the end of
+    an absolute path. True when the PR's file list is missing, as pr_red_check_in_diff answers.
     """
     if pr_row.get('files') is None:
         return True
@@ -10389,13 +10389,14 @@ def pr_failing_step_names_diff_file(pr_row):
             header = None
         kept.append(line)
     text = '\n'.join(kept)
-    names = set()
+    patterns = []
     for path in _file_set(pr_row['files']):
-        names.add(path)
+        # eslint and Python tracebacks print the full path under the checkout's absolute path.
+        patterns.append(r'(?:\./|/(?:[^\s/]+/)*)?' + re.escape(path))
         without_first_folder = path.split('/', 1)[-1]
         if '/' in without_first_folder:
-            names.add(without_first_folder)
-    return any(re.search(r'(?<![\w./-])%s(?![\w/-]|\.\w)' % re.escape(name), text) for name in names)
+            patterns.append(r'(?:\./)?' + re.escape(without_first_folder))
+    return any(re.search(r'(?<![\w./-])(?:%s)(?![\w/-]|\.\w)' % pattern, text) for pattern in patterns)
 
 
 def rework_needed_at_head(pr, workflow_watch_state=None, repo='', repo_root=None):

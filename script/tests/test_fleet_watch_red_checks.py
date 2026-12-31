@@ -823,8 +823,11 @@ class StaleMainReworkStarvation(unittest.TestCase):
         cases = (
             ('web/src/a.ts(12,3): error TS2322', True),
             ('src/a.ts:12:3 - error TS2322', True),
+            ('./src/a.ts:12:3 - error TS2322', True),
+            ('/Users/ci/_checks-run-35330-7mQDlY/web/src/a.ts\n  55:5  error  prefer-const', True),
             ('src/a.tsx:12:3 - error TS2322', False),
             ('other/src/a.ts:12:3 - error TS2322', False),
+            ('/Users/ci/_checks-run-35330-7mQDlY/other/src/a.ts\n  55:5  error  prefer-const', False),
             ('src/a.ts.snap does not match', False),
         )
         for output, named in cases:
