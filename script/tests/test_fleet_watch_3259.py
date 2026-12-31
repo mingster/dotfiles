@@ -368,9 +368,11 @@ class MixedLocalRemoteWave(unittest.TestCase):
         )
         self.assertEqual(rec['peak'], 6, rec['bits'])
         hosts = [flag(c, '--on') if '--on' in c else 'local' for c in rec['commands']]
+        # Freest remote host wins after local takes its 1 seat: host-b (8 free) takes 4 and host-c (5 free) takes 1 (#3341).
         self.assertEqual(hosts.count('local'), 1, hosts)
-        self.assertEqual(hosts.count('host-a'), 1, hosts)
+        self.assertEqual(hosts.count('host-a'), 0, hosts)
         self.assertEqual(hosts.count('host-b'), 4, hosts)
+        self.assertEqual(hosts.count('host-c'), 1, hosts)
 
     def test_wave_and_pass_caps_stay_bounded(self):
         cfg = fleet_config(work_order={'min_active': 12, 'target_workers': 18, 'max_workers': 18, 'max_starts_per_pass': 8})

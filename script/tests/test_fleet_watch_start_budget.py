@@ -363,6 +363,7 @@ class BacklogSweepMaxWorkers(unittest.TestCase):
 
     def setUp(self):
         fw.end_pass_clock()
+        self.addCleanup(setattr, fw, '_PASS', None)
         self.config = copy.deepcopy(self.CONFIG)
         self.config['work_order'] = {'max_workers': 3}
 
@@ -388,6 +389,118 @@ class BacklogSweepMaxWorkers(unittest.TestCase):
         self.assertEqual((starts, bits, state), ([], ['backlog_sweep_max_workers'], {}))
         starts, bits = self.sweep(live_rows(2), state)
         self.assertEqual(len(starts), 1, bits)
+
+
+class DetachedBudgetAndPermanentP0Exemption(unittest.TestCase):
+    """#3341: detached launch cost replaces full start time, and P0 permanently bypasses issue_start_budget."""
+
+    def setUp(self):
+        fw.end_pass_clock()
+        self.addCleanup(setattr, fw, '_PASS', None)
+
+    def _p_issue(self, number, priority='P2', path=None):
+        p = path or ('src/p%d.py' % number)
+        return {
+            'number': number,
+            'title': 'feat: item %d' % number,
+            'body': (
+                'Refs #%d\nGrill approved: owner 2026-12-31\n'
+                '## Allowed files\n- %s\n\n## Acceptance\n- [ ] done\n\n## Out of scope\n- none\n'
+                % (number, p)
+            ),
+            'comments': [],
+            'labels': [{'name': 'ready-for-agent'}, {'name': priority}],
+            'createdAt': '2026-01-01T00:00:0%dZ' % (number % 10),
+            'updatedAt': '2026-01-01T00:00:00Z',
+        }
+
+    def _run(self, issues, *, host_cap=10, max_starts_per_pass=10, claimed=(), gate_ok=True, fits=True, detached_dir=None):
+        cfg = park_config('/work/app')
+        cfg['host_caps'] = {'local': host_cap}
+        cfg['work_order'] = {'min_active': 12, 'target_workers': 18, 'max_workers': 18, 'max_starts_per_pass': max_starts_per_pass}
+        starts = []
+        state = {'issue_scan_backlog_sweep_at': TRIAGE_NOW}
+        kwargs = {
+            'list_issues': lambda _r: list(issues),
+            'pr_fetch': lambda _r: [],
+            'list_claimed': lambda _r: list(claimed),
+            'gate_check': lambda _c: gate_ok,
+            'admit_fn': lambda *_a: {'admitted': True, 'occupied': 0, 'cap': host_cap},
+            'act': lambda _c: 0,
+            'repo_id_lookup': lambda _h, _r: 'repo-id',
+            'pick_fn': triage_pick,
+        }
+        if detached_dir is not None:
+            kwargs['records_dir'] = detached_dir
+            kwargs['detached_starts'] = True
+        else:
+            kwargs['start_worker'] = lambda cmd: (starts.append(cmd), 0)[1]
+        with patch.object(fw, 'rpc', side_effect=fake_rpc), \
+                patch.object(fw, 'run_gh', return_value=0), \
+                patch.object(fw, 'lint_issue_body', return_value=('clean', [])), \
+                patch.object(fw, 'brief_lint_missing', return_value=[]), \
+                patch.object(fw, 'start_fits_pass', return_value=fits):
+            fw.begin_pass_counts()
+            _notices, bits = fw.issue_scan_pass(cfg, state, TRIAGE_NOW, [], **kwargs)
+        return starts, bits, state
+
+    def test_p0_bypasses_exhausted_time_budget_while_p1_and_p2_wait(self):
+        issues = [
+            self._p_issue(1, 'P0', 'src/a.py'),
+            self._p_issue(2, 'P0', 'src/b.py'),
+            self._p_issue(3, 'P1', 'src/c.py'),
+            self._p_issue(4, 'P2', 'src/d.py'),
+        ]
+        starts, bits, _state = self._run(issues, fits=False)
+        started_nums = [int(b.split('=')[1]) for b in bits if b.startswith('issue_start=')]
+        held_nums = [int(b.split('=')[1]) for b in bits if b.startswith('issue_start_budget=')]
+        self.assertEqual(started_nums, [1, 2], bits)
+        self.assertEqual(held_nums, [3, 4], bits)
+        self.assertEqual(len(starts), 2)
+
+    def test_p0_bypasses_max_starts_per_pass_while_p1_and_p2_wait(self):
+        issues = [
+            self._p_issue(1, 'P0', 'src/a.py'),
+            self._p_issue(2, 'P0', 'src/b.py'),
+            self._p_issue(3, 'P0', 'src/c.py'),
+            self._p_issue(4, 'P1', 'src/d.py'),
+            self._p_issue(5, 'P2', 'src/e.py'),
+        ]
+        starts, bits, _state = self._run(issues, max_starts_per_pass=1, fits=True)
+        started_nums = [int(b.split('=')[1]) for b in bits if b.startswith('issue_start=')]
+        held_nums = [int(b.split('=')[1]) for b in bits if b.startswith('issue_start_budget=')]
+        self.assertEqual(started_nums, [1, 2, 3], bits)
+        self.assertEqual(held_nums, [4, 5], bits)
+        self.assertEqual(len(starts), 3)
+
+    def test_p0_still_respects_host_caps_overlap_locks_and_provider_gate(self):
+        # Host cap = 2 with 3 non-overlapping P0s -> only 2 start, 3rd defers with host_cap.
+        issues = [self._p_issue(1, 'P0', 'src/a.py'), self._p_issue(2, 'P0', 'src/b.py'), self._p_issue(3, 'P0', 'src/c.py')]
+        starts, bits, _state = self._run(issues, host_cap=2, fits=False)
+        self.assertEqual(len(starts), 2, bits)
+        self.assertIn('issue_deferred=3:host_cap', bits)
+
+        # Overlap with a claimed issue -> P0 defers with overlap_held.
+        claimed = [self._p_issue(99, 'P2', 'src/shared.py')]
+        ov_issues = [self._p_issue(10, 'P0', 'src/shared.py'), self._p_issue(11, 'P0', 'src/other.py')]
+        starts_ov, bits_ov, _state = self._run(ov_issues, claimed=claimed, fits=False)
+        self.assertEqual([int(b.split('=')[1]) for b in bits_ov if b.startswith('issue_start=')], [11], bits_ov)
+        self.assertIn('issue_deferred=10:overlap_held', bits_ov)
+        self.assertEqual(len(starts_ov), 1)
+
+        # Provider gate closed -> P0 does not bypass provider gate.
+        starts_gate, bits_gate, _state = self._run(issues, gate_ok=False, fits=False)
+        self.assertEqual(starts_gate, [])
+        self.assertTrue(any(b.startswith('issue_scan_gate=') for b in bits_gate), bits_gate)
+
+    def test_detached_start_uses_launch_cost_not_full_start_time(self):
+        self.assertEqual(fw.start_cost(['bash', 'start.sh', '--agent', AGY], detached=True), fw.START_COST_DETACHED)
+        self.assertLess(fw.START_COST_DETACHED, fw.START_COST_OTHER)
+        # At elapsed=200s (25s left before PASS_HARD_END - START_TAIL = 225s), full 45s/105s start is held
+        # while a detached launch (5s) still fits.
+        with patch.object(fw, '_PASS_BEGAN', 1000.0), patch.object(fw.time, 'time', return_value=1200.0):
+            self.assertFalse(fw.start_fits_pass(fw.START_COST_OTHER))
+            self.assertTrue(fw.start_fits_pass(fw.START_COST_DETACHED))
 
 
 if __name__ == '__main__':

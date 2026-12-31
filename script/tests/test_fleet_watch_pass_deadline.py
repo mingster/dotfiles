@@ -339,8 +339,9 @@ class PassDeadline(unittest.TestCase):
             )
         started = [b for b in bits if b.startswith('issue_start=')]
         self.assertGreaterEqual(len(started), fw.ISSUE_START_WAVE, bits)
-        self.assertEqual(len(remote_admits), 1, 'host-a admit should be cached across the pass')
-        self.assertEqual(len(lookups), 1, '(host-a, repo) lookup should be cached across the pass')
+        # Freest-host placement balances across host-a and host-b; each host admit and (host, repo) lookup stays cached once (#3341).
+        self.assertEqual(len(remote_admits), 2, 'each remote host admit should be cached once across the pass')
+        self.assertEqual(len(lookups), 2, 'each (host, repo) lookup should be cached once across the pass')
         self.assertEqual(local_selectors, [], 'remote starts should not call local_repo_selector')
 
 
