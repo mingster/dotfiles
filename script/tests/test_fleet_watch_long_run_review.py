@@ -111,6 +111,44 @@ class Trigger(Base):
         self.assertEqual(len(self.review(worker(), minutes=61, config={'long_run_review_min': 60})), 1)
 
 
+class FinishedEarly(Base):
+    """A finished worker whose terminal stays open is judged by its own run time (#3434)."""
+
+    def passes(self, *ticks):
+        """Run the duration pass then the review pass, as main() does, for each (minute, row)."""
+        log, lines = self.dir / 'durations.jsonl', []
+        for minute, row in ticks:
+            now = NOW + minute * 60
+            fw.worker_duration_pass({}, self.state, now, [row], [], repo_of=lambda w: REPO,
+                                    labels_of=lambda repo, number: ['size:S'], log_path=log)
+            lines += fw.long_run_review_pass(self.state, now, [row], {}, path=self.path,
+                                             started_rows=fw.worker_durations().read(log))
+        return lines
+
+    def test_done_hold_with_the_terminal_open_50_minutes_is_not_flagged(self):
+        self.assertEqual(self.passes((0, worker())), [])
+        self.state['done_hold'] = {'ctx_a': {'since': NOW + 5 * 60}}
+        self.assertEqual(self.passes((50, worker()), (55, worker(state='released'))), [])
+        self.assertEqual(self.records(), [])
+
+    def test_done_hold_is_not_flagged_when_the_duration_pass_was_skipped(self):
+        self.state['done_hold'] = {'ctx_a': {'since': NOW - 45 * 60}}
+        self.assertEqual(self.review(worker(), minutes=50), [])
+
+    def test_late_logged_end_is_corrected_by_the_task_completion_time(self):
+        row = worker(state='completed', _task_completed_at=fw.utc_stamp(NOW - 45 * 60))
+        self.assertEqual(self.review(row, minutes=50, ended=NOW), [])
+
+    def test_running_50_minutes_is_flagged(self):
+        self.assertEqual(len(self.passes((0, worker()), (50, worker()))), 1)
+        self.assertEqual(self.records()[0]['elapsed_min'], 50)
+
+    def test_50_minute_run_noticed_over_an_hour_after_it_ended_is_flagged(self):
+        done = worker(state='completed', _task_completed_at=fw.utc_stamp(NOW + 50 * 60))
+        self.assertEqual(len(self.passes((0, worker()), (120, done))), 1)
+        self.assertEqual(self.records()[0]['elapsed_min'], 50)
+
+
 class NoTrigger(Base):
     def test_39_minutes_does_not_trigger(self):
         self.assertEqual(self.review(worker(), minutes=39), [])
