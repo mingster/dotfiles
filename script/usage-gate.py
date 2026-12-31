@@ -3020,6 +3020,27 @@ def same_claude_model(left, right):
     return word is not None and word == claude_model(right)
 
 
+_GEMINI_MODELS = ("neon", "helium", "flash", "pro")
+
+
+def gemini_model(name):
+    """neon, helium, flash or pro when a Gemini model id names it, else None."""
+    lowered = (name or "").lower() if isinstance(name, str) else ""
+    tokens = set(re.split(r"[^a-z0-9]+", lowered))
+    return next((word for word in _GEMINI_MODELS if word in tokens), None)
+
+
+def same_gemini_model(left, right):
+    word = gemini_model(left)
+    if word is not None and word == gemini_model(right):
+        return True
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    lkey = re.sub(r"[^a-z0-9]+", "-", left.strip().lower()).strip("-")
+    rkey = re.sub(r"[^a-z0-9]+", "-", right.strip().lower()).strip("-")
+    return bool(lkey) and lkey == rkey
+
+
 def family(entry):
     """One model-family map. ship.sh and fleet-watch call model_family, which uses this."""
     provider, model = entry["provider"], entry["model"]
@@ -3070,6 +3091,11 @@ _CLAUDE_FALLBACK = (
     {"provider": "claude", "model": "fable", "effort": "high"},
     {"provider": "claude", "model": "sonnet", "effort": "medium"},
 )
+_GEMINI_FALLBACK = (
+    {"provider": "antigravity", "model": "gemini-4-neon-high"},
+    {"provider": "antigravity", "model": "gemini-helium-high"},
+)
+GEMINI_FALLBACK_ROLES = ("qa-sdet", "reviewer", REVIEWER_LIGHT_ROLE, REVIEWER_STRONG_ROLE)
 
 
 def _verifiers_blocked(chain, families, rows):
@@ -3151,6 +3177,79 @@ def _mark_claude_fallback(candidates, chain, rows, avoid_model=None, skip_model=
         if (candidate.get("same_family_fallback") and candidate["verdict"] == "allowed"
                 and not same_claude_model(candidate["model"], avoid_model)
                 and not same_claude_model(candidate["model"], skip_model) and not is_failed(candidate, failed)):
+            return candidate
+    return None
+
+
+def _mark_gemini_fallback(candidates, chain, rows, avoid_model=None, skip_model=None, failed=(), eval_row=None,
+                          avoid_provider=None):
+    """When no other family has quota and avoid_model is named, offer the other Gemini model."""
+    if not avoid_model or avoid_provider == "antigravity":
+        return None
+    base = next((candidate for candidate in candidates
+                 if candidate["provider"] == "antigravity" and family(candidate) == "gemini"
+                 and candidate["verdict"] == "allowed"), None)
+    if base is None:
+        base = next((candidate for candidate in candidates
+                     if candidate["provider"] == "antigravity" and family(candidate) == "gemini"), None)
+    if base is None:
+        return None
+    has_allowed = any(
+        entry["provider"] == "antigravity" and family(entry) == "gemini"
+        and rows[(entry["provider"], _gated_model(entry))]["verdict"] == "allowed"
+        for entry in chain
+    )
+    if not has_allowed:
+        return None
+    present = {(candidate["provider"], candidate["model"]) for candidate in candidates}
+    for extra in _GEMINI_FALLBACK:
+        pair = (extra["provider"], extra["model"])
+        if (same_gemini_model(extra["model"], avoid_model) or same_gemini_model(extra["model"], skip_model)
+                or is_failed(extra, failed)):
+            continue
+        extra_key = (extra["provider"], _gated_model(extra))
+        if extra_key in rows:
+            extra_row = rows[extra_key]
+        elif eval_row is not None:
+            extra_row = eval_row(extra)
+            rows[extra_key] = extra_row
+        else:
+            extra_row = None
+        if extra_row is not None and extra_row["verdict"] != "allowed":
+            continue
+        if pair in present:
+            for candidate in candidates:
+                if (candidate["provider"], candidate["model"]) == pair and candidate["verdict"] == "allowed":
+                    candidate["same_family_fallback"] = True
+            continue
+        extra_fields = {}
+        if extra_row is not None and base["verdict"] != "allowed":
+            room, fraction = headroom(extra_row)
+            extra_fields = {
+                "verdict": extra_row["verdict"],
+                "headroom": room,
+                "headroom_fraction": fraction,
+                "headroom_per_day": pace(extra_row, time.time()),
+                "reason": extra_row.get("reason"),
+                "reading_age_min": extra_row.get("reading_age_min"),
+                "last_headroom": extra_row.get("headroom"),
+            }
+        candidates.append({
+            **base,
+            **extra_fields,
+            **extra,
+            "excluded_family": True,
+            "eligible": False,
+            "same_family_fallback": True,
+            "failed": False,
+            "cli_args": cli_args({**base, **extra}),
+        })
+    for candidate in candidates:
+        if (candidate.get("same_family_fallback") and candidate["provider"] == "antigravity"
+                and family(candidate) == "gemini" and candidate["verdict"] == "allowed"
+                and not same_gemini_model(candidate["model"], avoid_model)
+                and not same_gemini_model(candidate["model"], skip_model)
+                and not is_failed(candidate, failed)):
             return candidate
     return None
 
@@ -3303,6 +3402,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         allowed.sort(key=lambda pair: (is_agy_claude(pair[1]), pair[0]))
     if allowed:
         chosen = allowed[0][1]
+    verifier_families = verifiers if verifiers is not None else VERIFIERS.get(avoid)
     if (role in ("qa-sdet", "reviewer", REVIEWER_LIGHT_ROLE) and avoid == "claude" and chosen is None
             and _verifiers_blocked(chain, verifiers, rows)):
         def _eval_fallback_row(entry):
@@ -3313,6 +3413,17 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         if fallback is not None:
             chosen = fallback
             print(f"no other family has room: falling back to Claude {fallback['model']}, "
+                  f"same-family-different-model", file=sys.stderr)
+    elif (role in GEMINI_FALLBACK_ROLES and avoid == "gemini" and avoid_model and chosen is None
+            and verifier_families and _verifiers_blocked(chain, verifier_families, rows)):
+        def _eval_fallback_row(entry):
+            return run(entry["provider"], cap, ceiling, per_worker=per_worker, model=_gated_model(entry), auto=auto,
+                       role=reported, **({"host": target} if target and entry["provider"] in ("grok", "claude", "antigravity") else {}))
+        fallback = _mark_gemini_fallback(candidates, chain, rows, avoid_model, skip_model, failed,
+                                         eval_row=_eval_fallback_row, avoid_provider=avoid_provider)
+        if fallback is not None:
+            chosen = fallback
+            print(f"no other family has room: falling back to Gemini {fallback['model']}, "
                   f"same-family-different-model", file=sys.stderr)
     resets = [r["blocked_until"] for r in rows.values() if r.get("blocked_until")]
     until = min(resets) if resets else None
