@@ -485,14 +485,39 @@ else:
     r_moved=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','77'],env={**dedup_env,'DEDUP_COMMENTS':old_main_comment,'HEAD_CHECKS_FORCE_RECHECK':'1'},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
     expect('force recheck runs when main moved past the prior receipt',
            r_moved.returncode==0 and order.exists() and dedup_count.exists() and dedup_count.read_text().strip()=='1', r_moved.stdout)
-    # 4. Active in-flight per-(PR, head) lock skips a second concurrent run for the same head_sha.
+    # 4a. Active in-flight per-(PR, head) lock held past wait fails closed (non-zero, no Checks: PASS bypass).
     head_lock_dir=ws/f'_checks-pr77-{dedup_head[:12]}.lock'
     head_lock_dir.mkdir(parents=True, exist_ok=True); (head_lock_dir/'pid').write_text(str(os.getpid()))
     order.unlink(missing_ok=True); dedup_count.unlink(missing_ok=True); dedup_views.unlink(missing_ok=True)
-    r_locked=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','77'],env={**dedup_env,'DEDUP_COMMENTS':'[]'},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    r_locked=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','77'],env={**dedup_env,'DEDUP_COMMENTS':'[]','HEAD_CHECKS_WAIT_SECONDS':'1'},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    still_held=head_lock_dir.is_dir()
     shutil.rmtree(head_lock_dir)
-    expect('active per-(PR, head) lock skips concurrent duplicate run',
-           r_locked.returncode==0 and not order.exists() and not dedup_count.exists() and 'active head-checks run' in r_locked.stdout, r_locked.stdout)
+    expect('active per-(PR, head) lock timeout fails closed without reporting success',
+           r_locked.returncode!=0 and still_held and not order.exists() and not dedup_count.exists() and 'refusing without Checks: PASS' in r_locked.stdout, r_locked.stdout)
+    # 4b. Waiting for an active lock that lands Checks: PASS exits 0 without running checks or duplicating the comment.
+    import threading
+    head_lock_dir.mkdir(parents=True, exist_ok=True); (head_lock_dir/'pid').write_text(str(os.getpid()))
+    order.unlink(missing_ok=True); dedup_count.unlink(missing_ok=True); dedup_views.unlink(missing_ok=True)
+    t_pass=threading.Timer(0.5, lambda: shutil.rmtree(head_lock_dir, ignore_errors=True))
+    t_pass.start()
+    try:
+        r_wait_pass=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','77'],env={**dedup_env,'DEDUP_COMMENTS':'[]','DEDUP_COMMENTS_LATE':pass_comment,'HEAD_CHECKS_WAIT_SECONDS':'5'},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    finally:
+        t_pass.cancel(); shutil.rmtree(head_lock_dir, ignore_errors=True)
+    expect('waiter on active per-(PR, head) lock skips and exits 0 once Checks: PASS exists',
+           r_wait_pass.returncode==0 and not order.exists() and not dedup_count.exists() and not head_lock_dir.exists() and 'already has Checks: PASS after waiting' in r_wait_pass.stdout, r_wait_pass.stdout)
+    # 4c. Waiting for an active lock that ends without Checks: PASS runs checks instead of reporting false success.
+    fail_comment=json.dumps([{'body': f'Checks: FAIL head={dedup_head} main={base}\n', 'createdAt': '2026-12-30T00:00:00Z'}])
+    head_lock_dir.mkdir(parents=True, exist_ok=True); (head_lock_dir/'pid').write_text(str(os.getpid()))
+    order.unlink(missing_ok=True); dedup_count.unlink(missing_ok=True); dedup_views.unlink(missing_ok=True)
+    t_fail=threading.Timer(0.5, lambda: shutil.rmtree(head_lock_dir, ignore_errors=True))
+    t_fail.start()
+    try:
+        r_wait_nopass=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','77'],env={**dedup_env,'DEDUP_COMMENTS':'[]','DEDUP_COMMENTS_LATE':fail_comment,'HEAD_CHECKS_WAIT_SECONDS':'5'},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    finally:
+        t_fail.cancel(); shutil.rmtree(head_lock_dir, ignore_errors=True)
+    expect('waiter on active per-(PR, head) lock runs checks when holder ends without Checks: PASS',
+           r_wait_nopass.returncode==0 and order.exists() and dedup_count.exists() and dedup_count.read_text().strip()=='1' and not head_lock_dir.exists(), r_wait_nopass.stdout)
     # 5. Pre-post race: Checks: PASS lands while this run executes -> skips duplicate gh pr comment.
     order.unlink(missing_ok=True); dedup_count.unlink(missing_ok=True); dedup_views.unlink(missing_ok=True)
     r_race=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','77'],env={**dedup_env,'DEDUP_COMMENTS':'[]','DEDUP_COMMENTS_LATE':pass_comment},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)

@@ -651,14 +651,30 @@ if [ -n "$pr" ]; then
     exit 0
   fi
   head_lock_path="$HOME/orca/workspaces/$name/_checks-pr${pr}-${sha:0:12}.lock"
-  if ! lock_acquire "$head_lock_path"; then
-    echo "head-checks: PR #$pr head ${sha:0:12} already has an active head-checks run (pid ${lock_holder:-unknown}); skipping duplicate run" >&2
-    refused=""
-    dedup_skip=1
-    exit 0
-  fi
+  waited_head_lock=0
+  head_lock_deadline=$((SECONDS + wait_seconds))
+  while ! lock_acquire "$head_lock_path"; do
+    if [ "$waited_head_lock" -eq 0 ]; then
+      echo "head-checks: PR #$pr head ${sha:0:12} waiting for active head-checks run (pid ${lock_holder:-unknown})" >&2
+      waited_head_lock=1
+    fi
+    if [ "$SECONDS" -ge "$head_lock_deadline" ]; then
+      echo "head-checks: PR #$pr head ${sha:0:12} active head-checks run (pid ${lock_holder:-unknown}) still running after ${wait_seconds}s; refusing without Checks: PASS" >&2
+      exit 1
+    fi
+    sleep 1
+  done
   head_lock="$head_lock_path"
   printf '%s\n' "$$" > "$head_lock/pid"
+  if [ "$waited_head_lock" -eq 1 ]; then
+    post_wait_json=$(cd "$repo" && gh pr view "$pr" --json comments 2>/dev/null || true)
+    if pr_already_has_checks_pass "$post_wait_json" "$sha" "$main_sha"; then
+      echo "head-checks: PR #$pr head ${sha:0:12} already has Checks: PASS after waiting for active run; skipping duplicate run" >&2
+      refused=""
+      dedup_skip=1
+      exit 0
+    fi
+  fi
 fi
 sweep_dead_runs
 worktree=$(mktemp -d "$HOME/orca/workspaces/$name/_checks-run-$$-XXXXXX")
