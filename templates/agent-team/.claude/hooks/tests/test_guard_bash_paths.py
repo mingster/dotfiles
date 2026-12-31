@@ -963,6 +963,29 @@ class ScratchVariableWrites(GuardTest):
             with self.subTest(command=command):
                 self.assertDenied(command, self.OUTSIDE)
 
+    def test_expansion_that_leaves_the_scratch_folder_is_denied(self):
+        """The shell turns each of these into a repo path, so none may read as a scratch path."""
+        for target in ("${T:+src/other.txt}", '"${T:+src/other.txt}"', "${T%%/*}src/other.txt",
+                       "${T:0:0}src/other.txt", "${T/tmp/repo}/src/other.txt", "${T:-src}/other.txt",
+                       '"${T}/../../../../repo/src/other.txt"', '"${T}"/../../../../repo/src/other.txt',
+                       '"$T"/../../../../repo/src/other.txt', "${T}$U/other.txt", "$T$U/other.txt",
+                       "'$T/other.txt'", "'$T/other.txt '", "'\"$T/other.txt \"'", "\\$T/other.txt",
+                       "$T/other.txt{,.bak}", "$T/*.txt"):
+            command = "T=~/.cache/agent-team/tmp/a; echo hi > " + target
+            with self.subTest(command=command):
+                self.assertDenied(command, self.OUTSIDE)
+
+    def test_new_home_or_field_separator_is_denied(self):
+        """`HOME=$PWD` moves `~` into the repo, and `IFS=/` splits `$T/x` into repo relative names."""
+        for command in ("HOME=$PWD; T=~/.cache/agent-team/tmp; mkdir -p $T; echo hi > $T/other.txt",
+                        "IFS=/; T=~/.cache/agent-team/tmp/a; echo hi | tee $T/other.txt"):
+            with self.subTest(command=command):
+                self.assertDenied(command, self.OUTSIDE)
+
+    def test_quoted_forms_allowed(self):
+        self.assertAllowed('T=~/.cache/agent-team/tmp/a; echo hi > "${T}/out.txt"; cat "${T}/out.txt" > "$T/b.txt"')
+        self.assertAllowed('T=~/.cache/agent-team/tmp/a; mkdir -p "$T"; echo hi > "$T"/out.txt; echo hi >"${T}"/b.txt')
+
     def test_allowed_file_still_writable(self):
         self.assertAllowed("T=~/.cache/agent-team/tmp/a; echo hi > src/ok.txt")
 
