@@ -13,7 +13,7 @@ Pass `--apply` to create deduplicated `ready-for-agent` issues through `--gh-bin
 1. Rate caps: at most 2 new issues per 24h, 5 per 7d, and `--max-per-run` (default 2).
 2. Deduplication: skips exact fingerprint matches already open in state or on GitHub.
 3. Cooldown: enforces a 24h post close cooldown per fingerprint.
-4. Circuit breaker: trips on the 3rd breach in 14 days, stopping `ready-for-agent` filing and escalating with `needs-elon` and `owner`.
+4. Circuit breaker: trips on the 3rd breach in 14 days, stopping `ready-for-agent` filing and escalating with `owner`.
 
 When an issue is created, the script atomically writes `#<number>` back into column 5 (`fix_ticket`) of that row while preserving headers, blank lines, malformed rows, extra columns, and line endings.
 

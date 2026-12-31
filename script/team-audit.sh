@@ -60,7 +60,7 @@
 # --auto-file runs --check plus tier0-audit FAIL rate and observation log (count >= 2), separates
 # auto-file domains from digest-only / needs-elon domains (receipt, model-family verdict drops,
 # architecture hot spots), and enforces global rate caps on P2/P3 (2/24h, 5/7d; P0/P1 always file), 24h post-close cooldown,
-# deduplication, 2-strike circuit breaker (3rd breach in 14d escalates to needs-elon + owner; sync is exempt), and
+# deduplication, 2-strike circuit breaker (3rd breach in 14d escalates to owner; sync is exempt), and
 # brief-lint.sh validation on generated issue bodies. State lives in TEAM_AUDIT_AUTO_FILE_STATE
 # (default ~/.claude/state/team-audit-auto-file.json). Add --dry-run to preview without creating issues.
 #
@@ -992,7 +992,7 @@ for cand in candidates:
         if esc_num:
             einfo, eerr = view_issue(esc_num)
             if not eerr and einfo and str(einfo.get("state") or "").upper() == "OPEN":
-                print(f"AUTO-FILE CIRCUIT-BREAKER {fp}: auto-file stopped, already escalated as #{esc_num} (needs-elon + owner)")
+                print(f"AUTO-FILE CIRCUIT-BREAKER {fp}: auto-file stopped, already escalated as #{esc_num} (owner)")
                 continue
         esc_match, eerr = find_issue_by_title(esc_title, "open")
         if eerr:
@@ -1001,10 +1001,10 @@ for cand in candidates:
         if esc_match:
             fp_state["escalation_issue"] = esc_match.get("number")
             state_dirty = True
-            print(f"AUTO-FILE CIRCUIT-BREAKER {fp}: auto-file stopped, already escalated as #{esc_match.get('number')} (needs-elon + owner)")
+            print(f"AUTO-FILE CIRCUIT-BREAKER {fp}: auto-file stopped, already escalated as #{esc_match.get('number')} (owner)")
             continue
 
-        esc_labels = ["needs-elon", "owner", "P1", "role:ops", "size:S"]
+        esc_labels = ["owner", "P1", "role:ops", "size:S"]
         esc_labels_csv = ",".join(esc_labels)
         esc_body = build_body(domain, fp, short_key, "P1", detail, now_str, next_strike, escalation=True)
         lint_ok, lint_out = run_brief_lint(esc_body, esc_labels_csv)

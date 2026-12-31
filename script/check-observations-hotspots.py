@@ -59,7 +59,7 @@ DEFAULT_TEST_OUTLIER_S = 90.0
 HOTSPOT_WEEKLY_CAP = 2
 
 DEFAULT_LABELS = ("P1", "ready-for-agent", "role:ops", "size:S")
-ESCALATION_LABELS = ("needs-elon", "owner", "P1", "role:ops", "size:S")
+ESCALATION_LABELS = ("owner", "P1", "role:ops", "size:S")
 
 SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 ISSUE_NUM_RE = re.compile(r"/issues/(\d+)\b")

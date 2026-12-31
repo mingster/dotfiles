@@ -449,7 +449,7 @@ out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-21T11:00:00Z" TEAM_AUDIT_A
       DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code=$?
 assert_match "--auto-file files after 24h post-close cooldown expires" "$out" "$code" 0 'AUTO-FILE FILED pipeline-sla:pr_cycle_time'
 
-# 3f. 2-strike circuit breaker: 3rd breach in 14d stops auto-filing and escalates to needs-elon + owner
+# 3f. 2-strike circuit breaker: 3rd breach in 14d stops auto-filing and escalates to owner
 setup; withremote; with_pipeline; reset_af
 cat > "$tmp/af-state.json" <<'JSON'
 {
@@ -475,17 +475,87 @@ esc_check=$(python3 - "$FAKE_GH_CREATED" "$tmp/af-state.json" <<'PY'
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 state = json.load(open(sys.argv[2]))
+want_labels = ["owner", "P1", "role:ops", "size:S"]
 ok = (
     len(rows) == 1
-    and "needs-elon" in rows[0]["labels"]
-    and "owner" in rows[0]["labels"]
+    and rows[0]["labels"] == want_labels
+    and "needs-elon" not in rows[0]["labels"]
     and "ready-for-agent" not in rows[0]["labels"]
     and state["fingerprints"]["pipeline-sla:pr_cycle_time"]["circuit_broken"] is True
 )
 print("OK" if ok else f"BAD rows={rows} state={state}")
 PY
 )
-if [ "$esc_check" = "OK" ]; then pass=$((pass+1)); echo "ok   circuit breaker labels needs-elon + owner without ready-for-agent"; else fail=$((fail+1)); echo "FAIL circuit breaker: $esc_check"; fi
+if [ "$esc_check" = "OK" ]; then pass=$((pass+1)); echo "ok   circuit breaker labels owner, P1, role:ops, size:S without needs-elon or ready-for-agent"; else fail=$((fail+1)); echo "FAIL circuit breaker: $esc_check"; fi
+
+# A later run while the escalation is open does not file a second issue (both cached escalation_issue and title-lookup paths)
+out2=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T13:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+       TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
+       TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-breach.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
+       DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code2=$?
+assert_match "later run dedups open escalation via state" "$out2" "$code2" 0 'AUTO-FILE CIRCUIT-BREAKER pipeline-sla:pr_cycle_time: auto-file stopped, already escalated as #[0-9]+ \(owner\)'
+assert_not_match "state circuit-breaker notice omits needs-elon" "$out2" 'needs-elon'
+python3 - "$tmp/af-state.json" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+st["fingerprints"]["pipeline-sla:pr_cycle_time"]["escalation_issue"] = None
+json.dump(st, open(sys.argv[1], "w"))
+PY
+out3=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T14:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+       TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
+       TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-breach.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
+       DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code3=$?
+assert_match "later run dedups open escalation via title lookup" "$out3" "$code3" 0 'AUTO-FILE CIRCUIT-BREAKER pipeline-sla:pr_cycle_time: auto-file stopped, already escalated as #[0-9]+ \(owner\)'
+assert_not_match "title-lookup circuit-breaker notice omits needs-elon" "$out3" 'needs-elon'
+assert_not_match "later runs never re-escalate while escalation is open" "$out2$out3" 'AUTO-FILE ESCALATE'
+esc_count=$(python3 - "$FAKE_GH_CREATED" <<'PY'
+import json, sys
+print(sum(1 for l in open(sys.argv[1]) if l.strip() and json.loads(l)["title"] == "team-audit escalate: pipeline-sla pr_cycle_time"))
+PY
+)
+if [ "$esc_count" = 1 ]; then pass=$((pass+1)); echo "ok   later runs while escalation is open create 0 extra escalations"; else fail=$((fail+1)); echo "FAIL duplicate escalation created ($esc_count)"; cat "$FAKE_GH_CREATED"; fi
+
+# Failure path: when gh issue create fails on escalation, report WARN and leave escalation_issue unset
+setup; withremote; with_pipeline; reset_af
+cat > "$tmp/af-state.json" <<'JSON'
+{
+  "filed_events": [],
+  "fingerprints": {
+    "pipeline-sla:pr_cycle_time": {
+      "open_issue": null,
+      "closed_at": "2026-12-18T10:00:00Z",
+      "strikes": ["2026-12-10T10:00:00Z", "2026-12-16T10:00:00Z"],
+      "circuit_broken": false,
+      "escalation_issue": null,
+      "last_title": "team-audit: pipeline-sla pr_cycle_time"
+    }
+  }
+}
+JSON
+mkdir -p "$tmp/afbin-failcreate"
+cat > "$tmp/afbin-failcreate/gh" <<'EOS'
+#!/usr/bin/env bash
+if [ "${1:-}" = "issue" ] && [ "${2:-}" = "create" ]; then
+  echo "simulated gh create failure" >&2
+  exit 1
+fi
+exec "$AF_REAL_GH" "$@"
+EOS
+chmod +x "$tmp/afbin-failcreate/gh"
+out=$(PATH="$tmp/afbin-failcreate:$PATH" AF_REAL_GH="$tmp/afbin/gh" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" \
+      TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
+      TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-breach.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
+      DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code=$?
+assert_match "failed gh issue create on escalation prints WARN" "$out" "$code" 0 'WARN auto-file: failed to create escalation for pipeline-sla:pr_cycle_time \(simulated gh create failure\)'
+esc_fail_ok=$(python3 - "$FAKE_GH_CREATED" "$tmp/af-state.json" <<'PY'
+import json, sys
+rows = [l for l in open(sys.argv[1]) if l.strip()]
+fp = json.load(open(sys.argv[2]))["fingerprints"]["pipeline-sla:pr_cycle_time"]
+ok = len(rows) == 0 and fp["escalation_issue"] is None and len(fp["strikes"]) == 2
+print("OK" if ok else f"BAD rows={rows} fp={fp}")
+PY
+)
+if [ "$esc_fail_ok" = "OK" ]; then pass=$((pass+1)); echo "ok   failed escalation leaves no issue recorded and keeps 2 strikes"; else fail=$((fail+1)); echo "FAIL escalation create failure state: $esc_fail_ok"; fi
 
 # Strike older than 14d is pruned and must NOT trip the circuit breaker
 setup; withremote; with_pipeline; reset_af
