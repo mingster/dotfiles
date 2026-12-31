@@ -242,8 +242,9 @@ def carry_account_readings(readings, preserve_ids=()):
     """readings: {account id: reading or None}. Save each good one. A failed one (for example the usage
     endpoint is rate limited) takes its saved reading while that is under last_good_max_age_min old and
     its week has not reset; with nothing usable saved the account is left out, never counted as zero.
-    preserve_ids keeps already-expired saved entries on disk (not in the returned dict) so stale-token
-    inactive accounts past resetsAt stay reset-eligible across repeated calls."""
+    When an account has no usable reading (past the age cutoff or already reset) or is in preserve_ids,
+    its saved resets_at is kept on disk without pct/observed_at so stale-token inactive accounts keep
+    both future and expired reset schedules without ever being treated as fresh."""
     path = STATE + "/claude-accounts.last-good.json"
     try:
         with open(path) as f:
@@ -260,16 +261,27 @@ def carry_account_readings(readings, preserve_ids=()):
         if reading:
             out[key] = kept[key] = reading
             continue
+        if not isinstance(old, dict):
+            continue
+        raw_resets = old.get("resets_at")
+        resets = epoch(raw_resets) if raw_resets is not None else None
+        resets_valid = resets is not None and math.isfinite(resets)
         try:
-            t, resets = epoch(old["observed_at"]), old.get("resets_at")
-            if t is not None and 0 <= now - t < limit and (resets is None or resets > now):
+            t = epoch(old["observed_at"])
+            if (t is not None and 0 <= now - t < limit
+                    and (raw_resets is None or (resets_valid and resets > now))):
                 out[key] = kept[key] = old
+                continue
         except (TypeError, KeyError, AttributeError):
             pass
+        if resets_valid:
+            kept[key] = {"resets_at": resets}
     for key in preserve_ids:
         old = saved.get(key)
-        if key not in kept and isinstance(old, dict) and _reset_elapsed(old, now):
-            kept[key] = old
+        if key not in kept and isinstance(old, dict):
+            resets = epoch(old.get("resets_at"))
+            if resets is not None and math.isfinite(resets):
+                kept[key] = {"resets_at": resets}
     if kept != saved:
         try:
             os.makedirs(STATE, exist_ok=True)
@@ -522,13 +534,18 @@ def claude_switch(ceiling=None, now=None):
     if active is not None and active_key not in accounts["out"] and active["pct"] < ceiling and not active_org_blocked:
         return None
     if active is None and active_key not in accounts["out"] and not active_org_blocked:
-        try:
-            probed_active = claude_refresh(
-                profile_home=accounts.get("active_home") or "",
-                org_uuid=active_org,
-            )
-        except Exception:
+        active_home = accounts.get("active_home")
+        active_managed = bool(accounts.get("active_id"))
+        if active_managed and not (isinstance(active_home, str) and active_home.strip()):
             probed_active = None
+        else:
+            try:
+                probed_active = claude_refresh(
+                    profile_home=active_home.strip() if active_managed else "",
+                    org_uuid=active_org,
+                )
+            except Exception:
+                probed_active = None
         if probed_active is not None:
             active = probed_active
             probed_org = probed_active.get("org_uuid") or active_org
@@ -572,10 +589,14 @@ def claude_switch(ceiling=None, now=None):
         print(f"usage-gate: claude account {str(accounts['active_id'] or 'system')[:8]} {switch_reason}, "
               f"switched to {cand['id'][:8]} (past resetsAt) to probe",
               file=sys.stderr)
-        try:
-            probed = claude_refresh(profile_home=cand.get("home") or "", org_uuid=cand.get("org_uuid"))
-        except Exception:
+        cand_home = cand.get("home")
+        if not (isinstance(cand_home, str) and cand_home.strip()):
             probed = None
+        else:
+            try:
+                probed = claude_refresh(profile_home=cand_home.strip(), org_uuid=cand.get("org_uuid"))
+            except Exception:
+                probed = None
         if probed:
             return probed
         return {"pct": None, "observed_at": None, "resets_at": None,
@@ -1705,9 +1726,12 @@ def claude_credentials(profile_home=None):
         scoped_home = _env_claude_config_dir()
         if scoped_home is None and sys.platform == "darwin":
             acct = _active_orca_claude_account()
-            raw_home = (acct or {}).get("home")
-            if isinstance(raw_home, str) and raw_home.strip():
-                scoped_home = raw_home.strip()
+            if acct:
+                raw_home = acct.get("home")
+                if isinstance(raw_home, str) and raw_home.strip():
+                    scoped_home = raw_home.strip()
+                else:
+                    return None
     elif isinstance(profile_home, str) and profile_home.strip():
         scoped_home = profile_home.strip()
     else:
@@ -1757,13 +1781,16 @@ def read_claude_json(profile_home=None):
 
 
 def _resolve_claude_profile_context(profile_home=_UNSET, org_uuid=None):
-    """Resolve (profile_home_or_None, org_uuid_or_None, managed_bool) for Claude credential reads."""
+    """Resolve (profile_home_or_None, org_uuid_or_None, managed_bool) for Claude credential reads.
+    Passing profile_home="" explicitly targets the unscoped system login; passing profile_home=None
+    or an active Orca account row without `home` marks managed=True with home=None so callers fail closed."""
     if profile_home is not _UNSET:
+        if profile_home == "":
+            return None, (org_uuid or read_claude_json().get("org_uuid")), False
         resolved_home = profile_home.strip() if isinstance(profile_home, str) and profile_home.strip() else None
-        managed = bool(resolved_home)
         if org_uuid is None and resolved_home:
             org_uuid = read_claude_json(resolved_home).get("org_uuid")
-        return resolved_home, org_uuid, managed
+        return resolved_home, org_uuid, True
     acct = _active_orca_claude_account()
     if acct:
         raw_home = acct.get("home")
@@ -1783,7 +1810,9 @@ def _resolve_claude_profile_context(profile_home=_UNSET, org_uuid=None):
 def claude_refresh(profile_home=_UNSET, org_uuid=None):
     """Use Claude's own OAuth credentials in memory; never log tokens or response bodies."""
     import urllib.request
-    resolved_home, resolved_org, _managed = _resolve_claude_profile_context(profile_home, org_uuid)
+    resolved_home, resolved_org, managed = _resolve_claude_profile_context(profile_home, org_uuid)
+    if managed and not resolved_home:
+        return None
     cred_arg = resolved_home if resolved_home else ""
     credentials = claude_credentials(profile_home=cred_arg)
     if credentials is None:
@@ -1824,10 +1853,9 @@ def refresh_reading(provider):
 
 def renew_claude_token(profile_home=_UNSET):
     """The token renews only when Claude runs, so one minimal prompt keeps an idle host readable."""
-    if profile_home is _UNSET:
-        resolved_home, _org, _managed = _resolve_claude_profile_context()
-    else:
-        resolved_home = profile_home.strip() if isinstance(profile_home, str) and profile_home.strip() else None
+    resolved_home, _org, managed = _resolve_claude_profile_context(profile_home)
+    if managed and not resolved_home:
+        return
     cred_arg = resolved_home if resolved_home else ""
     expires_at = (claude_credentials(profile_home=cred_arg) or {}).get("claudeAiOauth", {}).get("expiresAt")
     if expires_at and expires_at / 1000 - time.time() < 3600:

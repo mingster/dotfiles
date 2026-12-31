@@ -57,6 +57,9 @@ def _weekly(pct, resets_at, status="ok", updated_at=NOW, failure_kind=None):
 
 class ScopedKeychainAndRenewTest(unittest.TestCase):
     def setUp(self):
+        self._orig_orca = ug.ORCA
+        ug.ORCA = "orca"
+        self.addCleanup(setattr, ug, "ORCA", self._orig_orca)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.home = os.path.join(self.tmp.name, "sys-home")
@@ -267,6 +270,9 @@ class ScopedKeychainAndRenewTest(unittest.TestCase):
 
 class InactiveResetAndSwitchingTest(unittest.TestCase):
     def setUp(self):
+        self._orig_orca = ug.ORCA
+        ug.ORCA = "orca"
+        self.addCleanup(setattr, ug, "ORCA", self._orig_orca)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.state = os.path.join(self.tmp.name, "state")
@@ -933,6 +939,182 @@ class InactiveResetAndSwitchingTest(unittest.TestCase):
             res_b = ug.run("claude", None, 99.0, now=NOW)
         self.assertEqual((res_b["verdict"], res_b.get("weekly_used"), res_b.get("org_uuid")),
                          ("allowed", 6.0, "org-b"))
+
+    def test_stale_token_inactive_account_keeps_future_reset_past_age_cutoff_until_reset_elapses(self):
+        # Opus Blocker 1: inactive account B has a saved future resets_at days away whose
+        # observed_at is older than last_good_max_age_min. While B's token is stale and before
+        # resets_at, carry_account_readings() must keep B's resets_at on disk WITHOUT returning
+        # the stale reading as fresh; once time passes resets_at, B becomes reset_eligible and
+        # claude_switch() switches to and probes B.
+        saved_path = os.path.join(self.state, "claude-accounts.last-good.json")
+        with open(saved_path, "w", encoding="utf-8") as f:
+            json.dump({"acct-b": {"pct": 100.0, "resets_at": FUT, "observed_at": NOW - 5 * 3600}}, f)
+
+        def make_receipt(ts, active_reset):
+            return _orca_receipt(
+                accounts=self.accounts,
+                active_id="acct-a",
+                active_limits=_weekly(99.0, active_reset, updated_at=ts),
+                inactive=[{
+                    "accountId": "acct-b",
+                    "rateLimits": _weekly(None, FUT, status="error", updated_at=ts, failure_kind="stale-token"),
+                }],
+            )
+
+        # Before reset (and past age cutoff): not treated as fresh, not reset_eligible, resets_at kept on disk.
+        for ts in (NOW, NOW + 3600):
+            receipt_before = make_receipt(ts, FUT + 2 * 86400)
+            with self._patch_env(), \
+                    mock.patch.object(ug, "STATE", self.state), \
+                    mock.patch.object(ug, "CONFIG", CONFIG_PATH), \
+                    mock.patch.object(ug.time, "time", return_value=ts), \
+                    mock.patch.object(ug, "_orca_list", return_value=receipt_before):
+                accts = ug.orca_claude_accounts(now=ts)
+            self.assertEqual([o["id"] for o in accts["others"]], [])
+            self.assertIn("acct-b", accts["unread"])
+            self.assertEqual(accts["reset_eligible"], [])
+            with open(saved_path, encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertIn("acct-b", saved)
+            self.assertEqual(saved["acct-b"]["resets_at"], FUT)
+            self.assertNotIn("pct", saved["acct-b"])
+
+        # After reset elapses: B becomes reset_eligible and run() switches to and probes B.
+        after_reset = FUT + 60
+        receipt_after = make_receipt(after_reset, FUT + 2 * 86400)
+        select_calls = []
+        probe_calls = []
+
+        def fake_run(args, **kwargs):
+            if args[1:3] == ["account", "list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": receipt_after}))
+            if args[1:3] == ["account", "select"]:
+                select_calls.append(args)
+                return mock.Mock(returncode=0, stdout="")
+            raise AssertionError(f"unexpected call: {args}")
+
+        def fake_refresh(profile_home=None, org_uuid=None):
+            probe_calls.append((profile_home, org_uuid))
+            return {"pct": 6.0, "resets_at": after_reset + 7 * 86400, "observed_at": after_reset, "org_uuid": org_uuid}
+
+        with self._patch_env(), \
+                mock.patch.object(ug, "STATE", self.state), \
+                mock.patch.object(ug, "HOME", self.home), \
+                mock.patch.object(ug, "CONFIG", CONFIG_PATH), \
+                mock.patch.object(ug.time, "time", return_value=after_reset), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(ug, "claude_refresh", side_effect=fake_refresh), \
+                contextlib.redirect_stderr(io.StringIO()):
+            accts_after = ug.orca_claude_accounts(now=after_reset)
+            self.assertEqual([c["id"] for c in accts_after["reset_eligible"]], ["acct-b"])
+            self.assertNotIn("acct-b", accts_after["out"])
+            res = ug.run("claude", None, 99.0, now=after_reset)
+        self.assertEqual(select_calls, [[ug.ORCA, "account", "select", "--agent", "claude", "--account", "acct-b"]])
+        self.assertEqual(probe_calls, [(self.profile_b, "org-b")])
+        self.assertEqual((res["verdict"], res["weekly_used"], res["org_uuid"]), ("allowed", 6.0, "org-b"))
+
+    def test_managed_account_without_home_fails_closed_without_unscoped_fallback(self):
+        # Opus Blocker 2: an Orca-managed account row without `home` must fail closed (None/unknown)
+        # across _resolve_claude_profile_context(), claude_credentials(), renew_claude_token(),
+        # claude_refresh(), and both probes in claude_switch(), never reading unscoped system
+        # credentials or saving unscoped data under org-b.
+        import urllib.request
+
+        sys_creds = {"claudeAiOauth": {"accessToken": "sys-poison-token", "expiresAt": int((NOW + 300) * 1000)}}
+        with open(os.path.join(self.home, ".claude", ".credentials.json"), "w", encoding="utf-8") as f:
+            json.dump(sys_creds, f)
+        cache_path = os.path.join(self.state, "claude-rate-limits.json")
+        acct_b_no_home = {"id": "acct-b", "organizationUuid": "org-b"}
+        acct_a = {"id": "acct-a", "home": self.profile_a, "organizationUuid": "org-a"}
+
+        def make_fake_run(receipt_fn):
+            def fake_run(args, **kwargs):
+                if args[1:3] == ["account", "list"]:
+                    return mock.Mock(returncode=0, stdout=json.dumps({"result": receipt_fn()}))
+                if args[1:3] == ["account", "select"]:
+                    return mock.Mock(returncode=0, stdout="")
+                if args[:3] == ["security", "find-generic-password", "-s"]:
+                    raise AssertionError(f"must never query Keychain for home-less managed account: {args[3]}")
+                if args[:2] == ["claude", "-p"]:
+                    raise AssertionError("must never renew unscoped system token for home-less managed account")
+                raise AssertionError(f"unexpected call: {args}")
+            return fake_run
+
+        def fail_urlopen(*args, **kwargs):
+            raise AssertionError("must never query usage API with unscoped system token")
+
+        # Subcase A: active managed B without `home`, sole account, stale token -> direct & run() fail closed.
+        receipt_only_b = _orca_receipt(
+            accounts=[acct_b_no_home],
+            active_id="acct-b",
+            active_limits=_weekly(None, FUT, status="error", failure_kind="stale-token"),
+        )
+        for plat in ("darwin", "linux"):
+            with self.subTest(subcase="sole_active_b", platform=plat), \
+                    self._patch_env(), \
+                    mock.patch.object(ug.sys, "platform", plat), \
+                    mock.patch.object(ug, "STATE", self.state), \
+                    mock.patch.object(ug, "HOME", self.home), \
+                    mock.patch.object(ug, "CONFIG", CONFIG_PATH), \
+                    mock.patch.object(ug.time, "time", return_value=NOW), \
+                    mock.patch.object(ug, "live_workers", return_value=[]), \
+                    mock.patch.object(ug.subprocess, "run", side_effect=make_fake_run(lambda: receipt_only_b)), \
+                    mock.patch.object(urllib.request, "urlopen", side_effect=fail_urlopen):
+                self.assertEqual(ug._resolve_claude_profile_context(), (None, "org-b", True))
+                if plat == "darwin":
+                    self.assertIsNone(ug.claude_credentials())
+                ug.renew_claude_token()
+                self.assertIsNone(ug.claude_refresh())
+                self.assertIsNone(ug.claude_refresh(profile_home=None, org_uuid="org-b"))
+                res_a = ug.run("claude", None, 99.0, now=NOW)
+            self.assertEqual((res_a["verdict"], res_a.get("org_uuid")), ("unknown", "org-b"))
+            self.assertFalse(os.path.exists(cache_path))
+
+        # Subcase B: claude_switch() active-unreadable probe when active managed B has no `home`.
+        receipt_probe_active = _orca_receipt(
+            accounts=[acct_b_no_home, acct_a],
+            active_id="acct-b",
+            active_limits=_weekly(None, FUT, status="error", failure_kind="stale-token"),
+            inactive=[{"accountId": "acct-a", "rateLimits": _weekly(99.0, FUT)}],
+        )
+        for plat in ("darwin", "linux"):
+            with self.subTest(subcase="probe_active_b", platform=plat), \
+                    self._patch_env(), \
+                    mock.patch.object(ug.sys, "platform", plat), \
+                    mock.patch.object(ug, "STATE", self.state), \
+                    mock.patch.object(ug, "HOME", self.home), \
+                    mock.patch.object(ug, "CONFIG", CONFIG_PATH), \
+                    mock.patch.object(ug.time, "time", return_value=NOW), \
+                    mock.patch.object(ug, "live_workers", return_value=[]), \
+                    mock.patch.object(ug.subprocess, "run", side_effect=make_fake_run(lambda: receipt_probe_active)), \
+                    mock.patch.object(urllib.request, "urlopen", side_effect=fail_urlopen):
+                res_b = ug.run("claude", None, 99.0, now=NOW)
+            self.assertEqual((res_b["verdict"], res_b.get("org_uuid")), ("unknown", "org-b"))
+            self.assertFalse(os.path.exists(cache_path))
+
+        # Subcase C: claude_switch() reset_eligible probe when inactive managed B has no `home`.
+        receipt_probe_reset = _orca_receipt(
+            accounts=[acct_a, acct_b_no_home],
+            active_id="acct-a",
+            active_limits=_weekly(99.0, FUT),
+            inactive=[{"accountId": "acct-b", "rateLimits": _weekly(100.0, PAST, status="error", failure_kind="stale-token")}],
+        )
+        for plat in ("darwin", "linux"):
+            with self.subTest(subcase="probe_reset_b", platform=plat), \
+                    self._patch_env(), \
+                    mock.patch.object(ug.sys, "platform", plat), \
+                    mock.patch.object(ug, "STATE", self.state), \
+                    mock.patch.object(ug, "HOME", self.home), \
+                    mock.patch.object(ug, "CONFIG", CONFIG_PATH), \
+                    mock.patch.object(ug.time, "time", return_value=NOW), \
+                    mock.patch.object(ug, "live_workers", return_value=[]), \
+                    mock.patch.object(ug.subprocess, "run", side_effect=make_fake_run(lambda: receipt_probe_reset)), \
+                    mock.patch.object(urllib.request, "urlopen", side_effect=fail_urlopen), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                res_c = ug.run("claude", None, 99.0, now=NOW)
+            self.assertEqual((res_c["verdict"], res_c.get("org_uuid")), ("unknown", "org-b"))
+            self.assertFalse(os.path.exists(cache_path))
 
 
 if __name__ == "__main__":
