@@ -671,6 +671,124 @@ class StaleMainReworkStarvation(unittest.TestCase):
             self.assertIn('head_checks_stale_main=' + HEAD[:8], bits_other_pr)
 
 
+    # Shaped like the head-checks.sh receipt on a dotfiles PR: every PR path sits in the files=( ... ) and selector
+    # Command lines, in Unchecked paths and in a Selected line of the step that fails.
+    PR_PATHS = ['changelog.d/fix-stale-main-rework-starvation.md', 'script/tests/test_fleet_watch_red_checks.py']
+    MAIN_FAILURE = (
+        '======================================================================\n'
+        'FAIL: test_failed_fable_worker_restarts_once (test_fleet_watch_routing.FleetPause)\n'
+        '----------------------------------------------------------------------\n'
+        'Traceback (most recent call last):\n'
+        '  File "/Users/ci/_checks-run-61598-tkSVvx/script/tests/test_fleet_watch_routing.py", line 412, in'
+        ' test_failed_fable_worker_restarts_once\n'
+        '    self.assertEqual(len(starts), 1)\n'
+        'AssertionError: 0 != 1\n'
+        '\n'
+        'Ran 212 tests in 41.310s\n'
+        '\n'
+        'FAILED (failures=1)'
+    )
+    PR_FAILURE = (
+        '======================================================================\n'
+        'FAIL: test_one_rerun_per_head_and_a_new_head_reruns (test_fleet_watch_red_checks.RedCheckLadder)\n'
+        '----------------------------------------------------------------------\n'
+        'Traceback (most recent call last):\n'
+        '  File "/Users/ci/_checks-run-61598-tkSVvx/script/tests/test_fleet_watch_red_checks.py", line 151, in'
+        ' test_one_rerun_per_head_and_a_new_head_reruns\n'
+        '    self.assertEqual(self.verbs(), [])\n'
+        'AssertionError: Lists differ\n'
+        '\n'
+        'Ran 212 tests in 41.310s\n'
+        '\n'
+        'FAILED (failures=1)'
+    )
+
+    @classmethod
+    def _receipt_steps(cls, failing_output):
+        files = ' '.join(cls.PR_PATHS)
+        return (
+            'Preparing worktree (detached HEAD aaaaaaaa)\n'
+            'Trial merge: head %s with main %s\n'
+            'Checklist: 56036efa66b6  /Users/ci/_checks-run-61598-tkSVvx/.agents/head-checks.conf\n'
+            '\n'
+            'Command: files=( %s); targets=(); for f in ${files[@]+"${files[@]}"}; do case "$f" in *.sh)'
+            ' targets+=("$f") ;; esac; done; shellcheck -s bash --severity=error "${targets[@]}"\n'
+            'Result: exit 0\n'
+            'Duration: 0s\n'
+            '\n'
+            'Command: bash script/tests/no-project-names.test.sh\n'
+            '2760 checked, 0 problems\n'
+            'ok: no project names in tracked text files\n'
+            'Result: exit 0\n'
+            'Duration: 8s\n'
+            '\n'
+            'Command: SELECT_SCRIPT_TESTS_SKIP=/dev/null bash script/select-changed-script-tests.sh %s\n'
+            'Scoped tests: 2 of 61\n'
+            'Selected: script/tests/test_fleet_watch_red_checks.py\n'
+            'Selected: script/tests/test_fleet_watch_routing.py\n'
+            '%s\n'
+        ) % (HEAD, OTHER, files, files, failing_output)
+
+    @classmethod
+    def _receipt(cls, failing_output):
+        """The comment body under its `Checks: FAIL` line when the log fits the comment cap."""
+        return (
+            'Unchecked paths: %s\n'
+            '\n'
+            'Skipped, not failed: the unchecked paths above did not run, so they did not cause this FAIL.'
+            ' See the Result line that is not exit 0.\n'
+            '\n'
+            '%s'
+            'Result: exit 1; remaining checks stopped\n'
+            'Duration: 44s\n'
+            '\n'
+            'Total: 53s'
+        ) % (cls.PR_PATHS[0], cls._receipt_steps(failing_output))
+
+    @classmethod
+    def _cut_receipt(cls, failing_output):
+        """The same log past the comment cap: head-checks.sh lifts the failing Result above every step."""
+        return (
+            'Result: exit 1; remaining checks stopped\n'
+            'Duration: 44s\n'
+            'Unchecked paths: %s\n'
+            '%s'
+            '[... 318 lines omitted]\n'
+            '\n'
+            'Receipt cut to fit 60000 characters. Full log: /tmp/head-checks.Xq2f1.log\n'
+            'Total: 53s'
+        ) % (cls.PR_PATHS[0], cls._receipt_steps(failing_output))
+
+    def test_real_receipt_naming_pr_files_only_outside_the_failing_output_still_reruns_stale_main(self):
+        for layout in (self._receipt, self._cut_receipt):
+            with self.subTest(layout=layout.__name__), tempfile.TemporaryDirectory() as td:
+                pusher, local, old_main = self._init_remote_and_clones(td)
+                self._push_main(pusher, 'main fixes test_fleet_watch_routing.py')
+                pr = self._failing_pr(19092, HEAD, old_main, self.PR_PATHS, layout(self.MAIN_FAILURE))
+                self.assertFalse(fw.pr_red_check_in_diff(pr))
+
+                state = {}
+                workers, detached, _notices, bits = self._scan(pr, state, local)
+                self.assertEqual(workers, [], bits)
+                self.assertEqual(len(detached), 1, bits)
+                self.assertIn('head_checks_stale_main=' + HEAD[:8], bits)
+
+    def test_real_receipt_naming_a_pr_file_in_the_failing_output_dispatches_rework(self):
+        for layout in (self._receipt, self._cut_receipt):
+            with self.subTest(layout=layout.__name__), tempfile.TemporaryDirectory() as td:
+                pusher, local, old_main = self._init_remote_and_clones(td)
+                self._push_main(pusher, 'advance main')
+                pr = self._failing_pr(19093, HEAD, old_main, self.PR_PATHS, layout(self.PR_FAILURE))
+                self.assertTrue(fw.pr_red_check_in_diff(pr))
+
+                state = {}
+                workers, detached, _notices, bits = self._scan(pr, state, local)
+                self.assertEqual(detached, [], bits)
+                self.assertEqual(len(workers), 1, bits)
+                self.assertIn('rework', ' '.join(workers[0]).lower())
+                self.assertNotIn('head_checks_stale_main=' + HEAD[:8], bits)
+
+
 class GhWriteGuardTrips(unittest.TestCase):
     """The gh guard fails a test that writes to GitHub and lets a read through."""
 
