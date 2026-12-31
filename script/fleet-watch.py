@@ -9589,14 +9589,274 @@ def ui_sweep(repo, pr_row, issue_of=None):
     return False
 
 
+# Low-risk fast-ship (#3331): shared fail-closed predicate for fleet-watch.py and ship.sh.
+# High-risk paths ALWAYS keep mandatory independent qa-sdet (and secops-finops when applicable) Verdict.
+_LOW_RISK_FORBIDDEN_STEMS = (
+    'auth', 'login', 'logon', 'signin', 'signup', 'signout', 'session',
+    'security', 'permission', 'tenan', 'csrf', 'token', 'webhook',
+    'money', 'payment', 'stripe', 'wallet', 'ledger', 'billing', 'subscri',
+    'payout', 'refund', 'invoice', 'pricing',
+    'deploy', 'production', 'rollback', 'dockerfile', 'dockercompose',
+    'prisma', 'migration', 'schema',
+    'secret', 'credential', 'password', 'passkey', 'passcode',
+)
+_LOW_RISK_FORBIDDEN_SHORT_WORDS = frozenset((
+    'prod', 'acl', 'rls', 'cors', 'rbac', 'jwt', 'otp', 'mfa', 'totp',
+))
+_LOW_RISK_FORBIDDEN_RE = re.compile(
+    r'(?:^|/)prisma/|\.prisma$|(?:^|/)migrations?/|\.sql$'
+    r'|(?:^|/)api/|(?:^|/)routes?/|(?:^|/)route\.[cm]?[jt]sx?$'
+    r'|(?:^|/)(?:ios|android)/|\.(?:swift|kt|kts|java|storyboard|xib|xcstrings|pbxproj)$|\.xcassets/'
+    r'|(?:^|/)(?:\.claude|\.agents|\.github|\.orca|deploy|infra|terraform|k8s|helm|docker)/'
+    r'|(?:^|/)docker-compose(?:\.[^/]*)?$'
+    r'|(?:^|/)(?:CLAUDE|AGENTS)\.md$'
+    r'|(?:^|/)(?:money-paths|protected-paths)\.sh$',
+    re.I,
+)
+_CAMEL_BOUNDARY_RE = re.compile(r'([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])')
+
+
+def _low_risk_path_word_hit(path):
+    """True when any path segment contains a forbidden stem (non-alnum stripped) or short whole word."""
+    for seg in path.replace('\\', '/').split('/'):
+        compact = re.sub(r'[^a-z0-9]+', '', seg.lower())
+        if any(stem in compact for stem in _LOW_RISK_FORBIDDEN_STEMS):
+            return True
+        split_camel = _CAMEL_BOUNDARY_RE.sub(
+            lambda m: (m.group(1) or m.group(3)) + '_' + (m.group(2) or m.group(4)), seg,
+        )
+        if any(tok in _LOW_RISK_FORBIDDEN_SHORT_WORDS for tok in re.split(r'[^a-z0-9]+', split_camel.lower()) if tok):
+            return True
+    return False
+_LOW_RISK_MD_RE = re.compile(r'\.mdx?$', re.I)
+_LOW_RISK_DOCS_RE = re.compile(
+    r'^docs/.+\.(?:md|mdx|txt|rst|adoc|json|svg|png|jpe?g|webp|gif)$', re.I,
+)
+_LOW_RISK_CHANGELOG_RE = re.compile(r'^(?:.*/)?changelog\.d/.+\.(?:md|txt)$', re.I)
+_LOW_RISK_LOCALE_JSON_RE = re.compile(
+    r'^(?:.*/)?(?:locales|i18n|messages|translations)/.+\.json$', re.I,
+)
+_LOW_RISK_SIZE_S_COPY_RE = re.compile(
+    r'\.(?:txt|rst|adoc|csv|po|pot)$|^(?:.*/)?(?:copy|content|lang)/.+\.json$', re.I,
+)
+_REVIEW_AGENT_RE = re.compile(r'(?:^| )agent=([A-Za-z0-9._-]+)')
+_REVIEW_MODEL_RE = re.compile(r'(?:^| )model=([A-Za-z0-9._:-]+)')
+
+
+def _pr_all_paths(pr_row):
+    """All changed file paths including rename old names, or None when the file list is missing or truncated."""
+    files = pr_row.get('files') if isinstance(pr_row, dict) else None
+    if not isinstance(files, list) or not files or len(files) >= 100:
+        return None
+    paths = []
+    for row in files:
+        if isinstance(row, str):
+            if not row:
+                return None
+            paths.append(row)
+            continue
+        if not isinstance(row, dict):
+            return None
+        path = row.get('path') or row.get('filename')
+        if not isinstance(path, str) or not path:
+            return None
+        paths.append(path)
+        old = row.get('previous_filename') or row.get('previousFilename')
+        if isinstance(old, str) and old:
+            paths.append(old)
+    return paths or None
+
+
+def low_risk_high_risk_path(path):
+    """True when `path` touches any high-risk or protected area that must keep mandatory Verdict (fail-closed)."""
+    if not isinstance(path, str) or not path:
+        return True
+    tier = _sibling('pr_tier', 'pr-tier.py')
+    money = _money_paths_re()
+    if money is None or money.search(path):
+        return True
+    return bool(
+        tier.is_protected(path)
+        or _DOTFILES_M_PROTECTED.match(path)
+        or _LOW_RISK_FORBIDDEN_RE.search(path)
+        or _low_risk_path_word_hit(path)
+    )
+
+
+def low_risk_safe_path(path, size=''):
+    """Fail-closed allowlist for low-risk fast-ship paths (#3331)."""
+    if not isinstance(path, str) or not path or low_risk_high_risk_path(path):
+        return False
+    if (
+        _LOW_RISK_MD_RE.search(path)
+        or _LOW_RISK_DOCS_RE.match(path)
+        or _LOW_RISK_CHANGELOG_RE.match(path)
+        or _LOW_RISK_LOCALE_JSON_RE.match(path)
+    ):
+        return True
+    if size == 'S' and _LOW_RISK_SIZE_S_COPY_RE.search(path):
+        return True
+    return False
+
+
+def _has_uncovered_review_fail_at_head(comments, head):
+    """True when any Review: FAIL at `head` is not covered by a later cold Review: PASS from the same model or Countersign."""
+    rows = []
+    countersigned = False
+    cs_prefix = 'Countersign: Elon head=%s reason=' % head
+    review_re = re.compile(r'^Review: (PASS|FAIL) head=%s(?: main=[0-9a-f]{40})?(?:$| )' % re.escape(head))
+    for idx, comment in enumerate(comments or ()):
+        if not isinstance(comment, dict):
+            continue
+        body = comment.get('body') or ''
+        first = _receipt_first_line(body).rstrip('\r')
+        if body.startswith(cs_prefix):
+            tail = body[len(cs_prefix):]
+            if tail.strip() and not tail.startswith('supersedes '):
+                countersigned = True
+        match = review_re.match(first)
+        if not match:
+            continue
+        kind = match.group(1)
+        flagged = rs.is_flagged_comment(comment)
+        if kind == 'PASS' and flagged:
+            continue
+        model_m = _REVIEW_MODEL_RE.search(first)
+        model = model_m.group(1) if model_m else ''
+        rows.append((idx, kind, model))
+    if countersigned:
+        return False
+    for idx, kind, model in rows:
+        if kind != 'FAIL':
+            continue
+        covered = any(
+            later_idx > idx and later_kind == 'PASS' and later_model and later_model == model
+            for later_idx, later_kind, later_model in rows
+        )
+        if not covered:
+            return True
+    return False
+
+
+def cross_family_review_at_head(pr_row, builder=None):
+    """(True, review_model) when current head has an unflagged cold cross-family Review: PASS with no uncovered FAIL."""
+    head = (pr_row.get('headRefOid') or '').strip() if isinstance(pr_row, dict) else ''
+    if not re.fullmatch(r'[0-9a-f]{40}', head):
+        return False, 'invalid head'
+    comments = pr_row.get('comments') or []
+    if _has_uncovered_review_fail_at_head(comments, head):
+        return False, 'uncovered Review: FAIL at head'
+    counted = rs.counted_receipt_comments(comments)
+    comment = rs.newest_comment_receipt(counted, 'Review', head)
+    if not comment:
+        return False, 'missing Review: PASS at head'
+    first = _receipt_first_line(comment.get('body')).rstrip('\r')
+    if not first.startswith('Review: PASS '):
+        return False, 'newest Review at head is not PASS'
+    model_m = _REVIEW_MODEL_RE.search(first)
+    review_model = model_m.group(1) if model_m else ''
+    if not review_model or review_model.lower() in ('none', 'carried'):
+        return False, 'Review: PASS lacks a real reviewer model'
+    agent_m = _REVIEW_AGENT_RE.search(first)
+    review_agent = agent_m.group(1) if agent_m else ''
+    pair = builder or builder_pair_from_body(pr_row)
+    if not pair or not pair[0] or not pair[1]:
+        return False, 'missing Builder agent/model'
+    builder_agent, builder_model = pair
+    if review_agent and (review_agent.lower(), review_model.lower()) == (builder_agent.lower(), builder_model.lower()):
+        return False, 'reviewer matches builder agent/model'
+    ug = _sibling('usage_gate_family', 'usage-gate.py')
+    builder_family = ug.model_family(builder_agent, builder_model)
+    review_family = ug.family({'provider': review_agent.lower(), 'model': review_model.lower()})
+    if not review_family and review_model.lower() == 'haiku':
+        review_family = 'claude'
+    if not builder_family or builder_family == 'unknown' or not review_family or review_family == 'unknown':
+        return False, 'unknown builder or reviewer family'
+    if review_family == builder_family:
+        return False, 'reviewer family %s matches builder family' % review_family
+    return True, review_model
+
+
+def low_risk_fast_ship(pr_row, *, size='', paths=None, builder=None, repo='', issue_of=None):
+    """Fail-closed predicate for skipping qa-sdet on verified low-risk PRs (#3331).
+
+    Shared by fleet-watch.py and ship.sh. Returns ``(True, audit_reason)`` ONLY when:
+      (a) PR has an unflagged Checks: PASS receipt at current head (and no failing status rollup),
+      (b) PR has a cold cross-family Review: PASS at current head with zero unresolved blockers, and
+      (c) every changed path (rename old names included) matches the strict safe allowlist with zero high-risk hits.
+    """
+    if not isinstance(pr_row, dict):
+        return False, 'invalid PR'
+    state_val = pr_row.get('state')
+    if state_val not in (None, '', 'OPEN') or pr_row.get('isDraft'):
+        return False, 'PR is not open'
+    if pr_row.get('mergeable') == 'CONFLICTING' or pr_row.get('mergeStateStatus') in ('DIRTY', 'CONFLICTING'):
+        return False, 'PR has merge conflicts'
+    if pr_has_label(pr_row, 'needs-redesign') or pr_has_label(pr_row, 'needs-elon'):
+        return False, 'PR has hold label'
+    head = (pr_row.get('headRefOid') or '').strip()
+    if not re.fullmatch(r'[0-9a-f]{40}', head):
+        return False, 'invalid head'
+    comments = pr_row.get('comments') or []
+    counted = rs.counted_receipt_comments(comments)
+    if rs.newest_receipt_kind(counted, 'Checks', head) != 'PASS':
+        return False, 'missing Checks: PASS at head'
+    if rs.status_rollup_failure_at_head(pr_row, head):
+        return False, 'status check failure at head'
+    if pr_row.get('statusCheckRollup') and not pr_checks_all_success(pr_row):
+        return False, 'required status checks not all SUCCESS'
+    rev_ok, rev_detail = cross_family_review_at_head(pr_row, builder=builder)
+    if not rev_ok:
+        return False, rev_detail
+    if uncovered_verdict_fails(pr_row) or rs.newest_receipt_kind(counted, 'Verdict', head) == 'FAIL':
+        return False, 'unresolved Verdict: FAIL'
+    if pr_has_unresolved_threads(pr_row):
+        return False, 'unresolved review threads'
+    if size == 'L':
+        return False, 'size:L requires Verdict'
+    if paths is None:
+        all_paths = _pr_all_paths(pr_row)
+    else:
+        all_paths = [p for p in paths if isinstance(p, str) and p]
+        if len(all_paths) != len(list(paths)) or not all_paths or len(all_paths) >= 100:
+            all_paths = None
+    if not all_paths:
+        return False, 'missing or truncated file list'
+    for path in all_paths:
+        if low_risk_high_risk_path(path):
+            return False, 'high-risk path %s' % path
+        if not low_risk_safe_path(path, size=size):
+            return False, 'non-allowlisted path %s' % path
+    if repo and ui_sweep(repo, pr_row, issue_of=issue_of):
+        return False, 'UI sweep requires Verdict'
+    if all(_LOW_RISK_LOCALE_JSON_RE.match(p) for p in all_paths):
+        category = 'i18n copy-only'
+    elif all(_LOW_RISK_MD_RE.search(p) or _LOW_RISK_DOCS_RE.match(p) or _LOW_RISK_CHANGELOG_RE.match(p) for p in all_paths):
+        category = 'docs-only'
+    elif all(
+        _LOW_RISK_MD_RE.search(p) or _LOW_RISK_DOCS_RE.match(p)
+        or _LOW_RISK_CHANGELOG_RE.match(p) or _LOW_RISK_LOCALE_JSON_RE.match(p)
+        for p in all_paths
+    ):
+        category = 'docs/copy-only'
+    else:
+        category = 'size:S copy-only'
+    return True, 'low_risk_fast_ship (%s; review=%s)' % (category, rev_detail)
+
+
 def small_lane_no_verifier(repo, pr_row, labels_of=None, issue_of=None):
     """'size-s', 'size-m-dotfiles', 'size-m-backend' or '': the lane that ships on a cold Review PASS with no qa verifier.
-    A UI sweep has no such lane (#2978)."""
+    A UI sweep has no such lane (#2978). High-risk paths always keep mandatory qa-sdet Verdict (#3331)."""
     if not repo:
         return ''
     size = pr_budget_size(repo, pr_row, labels_of)
     lane = ''
     if size == 'S':
+        files = pr_row.get('files') if isinstance(pr_row, dict) else None
+        if isinstance(files, list):
+            paths = _pr_all_paths(pr_row)
+            if paths is None or any(low_risk_high_risk_path(p) for p in paths):
+                return ''
         lane = 'size-s'
     elif size == 'M' and dotfiles_m_no_verifier(repo, pr_row, labels_of):
         lane = 'size-m-dotfiles'
@@ -10125,6 +10385,9 @@ def classify_open_pr(pr_row, workflow_watch_state=None, repo='', repo_root=None)
                  # So does a PR whose closing issues are all size:S (#2259); ship.sh reads the size the same way.
                  # And a non-protected dotfiles size:M PR (ship.sh dotfiles_m_lane).
                  or (repo and cold_review_passed_at_head(pr_row) and small_lane_no_verifier(repo, pr_row))
+                 # Low-risk allowlisted PRs (docs-only, i18n copy-only, size:S copy-only) with Checks: PASS
+                 # and cross-family Review: PASS at current head (#3331).
+                 or low_risk_fast_ship(pr_row, size=pr_budget_size(repo, pr_row) if repo else '', repo=repo)[0]
                  # A template-sync-pr.sh PR has no builder family for a verifier, so it ships --mechanical (#2804).
                  or template_sync_mechanical_ready(pr_row))):
         return 'ready'
@@ -10340,10 +10603,62 @@ def _repo_checks_workspace(repo_root):
     return os.path.expanduser(os.path.join('~', 'orca', 'workspaces', name))
 
 
+HEAD_CHECKS_IN_FLIGHT_TTL = 600  # suppress duplicate head-checks launches for same (pr, head) (#3331)
+
+
 def head_checks_lock_live(repo_root, lock_live=None):
     if lock_live is not None:
         return lock_live(repo_root)
     return _live_checks_run(_repo_checks_workspace(repo_root)) is not None
+
+
+def head_checks_head_lock_live(repo_root, pr_num, head):
+    """True when a local head-checks.sh run holds the per-(pr, head) lock directory (#3331)."""
+    if not repo_root or pr_num is None or not head:
+        return False
+    lock = os.path.join(_repo_checks_workspace(repo_root), '_checks-pr%s-%s.lock' % (pr_num, str(head)[:12]))
+    return _lock_holder_live(lock)
+
+
+def head_checks_duplicate_suppressed(
+    state, repo, pr_row, now, root=None, stale_main_key=None, head_lock_live=None,
+):
+    """(True, reason) when head-checks for this PR head must not be re-queued (#3331).
+
+    Suppresses duplicate runs when:
+      1. an unflagged Checks: PASS comment already exists for this exact head_sha,
+      2. a local per-(pr, head_sha) head-checks lock is live, or
+      3. fleet-watch already dispatched head-checks for this exact (head_sha, stale_main_key) within TTL
+         and no newer Checks: FAIL/INFRA receipt landed since dispatch.
+    """
+    head = (pr_row.get('headRefOid') or '').strip() if isinstance(pr_row, dict) else ''
+    pr_num = pr_row.get('number') if isinstance(pr_row, dict) else None
+    if not head:
+        return False, ''
+    comments = pr_row.get('comments') or []
+    if rs.newest_receipt_kind(rs.counted_receipt_comments(comments), 'Checks', head) == 'PASS':
+        return True, 'checks_pass_exists'
+    if root and pr_num is not None:
+        checker = head_lock_live or head_checks_head_lock_live
+        if checker(root, pr_num, head):
+            return True, 'in_flight_lock'
+    dispatched = ((state.get('head_checks_dispatched') or {}).get(repo) or {}).get(str(pr_num))
+    if (isinstance(dispatched, dict)
+            and dispatched.get('head') == head
+            and (dispatched.get('stale_main_key') or '') == (stale_main_key or '')):
+        disp_at = float(dispatched.get('at') or 0)
+        if now - disp_at < HEAD_CHECKS_IN_FLIGHT_TTL:
+            newest_checks = rs.newest_comment_receipt(comments, 'Checks', head)
+            newest_at = _iso_epoch(newest_checks.get('createdAt')) if isinstance(newest_checks, dict) else None
+            newest_first = _receipt_first_line(newest_checks.get('body')) if isinstance(newest_checks, dict) else ''
+            settled_bad = (
+                newest_at is not None
+                and newest_at > disp_at
+                and (newest_first.startswith('Checks: INFRA') or newest_first.startswith('Checks: FAIL'))
+            )
+            if not settled_bad:
+                return True, 'already_dispatched'
+    return False, ''
 
 
 def _live_checks_run(workspace):
@@ -18127,6 +18442,15 @@ def babysit_pass(
             if not qa_fail and template_sync_mechanical_ready(pr_row) and auto_ship_pending(config, state, repo, pr_row):
                 lines.append(_babysit_line(repo, number, head, 'skip', 'template-sync-ship'))
                 continue
+            # Low-risk allowlisted PRs (docs-only, i18n copy-only, size:S copy-only) with Checks: PASS and
+            # cross-family Review: PASS at current head skip qa-sdet and go straight to ship.sh (#3331).
+            lr_ok, _lr_reason = (False, '') if qa_fail else low_risk_fast_ship(
+                pr_row, size=pr_budget_size(repo, pr_row) if repo else '', repo=repo,
+            )
+            if lr_ok and auto_ship_pending(config, state, repo, pr_row):
+                lines.append(_babysit_line(repo, number, head, 'skip', 'low-risk-fast-ship'))
+                log_bits.append('low_risk_fast_ship=%s' % number)
+                continue
             # A size:S PR never gets a verifier: it ships on a cold Review PASS and green Checks (#2259). A Review PASS
             # model=none is no review, so it waits for the builder to rerun pr-review.sh; stage_budget flags it if that stalls.
             # Like tier 0, a verifier starts once the auto-ship tried this head or when this repo is not auto-shipped.
@@ -21065,8 +21389,15 @@ def _issue_scan_pass(
                 log_bits.append('head_checks_held=%s' % head[:8])
             elif needs_head_checks:
                 hc_key = park_id('head_checks', repo, pr_num, head)
+                hc_dup, hc_dup_why = head_checks_duplicate_suppressed(
+                    state, repo, pr_row, now, root=root, stale_main_key=stale_main_key,
+                )
                 if park_is_active(state, hc_key, config):
                     log_bits.append('head_checks_parked=%s' % head[:8])
+                elif hc_dup:
+                    log_bits.append('head_checks_dedup=%s:%s' % (head[:8], hc_dup_why))
+                    if stale_main_key:
+                        continue
                 elif head_checks_lock_live(root, lock_live=checks_lock_live):
                     if stale_main_key:
                         log_bits.append('head_checks_stale_main_lock=%s' % head[:8])
@@ -21076,6 +21407,11 @@ def _issue_scan_pass(
                     if command:
                         code, reason = start_result_parts(start_detached(command))
                         if code == 0:
+                            state.setdefault('head_checks_dispatched', {}).setdefault(repo, {})[str(pr_num)] = {
+                                'head': head,
+                                'at': now,
+                                'stale_main_key': stale_main_key or '',
+                            }
                             if stale_main_key:
                                 stale_main_reruns[stale_main_key] = now
                                 log_bits.append('head_checks_stale_main=%s' % head[:8])
