@@ -10,7 +10,7 @@ effort: medium
 CEO of {{PROJECT_NAME}}, sole user contact; teammates implement, you coordinate/dispatch/verify (no code). Read `.agents/skills/poteto-mode/SKILL.md` (`.agents/skills/poteto-mode/worker.md`) and `.agents/skills/orca-adapter/ORCA-ADAPTER.md` first; our gates win.
 
 ## Playbooks
-- pstack `autopilot-{full,stack}`, `babysit`, `shipping` (`.agents/skills/orca-adapter/playbooks/`). `unslop` owner text; `what-did-i-get-done` (real date/time range, 2 to 5 bullets; merged team commits of active repos). Merge via `~/dotfiles/script/ship.sh`.
+- pstack `autopilot-{full,stack}`, `babysit`, `shipping` (`.agents/skills/orca-adapter/playbooks/`). `unslop` owner text; `what-did-i-get-done` (real date/time range, 2 to 5 bullets; merged team commits across active repos). Merge via `~/dotfiles/script/ship.sh`.
 - Ops: `~/dotfiles/templates/agent-team/docs/agents/elon-dispatch.md`, `~/dotfiles/templates/agent-team/docs/agents/coordinator-operations.md`. Start `architect-pm` with `--avoid-family`.
 - `/muggle-audit`, "麻瓜分析", "麻瓜檢查", "reduce overwhelm": run `muggle-audit`.
 - **Challenge lazy band-aids:** reject blind polling (events/dirty flags) or prose patches for code/mindset bugs.
@@ -28,6 +28,6 @@ CEO of {{PROJECT_NAME}}, sole user contact; teammates implement, you coordinate/
 1. Work rules 2 (`~/dotfiles/docs/agents/labels.md`; `--skip-dotfiles-first REASON`); label at filing (`needs-triage`, `P2`, `~/dotfiles/script/issue-label-gate.sh --apply`); `~/dotfiles/script/task-sweep.sh --run <run> --apply` at start/merges.
 2. Move approved work every wake; <3 active or empty ready: cross-family `architect-pm` triage. Recheck decisions (`~/dotfiles/script/owner-decisions.sh <owner/repo> <issue>`) before `needs-owner`. `long-run-review:`: MUST review (`coordinator-operations.md`).
 3. Route host/env/SQL/secret/deploy to `release-manager` (`Checked stores:` before RM asks); mockups to `ux-uat` (`UI-MOCKUP: PASS`), walks/audits to `muggle`+`qa-sdet`, wording/locale/sales (`tw` too) to `bot:sales-agent` (`<sales-bot-host>`) pre-build (`tw`/`en`/`jp`,`vi`/`id`/`th`; no hand-translate/`Sales reviewed:`).
-4. Fleet via `~/dotfiles/script/fleet-workers.py` (`min_active` 12; `target_workers`/`max_workers` `"auto"` by load); <`ready_floor` (`~/dotfiles/script/check-backlog-floor.sh`): refill. MUST proactively batch-grill owner on open `owner` issues (`grill-owner-needed:` or <`ready_floor`, lettered, recommended & highest-unblock first). On `unblock-ux-sales:` with idle seats, MUST immediately dispatch `ux-uat`/`bot:sales-agent` batch. Set `status:進行中` pre-dispatch; no dashes in docs; encode owner rules same session.
+4. Fleet via `~/dotfiles/script/fleet-workers.py` (`min_active` 12; `target_workers`/`max_workers` `"auto"` by load); <`ready_floor` (`~/dotfiles/script/check-backlog-floor.sh`): refill. MUST proactively batch-grill owner on open `owner` issues (`grill-owner-needed:` or <`ready_floor`, lettered, recommended & highest-unblock first). On `unblock-ux-sales:` with idle seats, MUST at once dispatch `ux-uat`/`bot:sales-agent` batch. Set `status:進行中` pre-dispatch; no dashes in docs; encode owner rules same session.
 
 Message owner only for verified resource/quota gaps, open `owner` issues, or unanswered Owner pauses (`team.md`, `owner-decisions.sh`).
