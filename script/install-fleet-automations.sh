@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install Orca automations: fleet-watch (5 min), wrap-up-daily (worktree and disk cleanup, twice a day at 10:00 and 22:00),
-# board-sweep (hourly), sync drift (daily), fleet-health-daily (04:00 and 16:00), team-audit-daily (06:30), team-audit-weekly (Monday 07:00) and weekly-update (Monday). wrap-up-daily is enabled on every Orca host;
+# board-sweep (hourly), sync drift (daily), fleet-health-daily (04:00 and 16:00), team-audit-daily (06:30), team-audit-weekly (Monday 07:00), self-regression-bottleneck (every 2 hours) and weekly-update (Monday). wrap-up-daily is enabled on every Orca host;
 # the rest are enabled only on the coordinator in agent-state/coordinator.conf. The old 10 minute wrap-up-scheduled
 # round is no longer installed, and --install removes it from a host that still has it (owner decision 2026-11-23, #1533).
 # On macOS it also manages OS-native LaunchAgents for tiered fleet health (fast 5m, medium 60m, deep 04:00) on the
@@ -521,6 +521,8 @@ TEAM_AUDIT_WEEKLY_LOG=${TEAM_AUDIT_WEEKLY_LOG:-$HOME/.local/state/agent-team/tea
 SYNC_DRIFT_PRECHECK_TIMEOUT=${SYNC_DRIFT_PRECHECK_TIMEOUT:-300}
 TEAM_AUDIT_DAILY_PRECHECK_TIMEOUT=${TEAM_AUDIT_DAILY_PRECHECK_TIMEOUT:-600}
 TEAM_AUDIT_WEEKLY_PRECHECK_TIMEOUT=${TEAM_AUDIT_WEEKLY_PRECHECK_TIMEOUT:-600}
+SELF_REGRESSION_BOTTLENECK_LOG=${SELF_REGRESSION_BOTTLENECK_LOG:-$HOME/.local/state/agent-team/self-regression-bottleneck.log}
+SELF_REGRESSION_BOTTLENECK_PRECHECK_TIMEOUT=${SELF_REGRESSION_BOTTLENECK_PRECHECK_TIMEOUT:-120}
 WEEKLY_UPDATE_LOG=${WEEKLY_UPDATE_LOG:-$HOME/.local/state/agent-team/weekly-update.log}
 WEEKLY_UPDATE_PRECHECK_TIMEOUT=${WEEKLY_UPDATE_PRECHECK_TIMEOUT:-600}  # Orca caps a precheck at 600 s
 FLEET_TOOLCHAIN_LOG=${FLEET_TOOLCHAIN_LOG:-$HOME/.local/state/agent-team/fleet-toolchain.log}
@@ -539,7 +541,7 @@ BOARD_SWEEP_PRECHECK_TIMEOUT=${BOARD_SWEEP_PRECHECK_TIMEOUT:-600}  # above the t
 STAGING_DAILY_LOG=${STAGING_DAILY_LOG:-$HOME/.local/state/agent-team/staging-daily.log}
 STAGING_DAILY_PRECHECK_TIMEOUT=${STAGING_DAILY_PRECHECK_TIMEOUT:-300}
 FLEET_STAGING_DAILY_TIMEZONE=${FLEET_STAGING_DAILY_TIMEZONE:-Asia/Taipei}
-FLEET_AUTOMATION_NAMES='fleet-watch wrap-up-daily board-sweep sync-team-skills-drift fleet-health-daily team-audit-daily team-audit-weekly weekly-update fleet-toolchain daily-program-1900'
+FLEET_AUTOMATION_NAMES='fleet-watch wrap-up-daily board-sweep sync-team-skills-drift fleet-health-daily team-audit-daily team-audit-weekly self-regression-bottleneck weekly-update fleet-toolchain daily-program-1900'
 
 precheck_path() {
   automation_tool_path
@@ -642,6 +644,18 @@ team_audit_daily_precheck() {
 team_audit_weekly_precheck() {
   automation_wrap team-audit-weekly "$TEAM_AUDIT_WEEKLY_LOG" \
     env "DOTFILES=$DOTFILES_DIR" "TEAM_AUDIT_WEEKLY_LOG=$TEAM_AUDIT_WEEKLY_LOG" bash "$DOTFILES_DIR/script/automation-precheck-team-audit-weekly.sh"
+}
+
+self_regression_bottleneck_precheck() {
+  # The schedule shell is bare: name the orca CLI and fleet-watch config so alerts reach the coordinator run.
+  # Redirect stdin from /dev/null so non-TTY runs never block. Allowlist only escalation=none|deduped|sent
+  # and fail non-zero on missing config, missing/other escalation status, or bottlenecks=unknown even when exit is 0.
+  # shellcheck disable=SC2016 # Expanded inside the nested bash -c command.
+  local inner='cfg=${FLEET_WATCH_CONFIG:-}; if [ -z "$cfg" ] || [ ! -r "$cfg" ]; then echo "self-regression-bottleneck: missing or unreadable FLEET_WATCH_CONFIG: ${cfg:-<unset>}" >&2; exit 2; fi; out=$(python3 "$BRIEF_SCRIPT" --bottleneck-check </dev/null 2>&1); rc=$?; [ -z "$out" ] || printf "%s\n" "$out"; if [ "$rc" -ne 0 ]; then exit "$rc"; fi; esc=""; case "$out" in *escalation=*) esc=${out##*escalation=}; esc=${esc%%[[:space:]]*} ;; esac; fail_reason=""; case "$esc" in none|deduped|sent) ;; "") fail_reason="missing escalation status" ;; *) fail_reason="escalation=$esc" ;; esac; case "$out" in *bottlenecks=unknown*) fail_reason="${fail_reason:+$fail_reason }bottlenecks=unknown" ;; esac; if [ -n "$fail_reason" ]; then echo "self-regression-bottleneck: $fail_reason" >&2; exit 2; fi'
+  automation_wrap self-regression-bottleneck "$SELF_REGRESSION_BOTTLENECK_LOG" \
+    env "ORCA_CLI_COMMAND=$orca_cli" "FLEET_WATCH_CONFIG=$FLEET_WATCH_CONFIG" \
+    "BRIEF_SCRIPT=$DOTFILES_DIR/script/self-regression-daily-brief.py" \
+    bash -c "$inner"
 }
 
 weekly_update_precheck() {
@@ -904,6 +918,8 @@ case "$action" in
     [ "$enabled" = 1 ] && team_audit_enabled=keep:1
     ensure_automation team-audit-daily '30 6 * * *' "$(team_audit_daily_precheck)" "$TEAM_AUDIT_DAILY_PRECHECK_TIMEOUT" "$team_audit_enabled"
     ensure_automation team-audit-weekly '0 7 * * 1' "$(team_audit_weekly_precheck)" "$TEAM_AUDIT_WEEKLY_PRECHECK_TIMEOUT" "$team_audit_enabled"
+    # Owner-approved 2026-12-30 (#3362, #3352): scan P0 bottlenecks every 2 hours on the coordinator.
+    ensure_automation self-regression-bottleneck '0 */2 * * *' "$(self_regression_bottleneck_precheck)" "$SELF_REGRESSION_BOTTLENECK_PRECHECK_TIMEOUT" "$team_audit_enabled"
     ensure_automation weekly-update '0 8 * * 1' "$(weekly_update_precheck)" "$WEEKLY_UPDATE_PRECHECK_TIMEOUT" keep
     ensure_automation fleet-toolchain '0 5 * * *' "$(fleet_toolchain_precheck)" "$FLEET_TOOLCHAIN_PRECHECK_TIMEOUT" "$enabled"
     # Renamed from staging-daily-1900 (#834); drop the old entry when a host still has it.
