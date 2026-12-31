@@ -101,14 +101,14 @@ class BacklogSweep(unittest.TestCase):
         for part in ('gh issue list --state open', 'issue-label-gate.sh --apply',
                      'unstarted `size:S` or copy only issues that share a file into one issue',
                      'Never add `Blocked by` or `blocked` for a file overlap alone',
-                     'at least 15 `ready-for-agent` issues that can run side by side',
+                     'at least 12 `ready-for-agent` issues that can run side by side',
                      'Close a `tracking` parent epic when every child is closed'):
             self.assertIn(part, text)
 
     def test_the_brief_refills_from_three_sources_up_to_the_target_behind_both_checks(self):  # #2943, #3037, #3337
         self.run_pass()
         text = self.brief()
-        for part in ('Ready supply is 0', 'under the floor of 15', 'The target is 24', 'at most 24 tickets',
+        for part in ('Ready supply is 0', 'under the floor of 12', 'The target is 24', 'at most 24 tickets',
                      '5 to 6 groups', 'share that one limit of 24'):
             self.assertIn(part, text)
         self.assertNotIn('{', text)
@@ -127,16 +127,16 @@ class BacklogSweep(unittest.TestCase):
             self.assertIn(part, slice_parents)
         self.assertIn('Refill: nothing left', text)
 
-    def test_the_brief_target_never_ends_under_a_raised_floor(self):  # #2943
+    def test_the_brief_target_never_ends_under_a_raised_floor(self):  # #2943, #3340
         self.assertIn('at most 13 tickets', fw.backlog_sweep_brief({}, 11))
-        self.assertIn('The target is 30, so make at most 28 tickets', fw.backlog_sweep_brief({'work_order': {'backlog_floor': 30}}, 2))
+        self.assertIn('The target is 30, so make at most 28 tickets', fw.backlog_sweep_brief({'work_order': {'ready_floor': 20, 'min_active': 10}}, 2))
 
-    def test_the_target_is_configurable_and_a_bad_one_keeps_the_default(self):  # #3037
-        self.assertIn('The target is 40, so make at most 38 tickets', fw.backlog_sweep_brief({'issue_scan': {'backlog_refill_target': 40}}, 2))
-        for bad in (True, False, 0, -1, '30', 30.0, None):
-            with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertIn('The target is 24,', fw.backlog_sweep_brief({'issue_scan': {'backlog_refill_target': bad}}, 2))
-                self.assertIn('issue_scan: backlog_refill_target=%r is not a positive integer' % (bad,), err.getvalue())
+    def test_the_target_is_configurable_and_a_bad_one_keeps_the_default(self):  # #3037, #3340
+        self.assertIn('The target is 36, so make at most 34 tickets', fw.backlog_sweep_brief({'work_order': {'ready_floor': 24, 'min_active': 12}}, 2))
+        fw._WORK_ORDER_WARNED.clear()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIn('The target is 24,', fw.backlog_sweep_brief({'work_order': {}, 'issue_scan': {'backlog_refill_target': 40}}, 2))
+            self.assertIn('ready_floor', err.getvalue())
 
     def test_no_pick_starts_nothing_and_counts_no_failure(self):
         for pick in (None, {'selected': None, 'candidates': []}):

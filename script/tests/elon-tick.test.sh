@@ -68,7 +68,7 @@ reset() {
   rm -rf "$FX"; mkdir -p "$FX/root/.claude/bin"
   export FX
   cat > "$FX/config.json" <<EOF
-{"pr_watch":{"repos":["o/proj","o/dot"]},"repo_roots":{"o/proj":"$FX/root"},"work_order":{"target_workers":1,"backlog_floor":0}}
+{"pr_watch":{"repos":["o/proj","o/dot"]},"repo_roots":{"o/proj":"$FX/root"},"work_order":{"target_workers":1,"ready_floor":0}}
 EOF
   mkdir -p "$FX/home/.local/state/agent-team"
   heavy_state "$now" '{}' '[]'
@@ -459,8 +459,8 @@ tick
 [[ $out != *'[W3]'* ]] || fail 'W3 work_order null prints no underfill'
 tests=$((tests + 1))
 
-# #2920: fewer than fifteen (#3037, #3273) unblocked ready issues across the repos prints backlog_floor_low, even with every seat filled.
-floor_on() { reset; sed -i.bak 's/,"backlog_floor":0//' "$FX/config.json"; }
+# #2920, #3340: fewer than twelve (work_order.ready_floor default) unblocked ready issues across the repos prints backlog_floor_low, even with every seat filled.
+floor_on() { reset; sed -i.bak 's/,"ready_floor":0//' "$FX/config.json"; }
 supply() { # <repo file> <count> <extra labels json> [body] [first number]: append ready-for-agent issues to a repo's list
   python3 - "$FX/gh-issue-$1.json" "$2" "$3" "${4:-}" "${5:-100}" <<'PY'
 import json, os, sys
@@ -472,27 +472,27 @@ for n in range(first, first + count):
 json.dump(rows, open(path, 'w'))
 PY
 }
-floor_on; supply o_proj 8 '[]'; supply o_dot 7 '[]'
+floor_on; supply o_proj 6 '[]'; supply o_dot 6 '[]'
 tick
-[[ $out == "OK nothing to do" ]] || fail 'W3 fifteen ready issues across two repos meet the floor'
+[[ $out == "OK nothing to do" ]] || fail 'W3 twelve ready issues across two repos meet the floor'
 tests=$((tests + 1))
-# #3259: fifteen ready issues sharing one allowed file count as 1 non-overlapping issue.
-floor_on; supply o_proj 15 '[]' $'## Allowed files\n- src/shared.sh\n'
-expect 'W3 fifteen overlapping ready issues count as one' '[W3] backlog_floor_low: ready_supply=1 floor=15'
-floor_on; supply o_proj 7 '[]'; supply o_dot 7 '[]'
-expect 'W3 fourteen ready issues are under the floor' '[W3] backlog_floor_low: ready_supply=14 floor=15'
+# #3259: twelve ready issues sharing one allowed file count as 1 non-overlapping issue.
+floor_on; supply o_proj 12 '[]' $'## Allowed files\n- src/shared.sh\n'
+expect 'W3 twelve overlapping ready issues count as one' '[W3] backlog_floor_low: ready_supply=1 floor=12'
+floor_on; supply o_proj 6 '[]'; supply o_dot 5 '[]'
+expect 'W3 eleven ready issues are under the floor' '[W3] backlog_floor_low: ready_supply=11 floor=12'
 for label in blocked ready-for-human needs-triage status:進行中; do
-  floor_on; supply o_proj 2 '[]'; supply o_proj 15 "[\"$label\"]" '' 200
-  expect "W3 fifteen $label issues do not count" '[W3] backlog_floor_low: ready_supply=2 floor=15'
+  floor_on; supply o_proj 2 '[]'; supply o_proj 12 "[\"$label\"]" '' 200
+  expect "W3 twelve $label issues do not count" '[W3] backlog_floor_low: ready_supply=2 floor=12'
 done
 # Issue 40 is open, 999 is not, so only the first blocker holds.
-floor_on; supply o_proj 2 '[]'; supply o_proj 15 '[]' 'Blocked by #40' 200
-expect 'W3 an open blocker does not count' '[W3] backlog_floor_low: ready_supply=2 floor=15'
-floor_on; supply o_proj 15 '[]' 'Blocked by #999'
+floor_on; supply o_proj 2 '[]'; supply o_proj 12 '[]' 'Blocked by #40' 200
+expect 'W3 an open blocker does not count' '[W3] backlog_floor_low: ready_supply=2 floor=12'
+floor_on; supply o_proj 12 '[]' 'Blocked by #999'
 tick
 [[ $out == "OK nothing to do" ]] || fail 'W3 a closed blocker counts as ready'
 tests=$((tests + 1))
-floor_on; sed -i.bak 's/"target_workers":1/"target_workers":1,"backlog_floor":2/' "$FX/config.json"; supply o_proj 2 '[]'
+floor_on; sed -i.bak 's/"target_workers":1/"target_workers":1,"ready_floor":2/' "$FX/config.json"; supply o_proj 2 '[]'
 tick
 [[ $out == "OK nothing to do" ]] || fail 'W3 the configured floor wins over the default'
 tests=$((tests + 1))
@@ -607,7 +607,7 @@ merge='ACTION [W4] owner merge: mingster/dotfiles#50 ready to merge'
 # dot_orphan <repo> <draft> <comments json> <checks json> [head]: orphan PR #50 lives in <repo>, with this gh pr view detail.
 dot_orphan() {
   orphan
-  printf '{"pr_watch":{"repos":["%s"]},"repo_roots":{},"work_order":{"target_workers":1,"backlog_floor":0}}' "$1" > "$FX/config.json"
+  printf '{"pr_watch":{"repos":["%s"]},"repo_roots":{},"work_order":{"target_workers":1,"ready_floor":0}}' "$1" > "$FX/config.json"
   mv "$FX/gh-pr-o_proj.json" "$FX/gh-pr-${1//\//_}.json"
   printf '{"files":[{"path":"script/x.sh"}],"isDraft":%s,"createdAt":"2026-12-02T01:00:00Z","headRefOid":"%s","comments":%s,"statusCheckRollup":%s}' \
     "$2" "${5:-$H}" "$3" "$4" > "$FX/gh-view-${1//\//_}-50.json"

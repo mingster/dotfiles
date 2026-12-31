@@ -94,6 +94,10 @@ def _issue_state():
     return _sibling('issue_state', 'issue_state.py')
 
 
+def _overlap_paths():
+    return _sibling('overlap_paths', 'lib/overlap_paths.py')
+
+
 def _record_start():
     return _sibling('record_start', 'record-start.py')
 
@@ -8987,10 +8991,7 @@ _LOCALE_TEST_NAME_RE = re.compile(r'(?:^|[/._-])(?:i18n|locales?|sync-(?:ios|and
 
 
 def _norm_allowed_path(path):
-    norm = str(path or '').strip()
-    while norm.startswith('./'):
-        norm = norm[2:]
-    return norm
+    return _overlap_paths().norm_allowed_path(path)
 
 
 def _is_locale_catalog_path(path):
@@ -9166,79 +9167,22 @@ def is_builder_scan_role(role):
     return role in _BUILDER_ROLES
 
 
-_ALLOWED_START_RE = re.compile(r'^(?:## Allowed files\b|(?:\*\*Allowed files:\*\*|Allowed files:)(.*))', re.I)
-_ALLOWED_STOP_RE = re.compile(r'^(?:#|(?:- )?\*\*[^*]+:\*\*|[A-Z][A-Za-z -]*: )')
-_ALLOWED_VIA_NOTE_RE = re.compile(r'\(\s*via\b[^)]*\)', re.I)
-_BRACE_GROUP_RE = re.compile(r'\{([^{},]+(?:,[^{},]+)+)\}')
-
-
 def _split_allowed_tokens(line):
-    """Split an Allowed files line on whitespace and top-level commas while preserving `{a,b}` brace lists."""
-    tokens, buf, depth = [], [], 0
-    for ch in line:
-        if ch == '{':
-            depth += 1
-            buf.append(ch)
-        elif ch == '}' and depth > 0:
-            depth -= 1
-            buf.append(ch)
-        elif ch.isspace() or (ch == ',' and depth == 0):
-            if buf:
-                tokens.append(''.join(buf))
-                buf = []
-        else:
-            buf.append(ch)
-    if buf:
-        tokens.append(''.join(buf))
-    return tokens
+    return _overlap_paths().split_allowed_tokens(line)
 
 
 def _expand_brace_path(path, limit=64):
-    """Expand simple `{a,b}` brace lists in a path; leave malformed or huge expansions unchanged."""
-    if '{' not in path:
-        return [path]
-    results = [path]
-    while True:
-        expanded = []
-        changed = False
-        for item in results:
-            match = _BRACE_GROUP_RE.search(item)
-            if not match:
-                expanded.append(item)
-                continue
-            changed = True
-            prefix, suffix = item[:match.start()], item[match.end():]
-            for option in match.group(1).split(','):
-                expanded.append(prefix + option.strip() + suffix)
-                if len(expanded) > limit:
-                    return [path]
-        results = expanded
-        if not changed:
-            return results
+    return _overlap_paths().expand_brace_path(path, limit=limit)
 
 
 def issue_scan_allowed_paths(issue):
     """The path-like names under `## Allowed files` or an `Allowed files:` label, of the brief, else of the body.
-    Reads the forms brief-lint.sh and check-issue-overlap.sh accept, expanding `{a,b}` locale lists (#3327)."""
+    Reads the forms brief-lint.sh and check-issue-overlap.sh accept, expanding `{a,b}` locale lists (#3327, #3340)."""
+    op = _overlap_paths()
     for text in (issue_scan_brief_text(issue), issue.get('body') or ''):
-        paths, inside = [], False
-        for line in re.sub(r'^```.*?^```', '', text, flags=re.M | re.S).splitlines():
-            start = _ALLOWED_START_RE.match(line)
-            if start:
-                inside, line = True, start.group(1) or ''
-            elif _ALLOWED_STOP_RE.match(line):
-                inside = False
-            if inside:
-                cleaned_line = _ALLOWED_VIA_NOTE_RE.sub('', line)
-                for word in _split_allowed_tokens(cleaned_line):
-                    raw_name = word.lstrip('-*([`"\'').rstrip('.,;:)]`"\'')
-                    if not raw_name or raw_name == 'N/A':
-                        continue
-                    for name in _expand_brace_path(raw_name):
-                        if name != 'N/A' and re.search(r'/|\.[A-Za-z0-9]+$', name):
-                            paths.append(name)
+        paths = op.extract_allowed_paths(text)
         if paths:
-            return list(dict.fromkeys(paths))
+            return paths
     return []
 
 
@@ -10838,84 +10782,20 @@ def overlap_hold(state, repo, row, pr_rows):
 
 
 def _seg_globs_meet(p, q):
-    """True when some segment string matches both single-segment globs p and q (`*` and `?`)."""
-    if p == q:
-        return True
-    if '*' not in p and '?' not in p and '*' not in q and '?' not in q:
-        return False
-    m, n = len(p), len(q)
-    memo = {}
-
-    def dp(i, j):
-        key = (i, j)
-        if key in memo:
-            return memo[key]
-        if i == m and j == n:
-            res = True
-        elif i < m and p[i] == '*':
-            res = dp(i + 1, j) or (j < n and (dp(i, j + 1) or dp(i + 1, j + 1)))
-        elif j < n and q[j] == '*':
-            res = dp(i, j + 1) or (i < m and (dp(i + 1, j) or dp(i + 1, j + 1)))
-        elif i < m and j < n and (p[i] == q[j] or p[i] == '?' or q[j] == '?'):
-            res = dp(i + 1, j + 1)
-        else:
-            res = False
-        memo[key] = res
-        return res
-
-    return dp(0, 0)
+    return _overlap_paths().seg_globs_meet(p, q)
 
 
 def _path_to_segments(path):
-    norm = _norm_allowed_path(path)
-    if not norm:
-        return []
-    is_dir = norm.endswith('/')
-    segs = [s for s in norm.rstrip('/').split('/') if s]
-    if is_dir:
-        segs.append('**')
-    elif segs and segs[-1] == '*':
-        segs[-1] = '**'
-    return segs
+    return _overlap_paths().path_to_segments(path)
 
 
 def _single_paths_meet(one, other):
-    segs_a = _path_to_segments(one)
-    segs_b = _path_to_segments(other)
-    if not segs_a or not segs_b:
-        return False
-    if segs_a == segs_b:
-        return True
-    m, n = len(segs_a), len(segs_b)
-    memo = {}
-
-    def dp(i, j):
-        key = (i, j)
-        if key in memo:
-            return memo[key]
-        if i == m and j == n:
-            res = True
-        elif i < m and segs_a[i] == '**':
-            res = dp(i + 1, j) or (j < n and (dp(i, j + 1) or dp(i + 1, j + 1)))
-        elif j < n and segs_b[j] == '**':
-            res = dp(i, j + 1) or (i < m and (dp(i + 1, j) or dp(i + 1, j + 1)))
-        elif i < m and j < n and _seg_globs_meet(segs_a[i], segs_b[j]):
-            res = dp(i + 1, j + 1)
-        else:
-            res = False
-        memo[key] = res
-        return res
-
-    return dp(0, 0)
+    return _overlap_paths().single_paths_meet(one, other)
 
 
 def _paths_meet(one, other):
-    """True when two allowed file entries (exact paths, `dir/`, `{a,b}`, or globs) can name the same file (#3327)."""
-    if not one or not other:
-        return False
-    expanded_one = _expand_brace_path(str(one))
-    expanded_other = _expand_brace_path(str(other))
-    return any(_single_paths_meet(a, b) for a in expanded_one for b in expanded_other)
+    """True when two allowed file entries (exact paths, `dir/`, `{a,b}`, or globs) can name the same file (#3327, #3340)."""
+    return _overlap_paths().paths_meet(one, other)
 
 
 _DEFAULT_OVERLAP_SHARED_PATHS = (
@@ -10928,46 +10808,64 @@ _DEFAULT_OVERLAP_SHARED_PATHS = (
 
 def _is_overlap_shared_path(path, config=None):
     """True when ``path`` matches a shared append-only glob (locales, changelog.d/, or overlap_shared_paths)."""
-    norm = str(path or '').strip()
-    while norm.startswith('./'):
-        norm = norm[2:]
-    globs = list(_DEFAULT_OVERLAP_SHARED_PATHS)
-    configured = config.get('overlap_shared_paths') if isinstance(config, dict) else None
-    if isinstance(configured, list):
-        globs.extend(str(g) for g in configured if isinstance(g, str) and g.strip())
-    for raw_glob in globs:
-        glob = raw_glob.strip()
-        while glob.startswith('./'):
-            glob = glob[2:]
-        if not glob:
-            continue
-        if fnmatch.fnmatchcase(norm, glob):
-            return True
-        if glob.endswith('/') and (fnmatch.fnmatchcase(norm, glob + '*') or fnmatch.fnmatchcase(norm, glob[:-1])):
-            return True
-    return False
+    return _overlap_paths().is_shared_path(path, config=config)
 
 
 def _paths_overlap_ignoring_shared(mine, theirs, config=None):
     """True when any non-placeholder, non-shared allowed file entry overlaps across two lists."""
-    for a in mine or ():
-        if not a or '<issue>' in a:
-            continue
-        if _is_overlap_shared_path(a, config):
-            continue
-        for b in theirs or ():
-            if not b or '<issue>' in b:
-                continue
-            if _is_overlap_shared_path(b, config):
-                continue
-            if _paths_meet(a, b):
-                return True
+    return _overlap_paths().paths_overlap_ignoring_shared(mine, theirs, config=config)
+
+
+def _claimed_issue_is_live(repo, claimed, workers=None, pr_rows=None, config=None, terminal_titles=None):
+    """True when a status:進行中 claim is backed by a live worker or an open PR (#3340)."""
+    num = claimed.get('number') if isinstance(claimed, dict) else None
+    if num is None:
+        return False
+    try:
+        num = int(num)
+    except (TypeError, ValueError):
+        return False
+    if pr_rows and open_pr_for_issue(pr_rows, num) is not None:
+        return True
+    if workers is None:
+        return True
+    repo_l = str(repo or '').lower()
+    repo_workers = [
+        w for w in workers
+        if isinstance(w, dict) and (w.get('_repo') or repo_for_worker(w, config) or repo).lower() == repo_l
+    ]
+    if issue_has_live_dispatch(repo_workers, num):
+        return True
+    if terminal_titles:
+        if num in live_terminal_issue_numbers(repo_workers, terminal_titles):
+            return True
     return False
 
 
-def cross_pass_overlap_blocker(repo, row, claimed_issues=None, pr_rows=None, config=None, is_fix_round=False):
+def filter_live_claimed_issues(
+    repo, claimed_issues, workers=None, pr_rows=None, config=None, inventory_ok=True, terminal_titles=None,
+):
+    """Keep only status:進行中 claims backed by a live worker or open PR; fail closed when worker list is unreadable (#3340)."""
+    if not claimed_issues:
+        return []
+    if not inventory_ok or workers is None:
+        return list(claimed_issues)
+    return [
+        row for row in claimed_issues
+        if isinstance(row, dict) and _claimed_issue_is_live(
+            repo, row, workers=workers, pr_rows=pr_rows, config=config, terminal_titles=terminal_titles,
+        )
+    ]
+
+
+def cross_pass_overlap_blocker(
+    repo, row, claimed_issues=None, pr_rows=None, config=None, is_fix_round=False,
+    workers=None, inventory_ok=True, terminal_titles=None,
+):
     """Return blocking issue/PR number if ``row``'s Allowed files overlap an active issue or open PR in ``repo``.
 
+    A status:進行中 claim counts as a lock only when backed by a live worker or an open PR; when ``workers`` is
+    None or ``inventory_ok`` is False (unreadable worker list), every claim counts (#3340).
     When ``is_fix_round`` is True, other failing PRs needing rework/fix-rounds are skipped so two failing PRs
     touching overlapping files never deadlock each other (#3279).
     """
@@ -10975,7 +10873,11 @@ def cross_pass_overlap_blocker(repo, row, claimed_issues=None, pr_rows=None, con
     if not mine:
         return None
     own_num = row.get('number')
-    for claimed in claimed_issues or ():
+    active_claimed = filter_live_claimed_issues(
+        repo, claimed_issues, workers=workers, pr_rows=pr_rows, config=config,
+        inventory_ok=inventory_ok, terminal_titles=terminal_titles,
+    )
+    for claimed in active_claimed:
         if not isinstance(claimed, dict):
             continue
         other_num = claimed.get('number')
@@ -11192,9 +11094,13 @@ def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=
 
 _BACKLOG_SWEEP_TITLE = '#0|architect-pm'  # a sweep has no issue, so it uses #0, the title triage starts with too
 _BACKLOG_REFILL_BRIEF = Path(__file__).resolve().parent.parent / 'templates/agent-team/docs/agents/backlog-refill-brief.md'
-_BACKLOG_SWEEP_INTERVAL = 1800
+_BACKLOG_SWEEP_INTERVAL = 600
 _BACKLOG_SWEEP_QUEUE_MAX = 3  # the trigger with work_order null or false, which has no floor
-BACKLOG_REFILL_TARGET = 24  # ready supply a refill works up to, above the 18 worker target so held issues leave enough (#3037)
+_REFILL_UNREAD_LABELS = frozenset(('needs-triage', 'tracking'))
+_REFILL_NON_UNREAD_HOLD_LABELS = frozenset((
+    'blocked', 'owner', 'deferred', 'ready-for-human', 'needs-elon', 'needs-redesign',
+    'ready-for-agent', ISSUE_CLAIM_LABEL,
+))
 _REFILL_NOTHING_LEFT_RE = re.compile(r'^\s*(?:[-*]\s+)?refill:\s*nothing left\b', re.I | re.M)
 _REFILL_NO_TRIAGE_RE = re.compile(
     r'\bno\s+(?:unblocked\s+|promotable\s+|eligible\s+|open\s+)?`?needs-triage`?\s+issues?\s+(?:left|remaining|to\s+promote|available)\b',
@@ -11362,30 +11268,94 @@ def _backlog_sweep_worker_matches(worker, dispatch_id):
     return title.startswith(_BACKLOG_SWEEP_TITLE) or name == 'backlog-architect-pm'
 
 
-def _is_live_backlog_refill_worker(worker, state=None):
+def _backlog_sweep_runs_map(state):
+    """Per-repo map of active refill runs (including any legacy single-entry issue_scan_backlog_sweep_run) (#3340)."""
+    runs = {}
+    if not isinstance(state, dict):
+        return runs
+    raw_runs = state.get('issue_scan_backlog_sweep_runs')
+    if isinstance(raw_runs, dict):
+        for r, entry in raw_runs.items():
+            if isinstance(entry, dict):
+                runs[str(r)] = entry
+    legacy = state.get('issue_scan_backlog_sweep_run')
+    if isinstance(legacy, dict):
+        r = str(legacy.get('repo') or '')
+        if r and r not in runs:
+            runs[r] = legacy
+        elif not r and '' not in runs:
+            runs[''] = legacy
+    return runs
+
+
+def _is_live_backlog_refill_worker(worker, state=None, repo=None, config=None):
     """True only for a live backlog-refill/triage PM (#0|architect-pm, backlog-architect-pm, or recorded refill
-    dispatch), never an unrelated audit/issue PM (#3280)."""
+    dispatch), never an unrelated audit/issue PM (#3280, #3340).
+
+    When ``repo`` is given, returns True only when the worker belongs to that repo (or has no repo identity
+    and no other repo claims its dispatch id)."""
     if not isinstance(worker, dict) or not worker_row_is_live(worker):
         return False
-    run = (state or {}).get('issue_scan_backlog_sweep_run')
-    run_did = str(run.get('dispatch_id') or '') if isinstance(run, dict) else ''
-    if run_did and _backlog_sweep_worker_matches(worker, run_did):
+    runs = _backlog_sweep_runs_map(state)
+    w_did = str(worker.get('dispatchId') or worker.get('dispatch_id') or '')
+    if repo is None:
+        for entry in runs.values():
+            run_did = str(entry.get('dispatch_id') or '')
+            if run_did and _backlog_sweep_worker_matches(worker, run_did):
+                return True
+        return _backlog_sweep_worker_matches(worker, '')
+    repo_l = str(repo).lower()
+    # Explicit dispatch id match in per-repo runs wins first.
+    for run_repo, entry in runs.items():
+        run_did = str(entry.get('dispatch_id') or '')
+        if run_did and w_did and run_did == w_did:
+            return (not run_repo) or run_repo.lower() == repo_l
+    if not _backlog_sweep_worker_matches(worker, ''):
+        return False
+    w_repo = worker.get('_repo') or (repo_for_worker(worker, config) if config else None)
+    if w_repo:
+        return str(w_repo).lower() == repo_l
+    # No repo identity on the worker row: fail closed for single-repo/bare fixtures unless another repo owns its id.
+    return True
+
+
+def _repo_refill_pending(state, repo):
+    if not isinstance(state, dict):
+        return False
+    if state.get('issue_scan_backlog_sweep_pending'):
         return True
-    return _backlog_sweep_worker_matches(worker, '')
+    pend_repos = state.get('issue_scan_backlog_sweep_pending_repos')
+    return isinstance(pend_repos, dict) and repo in pend_repos
 
 
-def heal_backlog_sweep_pending(state, now, workers):
-    """Clear a refill's pending flag that outlived its start, and return its log bits (#3273).
+def heal_backlog_sweep_pending(state, now, workers, config=None):
+    """Clear a refill's pending flag that outlived its start, and return its log bits (#3273, #3340).
 
     A pass killed between the flag and the start result leaves the flag on, and every later refill then skips."""
+    cleared_any = False
+    pend_repos = state.get('issue_scan_backlog_sweep_pending_repos')
+    if isinstance(pend_repos, dict):
+        for r in list(pend_repos):
+            try:
+                started_at = float(pend_repos.get(r) or now)
+            except (TypeError, ValueError):
+                started_at = now
+            if now - started_at < ISSUE_PENDING_STALE_SECONDS:
+                continue
+            if any(_is_live_backlog_refill_worker(w, state, repo=r, config=config) for w in workers or ()):
+                continue
+            pend_repos.pop(r, None)
+            cleared_any = True
+        if not pend_repos:
+            state.pop('issue_scan_backlog_sweep_pending_repos', None)
     if not state.get('issue_scan_backlog_sweep_pending'):
         state.pop('issue_scan_backlog_sweep_pending_at', None)
-        return []
+        return ['backlog_sweep_pending_cleared'] if cleared_any else []
     # A flag with no time ages from the pass that first sees it.
     if now - float(state.setdefault('issue_scan_backlog_sweep_pending_at', now)) < ISSUE_PENDING_STALE_SECONDS:
-        return []
+        return ['backlog_sweep_pending_cleared'] if cleared_any else []
     if any(_backlog_sweep_worker_matches(w, '') and worker_row_is_live(w) for w in workers or ()):
-        return []
+        return ['backlog_sweep_pending_cleared'] if cleared_any else []
     state.pop('issue_scan_backlog_sweep_pending')
     state.pop('issue_scan_backlog_sweep_pending_at')
     return ['backlog_sweep_pending_cleared']
@@ -11395,110 +11365,130 @@ def reconcile_backlog_sweep_result(
     config, state, now, repos, workers, messages=None, read_full=None,
     list_needs_triage=None, list_backlog=None, persist_state=None,
 ):
-    """Inspect a finished refill run's worker_done and record 'nothing left' only on an explicit succeeded report (#3259)."""
-    run = state.get('issue_scan_backlog_sweep_run')
-    if not isinstance(run, dict):
-        return
-    dispatch_id = str(run.get('dispatch_id') or '')
-    matched_workers = [w for w in (workers or ()) if _backlog_sweep_worker_matches(w, dispatch_id)]
-    if any(worker_row_is_live(w) for w in matched_workers):
-        return
-    worker = matched_workers[0] if matched_workers else None
-    if not dispatch_id and worker is not None:
-        dispatch_id = str(worker.get('dispatchId') or worker.get('dispatch_id') or '')
-    done_msgs = []
-    for msg in (messages or ()):
-        if not isinstance(msg, dict) or msg.get('type') != 'worker_done':
-            continue
-        payload = _message_payload(msg)
-        msg_did = str(payload.get('dispatchId') or payload.get('dispatch_id') or '')
-        if dispatch_id:
-            if msg_did == dispatch_id:
-                done_msgs.append(msg)
-        elif not msg_did:
-            continue
-    outcome = None
-    for msg in done_msgs:
-        if not worker_done_rejected(msg):
-            out = _message_outcome(msg, _message_payload(msg), worker)
-            if out:
-                outcome = out
-                break
-    if outcome is None and worker is not None:
-        outcome = worker_settled_kind(worker)
-        if outcome is None and worker_inventory_status(worker) in ('cancelled', 'stopped', 'failed'):
-            outcome = worker_inventory_status(worker)
-    if outcome is None and done_msgs:
-        for msg in done_msgs:
-            out = _message_outcome(msg, _message_payload(msg), worker)
-            if out:
-                outcome = out
-                break
-    if outcome in ('failed', 'stopped', 'cancelled'):
-        state.pop('issue_scan_backlog_sweep_run', None)
-        if persist_state:
-            persist_state()
-        return
-    if outcome == 'succeeded' and done_msgs:
-        full_cache = {}
-
-        def load_full(msg_id):
-            if 'loaded' not in full_cache:
-                try:
-                    full_cache['loaded'] = read_full() if read_full else None
-                except SEND_ERRORS:
-                    full_cache['loaded'] = None
-            return (full_cache['loaded'] or {}).get(msg_id)
-
-        texts = []
-        unread_truncated = False
-        for msg in done_msgs:
-            raw_body = str(msg.get('body') or '')
-            if raw_body.endswith(_TRUNCATED_SUFFIX):
-                full_text = load_full(msg.get('id'))
-                if isinstance(full_text, str):
-                    msg = dict(msg, body=full_text)
-                else:
-                    unread_truncated = True
-                    continue
-            text = _done_text(msg)
-            if text.strip():
-                texts.append(text)
-        combined = '\n'.join(texts)
-        if not unread_truncated and backlog_sweep_report_nothing_left(combined):
-            run_repo = run.get('repo') or (repos[0] if repos else '')
-            if run_repo:
-                current = capture_refill_inputs_snapshot(
-                    config, [run_repo], list_needs_triage=list_needs_triage, list_backlog=list_backlog,
-                )
-                baseline = run.get('baseline')
-                if current is not None and (baseline is None or not refill_inputs_have_new_or_changed(baseline, current)):
-                    exhausted_map = state.get('issue_scan_backlog_sweep_exhausted')
-                    if not isinstance(exhausted_map, dict) or 'snapshot' in exhausted_map:
-                        exhausted_map = {}
-                        state['issue_scan_backlog_sweep_exhausted'] = exhausted_map
-                    exhausted_map[run_repo] = {
-                        'at': now,
-                        'dispatch_id': dispatch_id,
-                        'snapshot': current,
-                    }
-        state.pop('issue_scan_backlog_sweep_run', None)
-        if persist_state:
-            persist_state()
-        return
-    if outcome == 'succeeded':
-        # Succeeded row with no worker_done body gives no clear answer: never count as nothing left.
-        state.pop('issue_scan_backlog_sweep_run', None)
-        if persist_state:
-            persist_state()
+    """Inspect finished per-repo refill runs' worker_done and record 'nothing left' only on an explicit succeeded report (#3259, #3340)."""
+    runs = state.get('issue_scan_backlog_sweep_runs')
+    if not isinstance(runs, dict):
+        runs = {}
+    legacy = state.get('issue_scan_backlog_sweep_run')
+    if isinstance(legacy, dict):
+        legacy_repo = str(legacy.get('repo') or (repos[0] if repos else ''))
+        if legacy_repo and legacy_repo not in runs:
+            runs[legacy_repo] = legacy
+            state['issue_scan_backlog_sweep_runs'] = runs
+    if not runs:
         return
     interval = (config.get('issue_scan') or {}).get('backlog_sweep_interval_seconds', _BACKLOG_SWEEP_INTERVAL)
-    try:
-        started_at = float(run.get('started_at') or 0)
-    except (TypeError, ValueError):
-        started_at = 0.0
-    if now - started_at >= interval:
-        state.pop('issue_scan_backlog_sweep_run', None)
+    full_cache = {}
+
+    def load_full(msg_id):
+        if 'loaded' not in full_cache:
+            try:
+                full_cache['loaded'] = read_full() if read_full else None
+            except SEND_ERRORS:
+                full_cache['loaded'] = None
+        return (full_cache['loaded'] or {}).get(msg_id)
+
+    changed = False
+    for run_key, run in list(runs.items()):
+        if not isinstance(run, dict):
+            runs.pop(run_key, None)
+            changed = True
+            continue
+        dispatch_id = str(run.get('dispatch_id') or '')
+        run_repo = str(run.get('repo') or run_key or (repos[0] if repos else ''))
+        matched_workers = [
+            w for w in (workers or ())
+            if (dispatch_id and _backlog_sweep_worker_matches(w, dispatch_id))
+            or (not dispatch_id and _is_live_backlog_refill_worker(w, state, repo=run_repo, config=config))
+        ]
+        if any(worker_row_is_live(w) for w in matched_workers):
+            continue
+        worker = matched_workers[0] if matched_workers else None
+        if not dispatch_id and worker is not None:
+            dispatch_id = str(worker.get('dispatchId') or worker.get('dispatch_id') or '')
+        done_msgs = []
+        for msg in (messages or ()):
+            if not isinstance(msg, dict) or msg.get('type') != 'worker_done':
+                continue
+            payload = _message_payload(msg)
+            msg_did = str(payload.get('dispatchId') or payload.get('dispatch_id') or '')
+            if dispatch_id and msg_did == dispatch_id:
+                done_msgs.append(msg)
+        outcome = None
+        for msg in done_msgs:
+            if not worker_done_rejected(msg):
+                out = _message_outcome(msg, _message_payload(msg), worker)
+                if out:
+                    outcome = out
+                    break
+        if outcome is None and worker is not None:
+            outcome = worker_settled_kind(worker)
+            if outcome is None and worker_inventory_status(worker) in ('cancelled', 'stopped', 'failed'):
+                outcome = worker_inventory_status(worker)
+        if outcome is None and done_msgs:
+            for msg in done_msgs:
+                out = _message_outcome(msg, _message_payload(msg), worker)
+                if out:
+                    outcome = out
+                    break
+        if outcome in ('failed', 'stopped', 'cancelled'):
+            runs.pop(run_key, None)
+            changed = True
+            continue
+        if outcome == 'succeeded' and done_msgs:
+            texts = []
+            unread_truncated = False
+            for msg in done_msgs:
+                raw_body = str(msg.get('body') or '')
+                if raw_body.endswith(_TRUNCATED_SUFFIX):
+                    full_text = load_full(msg.get('id'))
+                    if isinstance(full_text, str):
+                        msg = dict(msg, body=full_text)
+                    else:
+                        unread_truncated = True
+                        continue
+                text = _done_text(msg)
+                if text.strip():
+                    texts.append(text)
+            combined = '\n'.join(texts)
+            if not unread_truncated and backlog_sweep_report_nothing_left(combined):
+                if run_repo:
+                    current = capture_refill_inputs_snapshot(
+                        config, [run_repo], list_needs_triage=list_needs_triage, list_backlog=list_backlog,
+                    )
+                    baseline = run.get('baseline')
+                    if current is not None and (baseline is None or not refill_inputs_have_new_or_changed(baseline, current)):
+                        exhausted_map = state.get('issue_scan_backlog_sweep_exhausted')
+                        if not isinstance(exhausted_map, dict) or 'snapshot' in exhausted_map:
+                            exhausted_map = {}
+                            state['issue_scan_backlog_sweep_exhausted'] = exhausted_map
+                        exhausted_map[run_repo] = {
+                            'at': now,
+                            'dispatch_id': dispatch_id,
+                            'snapshot': current,
+                        }
+            runs.pop(run_key, None)
+            changed = True
+            continue
+        if outcome == 'succeeded':
+            runs.pop(run_key, None)
+            changed = True
+            continue
+        try:
+            started_at = float(run.get('started_at') or 0)
+        except (TypeError, ValueError):
+            started_at = 0.0
+        if now - started_at >= interval:
+            runs.pop(run_key, None)
+            changed = True
+    if changed:
+        if not runs:
+            state.pop('issue_scan_backlog_sweep_runs', None)
+            state.pop('issue_scan_backlog_sweep_run', None)
+        else:
+            state['issue_scan_backlog_sweep_runs'] = runs
+            if isinstance(legacy, dict) and str(legacy.get('repo') or '') not in runs:
+                state.pop('issue_scan_backlog_sweep_run', None)
         if persist_state:
             persist_state()
 
@@ -11532,6 +11522,9 @@ def backlog_sweep_unexhausted_repos(
             continue
         if refill_inputs_have_new_or_changed(entry.get('snapshot'), current):
             exhausted_map.pop(repo, None)
+            repo_at = state.get('issue_scan_backlog_sweep_repo_at')
+            if isinstance(repo_at, dict):
+                repo_at.pop(repo, None)
             eligible.append(repo)
             changed = True
     if changed:
@@ -11554,8 +11547,19 @@ def issue_scan_ready_queue_count(repos, list_issues):
     return total
 
 
-def issue_scan_backlog_sweep_due(state, now, interval):
-    last = state.get('issue_scan_backlog_sweep_at')
+def issue_scan_backlog_sweep_due(state, now, interval, repo=None):
+    """True when ``repo`` (or legacy global timer when repo is omitted) is past ``interval`` seconds (#3340)."""
+    repo_at = state.get('issue_scan_backlog_sweep_repo_at') if isinstance(state, dict) else None
+    last = None
+    if repo is not None and isinstance(repo_at, dict):
+        if repo in repo_at:
+            last = repo_at.get(repo)
+        elif repo_at:
+            return True
+        else:
+            last = state.get('issue_scan_backlog_sweep_at')
+    else:
+        last = state.get('issue_scan_backlog_sweep_at') if isinstance(state, dict) else None
     if last is None:
         return True
     try:
@@ -11565,16 +11569,20 @@ def issue_scan_backlog_sweep_due(state, now, interval):
 
 
 def backlog_refill_target(config):
-    """Ready supply a refill works up to: issue_scan.backlog_refill_target, default BACKLOG_REFILL_TARGET (#3037)."""
-    raw = (config.get('issue_scan') or {}).get('backlog_refill_target', BACKLOG_REFILL_TARGET)
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
-        print('fleet-watch: issue_scan: backlog_refill_target=%r is not a positive integer; ignored' % (raw,), file=sys.stderr)
-        return BACKLOG_REFILL_TARGET
-    return raw
+    """Ready supply a refill works up to: ready_floor + min_active (not a separate config key) (#3340)."""
+    _warn_legacy_floor_keys(config)
+    rf = ready_floor(config)
+    if rf is None:
+        return READY_FLOOR * 2
+    if rf == 0:
+        return 0
+    limits = work_order_limits(config)
+    min_active = limits[0] if limits is not None else rf
+    return rf + min_active
 
 
 def backlog_sweep_brief(config, supply):
-    floor = backlog_floor(config)
+    floor = ready_floor(config)
     effective_floor = _BACKLOG_SWEEP_QUEUE_MAX if floor is None else floor
     target = max(backlog_refill_target(config), floor or 0)
     try:
@@ -11738,8 +11746,57 @@ def local_host_block_reason(
     return None
 
 
-def order_refill_repos(unexhausted_repos, state=None, supply_by_repo=None):
-    """Order refill repos fairly: lowest startable ready_supply first, then least-recently refilled, then config order (#3280)."""
+def _count_refill_unread_work(raw):
+    """Count untriaged (needs-triage or unlabeled) and unsliced (tracking) issues in a repo snapshot (#3340)."""
+    if raw is None:
+        return 0
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return max(0, raw)
+    if isinstance(raw, list):
+        count = 0
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            labels = _issue_label_names(item)
+            if labels & _REFILL_UNREAD_LABELS:
+                count += 1
+            elif not (labels & _REFILL_NON_UNREAD_HOLD_LABELS):
+                count += 1
+        return count
+    if isinstance(raw, dict):
+        count = 0
+        for val in raw.values():
+            if isinstance(val, dict):
+                labels = {str(x) for x in (val.get('labels') or []) if x}
+                if labels & _REFILL_UNREAD_LABELS:
+                    count += 1
+                elif not (labels & _REFILL_NON_UNREAD_HOLD_LABELS):
+                    count += 1
+            else:
+                count += 1
+        return count
+    return 0
+
+
+def refill_work_counts_by_repo(repos, list_needs_triage=None, list_backlog=None, open_rows_by_repo=None):
+    """Untriaged + unsliced issue count per repo for refill ordering (#3340)."""
+    counts = {}
+    for repo in repos or ():
+        if isinstance(open_rows_by_repo, dict) and isinstance(open_rows_by_repo.get(repo), list):
+            raw = open_rows_by_repo[repo]
+        elif list_needs_triage is not None:
+            raw = list_needs_triage(repo)
+        elif list_backlog is not None:
+            raw = list_backlog(repo)
+        else:
+            raw = fetch_refill_backlog(repo)
+        counts[repo] = _count_refill_unread_work(raw)
+    return counts
+
+
+def order_refill_repos(unexhausted_repos, state=None, supply_by_repo=None, work_by_repo=None):
+    """Order refill repos: most untriaged and unsliced issues first, then lowest startable ready_supply,
+    then least-recently refilled, then config order (#3280, #3340)."""
     repo_at = (state or {}).get('issue_scan_backlog_sweep_repo_at') if isinstance(state, dict) else None
     if not isinstance(repo_at, dict):
         repo_at = {}
@@ -11750,11 +11807,19 @@ def order_refill_repos(unexhausted_repos, state=None, supply_by_repo=None):
         except (TypeError, ValueError):
             return 0.0
 
+    def _work(repo):
+        if not isinstance(work_by_repo, dict):
+            return 0
+        try:
+            return int(work_by_repo.get(repo) or 0)
+        except (TypeError, ValueError):
+            return 0
+
     indexed = list(enumerate(unexhausted_repos or ()))
     if isinstance(supply_by_repo, dict):
-        indexed.sort(key=lambda pair: (int(supply_by_repo.get(pair[1], 0)), _last_at(pair[1]), pair[0]))
+        indexed.sort(key=lambda pair: (-_work(pair[1]), int(supply_by_repo.get(pair[1], 0)), _last_at(pair[1]), pair[0]))
     else:
-        indexed.sort(key=lambda pair: (_last_at(pair[1]), pair[0]))
+        indexed.sort(key=lambda pair: (-_work(pair[1]), _last_at(pair[1]), pair[0]))
     return [repo for _idx, repo in indexed]
 
 
@@ -11764,14 +11829,15 @@ def prepare_backlog_sweep(
     waiting_items=(), check_budget=True, extra_cost=0.0, floor_wave=False,
     list_needs_triage=None, list_backlog=None, persist_state=None, unexhausted_repos=None,
     supply_by_repo=None, detached=False, in_flight_local=0, in_flight_total=0, in_flight_refill=False,
+    in_flight_refill_repos=None, work_by_repo=None, open_rows_by_repo=None,
 ):
-    """Validate every refill guard and build a RefillPlan, or return (None, skip_log_bits) (#2613, #2943, #3259, #3280)."""
+    """Validate every refill guard and build a RefillPlan, or return (None, skip_log_bits) (#2613, #2943, #3259, #3280, #3340)."""
     scan = config.get('issue_scan') or {}
     if any((state.get('issue_scan_pending') or {}).values()):
         return None, ['backlog_sweep_skip_issue_pending']
     if supply is None:
         return None, ['backlog_sweep_list_failed']
-    floor = backlog_floor(config)
+    floor = ready_floor(config)
     if supply >= (_BACKLOG_SWEEP_QUEUE_MAX if floor is None else floor):
         return None, ['backlog_sweep_skip_queue']
     rooted = [r for r in repos if _issue_scan_repo_root(config, r)]
@@ -11786,15 +11852,33 @@ def prepare_backlog_sweep(
         unexhausted_repos = [r for r in rooted if r in unexhausted_repos]
     if not unexhausted_repos:
         return None, ['backlog_sweep_skip_exhausted']
-    unexhausted_repos = order_refill_repos(unexhausted_repos, state=state, supply_by_repo=supply_by_repo)
+    if work_by_repo is None and len(unexhausted_repos) > 1:
+        work_by_repo = refill_work_counts_by_repo(
+            unexhausted_repos, list_needs_triage=list_needs_triage, list_backlog=list_backlog,
+            open_rows_by_repo=open_rows_by_repo,
+        )
+    unexhausted_repos = order_refill_repos(
+        unexhausted_repos, state=state, supply_by_repo=supply_by_repo, work_by_repo=work_by_repo,
+    )
     interval = scan.get('backlog_sweep_interval_seconds', _BACKLOG_SWEEP_INTERVAL)
-    if not issue_scan_backlog_sweep_due(state, now, interval):
+    in_flight_set = set(in_flight_refill_repos or ())
+    due_repos = [r for r in unexhausted_repos if issue_scan_backlog_sweep_due(state, now, interval, repo=r)]
+    if not due_repos:
         return None, ['backlog_sweep_skip_recent']
-    if state.get('issue_scan_backlog_sweep_pending') or in_flight_refill:
+    non_pending = [
+        r for r in due_repos
+        if not _repo_refill_pending(state, r)
+        and not (in_flight_refill and not in_flight_set)
+        and r not in in_flight_set
+    ]
+    if not non_pending:
         return None, ['backlog_sweep_skip_pending']
-    # worker-startup.sh refuses a second live architect-pm on #0. The workers list predates this pass, so it misses
-    # a triage worker started a moment ago.
-    if triage_started or any(_is_live_backlog_refill_worker(w, state) for w in workers or []):
+    # At most one live refill per repo; another repo may run its own refill concurrently (#3340).
+    eligible_repos = [
+        r for r in non_pending
+        if not triage_started and not any(_is_live_backlog_refill_worker(w, state, repo=r, config=config) for w in workers or [])
+    ]
+    if not eligible_repos:
         return None, ['backlog_sweep_skip_live']
     if at_max_workers(config, workers, slack=-(len(waiting_items) + in_flight_total), host_loads=host_loads):
         return None, ['backlog_sweep_max_workers']
@@ -11808,7 +11892,7 @@ def prepare_backlog_sweep(
     ) is None
     if not local_seat and place_remote is None:
         return None, ['backlog_sweep_skip_load']
-    repo, placement = unexhausted_repos[0], None
+    repo, placement = eligible_repos[0], None
     chosen = (scan.get('sweep_agent'), scan.get('sweep_model'))
     if not all(chosen):
         builder = (scan.get('agent') or 'claude', scan.get('model') or '')
@@ -11822,7 +11906,7 @@ def prepare_backlog_sweep(
     if check_budget and not start_fits_pass(cost, floor_wave=floor_wave):  # not start_allowed: the scan gets here at about 110 s (#2009)
         return None, ['backlog_sweep_budget=%s' % repo]
     if not local_seat:
-        placed = place_remote(chosen[0], unexhausted_repos)
+        placed = place_remote(chosen[0], eligible_repos)
         if not placed:
             return None, ['backlog_sweep_skip_load']
         repo, placement = placed
@@ -11839,17 +11923,17 @@ def settle_backlog_sweep(
     config, state, now, repos, host, placement, result, persist_state=None,
     repo=None, baseline=None, notices=None, count_seat=True,
 ):
-    """Record the outcome of a refill start. Only exit 0 starts the 30 minute interval (#2613, #3259)."""
+    """Record the outcome of a per-repo refill start. Only exit 0 starts the repo's 600 s interval (#2613, #3259, #3340)."""
     code, reason = start_result_parts(result)
     succeeded = False
+    target_repo = repo or (repos[0] if repos else '')
     if code == AGY_SIGNIN_HELD_EXIT:
         held_host, notify = agy_signin_held(reason)
         if notify and notices is not None:
             notices.append(Urgent(_agy_signin_line(held_host)))
-        log_bits = ['backlog_sweep_agy_signin=%s' % (repo or 'architect-pm')]
+        log_bits = ['backlog_sweep_agy_signin=%s' % (target_repo or 'architect-pm')]
     elif code == 0:
         succeeded = True
-        target_repo = repo or (repos[0] if repos else '')
         state['issue_scan_backlog_sweep_at'] = now
         if target_repo:
             repo_at = state.get('issue_scan_backlog_sweep_repo_at')
@@ -11862,12 +11946,19 @@ def settle_backlog_sweep(
             exhausted_map.pop(target_repo, None)
             if not exhausted_map:
                 state.pop('issue_scan_backlog_sweep_exhausted', None)
-        state['issue_scan_backlog_sweep_run'] = {
+        run_record = {
             'dispatch_id': getattr(result, 'dispatch_id', '') or '',
             'started_at': now,
             'repo': target_repo,
             'baseline': baseline,
         }
+        runs = state.get('issue_scan_backlog_sweep_runs')
+        if not isinstance(runs, dict):
+            runs = {}
+            state['issue_scan_backlog_sweep_runs'] = runs
+        if target_repo:
+            runs[target_repo] = run_record
+        state['issue_scan_backlog_sweep_run'] = run_record
         if count_seat:
             count_worker_started()
             count_host_started(placement[0] if placement else host, config)
@@ -11877,6 +11968,12 @@ def settle_backlog_sweep(
         log_bits = ['backlog_sweep_fail=architect-pm']
     state.pop('issue_scan_backlog_sweep_pending', None)
     state.pop('issue_scan_backlog_sweep_pending_at', None)
+    pend_repos = state.get('issue_scan_backlog_sweep_pending_repos')
+    if isinstance(pend_repos, dict):
+        if target_repo:
+            pend_repos.pop(target_repo, None)
+        if not pend_repos:
+            state.pop('issue_scan_backlog_sweep_pending_repos', None)
     if persist_state:
         persist_state()
     return log_bits, succeeded
@@ -11887,14 +11984,14 @@ def issue_scan_try_backlog_sweep(
     start_worker, persist_state, pick_fn=None, triage_started=False, place_remote=None,
     host_loads=None, list_needs_triage=None, list_backlog=None, unexhausted_repos=None,
     supply_by_repo=None, launch_detached=None, in_flight_local=0, in_flight_total=0,
-    in_flight_refill=False,
+    in_flight_refill=False, in_flight_refill_repos=None, work_by_repo=None, open_rows_by_repo=None,
 ):
     """Ready supply under the floor: start one architect-pm that promotes clear needs-triage issues, files the missing
-    tickets of accepted specs and reports held issues whose hold looks finished (#2613, #2943, #3037, #3259).
+    tickets of accepted specs and reports held issues whose hold looks finished (#2613, #2943, #3037, #3259, #3340).
 
     supply is None when a ready list could not be read. place_remote(agent, repos) finds (repo, (host, repo_id)) when
     this host has no seat, or None; without it only this host is used.
-    Only a start that worked sets the interval, so a refused or failed one is due again on the next pass."""
+    Only a start that worked sets the repo's interval, so a refused or failed one is due again on the next pass."""
     detached = launch_detached is not None
     plan, skip_bits = prepare_backlog_sweep(
         config, state, now, repos, supply, host, admission, extra_starts, workers,
@@ -11903,7 +12000,8 @@ def issue_scan_try_backlog_sweep(
         persist_state=persist_state, unexhausted_repos=unexhausted_repos,
         supply_by_repo=supply_by_repo, detached=detached,
         in_flight_local=in_flight_local, in_flight_total=in_flight_total,
-        in_flight_refill=in_flight_refill,
+        in_flight_refill=in_flight_refill, in_flight_refill_repos=in_flight_refill_repos,
+        work_by_repo=work_by_repo, open_rows_by_repo=open_rows_by_repo,
     )
     if plan is None:
         return skip_bits
@@ -11912,8 +12010,7 @@ def issue_scan_try_backlog_sweep(
     )
     if not start_fits_pass(plan.cost):
         return ['backlog_sweep_budget=%s' % plan.repo]
-    state['issue_scan_backlog_sweep_pending'] = True
-    state['issue_scan_backlog_sweep_pending_at'] = now
+    state.setdefault('issue_scan_backlog_sweep_pending_repos', {})[plan.repo] = now
     if detached:
         target_host = plan.placement[0] if plan.placement else host
         rec_key = start_record_key('refill', plan.repo)
@@ -12493,9 +12590,26 @@ def hardware_fleet_capacity(config, host_loads=None, workers=None):
     return total if seen_data else None
 
 
-def work_order_limits(config, host_loads=None, workers=None):
-    """(min_active, target_workers, max_workers), or None when the config sets `work_order` to null or false (#2695).
+READY_FLOOR = 12
+BACKLOG_FLOOR = READY_FLOOR
 
+
+def _warn_legacy_floor_keys(config):
+    """Warn once per process naming ready_floor when a config carries removed legacy keys (#3340)."""
+    if not isinstance(config, dict):
+        return
+    wo = config.get('work_order')
+    if isinstance(wo, dict) and 'backlog_floor' in wo:
+        _work_order_warn('backlog_floor is removed; use work_order.ready_floor instead (ignoring old value)')
+    scan = config.get('issue_scan')
+    if isinstance(scan, dict) and 'backlog_refill_target' in scan:
+        _work_order_warn('issue_scan.backlog_refill_target is removed; refill target is ready_floor + min_active (ignoring old value)')
+
+
+def work_order_limits(config, host_loads=None, workers=None):
+    """(min_active, target_workers, max_workers), or None when the config sets `work_order` to null or false (#2695, #3340).
+
+    min_active defaults to work_order.ready_floor (12 when unset or 0).
     Supports ``"auto"`` or omitted ``target_workers`` / ``max_workers`` to default to hardware-derived capacity
     from live host CPU load and memory pressure headroom when available (#3184). When live load data is absent,
     a missing block or key falls back to WORK_ORDER_DEFAULTS, kept between the explicit neighbours so a default
@@ -12503,12 +12617,15 @@ def work_order_limits(config, host_loads=None, workers=None):
     a warning. Explicit values out of order clamp down."""
     if not isinstance(config, dict):
         config = {}
+    _warn_legacy_floor_keys(config)
     block = config.get('work_order', {})
     if block is None or block is False:
         return None
     if not isinstance(block, dict):
         _work_order_warn('block is not an object; using defaults')
         block = {}
+    rf = ready_floor(config)
+    default_min = rf if isinstance(rf, int) and rf > 0 else WORK_ORDER_DEFAULTS['min_active']
     given = {}
     for key in WORK_ORDER_DEFAULTS:
         if key not in block:
@@ -12549,7 +12666,7 @@ def work_order_limits(config, host_loads=None, workers=None):
             _work_order_warn('min_active %d is over target_workers %d; using %d' % (floor, target, target))
             floor = target
     else:
-        floor = WORK_ORDER_DEFAULTS['min_active'] if hw_active else min(WORK_ORDER_DEFAULTS['min_active'], target)
+        floor = default_min if hw_active else min(default_min, target)
     return floor, target, high
 
 
@@ -12599,26 +12716,32 @@ def issue_starts_per_pass(config):
     return raw
 
 
-BACKLOG_FLOOR = 15
-
-
-def backlog_floor(config):
-    """Fewest unblocked ready issues before the coordinator is told: work_order.backlog_floor, default BACKLOG_FLOOR (#2920).
+def ready_floor(config):
+    """Fewest runnable ready issues before refill triggers: work_order.ready_floor, default READY_FLOOR (12) (#2920, #3340).
 
     0 turns the alert and the refill off (#2943). None when the config sets `work_order` to null or false."""
+    _warn_legacy_floor_keys(config)
     block = config.get('work_order', {}) if isinstance(config, dict) else {}
     if block is None or block is False:
         return None
-    raw = block.get('backlog_floor', BACKLOG_FLOOR) if isinstance(block, dict) else BACKLOG_FLOOR
+    raw = block.get('ready_floor', READY_FLOOR) if isinstance(block, dict) else READY_FLOOR
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
-        _work_order_warn('backlog_floor=%r is not zero or a positive integer; ignored' % (raw,))
-        return BACKLOG_FLOOR
+        _work_order_warn('ready_floor=%r is not zero or a positive integer; ignored' % (raw,))
+        return READY_FLOOR
     return raw
 
 
-def ready_supply_by_repo(rows, blocked, claimed_by_repo=None, prs_by_repo=None, config=None):
+def backlog_floor(config):
+    """Alias for ready_floor(config) kept for sibling callers such as elon-tick.py (#3340)."""
+    return ready_floor(config)
+
+
+def ready_supply_by_repo(
+    rows, blocked, claimed_by_repo=None, prs_by_repo=None, config=None,
+    workers=None, inventory_ok=True, terminal_titles=None,
+):
     """Per-repo count of unblocked ready-for-agent issues that can run side by side, excluding issues already covered
-    by an open PR or whose Allowed files overlap open PRs or claimed status:進行中 issues (#2920, #3259, #3280).
+    by an open PR or whose Allowed files overlap open PRs or live claimed status:進行中 issues (#2920, #3259, #3280, #3340).
 
     blocked(repo, issue) answers for the blockers the body names; GitHub's own blocked-by link is read here."""
     off = ISSUE_HOLD_LABELS | MANUAL_DISPATCH_ROLE_LABELS | {'ready-for-human', ISSUE_CLAIM_LABEL}
@@ -12638,7 +12761,8 @@ def ready_supply_by_repo(rows, blocked, claimed_by_repo=None, prs_by_repo=None, 
             continue
         if (repo_claimed or repo_prs) and cross_pass_overlap_blocker(
             repo, issue, claimed_issues=repo_claimed, pr_rows=repo_prs, config=config,
-            is_fix_round=is_fix_round,
+            is_fix_round=is_fix_round, workers=workers, inventory_ok=inventory_ok,
+            terminal_titles=terminal_titles,
         ) is not None:
             continue
         by_repo[repo].append(issue)
@@ -12663,16 +12787,20 @@ def ready_supply_by_repo(rows, blocked, claimed_by_repo=None, prs_by_repo=None, 
     return counts
 
 
-def ready_supply(rows, blocked, claimed_by_repo=None, prs_by_repo=None, config=None):
-    """How many unblocked ready-for-agent issues can start side by side against open PRs and claimed issues (#2920, #3259, #3280)."""
+def ready_supply(
+    rows, blocked, claimed_by_repo=None, prs_by_repo=None, config=None,
+    workers=None, inventory_ok=True, terminal_titles=None,
+):
+    """How many unblocked ready-for-agent issues can start side by side against open PRs and live claimed issues (#2920, #3259, #3280, #3340)."""
     return sum(ready_supply_by_repo(
         rows, blocked, claimed_by_repo=claimed_by_repo, prs_by_repo=prs_by_repo, config=config,
+        workers=workers, inventory_ok=inventory_ok, terminal_titles=terminal_titles,
     ).values())
 
 
 def backlog_floor_line(config, supply):
-    """The `backlog_floor_low` line when supply is under backlog_floor, else None. elon-tick prints the same line (#2920)."""
-    floor = backlog_floor(config)
+    """The `backlog_floor_low` line when supply is under ready_floor, else None. elon-tick prints the same line (#2920, #3340)."""
+    floor = ready_floor(config)
     if floor is None or supply >= floor:
         return None
     return ('backlog_floor_low: ready_supply=%d floor=%d across the scanned repos; audit every open issue now '
@@ -18171,13 +18299,15 @@ def exempt_dotfiles_issue(state, now, repo, number, persist_state=None):
 
 
 def defer_issue(state, now, repo, number, reason, deferred, notices, log_bits, persist_state=None):
-    """Record that a ready issue was not started this pass (#1778).
+    """Record that a ready issue was not started this pass (#1778, #3340).
 
-    Counts consecutive passes with the same reason and escalates to elon on the third. A dotfiles
+    Counts consecutive passes with the same reason and escalates to elon on the third.
+    overlap_held is a log metric only and never escalates to the coordinator. A dotfiles
     issue is also written to state['dotfiles_deferred'], which worker-startup reads so that a
     dotfiles issue that cannot start does not hold back other repos."""
     reason = skip_reason_text(reason)
-    deferred.append(reason)
+    if reason != 'overlap_held':
+        deferred.append(reason)
     log_bits.append('issue_deferred=%d:%s' % (number, reason))
     note_issue_skip(state, now, repo, number, reason)
     book = state.setdefault('issue_scan_deferred', {})
@@ -18191,8 +18321,8 @@ def defer_issue(state, now, repo, number, reason, deferred, notices, log_bits, p
         entry['at'] = now
     else:
         entry = repo_book[str(number)] = {'reason': reason, 'passes': 1, 'at': now}
-    # Waiting at max_workers or target_workers is the ceiling working, not a stuck start, so it never escalates (#1957, #2454).
-    if entry['passes'] >= ISSUE_DEFER_ESCALATE_PASSES and not entry.get('notified') and reason not in (MAX_WORKERS_REASON, 'target_workers'):
+    # Waiting at max_workers, target_workers, or overlap_held is normal queueing, not a stuck start, so it never escalates (#1957, #2454, #3340).
+    if entry['passes'] >= ISSUE_DEFER_ESCALATE_PASSES and not entry.get('notified') and reason not in (MAX_WORKERS_REASON, 'target_workers', 'overlap_held'):
         entry['notified'] = True
         notices.append(Urgent('%s #%d deferred %d passes in a row (%s): elon resolves it this wake' % (
             repo, number, entry['passes'], reason)))
@@ -19152,6 +19282,14 @@ def _clear_pending_for_dead_record(state, rec):
     elif kind == 'refill':
         state.pop('issue_scan_backlog_sweep_pending', None)
         state.pop('issue_scan_backlog_sweep_pending_at', None)
+        pend_repos = state.get('issue_scan_backlog_sweep_pending_repos')
+        if isinstance(pend_repos, dict):
+            if repo:
+                pend_repos.pop(repo, None)
+            else:
+                pend_repos.clear()
+            if not pend_repos:
+                state.pop('issue_scan_backlog_sweep_pending_repos', None)
 
 
 def reconcile_pass(
@@ -19515,7 +19653,7 @@ def _issue_scan_pass(
         if kind == 'rework' and isinstance(number, int):
             return pr_has_live_fix_worker(workers, {'number': number, 'headRefName': ''})
         if kind == 'refill':
-            return any(_is_live_backlog_refill_worker(w, state) for w in workers or ())
+            return any(_is_live_backlog_refill_worker(w, state, repo=repo, config=config) for w in workers or ())
         return False
 
     def _settle_rework_result(
@@ -19688,6 +19826,7 @@ def _issue_scan_pass(
     in_flight_issues = set()
     in_flight_reworks = set()
     in_flight_refill = False
+    in_flight_refill_repos = set()
     in_flight_issue_rows = collections.defaultdict(list)
 
     if eff_records_dir is not None:
@@ -19780,6 +19919,8 @@ def _issue_scan_pass(
                 in_flight_reworks.add((r_repo.lower(), r_num))
             elif r_kind == 'refill':
                 in_flight_refill = True
+                if r_repo:
+                    in_flight_refill_repos.add(r_repo)
         if 'detached_starts' in state and not state['detached_starts']:
             state.pop('detached_starts', None)
         if classified['finished'] or classified['dead']:
@@ -20588,9 +20729,10 @@ def _issue_scan_pass(
                 log_bits.append('issue_pending_drop=%d' % number)
                 if not issue_has_live_dispatch(workers, number):
                     log_bits.append('issue_pending_cleared=%d' % number)
-    sweep_heal_bits = heal_backlog_sweep_pending(state, now, workers)
+    sweep_heal_bits = heal_backlog_sweep_pending(state, now, workers, config=config)
     log_bits.extend(sweep_heal_bits)
-    if (any(issue_pending.values()) or state.get('issue_scan_backlog_sweep_pending') or sweep_heal_bits
+    if (any(issue_pending.values()) or state.get('issue_scan_backlog_sweep_pending')
+            or state.get('issue_scan_backlog_sweep_pending_repos') or sweep_heal_bits
             or any(bit.startswith('issue_pending_drop=') for bit in log_bits)):
         if persist_state:
             persist_state()
@@ -20782,8 +20924,12 @@ def _issue_scan_pass(
                 # check-issue-overlap refused this brief against these PRs: no start time until either changes (#2062).
                 defer_issue(state, now, repo, row['number'], 'overlap_held', deferred, notices, log_bits, persist_state)
                 continue
+            live_claimed_repo = filter_live_claimed_issues(
+                repo, claimed_by_repo.get(repo, []), workers=workers, pr_rows=listed.get(repo),
+                config=config, inventory_ok=inventory_ok, terminal_titles=terminal_titles,
+            )
             overlap_blocker = cross_pass_overlap_blocker(
-                repo, row, list(claimed_by_repo.get(repo, [])) + list(in_flight_issue_rows.get(repo, [])),
+                repo, row, live_claimed_repo + list(in_flight_issue_rows.get(repo, [])),
                 listed.get(repo), config,
                 is_fix_round=fix_round_pr is not None,
             )
@@ -20854,6 +21000,9 @@ def _issue_scan_pass(
         claimed_by_repo=claimed_by_repo,
         prs_by_repo=listed,
         config=config,
+        workers=workers,
+        inventory_ok=inventory_ok,
+        terminal_titles=terminal_titles,
     ) if ready_numbers else {}
     supply_degraded = list_failed or bool(supply_read_failed_repos)
     degraded_sources = failed_list_repos + supply_read_failed_repos
@@ -20951,12 +21100,16 @@ def _issue_scan_pass(
             unexhausted_repos=refill_unexhausted_repos, supply_by_repo=supply_by_repo,
             launch_detached=refill_launcher,
             in_flight_local=prior_in_flight_local, in_flight_total=prior_in_flight_total,
-            in_flight_refill=in_flight_refill,
+            in_flight_refill=in_flight_refill, in_flight_refill_repos=in_flight_refill_repos,
+            open_rows_by_repo=open_rows_by_repo,
         )
         log_bits.extend(bits)
         launched = any(bit.startswith('backlog_sweep_launch=') for bit in bits)
         if launched:
             in_flight_refill = True
+            for rec_k, meta_v in (state.get('detached_starts') or {}).items():
+                if isinstance(meta_v, dict) and meta_v.get('kind') == 'refill' and meta_v.get('repo'):
+                    in_flight_refill_repos.add(meta_v['repo'])
         return launched or any(bit.startswith('backlog_sweep_start=') for bit in bits)
 
     if not candidates and remote_hosts:
@@ -21020,22 +21173,26 @@ def _issue_scan_pass(
     refill_wave_tried = False
     refill_started_in_wave = False
     refill_interval = scan.get('backlog_sweep_interval_seconds', _BACKLOG_SWEEP_INTERVAL)
-    refill_live = any(_is_live_backlog_refill_worker(w, state) for w in workers or [])
 
     def refill_can_join_wave():
-        floor = backlog_floor(config)
-        return (
-            not refill_wave_tried
-            and not refill_started_in_wave
-            and bool(refill_unexhausted_repos)
-            and not refill_live
-            and not in_flight_refill
-            and floor is not None
-            and ready_count is not None
-            and ready_count < floor
-            and not any((state.get('issue_scan_pending') or {}).values())
-            and not state.get('issue_scan_backlog_sweep_pending')
-            and issue_scan_backlog_sweep_due(state, now, refill_interval)
+        floor = ready_floor(config)
+        if (
+            refill_wave_tried
+            or refill_started_in_wave
+            or not refill_unexhausted_repos
+            or floor is None
+            or ready_count is None
+            or ready_count >= floor
+            or any((state.get('issue_scan_pending') or {}).values())
+            or (in_flight_refill and not in_flight_refill_repos)
+        ):
+            return False
+        return any(
+            issue_scan_backlog_sweep_due(state, now, refill_interval, repo=r)
+            and not _repo_refill_pending(state, r)
+            and r not in in_flight_refill_repos
+            and not any(_is_live_backlog_refill_worker(w, state, repo=r, config=config) for w in workers or [])
+            for r in refill_unexhausted_repos
         )
 
     def under_floor_first_wave():
@@ -21155,7 +21312,8 @@ def _issue_scan_pass(
                     supply_by_repo=supply_by_repo,
                     detached=detached_mode,
                     in_flight_local=prior_in_flight_local, in_flight_total=prior_in_flight_total,
-                    in_flight_refill=in_flight_refill,
+                    in_flight_refill=in_flight_refill, in_flight_refill_repos=in_flight_refill_repos,
+                    open_rows_by_repo=open_rows_by_repo,
                 )
                 if plan is not None:
                     grok_conflict = False
@@ -21211,8 +21369,7 @@ def _issue_scan_pass(
         attempts += sum(1 for item in ready if item.kind == 'issue')
         for item in ready:
             if item.kind == 'refill':
-                state['issue_scan_backlog_sweep_pending'] = True
-                state['issue_scan_backlog_sweep_pending_at'] = now
+                state.setdefault('issue_scan_backlog_sweep_pending_repos', {})[item.repo] = now
             else:
                 issue_pending.setdefault(item.repo, []).append(item.row['number'])
                 pending_at.setdefault(item.repo, {})[str(item.row['number'])] = now
@@ -21301,6 +21458,7 @@ def _issue_scan_pass(
                         count_worker_started()
                         if item.kind == 'refill':
                             in_flight_refill = True
+                            in_flight_refill_repos.add(item.repo)
                             log_bits.append('backlog_sweep_launch=architect-pm')
                         else:
                             in_flight_issues.add((item.repo.lower(), issue_num))
@@ -21350,6 +21508,11 @@ def _issue_scan_pass(
                     if item.kind == 'refill':
                         state.pop('issue_scan_backlog_sweep_pending', None)
                         state.pop('issue_scan_backlog_sweep_pending_at', None)
+                        pend_repos = state.get('issue_scan_backlog_sweep_pending_repos')
+                        if isinstance(pend_repos, dict):
+                            pend_repos.pop(item.repo, None)
+                            if not pend_repos:
+                                state.pop('issue_scan_backlog_sweep_pending_repos', None)
                     errors.append(error)
                     continue
                 if item.kind == 'refill':

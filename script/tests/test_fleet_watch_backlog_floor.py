@@ -77,21 +77,21 @@ class BacklogFloor(unittest.TestCase):
         return count
 
     def test_supply_at_or_over_the_floor_is_quiet(self):
-        self.assertIsNone(self.low(ready(15)))
-        self.assertIsNone(self.low(ready(16)))
+        self.assertIsNone(self.low(ready(12)))
+        self.assertIsNone(self.low(ready(13)))
 
     def test_supply_under_the_floor_alerts(self):
-        self.assertEqual(self.low(ready(14)), 14)
+        self.assertEqual(self.low(ready(11)), 11)
         self.assertEqual(self.low([]), 0)
 
     def test_the_line_names_the_count_the_floor_and_the_rule(self):
         line = lines(scan(ready(2)), 'backlog_floor_low')[0]
-        self.assertIn('ready_supply=2 floor=15', line)
+        self.assertIn('ready_supply=2 floor=12', line)
         self.assertIn('Backlog supply floor', line)
 
     def test_supply_is_the_total_across_repos(self):
-        self.assertIsNone(self.low({REPO: ready(8), OTHER: ready(7, first=11)}))
-        self.assertEqual(self.low({REPO: ready(7), OTHER: ready(7, first=11)}), 14)
+        self.assertIsNone(self.low({REPO: ready(6), OTHER: ready(6, first=11)}))
+        self.assertEqual(self.low({REPO: ready(6), OTHER: ready(5, first=11)}), 11)
 
     def test_ten_blocked_and_two_ready_still_alerts(self):
         self.assertEqual(self.low(ready(2) + [issue(n, 'blocked') for n in range(20, 30)]), 2)
@@ -106,13 +106,13 @@ class BacklogFloor(unittest.TestCase):
         self.assertEqual(self.low(ready(2) + bare), 2)
 
     def test_an_open_blocker_does_not_count_and_a_closed_one_does(self):
-        rows = [issue(n, body='Blocked by #99\n' + issue(n)['body']) for n in range(1, 16)]
+        rows = [issue(n, body='Blocked by #99\n' + issue(n)['body']) for n in range(1, 13)]
         self.assertEqual(self.low(rows, issue_state=lambda _r, _n: 'OPEN'), 0)
         self.assertIsNone(self.low(rows, issue_state=lambda _r, _n: 'CLOSED'))
 
     def test_a_native_blocker_link_does_not_count(self):
         link = {'nodes': [{'number': 99, 'state': 'OPEN'}]}
-        self.assertEqual(self.low(ready(14) + [issue(15, blockedBy=link)]), 14)
+        self.assertEqual(self.low(ready(11) + [issue(12, blockedBy=link)]), 11)
 
     def test_an_unreadable_list_is_no_alert(self):
         result = scan({REPO: ready(1), OTHER: None})
@@ -121,10 +121,11 @@ class BacklogFloor(unittest.TestCase):
         self.assertIn('issue_scan_list_failed_repo=%s' % OTHER, result[1])
         self.assertTrue(any('supply_degraded' in str(n) for n in result[0]), result[0])
 
-    def test_open_pr_and_claimed_overlap_reduce_ready_supply_below_floor(self):
+    def test_open_pr_and_live_claimed_overlap_reduce_ready_supply_below_floor(self):
         prs = [{'number': 501, 'state': 'OPEN', 'isDraft': False, 'headRefOid': '1' * 40,
                 'headRefName': 'dev/501', 'body': '', 'files': [{'path': 'src/file_1.sh'}], 'comments': [], 'statusCheckRollup': []}]
         claimed = [issue(99, fw.ISSUE_CLAIM_LABEL, body='## Acceptance\n- [ ] ok\n\n## Allowed files\n- src/file_2.sh\n')]
+        live_worker = triage.TriageWorker.live(None, 1, title='#99|fullstack-dev')[0]
         config = scan_config('/work/app')
         config['work_order'] = {}
         config['host_caps'] = {'local': 4}
@@ -132,41 +133,89 @@ class BacklogFloor(unittest.TestCase):
         with patch.object(fw, 'rpc', side_effect=fake_rpc):
             fw.begin_pass_counts()
             result = fw.issue_scan_pass(
-                config, {'issue_scan_backlog_sweep_at': NOW}, NOW, [],
-                pr_fetch=lambda _r: prs, list_issues=lambda _r: ready(15), list_claimed=lambda _r: claimed,
+                config, {'issue_scan_backlog_sweep_at': NOW}, NOW, [live_worker],
+                pr_fetch=lambda _r: prs, list_issues=lambda _r: ready(12), list_claimed=lambda _r: claimed,
                 issue_state=lambda _r, _n: 'CLOSED', gate_check=lambda _c: True,
                 admit_fn=lambda *_a: {'admitted': True, 'occupied': 0}, start_worker=lambda _c: 0,
                 act=lambda _c: 0, repo_id_lookup=lambda _h, _r: 'repo-id', pick_fn=triage.pick,
                 list_backlog=lambda _r: 0,
             )
-        self.assertIn('backlog_floor_low=13', result[1])
+        self.assertIn('backlog_floor_low=10', result[1])
+
+    def test_stale_claim_does_not_hold_issue_but_unreadable_workers_fails_closed(self):
+        stale_claim = issue(99, fw.ISSUE_CLAIM_LABEL, body='## Acceptance\n- [ ] ok\n\n## Allowed files\n- src/file_2.sh\n')
+        cand = issue(2)
+        # Readable empty worker list and no open PR: stale claim does NOT block.
+        self.assertIsNone(fw.cross_pass_overlap_blocker(REPO, cand, claimed_issues=[stale_claim], pr_rows=[], workers=[]))
+        # Claim backed by an open PR DOES block even with no live worker.
+        backing_pr = [{'number': 502, 'state': 'OPEN', 'body': 'Closes #99', 'headRefName': 'dev/99', 'files': []}]
+        self.assertEqual(fw.cross_pass_overlap_blocker(REPO, cand, claimed_issues=[stale_claim], pr_rows=backing_pr, workers=[]), 99)
+        # Claim backed by a live worker DOES block.
+        live_worker = triage.TriageWorker.live(None, 1, title='#99|fullstack-dev')[0]
+        self.assertEqual(fw.cross_pass_overlap_blocker(REPO, cand, claimed_issues=[stale_claim], pr_rows=[], workers=[live_worker]), 99)
+        # Failure path: unreadable worker list (workers=None or inventory_ok=False) fails closed and holds the issue.
+        self.assertEqual(fw.cross_pass_overlap_blocker(REPO, cand, claimed_issues=[stale_claim], pr_rows=[], workers=None), 99)
+        self.assertEqual(
+            fw.cross_pass_overlap_blocker(REPO, cand, claimed_issues=[stale_claim], pr_rows=[], workers=[], inventory_ok=False),
+            99,
+        )
 
     def test_shared_changelog_path_does_not_collapse_ready_supply(self):
         rows = [issue(n, body='## Acceptance\n- [ ] ok\n\n## Allowed files\n- src/file_%d.sh\n- changelog.d/\n' % n)
-                for n in range(1, 16)]
+                for n in range(1, 13)]
         self.assertIsNone(self.low(rows))
 
     def test_a_list_cut_off_by_the_deadline_is_no_alert(self):
         with patch.object(fw, 'pass_deadline_reached', return_value=True):
             self.assertIsNone(self.low(ready(1)))
 
-    def test_the_floor_is_configurable(self):
-        self.assertIsNone(self.low(ready(2), order={'backlog_floor': 2}))
-        self.assertEqual(self.low(ready(6), order={'backlog_floor': 7}), 6)
-        self.assertIsNone(self.low([], order={'backlog_floor': 0}))
+    def test_the_floor_is_configurable_via_ready_floor_and_min_active_defaults_to_it(self):
+        self.assertIsNone(self.low(ready(2), order={'ready_floor': 2}))
+        self.assertEqual(self.low(ready(6), order={'ready_floor': 7}), 6)
+        self.assertIsNone(self.low([], order={'ready_floor': 0}))
         self.assertIsNone(self.low([], order=False))
+        # Empty work_order -> ready_floor=12, min_active=12, refill target=24.
+        self.assertEqual(fw.ready_floor({'work_order': {}}), 12)
+        self.assertEqual(fw.work_order_limits({'work_order': {}})[0], 12)
+        self.assertEqual(fw.backlog_refill_target({'work_order': {}}), 24)
+        # min_active defaults to ready_floor; refill target is ready_floor + min_active.
+        self.assertEqual(fw.work_order_limits({'work_order': {'ready_floor': 8}})[0], 8)
+        self.assertEqual(fw.backlog_refill_target({'work_order': {'ready_floor': 8}}), 16)
+        self.assertEqual(fw.backlog_refill_target({'work_order': {'ready_floor': 8, 'min_active': 6}}), 14)
+
+    def test_legacy_backlog_floor_and_refill_target_warn_once_and_are_ignored(self):
+        fw._WORK_ORDER_WARNED.clear()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(fw.ready_floor({'work_order': {'backlog_floor': 15}}), 12)
+            self.assertEqual(fw.ready_floor({'work_order': {'backlog_floor': 15}}), 12)
+        warn_lines = [line for line in err.getvalue().splitlines() if 'ready_floor' in line]
+        self.assertEqual(len(warn_lines), 1, err.getvalue())
+
+        fw._WORK_ORDER_WARNED.clear()
+        err2 = io.StringIO()
+        with contextlib.redirect_stderr(err2):
+            self.assertEqual(fw.backlog_refill_target({'issue_scan': {'backlog_refill_target': 40}}), 24)
+            self.assertEqual(fw.backlog_refill_target({'issue_scan': {'backlog_refill_target': 40}}), 24)
+        warn_lines2 = [line for line in err2.getvalue().splitlines() if 'ready_floor' in line]
+        self.assertEqual(len(warn_lines2), 1, err2.getvalue())
 
     def test_a_bad_floor_keeps_the_default(self):
         for bad in (-1, True, '3', None):
             with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(fw.backlog_floor({'work_order': {'backlog_floor': bad}}), 15)
-        self.assertEqual(fw.backlog_floor({}), 15)
+                self.assertEqual(fw.ready_floor({'work_order': {'ready_floor': bad}}), 12)
+        self.assertEqual(fw.ready_floor({}), 12)
 
-    def test_the_three_scripts_share_one_default(self):  # #2943
+    def test_the_scripts_share_one_default(self):  # #2943, #3340
         scripts = Path(__file__).parent.parent
         sla = re.search(r'^DEFAULT_FLOOR = (\d+)$', (scripts / 'check-pipeline-sla.py').read_text(encoding='utf-8'), re.M)
         shell = re.search(r'raw_floor >= 0 else (\d+)$', (scripts / 'check-backlog-floor.sh').read_text(encoding='utf-8'), re.M)
-        self.assertEqual((int(sla.group(1)), int(shell.group(1))), (fw.BACKLOG_FLOOR, fw.BACKLOG_FLOOR))
+        brief = re.search(r'^READY_FLOOR = (\d+)$', (scripts / 'self-regression-daily-brief.py').read_text(encoding='utf-8'), re.M)
+        self.assertEqual(
+            (int(sla.group(1)), int(shell.group(1)), int(brief.group(1))),
+            (fw.READY_FLOOR, fw.READY_FLOOR, fw.READY_FLOOR),
+        )
+        self.assertEqual(fw.READY_FLOOR, 12)
 
 
 def flag(command, name):
@@ -208,16 +257,16 @@ class Refill(unittest.TestCase):
     def refills(self, starts):
         return [c for c in starts if flag(c, '--name') == 'backlog-architect-pm']
 
-    def test_supply_fourteen_refills_last_with_issues_left_over_and_fifteen_does_not(self):
+    def test_supply_eleven_refills_last_with_issues_left_over_and_twelve_does_not(self):
         for refused in ((), ('local',)):
             with self.subTest(refused=refused):
                 self.state = {}
-                starts, log = self.run_pass(ready(14), refused=refused)
-                self.assertIn('backlog_floor_low=14', log)
+                starts, log = self.run_pass(ready(11), refused=refused)
+                self.assertIn('backlog_floor_low=11', log)
                 self.assertEqual(len(starts), 11, log)  # 10 issues (the per pass limit) plus 1 refill
                 self.assertEqual(len(self.refills(starts)), 1, starts)
                 self.state = {}
-                starts, log = self.run_pass(ready(15), refused=refused)
+                starts, log = self.run_pass(ready(12), refused=refused)
                 self.assertEqual((self.refills(starts), [b for b in log if 'floor_low' in b]), ([], []))
 
     def test_no_ready_issue_and_a_refused_local_host_refills_on_a_remote_one(self):
@@ -238,7 +287,7 @@ class Refill(unittest.TestCase):
         full = {'local': 4, 'host-b': 6, 'host-c': 4}  # two seats left in the fleet
         starts, log = self.run_pass(ready(2), occupied=full)
         self.assertEqual((len(starts), self.refills(starts)), (2, []), log)
-        self.assertNotIn('issue_scan_backlog_sweep_at', self.state)
+        self.assertNotIn('issue_scan_backlog_sweep_repo_at', self.state)
         self.state = {}
         self.assertEqual(len(self.refills(self.run_pass(ready(1), occupied=full)[0])), 1)
 
@@ -249,19 +298,77 @@ class Refill(unittest.TestCase):
                 self.state = {}
                 starts, log = self.run_pass(ready(1), order=order, workers=live)
                 self.assertEqual((len(starts), self.refills(starts)), (1, []), log)
-                self.assertNotIn('issue_scan_backlog_sweep_at', self.state)
+                self.assertNotIn('issue_scan_backlog_sweep_repo_at', self.state)
 
-    def test_one_refill_in_thirty_minutes_and_one_live_worker(self):
+    def test_one_refill_in_ten_minutes_and_one_live_worker_per_repo(self):
         self.assertEqual(len(self.refills(self.run_pass(ready(1))[0])), 1)
-        self.assertEqual(self.refills(self.run_pass(ready(1, first=50), now=NOW + 1799)[0]), [])
+        self.assertEqual(self.refills(self.run_pass(ready(1, first=50), now=NOW + 599)[0]), [])
         live = triage.TriageWorker.live(None, 1, title='#0|architect-pm')
-        starts, log = self.run_pass(ready(1, first=60), now=NOW + 1800, workers=live)
+        starts, log = self.run_pass(ready(1, first=60), now=NOW + 600, workers=live)
         self.assertEqual(self.refills(starts), [])
         self.assertIn('backlog_sweep_skip_live', log)
-        self.assertEqual(len(self.refills(self.run_pass(ready(1, first=70), now=NOW + 1800)[0])), 1)
+        self.assertEqual(len(self.refills(self.run_pass(ready(1, first=70), now=NOW + 600)[0])), 1)
+
+    def test_two_repos_run_concurrent_live_refills_and_one_repo_never_runs_two(self):
+        config = scan_config('/work/app')
+        config.update({'work_order': {}, 'host_caps': self.CAPS})
+        config['issue_scan'].update({
+            'repos': [REPO, OTHER],
+            'pr_repos': [REPO, OTHER],
+            'repo_roots': {REPO: '/work/app', OTHER: '/work/other'},
+        })
+        triage_work = {
+            REPO: {'1': {'updated_at': '2026-12-30T00:00:00Z', 'labels': ['needs-triage']}},
+            OTHER: {
+                '2': {'updated_at': '2026-12-30T00:00:00Z', 'labels': ['needs-triage']},
+                '3': {'updated_at': '2026-12-30T00:00:00Z', 'labels': ['tracking']},
+            },
+        }
+        starts = []
+
+        def run_step(now_ts, workers, dispatch_id):
+            step_starts = []
+            with patch.object(fw, 'rpc', side_effect=fake_rpc), \
+                    patch.object(fw, 'local_repo_selector', side_effect=lambda root: 'id:' + Path(root).name):
+                fw.begin_pass_counts()
+                _, log = fw.issue_scan_pass(
+                    config, self.state, now_ts, list(workers),
+                    pr_fetch=lambda _r: [], list_issues=lambda _r: [],
+                    issue_state=lambda _r, _n: 'CLOSED', gate_check=lambda _c: True,
+                    start_worker=lambda cmd: (step_starts.append(cmd), starts.append(cmd), fw.BabysitStartResult(0, '', dispatch_id))[2],
+                    act=lambda _c: 0, repo_id_lookup=lambda _h, _r: 'id:' + _r.rsplit('/', 1)[-1],
+                    admit_fn=lambda *_a: {'admitted': True, 'occupied': 0},
+                    pick_fn=triage.pick, list_needs_triage=lambda r: dict(triage_work[r]),
+                )
+            return step_starts, log
+
+        # Pass 1: OTHER has more untriaged + unsliced work (2 vs 1), so OTHER refills first.
+        s1, log1 = run_step(NOW, [], 'ctx_other')
+        self.assertEqual(len(s1), 1, log1)
+        self.assertEqual(flag(s1[0], '--repo'), 'id:other')
+
+        # Pass 2 (300s later, while OTHER refill is STILL live!): REPO is due and starts concurrently!
+        live_other = {
+            'dispatchId': 'ctx_other', 'dispatchStatus': 'running', 'terminalState': 'active',
+            '_task_title': '#0|architect-pm', '_repo': OTHER,
+            'projection': {'liveness': {'verdict': 'live'}, 'host': {'id': 'local'}},
+        }
+        s2, log2 = run_step(NOW + 300, [live_other], 'ctx_repo')
+        self.assertEqual(len(s2), 1, log2)
+        self.assertEqual(flag(s2[0], '--repo'), 'id:app')
+
+        # Pass 3 (700s later, BOTH refills STILL live!): neither repo gets a second concurrent refill.
+        live_repo = {
+            'dispatchId': 'ctx_repo', 'dispatchStatus': 'running', 'terminalState': 'active',
+            '_task_title': '#0|architect-pm', '_repo': REPO,
+            'projection': {'liveness': {'verdict': 'live'}, 'host': {'id': 'local'}},
+        }
+        s3, log3 = run_step(NOW + 700, [live_other, live_repo], 'ctx_dup')
+        self.assertEqual(s3, [], log3)
+        self.assertIn('backlog_sweep_skip_live', log3)
 
     def test_floor_zero_turns_the_refill_off(self):
-        starts, log = self.run_pass([], order={'backlog_floor': 0})
+        starts, log = self.run_pass([], order={'ready_floor': 0})
         self.assertEqual((starts, [b for b in log if 'floor_low' in b]), ([], []))
 
     def test_no_work_order_keeps_the_old_trigger(self):

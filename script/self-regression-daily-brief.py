@@ -133,7 +133,33 @@ PHRASE_RE = re.compile(r"\b(?:self-regression|team-audit|ratchets?|(?:regression
 CAPACITY_TARGET = ("fill every free fleet slot whenever ready work allows, sized to each host's real workload "
                    "(`target_workers: \"auto\"`, `max_workers: \"auto\"`): builders up to each host's CPU and memory "
                    "headroom, warm cross-family verifiers on the coordinator, and one release or walk lane.")
-READY_FLOOR = 15
+READY_FLOOR = 12
+_LEGACY_FLOOR_WARNED = set()
+
+
+def resolve_ready_floor(config=None):
+    """Read work_order.ready_floor (default 12, 0 disables), warning once and ignoring legacy keys (#3340)."""
+    if not isinstance(config, dict):
+        return READY_FLOOR
+    wo = config.get("work_order")
+    if isinstance(wo, dict) and "backlog_floor" in wo:
+        msg = "self-regression-daily-brief: warning: work_order.backlog_floor is removed; use work_order.ready_floor instead (ignoring old value)"
+        if msg not in _LEGACY_FLOOR_WARNED:
+            _LEGACY_FLOOR_WARNED.add(msg)
+            print(msg, file=sys.stderr)
+    scan = config.get("issue_scan")
+    if isinstance(scan, dict) and "backlog_refill_target" in scan:
+        msg = "self-regression-daily-brief: warning: issue_scan.backlog_refill_target is removed; refill target is ready_floor + min_active (ignoring old value)"
+        if msg not in _LEGACY_FLOOR_WARNED:
+            _LEGACY_FLOOR_WARNED.add(msg)
+            print(msg, file=sys.stderr)
+    if "work_order" in config and (wo is None or wo is False):
+        return 0
+    if isinstance(wo, dict) and "ready_floor" in wo:
+        raw = wo.get("ready_floor")
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            return raw
+    return READY_FLOOR
 READY_LABEL = "ready-for-agent"
 CLAIM_LABEL = "status:\u9032\u884c\u4e2d"
 WORKFLOW_STATE_LABELS = frozenset((
@@ -1086,8 +1112,9 @@ def filed_count(filed, github, repos):
     return f"at least {len(filed)}" if filed and github.read == 0 else github_count(filed, github, repos)
 
 
-def bottlenecks(audit, github, repos, worker_startup=None):
+def bottlenecks(audit, github, repos, worker_startup=None, ready_floor=None):
     """(name, evidence, remedy) for each bottleneck seen today, in BOTTLENECKS order."""
+    floor = READY_FLOOR if ready_floor is None else ready_floor
     texts = [f"{check}: {detail}" for check, _, detail in audit.findings] + audit.warnings
     found = []
     for pattern, name, remedy in BOTTLENECKS:
@@ -1095,10 +1122,10 @@ def bottlenecks(audit, github, repos, worker_startup=None):
         if hits:
             found.append((name, "; ".join(hits)[:300], remedy))
     # A partial read is only a lower bound, so it never proves the floor was missed.
-    if github.read and github.read == len(repos) and github.ready < READY_FLOOR \
+    if floor > 0 and github.read and github.read == len(repos) and github.ready < floor \
             and not any(name == "backlog_floor" for name, _, _ in found):
         remedy = next(remedy for _, name, remedy in BOTTLENECKS if name == "backlog_floor")
-        found.append(("backlog_floor", f"{github.ready} open {READY_LABEL} issues, floor {READY_FLOOR}", remedy))
+        found.append(("backlog_floor", f"{github.ready} open {READY_LABEL} issues, floor {floor}", remedy))
     if github.unlabeled_issues:
         shown = ", ".join(link(row) for row in github.unlabeled_issues[:TOP_BACKLOG])
         more = f" (+{len(github.unlabeled_issues) - TOP_BACKLOG} more)" if len(github.unlabeled_issues) > TOP_BACKLOG else ""
@@ -1426,12 +1453,13 @@ def pr_close_time_lines(github):
     return out
 
 
-def capacity_lines(audit, github, repos, worker_startup=None):
-    out = [f"Target: {CAPACITY_TARGET} Full capacity needs {READY_LABEL} at {READY_FLOOR} or more.", ""]
+def capacity_lines(audit, github, repos, worker_startup=None, ready_floor=None):
+    floor = READY_FLOOR if ready_floor is None else ready_floor
+    out = [f"Target: {CAPACITY_TARGET} Full capacity needs {READY_LABEL} at {floor} or more.", ""]
     if github.read == 0:
         out.append("Ready work: unknown, gh could not be read.")
     else:
-        if github.ready >= READY_FLOOR:
+        if github.ready >= floor:
             prefix = "" if github.read == len(repos) else "at least "
             out.append(f"Ready work: {prefix}{github.ready} open {READY_LABEL} issues, which meets the floor.")
         elif github.read == len(repos):
@@ -1457,7 +1485,7 @@ def capacity_lines(audit, github, repos, worker_startup=None):
     out += pr_close_time_lines(github)
     out += pr_stage_lines(github)
     out += pr_p0_detector_lines(github)
-    found = bottlenecks(audit, github, repos, worker_startup=worker_startup)
+    found = bottlenecks(audit, github, repos, worker_startup=worker_startup, ready_floor=floor)
     out += ["", f"Bottlenecks: {len(found)}", ""]
     out += bullets([f"`{name}` {evidence}. Fix: {remedy}." for name, evidence, remedy in found],
                    "None seen." if audit.finished else "None seen, but the audit did not finish.")
@@ -1465,7 +1493,7 @@ def capacity_lines(audit, github, repos, worker_startup=None):
     return out
 
 
-def render(audit, github, repos, notes, delivery, now, worker_startup=None):
+def render(audit, github, repos, notes, delivery, now, worker_startup=None, ready_floor=None):
     filed = filed_lines(audit, github)
     unread = "Unknown, gh could not be read." if github.read == 0 else None
     out = [f"# Self-regression brief {now.astimezone():%Y-%m-%d}", "",
@@ -1496,12 +1524,12 @@ def render(audit, github, repos, notes, delivery, now, worker_startup=None):
 
     out += [f"## Open self-regression backlog: {github_count(github.backlog, github, repos)}", ""]
     out += bullets([f"{priority(row)}: {link(row)}" for row in github.backlog[:TOP_BACKLOG]], unread or "None.")
-    out += ["", "## Fleet capacity and bottlenecks", "", *capacity_lines(audit, github, repos, worker_startup=worker_startup)]
+    out += ["", "## Fleet capacity and bottlenecks", "", *capacity_lines(audit, github, repos, worker_startup=worker_startup, ready_floor=ready_floor)]
     out += ["", f"Coordinator notice: {delivery}", ""]
     return "\n".join(out)
 
 
-def notice(audit, github, repos, notes, path, worker_startup=None):
+def notice(audit, github, repos, notes, path, worker_startup=None, ready_floor=None):
     reasons = Counter(reason for reason, _ in audit.suppressed)
     held = ", ".join(f"{reason} {count}" for reason, count in reasons.items()) or "none"
     lines = [
@@ -1511,7 +1539,7 @@ def notice(audit, github, repos, notes, path, worker_startup=None):
         f"PRs merged: {github_count(github.merged, github, repos)}.",
         f"Suppressed: {held}.",
         f"Open backlog: {github_count(github.backlog, github, repos)}.",
-        f"Fleet bottlenecks: {len(bottlenecks(audit, github, repos, worker_startup=worker_startup))}.",
+        f"Fleet bottlenecks: {len(bottlenecks(audit, github, repos, worker_startup=worker_startup, ready_floor=ready_floor))}.",
     ]
     if notes:
         lines.append(f"Degraded: {len(notes)} notes, see the brief.")
@@ -1622,14 +1650,15 @@ def main(argv=None):
         notes.append(f"worker-startup: could not read durations.log ({worker_startup.error}).")
     github = read_github(repos, now, config=config)
     notes += github.notes
+    floor = resolve_ready_floor(config)
 
     try:
         # Saved before sending, so the path in the notice is always readable.
-        save(render(audit, github, repos, notes, "pending.", now, worker_startup=worker_startup), paths)
-        status, delivery = send_notice(config, notice(audit, github, repos, notes, latest, worker_startup=worker_startup))
+        save(render(audit, github, repos, notes, "pending.", now, worker_startup=worker_startup, ready_floor=floor), paths)
+        status, delivery = send_notice(config, notice(audit, github, repos, notes, latest, worker_startup=worker_startup, ready_floor=floor))
         if status != "sent":
             notes.append(f"orca: {delivery}")
-        save(render(audit, github, repos, notes, delivery, now, worker_startup=worker_startup), paths)
+        save(render(audit, github, repos, notes, delivery, now, worker_startup=worker_startup, ready_floor=floor), paths)
     except OSError as exc:
         print(f"self-regression-daily-brief: cannot save the brief: {exc}", file=sys.stderr)
         print("brief=unsaved")

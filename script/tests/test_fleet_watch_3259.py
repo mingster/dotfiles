@@ -803,13 +803,13 @@ class RefillSchedulingHostSupplyAndStop(unittest.TestCase):
                 worker = {'dispatchId': 'ctx_r', 'state': outcome, 'terminalState': 'released', '_task_title': '#0|architect-pm'}
                 msg = {'id': 'm1', 'type': 'worker_done', 'body': body, 'payload': {'dispatchId': 'ctx_r', 'outcome': outcome}}
                 rec2 = run_wave(
-                    {REPO: []}, state=st, now=NOW + 600, workers=[worker], messages=[msg],
+                    {REPO: []}, state=st, now=NOW + 300, workers=[worker], messages=[msg],
                     list_needs_triage=lambda _r: {},
                 )
                 self.assertNotIn('issue_scan_backlog_sweep_exhausted', st, label)
                 self.assertIn('backlog_sweep_skip_recent', rec2['bits'], label)
                 rec3 = run_wave(
-                    {REPO: []}, state=st, now=NOW + 1800, workers=[], messages=[],
+                    {REPO: []}, state=st, now=NOW + 600, workers=[], messages=[],
                     list_needs_triage=lambda _r: {},
                 )
                 self.assertIn('backlog_sweep_start=architect-pm', rec3['bits'], label)

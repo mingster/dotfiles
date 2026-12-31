@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "script" / "check-pipeline-sla.py"
@@ -417,8 +417,8 @@ class TestPipelineSla(unittest.TestCase):
         floor_with_tickets = {s["id"]: s for s in report_with_tickets["slos"]}["backlog_floor"]
         self.assertEqual(floor_with_tickets["status"], "BREACH")
 
-    def test_cli_default_backlog_floor_is_fifteen(self):
-        cases = ((15, 0, "PASS"), (14, 1, "BREACH"))
+    def test_cli_default_ready_floor_is_twelve(self):
+        cases = ((12, 0, "PASS"), (11, 1, "BREACH"))
         for supply, want_rc, want_status in cases:
             with self.subTest(supply=supply), tempfile.TemporaryDirectory() as td:
                 snap = self._healthy_snapshot()
@@ -434,21 +434,22 @@ class TestPipelineSla(unittest.TestCase):
                 slo = {s["id"]: s for s in json.loads(buf.getvalue())["slos"]}["backlog_floor"]
                 self.assertEqual(rc, want_rc)
                 self.assertEqual(slo["status"], want_status)
-                self.assertEqual(slo["metrics"]["floor"], 15)
+                self.assertEqual(slo["metrics"]["floor"], 12)
 
-    def test_cli_floor_comes_from_backlog_floor_not_min_active(self):
+    def test_cli_floor_comes_from_ready_floor_and_warns_on_legacy_backlog_floor(self):
         from unittest.mock import patch
 
         cases = (
-            ({"min_active": 3}, [], 15),
-            ({"min_active": 20}, [], 15),
-            ({"min_active": 3, "backlog_floor": 9}, [], 9),
-            ({"backlog_floor": 0}, [], 0),
-            ({"backlog_floor": True}, [], 15),
-            ({"backlog_floor": -1}, [], 15),
-            ({"backlog_floor": 9}, ["--floor", "6"], 6),
+            ({"min_active": 3}, [], 12, False),
+            ({"min_active": 20}, [], 12, False),
+            ({"min_active": 3, "ready_floor": 9}, [], 9, False),
+            ({"ready_floor": 0}, [], 0, False),
+            ({"ready_floor": True}, [], 12, False),
+            ({"ready_floor": -1}, [], 12, False),
+            ({"ready_floor": 9}, ["--floor", "6"], 6, False),
+            ({"backlog_floor": 15}, [], 12, True),
         )
-        for work_order, extra, want in cases:
+        for work_order, extra, want, expect_warn in cases:
             with self.subTest(work_order=work_order, extra=extra), tempfile.TemporaryDirectory() as td:
                 cfg = pathlib.Path(td) / "config.json"
                 cfg.write_text(json.dumps({"work_order": work_order, "pr_watch": {"repos": ["owner/app"]}}), encoding="utf-8")
@@ -459,7 +460,8 @@ class TestPipelineSla(unittest.TestCase):
                     return snap
 
                 buf = io.StringIO()
-                with patch.object(self.mod, "collect_snapshot", side_effect=fake_collect), redirect_stdout(buf):
+                err = io.StringIO()
+                with patch.object(self.mod, "collect_snapshot", side_effect=fake_collect), redirect_stdout(buf), redirect_stderr(err):
                     rc = self.mod.main([
                         "--check", "--json", "--config", str(cfg), "--now", "2026-12-20T10:00:00Z", *extra,
                     ])
@@ -467,6 +469,10 @@ class TestPipelineSla(unittest.TestCase):
                 self.assertEqual(slo["metrics"]["floor"], want)
                 self.assertEqual(slo["status"], "BREACH" if 5 < want else "PASS")
                 self.assertEqual(rc, 1 if 5 < want else 0)
+                if expect_warn:
+                    self.assertIn("ready_floor", err.getvalue())
+                else:
+                    self.assertNotIn("backlog_floor is removed", err.getvalue())
 
     def test_weekly_rolling_median_excludes_old_prs(self):
         snap = self._healthy_snapshot()

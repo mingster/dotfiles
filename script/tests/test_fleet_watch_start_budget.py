@@ -414,7 +414,7 @@ class DetachedBudgetAndPermanentP0Exemption(unittest.TestCase):
             'updatedAt': '2026-01-01T00:00:00Z',
         }
 
-    def _run(self, issues, *, host_cap=10, max_starts_per_pass=10, claimed=(), gate_ok=True, fits=True, detached_dir=None):
+    def _run(self, issues, *, host_cap=10, max_starts_per_pass=10, claimed=(), workers=(), gate_ok=True, fits=True, detached_dir=None):
         cfg = park_config('/work/app')
         cfg['host_caps'] = {'local': host_cap}
         cfg['work_order'] = {'min_active': 12, 'target_workers': 18, 'max_workers': 18, 'max_starts_per_pass': max_starts_per_pass}
@@ -441,7 +441,7 @@ class DetachedBudgetAndPermanentP0Exemption(unittest.TestCase):
                 patch.object(fw, 'brief_lint_missing', return_value=[]), \
                 patch.object(fw, 'start_fits_pass', return_value=fits):
             fw.begin_pass_counts()
-            _notices, bits = fw.issue_scan_pass(cfg, state, TRIAGE_NOW, [], **kwargs)
+            _notices, bits = fw.issue_scan_pass(cfg, state, TRIAGE_NOW, list(workers), **kwargs)
         return starts, bits, state
 
     def test_p0_bypasses_exhausted_time_budget_while_p1_and_p2_wait(self):
@@ -480,10 +480,15 @@ class DetachedBudgetAndPermanentP0Exemption(unittest.TestCase):
         self.assertEqual(len(starts), 2, bits)
         self.assertIn('issue_deferred=3:host_cap', bits)
 
-        # Overlap with a claimed issue -> P0 defers with overlap_held.
+        # Overlap with a live claimed issue -> P0 defers with overlap_held.
         claimed = [self._p_issue(99, 'P2', 'src/shared.py')]
+        live_99 = [{
+            'dispatchId': 'd_99', 'dispatchStatus': 'running', 'terminalState': 'active',
+            '_task_title': '#99|fullstack-dev',
+            'projection': {'liveness': {'verdict': 'live'}, 'host': {'id': 'local'}},
+        }]
         ov_issues = [self._p_issue(10, 'P0', 'src/shared.py'), self._p_issue(11, 'P0', 'src/other.py')]
-        starts_ov, bits_ov, _state = self._run(ov_issues, claimed=claimed, fits=False)
+        starts_ov, bits_ov, _state = self._run(ov_issues, claimed=claimed, workers=live_99, fits=False)
         self.assertEqual([int(b.split('=')[1]) for b in bits_ov if b.startswith('issue_start=')], [11], bits_ov)
         self.assertIn('issue_deferred=10:overlap_held', bits_ov)
         self.assertEqual(len(starts_ov), 1)

@@ -128,16 +128,21 @@ class StartableReadySupplyAndSharedPaths(unittest.TestCase):
 
     def test_issue_scan_pass_computes_startable_supply_against_open_prs_and_claimed(self):
         cfg = scan_config('/work/app')
-        cfg['work_order'] = {'backlog_floor': 15}
+        cfg['work_order'] = {'ready_floor': 15}
         cfg['host_caps'] = {'local': 4}
         cfg['issue_scan'].update({'repos': [APP], 'pr_repos': [APP], 'repo_roots': {APP: '/work/app'}})
         issues = [make_issue(n, [f'src/m_{n}.py']) for n in range(1, 17)]
         open_prs = [make_pr(500, files=['src/m_1.py', 'src/m_2.py', 'src/m_3.py'])]
         claimed = [make_issue(600, ['src/m_4.py', 'src/m_5.py', 'src/m_6.py'], labels=(fw.ISSUE_CLAIM_LABEL,))]
+        live_600 = [{
+            'dispatchId': 'd_600', 'dispatchStatus': 'running', 'terminalState': 'active',
+            '_task_title': '#600|fullstack-dev', '_repo': APP,
+            'projection': {'liveness': {'verdict': 'live'}, 'host': {'id': 'local'}},
+        }]
         with patch.object(fw, 'rpc', side_effect=fake_rpc):
             fw.begin_pass_counts()
             notices, bits = fw.issue_scan_pass(
-                cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, [],
+                cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, live_600,
                 pr_fetch=lambda _r: open_prs,
                 list_issues=lambda _r: issues,
                 list_claimed=lambda _r: claimed,

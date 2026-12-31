@@ -268,13 +268,13 @@ class DailyBriefTest(unittest.TestCase):
 
     def test_capacity_section_states_the_target_and_ready_work(self):
         ready = [{**issue(40 + n, f"feat: unit {n}"), "body": f"## Allowed files\n- src/unit_{n}.py\n- changelog.d/\n",
-                  "labels": [{"name": "ready-for-agent"}]} for n in range(15)]
+                  "labels": [{"name": "ready-for-agent"}]} for n in range(12)]
         self.github({"mingster/dotfiles": {"issue open": ready}})
         cap = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
         self.assertIn("fill every free fleet slot", cap)
         self.assertIn('`target_workers: "auto"`, `max_workers: "auto"`', cap)
         self.assertNotRegex(cap, r"\d+ to \d+ (?:concurrent workers|builders)")
-        self.assertIn("Ready work: 15 open ready-for-agent issues, which meets the floor.", cap)
+        self.assertIn("Ready work: 12 open ready-for-agent issues, which meets the floor.", cap)
         self.assertIn("Unlabeled open issues: 0.", cap)
         self.assertIn("Bottlenecks: 0\n\nNone seen.", cap)
         self.assertIn("dispatches a fix for each bottleneck", cap)
@@ -295,7 +295,7 @@ class DailyBriefTest(unittest.TestCase):
         self.assertIn("[example-org/app#41](https://example.test/pull/41) feat: x on `dev/41`", cap)
         self.assertNotIn("#42", cap)
         self.assertIn("Fix: tell its builder to merge origin/main", cap)
-        self.assertIn("0 open ready-for-agent issues, floor 15", cap)
+        self.assertIn("0 open ready-for-agent issues, floor 12", cap)
         self.assertIn("Fleet bottlenecks: 6.", self.call.read_text())
 
     def test_partial_read_never_claims_the_backlog_floor_was_missed(self):
@@ -1226,6 +1226,27 @@ class DailyBriefTest(unittest.TestCase):
         self.assertIn("team-audit-bottleneck bottlenecks=unknown escalation=none", log_text)
         self.assertIn("HTTP 401: Bad credentials", log_text)
         self.assertNotIn("bottlenecks=0", log_text)
+
+    def test_ready_floor_config_and_legacy_backlog_floor_warning(self):
+        self.configure({
+            "runs": [{"id": "run_1", "terminal": "term_1"}],
+            "pr_watch": {"repos": ["example-org/app"]},
+            "work_order": {"backlog_floor": 15},
+            "issue_scan": {"backlog_refill_target": 24},
+        })
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--audit-exit", "0"],
+            input=CLEAN,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=self.env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("ready_floor", proc.stderr)
+        self.assertIn("backlog_floor", proc.stderr)
+        cap = self.section(self.latest.read_text(), "Fleet capacity and bottlenecks")
+        self.assertIn("Full capacity needs ready-for-agent at 12 or more.", cap)
 
 
 if __name__ == "__main__":

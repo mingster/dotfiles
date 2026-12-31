@@ -142,86 +142,103 @@ if [ -n "$issue" ]; then
     done
     final_labels_csv=$(join_csv ${final_labels[@]+"${final_labels[@]}"})
 
-    body_file=$(mktemp)
-    overlap_err=$(mktemp)
-    trap 'rm -f "$body_file" "$overlap_err"' EXIT
+    tmp_dir=$(mktemp -d)
+    body_file="$tmp_dir/body.txt"
+    overlap_err="$tmp_dir/overlap.err"
+    mine_file="$tmp_dir/mine.txt"
+    ready_file="$tmp_dir/ready.json"
+    trap 'rm -rf "$tmp_dir"' EXIT
     printf '%s' "$issue_json" | jq -r '.body' >"$body_file"
 
-    if ! bash "$here/check-issue-overlap.sh" --repo "$repo" "$issue" 2>"$overlap_err"; then
+    overlap_rc=0
+    bash "$here/check-issue-overlap.sh" --repo "$repo" "$issue" 2>"$overlap_err" || overlap_rc=$?
+    if [ "$overlap_rc" -ne 0 ]; then
       cat "$overlap_err" >&2
-      blocker=$(grep -oE '#[0-9]+' "$overlap_err" | head -n1 || true)
-      if [ -n "$blocker" ]; then
-        echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check-issue-overlap.sh failed (overlaps $blocker. Narrow Allowed files to disjoint paths, fold into $blocker, or leave needs-triage until $blocker lands; do not use 'blocked' for file overlap alone.)" >&2
+      if [ "$overlap_rc" -ne 1 ] || grep -q 'check could not run' "$overlap_err"; then
+        echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check-issue-overlap.sh could not run (exit $overlap_rc)" >&2
       else
-        echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check-issue-overlap.sh failed" >&2
+        blocker=$(grep -oE '#[0-9]+' "$overlap_err" | head -n1 || true)
+        if [ -n "$blocker" ]; then
+          echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check-issue-overlap.sh failed (overlaps $blocker. Narrow Allowed files to disjoint paths, fold into $blocker, or leave needs-triage until $blocker lands; do not use 'blocked' for file overlap alone.)" >&2
+        else
+          echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check-issue-overlap.sh failed" >&2
+        fi
       fi
       exit 1
     fi
 
     # Also check open ready-for-agent issues in the same repo so two overlapping queued issues never both become ready.
-    ready_allowed_files() {
-      awk '
-        { sub(/\r$/, "") }
-        /^## Allowed files/ { sec = 1; next }
-        /^\*\*Allowed files:\*\*|^Allowed files:/ { sec = 1; line = $0; sub(/^\*\*Allowed files:\*\*|^Allowed files:/, "", line); print line; next }
-        /^#+ / || /^\*\*[^*]+:\*\*/ { sec = 0 }
-        sec { print }
-      ' | sed -E 's#locales/\{[^}]*\}/translation\.json#locales/*/translation.json#g' \
-        | tr '`",'"'"'' '    ' | tr -s '[:space:]' '\n' | sed -e 's/[.;:)]*$//' -e 's|^\./||' \
-        | grep -E '/|\.[A-Za-z0-9]+$' | awk '!seen[$0]++' || true
-    }
-    ready_shared=('locales/*/translation.json' '*/locales/*/translation.json' 'changelog.d/' '*/changelog.d/')
+    overlap_py="$here/lib/overlap_paths.py"
     fw_cfg=${FLEET_WATCH_CONFIG:-$HOME/.config/fleet-watch/config.json}
-    if [ -f "$fw_cfg" ]; then
-      while IFS= read -r g; do [ -n "$g" ] && ready_shared+=("$g"); done < <(jq -r '.overlap_shared_paths[]? // empty' "$fw_cfg" 2>/dev/null || true)
+    if [ ! -f "$overlap_py" ]; then
+      echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check could not run (missing $overlap_py)" >&2
+      exit 1
     fi
-    ready_is_shared() {
-      local g
-      for g in "${ready_shared[@]}"; do
-        # shellcheck disable=SC2254
-        case "$1" in $g) return 0 ;; esac
-      done
-      return 1
-    }
-    ready_covers() {
-      [ "$1" = "$2" ] && return 0
-      case "$1" in */) case "$2" in "$1"*) return 0 ;; esac ;; esac
-      case "$2" in */) case "$1" in "$2"*) return 0 ;; esac ;; esac
-      return 1
-    }
-    mine_files=$(ready_allowed_files <"$body_file")
-    if [ -n "$mine_files" ]; then
-      ready_list=$(gh issue list --repo "$repo" --state open --label ready-for-agent --limit 100 --json number,body,labels 2>/dev/null) || {
+    if ! "$python3_bin" "$overlap_py" extract --file "$body_file" >"$mine_file"; then
+      echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: check could not run (extract failed)" >&2
+      exit 1
+    fi
+    if [ -s "$mine_file" ]; then
+      if ! gh issue list --repo "$repo" --state open --label ready-for-agent --limit 100 --json number,body,labels >"$ready_file" 2>/dev/null; then
         echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: could not list ready-for-agent issues" >&2
         exit 1
-      }
-      if ! printf '%s' "$ready_list" | jq -e 'type == "array"' >/dev/null 2>&1; then
+      fi
+      if ! jq -e 'type == "array"' "$ready_file" >/dev/null 2>&1; then
         echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: malformed ready-for-agent list JSON" >&2
         exit 1
       fi
-      while IFS= read -r other_num; do
-        [ -n "$other_num" ] && [ "$other_num" != "$issue" ] || continue
-        if jq -e --argjson n "$other_num" '.[] | select(.number == $n) | any(.labels[]?; .name == "tracking")' <<<"$ready_list" >/dev/null 2>&1; then
-          continue
+      ready_rc=0
+      "$python3_bin" - "$overlap_py" "$issue" "$repo" "$fw_cfg" "$mine_file" "$ready_file" <<'PY' || ready_rc=$?
+import importlib.util
+import json
+import sys
+
+overlap_py, issue_s, repo, cfg_path, mine_path, ready_path = sys.argv[1:7]
+spec = importlib.util.spec_from_file_location('_overlap_paths', overlap_py)
+op = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(op)
+
+issue = int(issue_s)
+with open(mine_path, encoding='utf-8') as fh:
+    mine = [line for line in fh.read().splitlines() if line.strip()]
+globs = op.load_shared_paths(config_path=cfg_path or None)
+with open(ready_path, encoding='utf-8') as fh:
+    ready_list = json.loads(fh.read() or '[]')
+
+for row in ready_list if isinstance(ready_list, list) else []:
+    if not isinstance(row, dict):
+        continue
+    other_num = row.get('number')
+    if other_num is None or int(other_num) == issue:
+        continue
+    other_num = int(other_num)
+    labels = {
+        lbl.get('name') for lbl in (row.get('labels') or [])
+        if isinstance(lbl, dict) and lbl.get('name')
+    }
+    if 'tracking' in labels:
+        continue
+    theirs = op.extract_allowed_paths(row.get('body') or '')
+    if not theirs:
+        continue
+    overlaps, _shared = op.find_overlaps(mine, theirs, shared_globs=globs)
+    if overlaps:
+        a = overlaps[0][0]
+        print(f'overlap: {a} is also in the Allowed files of ready-for-agent issue #{other_num}', file=sys.stderr)
+        print(
+            f"issue-label-gate: refusing ready-for-agent on {repo}#{issue}: overlaps #{other_num}. "
+            f"Narrow Allowed files to disjoint paths, fold into #{other_num}, or leave needs-triage until #{other_num} lands; "
+            f"do not use 'blocked' for file overlap alone.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+PY
+      if [ "$ready_rc" -ne 0 ]; then
+        if [ "$ready_rc" -ne 1 ]; then
+          echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: ready-overlap check could not run (exit $ready_rc)" >&2
         fi
-        theirs_files=$(jq -r --argjson n "$other_num" '.[] | select(.number == $n) | .body // ""' <<<"$ready_list" | ready_allowed_files)
-        [ -n "$theirs_files" ] || continue
-        while IFS= read -r a; do
-          [ -n "$a" ] || continue
-          case "$a" in *'<issue>'*) continue ;; esac
-          ready_is_shared "$a" && continue
-          while IFS= read -r b; do
-            [ -n "$b" ] || continue
-            case "$b" in *'<issue>'*) continue ;; esac
-            ready_is_shared "$b" && continue
-            if ready_covers "$a" "$b"; then
-              echo "overlap: $a is also in the Allowed files of ready-for-agent issue #$other_num" >&2
-              echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: overlaps #$other_num. Narrow Allowed files to disjoint paths, fold into #$other_num, or leave needs-triage until #$other_num lands; do not use 'blocked' for file overlap alone." >&2
-              exit 1
-            fi
-          done <<<"$theirs_files"
-        done <<<"$mine_files"
-      done < <(jq -r '.[].number // empty' <<<"$ready_list")
+        exit 1
+      fi
     fi
     lint_args=(--issue-body --labels "$final_labels_csv" "$body_file")
     [ -z "$repo_dir" ] || lint_args+=("$repo_dir")

@@ -187,6 +187,15 @@ class DeferralEscalation(Base):
             fw.defer_issue(state, NOW + 300 * index, DOTS, 2, reason, [], notices, bits)
         self.assertEqual(notices, [])
 
+    def test_three_passes_of_overlap_held_send_no_coordinator_notice(self):
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        notices, bits, deferred = [], [], []
+        for index in range(fw.ISSUE_DEFER_ESCALATE_PASSES + 1):
+            fw.defer_issue(state, NOW + 300 * index, DOTS, 2, 'overlap_held', deferred, notices, bits)
+        self.assertEqual(notices, [])
+        self.assertEqual(deferred, [])
+        self.assertEqual(bits.count('issue_deferred=2:overlap_held'), fw.ISSUE_DEFER_ESCALATE_PASSES + 1)
+
 
 def open_pr(number, updated, branch='feature/x', head='a' * 40, labels=()):
     return {

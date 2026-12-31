@@ -114,6 +114,38 @@ GH_VIEW_FAIL=1 run --apply --issue 43 --add-label blocked
 [ "$ec" = 1 ] && ok || bad "unreadable issue exits 1 ($ec)"
 grep -q 'issue edit' "$GH_LOG" && bad "unreadable issue must not edit" || ok
 
+# --issue mode: ready-for-agent overlap check uses shared overlap_paths.py (glob, brace, folder parity, #3340).
+cat >"$tmp/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GH_LOG"
+[ "${GH_FAIL:-}" != 1 ] || exit 1
+case "$1 $2" in
+  "issue list")
+    if [[ " $* " == *" ready-for-agent "* ]] && [ -f "$GH_READY_ISSUES" ]; then
+      cat "$GH_READY_ISSUES"
+    elif [[ " $* " == *" status:進行中 "* ]]; then
+      echo '[]'
+    else
+      cat "$GH_ISSUES"
+    fi ;;
+  "issue view")
+    [ "${GH_VIEW_FAIL:-0}" != 1 ] || exit 1
+    if [[ " $* " == *" -q .body "* ]]; then jq -r '.body // ""' "$GH_ISSUE_VIEW"; else cat "$GH_ISSUE_VIEW"; fi ;;
+  "pr list") echo '[]' ;;
+esac
+EOF
+chmod +x "$tmp/bin/gh"
+export GH_READY_ISSUES="$tmp/ready-issues.json"
+printf '%s\n' '{"number":50,"body":"Task.\n\n## Acceptance\n- [ ] ok\n\n## Out of scope\n- none\n\n## Verify\n- echo ok\n\n## Allowed files\n- web/src/app/i18n/locales/{en,jp}/customer.json\n","labels":[{"name":"needs-triage"},{"name":"P2"}]}' >"$GH_ISSUE_VIEW"
+printf '%s\n' '[{"number":51,"body":"## Allowed files\n- web/src/app/i18n/locales/jp/customer.json\n","labels":[{"name":"ready-for-agent"}]}]' >"$GH_READY_ISSUES"
+run --issue 50 --add-label ready-for-agent
+[ "$ec" = 1 ] && grep -q 'overlaps #51' "$tmp/err" && ok || bad "brace overlap with ready-for-agent #51 must refuse ($ec) $(cat "$tmp/err")"
+
+printf '%s\n' '[{"number":52,"body":"## Allowed files\n- web/src/app/i18n/locales/*/mobile.json\n","labels":[{"name":"ready-for-agent"}]}]' >"$GH_READY_ISSUES"
+run --issue 50 --add-label ready-for-agent
+! grep -q 'overlaps #52' "$tmp/err" && ok || bad "disjoint locale glob #52 must not overlap ($(cat "$tmp/err"))"
+rm -f "$GH_READY_ISSUES"
+
 # A failed gh call in repo sweep mode never blocks work.
 GH_FAIL=1 run --apply
 [ "$ec" = 0 ] && ok || bad "a failed gh call exits 0 ($ec)"

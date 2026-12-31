@@ -837,6 +837,14 @@ class CrossPassOverlapAndTerminalTitle(unittest.TestCase):
     def test_cross_pass_overlap_against_claimed_issue_and_open_pr(self):
         cfg = base_config(repos=[APP_A], work_order={'min_active': 6, 'target_workers': 18, 'max_workers': 18})
         claimed = [make_issue(42, files=('src/core.ts',))]
+        workers = [{
+            'dispatchId': 'd_42',
+            'dispatchStatus': 'ready',
+            'terminalState': 'active',
+            '_task_title': '#42|fullstack-dev',
+            '_repo': APP_A,
+            'projection': {'liveness': {'verdict': 'live'}, 'host': {'id': 'local'}},
+        }]
         open_prs = [{'number': 77, 'state': 'OPEN', 'body': 'Closes #55', 'files': [{'path': 'src/api.ts'}]}]
         issues = {
             APP_A: [
@@ -852,7 +860,7 @@ class CrossPassOverlapAndTerminalTitle(unittest.TestCase):
                 patch.object(fw, 'local_repo_selector', return_value='id:repo-1'):
             fw.begin_pass_counts()
             _n, bits = fw.issue_scan_pass(
-                cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, [],
+                cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, workers,
                 list_issues=lambda repo: issues.get(repo, []),
                 pr_fetch=lambda _r: open_prs,
                 list_claimed=lambda _r: claimed,

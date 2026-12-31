@@ -6,7 +6,7 @@ repos (via repo_roots in fleet-watch config) and enforces seven hard SLOs:
   1. PR cycle time (size:S > 25m, size:M > 45m without progress)
   2. Cold review duration and duplicate same-family review detection
   3. Body-gate bounce rate (target 0%) and parked rework count (target 0)
-  4. Backlog supply floor (unassigned ready-for-agent < 15 when merged tickets.md exist)
+  4. Backlog supply floor (unassigned ready-for-agent < work_order.ready_floor, default 12, when merged tickets.md exist)
   5. size:S review trigger (end to end > 30m asks for a structured review) (#3012)
   6. Checks latency (push to Checks: PASS, median > 6m or p95 > 12m) (#3012)
   7. CI churn (runs per merged PR, pushes after a full PASS, cancelled runs) (#3012)
@@ -65,7 +65,7 @@ DEFAULT_ISSUE_REPO = "mingster/dotfiles"
 DEFAULT_SIZE_S_MINUTES = 25.0
 DEFAULT_SIZE_M_MINUTES = 45.0
 DEFAULT_REVIEW_SLA_MINUTES = 10.0
-DEFAULT_FLOOR = 15
+DEFAULT_FLOOR = 12
 DEFAULT_REPEAT_THRESHOLD = 2
 GH_LIMIT = 200
 FETCH_WORKERS = 8  # gh calls in flight at once
@@ -1549,7 +1549,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-file", default="", help="Fleet-watch state JSON path for parked rework.")
     parser.add_argument("--sla-state-file", default="", help="Local streak state JSON for --file-regressions.")
     parser.add_argument("--issue-repo", default=DEFAULT_ISSUE_REPO, help="Target repo for regression issues.")
-    parser.add_argument("--floor", type=int, default=None, help="Backlog supply floor (default work_order.backlog_floor, else 15).")
+    parser.add_argument("--floor", type=int, default=None, help="Backlog supply floor (default work_order.ready_floor, else 12).")
     parser.add_argument("--size-s-minutes", type=float, default=DEFAULT_SIZE_S_MINUTES)
     parser.add_argument("--size-m-minutes", type=float, default=DEFAULT_SIZE_M_MINUTES)
     parser.add_argument("--review-sla-minutes", type=float, default=DEFAULT_REVIEW_SLA_MINUTES)
@@ -1586,7 +1586,18 @@ def main(argv: list[str] | None = None) -> int:
                 print("check-pipeline-sla: no repos discovered from config or --repo/--root", file=sys.stderr)
                 return 2
             work_order = cfg.get("work_order") if isinstance(cfg.get("work_order"), dict) else {}
-            cfg_floor = work_order.get("backlog_floor")
+            issue_scan = cfg.get("issue_scan") if isinstance(cfg.get("issue_scan"), dict) else {}
+            if "backlog_floor" in work_order:
+                print(
+                    "check-pipeline-sla: warning: work_order.backlog_floor is removed; use work_order.ready_floor instead (ignoring old value)",
+                    file=sys.stderr,
+                )
+            if "backlog_refill_target" in issue_scan:
+                print(
+                    "check-pipeline-sla: warning: issue_scan.backlog_refill_target is removed; refill target is ready_floor + min_active (ignoring old value)",
+                    file=sys.stderr,
+                )
+            cfg_floor = work_order.get("ready_floor")
             if args.floor is None and isinstance(cfg_floor, int) and not isinstance(cfg_floor, bool) and cfg_floor >= 0:
                 resolved_floor = cfg_floor
             state_file = args.state_file or default_fleet_state_path()
