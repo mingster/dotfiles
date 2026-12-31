@@ -921,6 +921,13 @@ builder_stay_line() {
 builder_sections_line() {
   printf -- '- PR body sections (checked by `bash ~/dotfiles/script/check-pr-body.sh <body file>` before the PR opens): at most 40 lines per `worker.md`, ordered `##` headings `Why`, `What changed`, `Scope`, `Tradeoffs`, `Blast Radius`, `Verification` (empty ones dropped), concise verify command and result in `## Verification` (put long logs and tables in a PR comment), plus the issue closing line, the `Builder:` line (agent and model), and required metadata (`Readers:`, `Perf:`, `Mobile parity:`, `Decisions:` when required).\n'
 }
+builder_p0_ripple_line() {
+  printf -- '- P0 test/E2E-seed ripple exemption: directly broken consumer test and E2E seed files (`*.test.*`, `*.spec.*`, `*Tests.swift`, `*Test.kt`, `e2e/helpers/*`, `api/e2e/*`) are permitted alongside `Allowed files`. Unlisted production source files stay strictly forbidden.\n'
+}
+builder_is_p0() { # <spec_file> <title>
+  [ -n "${labels_num:-}" ] && [ "${labels_rc:-1}" -eq 0 ] || return 1
+  grep -qxE 'P0|bug' <<<"${labels_text:-}"
+}
 verifier_rule4_line() {
   printf -- '- Verification bar (`worker.md` Rule 4): hold only for regressions at this head or a bug a user would hit; report a pre-existing base failure in one line.\n'
 }
@@ -938,23 +945,27 @@ with_finish_block() { # <spec_file> <run_id> <agent> <model> [title]
     is_verifier=1
   fi
   if grep -qE '^## Finish([[:space:]]|$)' "$spec_file"; then
-    local need_builder=0 need_review=0 need_sections=0 need_stay=0 need_rule4=0
+    local need_builder=0 need_review=0 need_sections=0 need_stay=0 need_rule4=0 need_p0_ripple=0
     if grep -qi 'fullstack-dev' "$spec_file"; then
       [ -n "$builder_line" ] && ! grep -qF "$builder_line" "$spec_file" && need_builder=1
       grep -qF 'pr-review.sh' "$spec_file" || need_review=1
       grep -qF 'PR body sections' "$spec_file" || need_sections=1
       grep -qF 'hand the PR to fleet-watch' "$spec_file" || need_stay=1
+      if ! grep -qF 'P0 test/E2E-seed ripple exemption' "$spec_file" && builder_is_p0 "$spec_file" "$title"; then
+        need_p0_ripple=1
+      fi
     fi
     if [ "$is_verifier" -eq 1 ]; then
       grep -qF 'hold only for regressions at this head' "$spec_file" || need_rule4=1
     fi
-    if [ $((need_builder + need_review + need_sections + need_stay + need_rule4)) -gt 0 ]; then
+    if [ $((need_builder + need_review + need_sections + need_stay + need_rule4 + need_p0_ripple)) -gt 0 ]; then
       out=$(mktemp "$WORKER_BRIEF_DIR/spec.XXXXXX") || die "cannot write the spec copy"
       cp "$spec_file" "$out"
       [ "$need_builder" -eq 0 ] || printf -- '- Put the line `%s` in the PR body.\n' "$builder_line" >>"$out"
       [ "$need_review" -eq 0 ] || builder_review_line >>"$out"
       [ "$need_sections" -eq 0 ] || builder_sections_line >>"$out"
       [ "$need_stay" -eq 0 ] || builder_stay_line >>"$out"
+      [ "$need_p0_ripple" -eq 0 ] || builder_p0_ripple_line >>"$out"
       [ "$need_rule4" -eq 0 ] || verifier_rule4_line >>"$out"
       printf '%s\n' "$out"
       return 0
@@ -973,6 +984,7 @@ with_finish_block() { # <spec_file> <run_id> <agent> <model> [title]
       printf -- '- Wait until `gh pr checks <n> --watch --fail-fast` (or `gh run list --branch <branch> --limit 3`) shows the checks passing at your final head. Never send worker_done with red or pending checks.\n'
       builder_review_line
       builder_stay_line
+      ! builder_is_p0 "$spec_file" "$title" || builder_p0_ripple_line
     fi
     if [ "$is_verifier" -eq 1 ]; then
       verifier_rule4_line
@@ -2050,7 +2062,7 @@ is_verifier_start() { # <spec_file> <title>: role qa-sdet or a Type: verify brie
 # Fails closed (returns non-zero, 3 when pick exits 3 or returns no alternate) with no hard-coded fallback.
 pick_backup_model() { # <avoid-provider|failed> <target> <host> <spec_file> <title>
   local mode=$1 target=$2 host=${3:-} spec_file=${4:-} title=${5:-}
-  local role pick_role kind='' strong='' medium='' medium_start='' eff_avoid_family=''
+  local role pick_role kind='' strong='' medium='' medium_start='' p0_start='' eff_avoid_family=''
   local pick_py pick_err pick_out pick_ec=0 want_agent='' want_model='' flag
   local -a pick_args=() want_extra=()
 
@@ -3602,7 +3614,7 @@ refuse_large_issue() { # <spec_file> <title> <allow_reason> [<repo_sel> <worktre
   echo "worker-startup: --allow-large: $labels_ref is size:L ($allow)" >&2
 }
 
-# A complex builder start (#1396): a fullstack-dev-strong title, or a started issue (started_issue_ref) labelled size:L.
+# A complex builder start (#1396): a fullstack-dev-strong title, or a started issue (started_issue_ref) labelled size:L or P0/bug.
 # Unreadable labels count as not complex; refuse_large_issue has already refused or logged that start.
 builder_is_complex() { # <role> <spec_file> <title>
   local ref
@@ -3612,7 +3624,8 @@ builder_is_complex() { # <role> <spec_file> <title>
   read_issue_labels "$ref" "${claim_repo_sel:-$repo}" "$wt" || return 1
   # The same read tells a size:M start (#2499): on Claude it takes Opus, then Sonnet.
   if grep -qx 'size:M' <<<"$labels_text"; then medium_start=1; else medium_start=''; fi
-  grep -qx 'size:L' <<<"$labels_text"
+  if grep -qxE 'P0|bug' <<<"$labels_text"; then p0_start=1; else p0_start=''; fi
+  grep -qxE 'size:L|P0|bug' <<<"$labels_text"
 }
 
 # An explicit start on the picked model takes the pick's cli_args after its model pair, unless its model id already
@@ -3627,7 +3640,7 @@ adopt_pick_effort() { # reads agent, model and want_extra; sets effort_args and 
 resolve_builder_provider() { # <placed_host> <agy_swapped>
   local placed_host=$1 agy_swapped=${2:-} role pick_role kind pick_py pick_out pick_err flags strong='' want_agent want_model
   local want_extra=() flag
-  local effective_avoid_provider=$avoid_provider effective_bounded=$bounded pick_args=() pick_ec=0 medium='' medium_start=''
+  local effective_avoid_provider=$avoid_provider effective_bounded=$bounded pick_args=() pick_ec=0 medium='' medium_start='' p0_start=''
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
   [ "$role" = qa-sdet ] && return 0 # a verifier start never edits the issue labels (#1271)
@@ -3712,7 +3725,7 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
     if [ "$agent" = "$want_agent" ]; then
       case "$model" in *"$want_model"*) adopt_pick_effort; return 0 ;; esac
     fi
-    echo "worker-startup: refused complex (size:L) $role on $agent $model while the Strong pick is allowed: $flags; pass --route-override REASON to keep it" >&2
+    echo "worker-startup: refused complex (size:L or P0) $role on $agent $model while the Strong pick is allowed: $flags; pass --route-override REASON to keep it" >&2
     [ ! -s "$pick_err" ] || cat "$pick_err" >&2
     unrecord_placed_claim
     exit 1

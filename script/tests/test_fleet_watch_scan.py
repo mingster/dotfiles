@@ -355,6 +355,69 @@ class IssueScanOrder(unittest.TestCase):
         ordered = fw.issue_scan_sorted_eligible(rows)
         self.assertEqual([r['number'] for r in ordered], [1, 4, 3, 2])
 
+    def test_p0_unblock_count_beats_older_leaf_p0(self):
+        leaf_old = issue(18673, ['ready-for-agent', 'P0'], '## Acceptance criteria\n- x', created='2026-01-01T00:00:00Z')
+        unblocker = issue(18685, ['ready-for-agent', 'P0'], '## Acceptance criteria\n- x', created='2026-01-02T00:00:00Z')
+        dep1 = issue(18683, ['ready-for-agent', 'P0'], 'Blocked by: #18685\n## Acceptance criteria\n- x', created='2026-01-03T00:00:00Z')
+        dep2 = issue(18684, ['ready-for-agent', 'P0'], 'Blocked by: #18685\n## Acceptance criteria\n- x', created='2026-01-04T00:00:00Z')
+        closed_dep = dict(
+            issue(18690, ['P0'], 'Blocked by: #18673\n## Acceptance criteria\n- x', created='2026-01-05T00:00:00Z'),
+            state='CLOSED',
+        )
+        deploy_dep = issue(18691, ['P0'], 'Blocked by deploy: owner/repo@abcdef1\nBlocked by: #18673', created='2026-01-06T00:00:00Z')
+        all_rows = [leaf_old, unblocker, dep1, dep2, closed_dep, deploy_dep]
+        counts = fw.issue_unblock_counts(all_rows, repo=REPO)
+        self.assertEqual(counts[(REPO, 18685)], 2)
+        self.assertEqual(counts[(REPO, 18673)], 1)
+        ordered = fw.issue_scan_sorted_eligible(all_rows)
+        self.assertEqual([r['number'] for r in ordered], [18685, 18673, 18683, 18684])
+        queue = fw.order_candidates_multilane(
+            [(REPO, leaf_old), (REPO, unblocker)], {}, [REPO], unblock_counts=counts,
+        )
+        self.assertEqual([r['number'] for _repo, r in queue], [18685, 18673])
+
+    def test_non_p0_ignores_unblock_count(self):
+        old_p1 = issue(10, ['ready-for-agent', 'P1'], '## Acceptance criteria\n- x', created='2026-01-01T00:00:00Z')
+        new_p1 = issue(11, ['ready-for-agent', 'P1'], '## Acceptance criteria\n- x', created='2026-01-02T00:00:00Z')
+        dep = issue(12, ['ready-for-agent', 'P1'], 'Blocked by: #11\n## Acceptance criteria\n- x', created='2026-01-03T00:00:00Z')
+        ordered = fw.issue_scan_sorted_eligible([old_p1, new_p1, dep])
+        self.assertEqual([r['number'] for r in ordered], [10, 11, 12])
+
+    def test_p0_routes_to_strong_on_attempt_one(self):
+        self.assertEqual(
+            fw.issue_scan_route(issue(1, ['ready-for-agent', 'P0'])),
+            ('fullstack-dev', 'fullstack-dev', 'strong'),
+        )
+        self.assertEqual(
+            fw.issue_scan_route(issue(2, ['ready-for-agent', 'P0', 'size:S'])),
+            ('fullstack-dev', 'fullstack-dev', 'strong'),
+        )
+        self.assertEqual(
+            fw.issue_scan_route(issue(3, ['ready-for-agent', 'bug'])),
+            ('fullstack-dev', 'fullstack-dev', 'strong'),
+        )
+        self.assertEqual(
+            fw.issue_scan_route(issue(4, ['ready-for-agent', 'size:S'])),
+            ('fullstack-dev-small', 'fullstack-dev-small', None),
+        )
+        with tempfile.TemporaryDirectory() as root:
+            cfg = {'issue_scan': {'run': 'r1', 'repos': [REPO], 'repo_roots': {REPO: root}}}
+            p0_issue = issue(77, ['ready-for-agent', 'P0', 'size:S'], '## Acceptance criteria\n- x')
+            with patch.object(fw, '_issue_scan_repo_root', return_value=root), \
+                 patch.object(fw, '_write_issue_scan_spec', return_value=os.path.join(root, 'spec.md')):
+                cmd = fw.build_issue_start_command(cfg, REPO, p0_issue)
+        self.assertIn('--tier', cmd)
+        self.assertEqual(cmd[cmd.index('--tier') + 1], 'strong')
+        self.assertNotIn('--bounded', cmd)
+
+    def test_rework_needs_strong_on_p0_round_one(self):
+        p0_pr = {'number': 9, 'body': '', 'labels': [{'name': 'P0'}]}
+        bug_pr = {'number': 10, 'body': '', 'labels': [{'name': 'bug'}]}
+        plain_pr = {'number': 11, 'body': '', 'labels': [{'name': 'P2'}]}
+        self.assertTrue(fw.rework_needs_strong(REPO, p0_pr, 0))
+        self.assertTrue(fw.rework_needs_strong(REPO, bug_pr, 0))
+        self.assertFalse(fw.rework_needs_strong(REPO, plain_pr, 0))
+
 
 class IssueScanPass(unittest.TestCase):
     def setUp(self):

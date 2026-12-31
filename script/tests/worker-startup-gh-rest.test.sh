@@ -532,7 +532,7 @@ DOTFILES_REPO=acme/dots run_ws "#101|fullstack-dev" "$spec_101"
 
 spec_106="$tmp/spec-106.txt"
 printf 'Refs acme/app#106\n\n# fullstack-dev - urgent P0\n\n%s\n' "$spec_base" >"$spec_106"
-DOTFILES_REPO=acme/dots run_ws "#106|fullstack-dev" "$spec_106"
+DOTFILES_REPO=acme/dots run_ws "#106|fullstack-dev" "$spec_106" --route-override "dotfiles-first test"
 [ "$ws_ec" = 0 ] && ok || bad "9b: P0 project issue beats waiting dotfiles P2 via REST tier lookup (ec=$ws_ec) $(cat "$tmp/ws.err")"
 
 set_routes dotfiles_comment_acceptance

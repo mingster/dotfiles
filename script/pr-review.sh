@@ -301,6 +301,97 @@ sys.exit(0 if fw.strong_cross_family_review(sys.argv[2], sys.argv[3]) else 1)
 PY
 }
 
+# P0 express lane: fail closed when a PR with an Allowed files list modifies unlisted files.
+# On P0/bug PRs, directly affected consumer test and E2E seed files are permitted alongside Allowed files;
+# unlisted production source files and non-P0 unlisted files are rejected.
+review_check_scope() { # <is_p0> <names> <issues_json_file> <pr_json_file>
+  local is_p0=$1 names=$2 issues_file=$3 pr_file=$4
+  [ -n "$names" ] || return 0
+  [ -f "$PR_REVIEW_DIR/fleet-watch.py" ] || return 0
+  python3 - "$PR_REVIEW_DIR/fleet-watch.py" "$is_p0" "$names" "$issues_file" "$pr_file" <<'PY'
+import fnmatch, importlib.util, json, posixpath, re, sys
+
+fw_path, is_p0_raw, names_raw, issues_file, pr_file = sys.argv[1:6]
+is_p0 = is_p0_raw == "1"
+
+spec = importlib.util.spec_from_file_location("fleet_watch", fw_path)
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+
+def load_json_objects(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return []
+    dec = json.JSONDecoder()
+    objs = []
+    idx = 0
+    n = len(text)
+    while idx < n:
+        while idx < n and text[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        try:
+            obj, end = dec.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            break
+        if isinstance(obj, dict):
+            objs.append(obj)
+        idx = end
+    return objs
+
+allowed = []
+for issue in load_json_objects(issues_file):
+    for p in fw.issue_scan_allowed_paths(issue):
+        if p not in allowed:
+            allowed.append(p)
+if not allowed:
+    for pr_obj in load_json_objects(pr_file):
+        for p in fw.issue_scan_allowed_paths(pr_obj):
+            if p not in allowed:
+                allowed.append(p)
+if not allowed:
+    sys.exit(0)
+
+def is_p0_ripple_exempt(path):
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm or norm.startswith("/") or ".." in norm.split("/"):
+        return False
+    base = posixpath.basename(norm)
+    if (
+        fnmatch.fnmatchcase(base, "*.test.*")
+        or fnmatch.fnmatchcase(base, "*.spec.*")
+        or fnmatch.fnmatchcase(base, "*Tests.swift")
+        or fnmatch.fnmatchcase(base, "*Test.kt")
+    ):
+        return True
+    if re.search(r"(^|/)e2e/helpers/", norm) or re.search(r"(^|/)api/e2e/", norm):
+        return True
+    return False
+
+unlisted = []
+for raw in names_raw.splitlines():
+    path = raw.strip()
+    if not path:
+        continue
+    if any(fw._paths_meet(path, entry) for entry in allowed):
+        continue
+    if is_p0 and is_p0_ripple_exempt(path):
+        continue
+    unlisted.append(path)
+
+if unlisted:
+    label = "P0" if is_p0 else "non-P0"
+    print(f"pr-review: out of scope ({label}): changed files outside Allowed files: {', '.join(unlisted)}", file=sys.stderr)
+    sys.exit(1)
+sys.exit(0)
+PY
+}
+
 review_author_family() { # <repo> <pr> [pr_json_file]
   python3 - "$1" "$2" "${3:-}" <<'PY'
 import json, os, re, subprocess, sys
@@ -1006,7 +1097,8 @@ all_comments_json=$(
 fail_class_def='def fail_class: (.body // "" | split("\n")) as $ls
   | if ($ls[0] | test("^Review: FAIL")) and (($ls[1] // "") | test("^Class: (mechanical|lazy-test|repeat|design) agent="))
     then ($ls[1] | capture("^Class: (?<c>[a-z-]+)").c) else "design" end;
-  def is_fail: (.body // "" | split("\n")[0]) | test("^Review: FAIL\\s|^Verdict: FAIL\\s");'
+  def is_fail: (.body // "" | split("\n")[0]) | test("^Review: FAIL\\s|^Verdict: FAIL\\s");
+  def is_redesign_class: . == "design" or . == "repeat";'
 comments=$(
   jq -r '.[].body // ""' <<<"$issue_comments_json"
 )
@@ -1042,14 +1134,25 @@ has_review_strong=0
 strong_labels=$(jq -r '(.labels // [])[]?.name // empty' "$pr_meta_json" 2>/dev/null || true)
 pr_labels=$strong_labels # the PR's own labels: a closing issue's needs-redesign must not refuse its rebuild PR
 closing_issues=$(jq -r '(.closingIssuesReferences // [])[]?.number // empty' "$pr_meta_json" 2>/dev/null || true)
+fetched_issue_labels=0
 if ! grep -qxE 'review-strong|size:L' <<<"$strong_labels"; then
   # #1396: a size:L closing issue counts like the label on the PR
   for issue in $closing_issues; do
     strong_labels+=$'\n'$(gh issue view "$issue" --repo "$repo" --json labels --jq '.labels[].name' 2>/dev/null || true)
   done
+  fetched_issue_labels=1
 fi
 if grep -qxE 'review-strong|size:L' <<<"$strong_labels"; then
   has_review_strong=1
+fi
+is_p0=0
+if ! grep -qxE 'P0|bug' <<<"$strong_labels" && [ "$fetched_issue_labels" -eq 0 ]; then
+  for issue in $closing_issues; do
+    strong_labels+=$'\n'$(gh issue view "$issue" --repo "$repo" --json labels --jq '.labels[].name' 2>/dev/null || true)
+  done
+fi
+if grep -qxE 'P0|bug' <<<"$strong_labels"; then
+  is_p0=1
 fi
 
 gh api "repos/$repo/pulls/$pr/files" --paginate >"$pr_files_raw" 2>/dev/null || : >"$pr_files_raw"
@@ -1130,16 +1233,18 @@ fi
 verdict_fail_at_head=$(jq -r --arg h "$head" "$fail_class_def"'if any(.[]; is_fail
     and (.body | split("\n")[0] | ascii_downcase | contains("head=" + ($h | ascii_downcase)))) then 1 else 0 end' <<<"$all_comments_json")
 
-# #2559: Redesign due stops every later review on this PR, before anything is posted. There is no bypass.
+# #2559 / P0 express lane: Redesign due stops every later review on this PR, before anything is posted. There is no bypass.
+# Counts only Class: design or Class: repeat failures so a mechanical-only fix is never refused before review.
 prior_fail_count=$(jq "$fail_class_def"'[.[] | select(is_fail)] | length' <<<"$all_comments_json")
+prior_redesign_fail_count=$(jq "$fail_class_def"'[.[] | select(is_fail) | fail_class | select(is_redesign_class)] | length' <<<"$all_comments_json")
 prior_fail_classes=$(jq -r "$fail_class_def"'[.[] | select(is_fail) | fail_class] | join(", ")' <<<"$all_comments_json")
 refuse_reason=""
 if grep -qx needs-redesign <<<"$pr_labels"; then
   refuse_reason="the PR carries needs-redesign"
 elif jq -e 'any(.[]; .body // "" | test("(^|\n)Redesign due:"))' <<<"$all_comments_json" >/dev/null; then
   refuse_reason="an earlier Review posted Redesign due"
-elif [ "${prior_fail_count:-0}" -ge 3 ]; then
-  refuse_reason="the PR already has $prior_fail_count FAIL comments"
+elif [ "${prior_redesign_fail_count:-0}" -ge 3 ]; then
+  refuse_reason="the PR already has $prior_redesign_fail_count design/repeat FAIL comments"
 fi
 if [ -n "$refuse_reason" ]; then
   grep -qx needs-redesign <<<"$pr_labels" || gh pr edit "$pr" --repo "$repo" --add-label needs-redesign ||
@@ -1227,6 +1332,7 @@ work=$(mktemp -d "$_pr_tmp_base/pr-review.XXXXXX")
 mkdir "$work/head"
 jq '{title, body}' "$pr_meta_json" >"$work/pr.json"
 for issue in $closing_issues; do gh issue view "$issue" --repo "$repo" --json number,title,body; done >"$work/issues.json" 2>/dev/null || : >"$work/issues.json"
+review_check_scope "$is_p0" "$names" "$work/issues.json" "$work/pr.json" || exit 1
 cp "$pr_diff_file" "$work/diff.patch"
 
 # #2559 / #2750: a fix round is when the newest earlier Review or Verdict on another head is a FAIL. The reviewer gets
@@ -1668,6 +1774,11 @@ fi
 pick_s=$(($(now_s) - phase_started))
 
 prompt=$REVIEW_PROMPT
+if [ "${is_p0:-0}" -eq 1 ]; then
+  prompt+="
+
+Note: This is a P0 PR. Directly affected consumer test and E2E seed files (*.test.*, *.spec.*, *Tests.swift, *Test.kt, e2e/helpers/*, api/e2e/*) are permitted alongside Allowed files. Do not flag them as out-of-scope blockers. Unlisted production source files remain out-of-scope blockers."
+fi
 if [ "${HEAD_IS_SPARSE:-0}" -eq 1 ]; then
   prompt+="
 
@@ -1985,21 +2096,27 @@ if [ "$verdict" = "Review: PASS" ]; then
   post_review_status success
 else
   post_review_status failure
-  # #2559: the third FAIL, or a second FAIL that is not mechanical, makes Redesign due. A second mechanical FAIL allows
-  # one more patch on this PR.
+  # #2559 / P0 express lane: Redesign due counts only Class: design or Class: repeat failures; never trigger it on
+  # Class: mechanical (or a mechanical-only fix). A second FAIL that is design or repeat triggers Redesign due.
   fail_n=$((prior_fail_count + 1))
+  redesign_fail_n=$prior_redesign_fail_count
+  if [ "$fail_class" = design ] || [ "$fail_class" = repeat ]; then
+    redesign_fail_n=$((redesign_fail_n + 1))
+  fi
   redesign_reason=""
-  if [ "$fail_n" -ge 3 ]; then
-    redesign_reason="FAIL $fail_n on this PR (earlier classes: $prior_fail_classes; this one: $fail_class)"
-  elif [ "$fail_n" -eq 2 ] && [ "$fail_class" != mechanical ]; then
-    redesign_reason="second FAIL on this PR, class $fail_class (earlier class: $prior_fail_classes)"
+  if [ "$fail_class" = design ] || [ "$fail_class" = repeat ]; then
+    if [ "$redesign_fail_n" -ge 2 ]; then
+      redesign_reason="FAIL $fail_n on this PR ($redesign_fail_n design/repeat; earlier classes: $prior_fail_classes; this one: $fail_class)"
+    elif [ "$fail_n" -eq 2 ]; then
+      redesign_reason="second FAIL on this PR, class $fail_class (earlier class: $prior_fail_classes)"
+    fi
   fi
   if [ -n "$redesign_reason" ]; then
     gh pr edit "$pr" --repo "$repo" --add-label needs-redesign ||
       echo "pr-review: could not add needs-redesign to $repo#$pr; posting the Review anyway" >&2
     printf '\nRedesign due: %s. No further patch on this PR. The coordinator closes this PR with the lesson and dispatches a redesign.\n' "$redesign_reason" >>"$work/review.md"
-  elif [ "$fail_n" -eq 2 ]; then
-    printf '\nThird patch allowed: one more fix on this PR. The next FAIL is Redesign due.\n' >>"$work/review.md"
+  elif [ "$fail_n" -ge 2 ]; then
+    printf '\nThird patch allowed: one more fix on this PR. Redesign due triggers only on Class: design or Class: repeat.\n' >>"$work/review.md"
   fi
 fi
 gh pr comment "$pr" --repo "$repo" --body-file "$work/review.md"

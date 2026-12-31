@@ -8625,9 +8625,38 @@ def issue_scan_size(issue):
     return 0 if 'size:S' in labels else 1
 
 
-def issue_scan_sort_key(issue):
-    """Priority, then the older issue, then the lower number, then size (owner 2026-12-26, #3047)."""
-    return (issue_scan_priority(issue), issue.get('createdAt') or '', int(issue.get('number') or 0),
+def issue_unblock_counts(issues, repo=''):
+    """Map (repo, number) (or int number when repo is empty) to open issues naming it in Blocked by:."""
+    counts = collections.Counter()
+    for row in issues or ():
+        if not isinstance(row, dict):
+            continue
+        if str(row.get('state') or 'OPEN').upper() != 'OPEN':
+            continue
+        row_repo = row.get('_repo') or repo
+        for ref_repo, ref_num in issue_blocker_refs(row, row_repo):
+            key = (ref_repo, ref_num) if ref_repo else ref_num
+            counts[key] += 1
+    return counts
+
+
+def _issue_unblock_count(issue, unblock_counts, repo=''):
+    if not unblock_counts:
+        return 0
+    num = int(issue.get('number') or 0)
+    row_repo = repo or issue.get('_repo') or ''
+    if row_repo and (row_repo, num) in unblock_counts:
+        return int(unblock_counts[(row_repo, num)])
+    if num in unblock_counts:
+        return int(unblock_counts[num])
+    return 0
+
+
+def issue_scan_sort_key(issue, unblock_counts=None, repo=''):
+    """Priority, then for P0 higher downstream unblock count first, then older issue, lower number, size (#3047)."""
+    priority = issue_scan_priority(issue)
+    unblock_rank = -_issue_unblock_count(issue, unblock_counts, repo=repo) if priority == 0 else 0
+    return (priority, unblock_rank, issue.get('createdAt') or '', int(issue.get('number') or 0),
             issue_scan_size(issue))
 
 
@@ -8765,7 +8794,7 @@ def issue_repo_rank(repo, repos):
     return 1 + (repos.index(repo) if repo in repos else len(repos))
 
 
-def issue_scan_queue_key(repo, issue, config=None, repos=()):
+def issue_scan_queue_key(repo, issue, config=None, repos=(), unblock_counts=None):
     """Queue order: red main or red gate fix, then P0 or `bug` in any repo, then the rest. In each tier: queue group,
     repo order, P label, platform, then the rest of the sort key.
 
@@ -8775,23 +8804,23 @@ def issue_scan_queue_key(repo, issue, config=None, repos=()):
     # A red main fix and a red gate fix go before everything else, in any repo (#1677, #1746).
     main_red_first = 0 if str(issue.get('title') or '').startswith((MAIN_RED_TITLE_PREFIX, RED_GATE_TITLE_PREFIX)) else 1
     urgent_first = 0 if issue_scan_priority(issue) == 0 else 1
-    priority, *rest = issue_scan_sort_key(issue)
+    priority, *rest = issue_scan_sort_key(issue, unblock_counts=unblock_counts, repo=repo)
     return (main_red_first, urgent_first, group, issue_repo_rank(repo, repos), priority, issue_platform_rank(repo, issue), *rest)
 
 
-def order_candidates_multilane(candidates, config=None, repos=()):
+def order_candidates_multilane(candidates, config=None, repos=(), unblock_counts=None):
     """Keep red-main and P0 urgent fixes at the top, then interleave remaining candidates round-robin by lane.
 
     Each independent ``(group, repo_rank, repo, platform_lane)`` forms a lane (or ``(group, platform_lane)``
     for a single repo without ``queue_groups``), so lane 0 (dotfiles) keeps the first slot of each round while
     Web, LIFF, iOS, Android, and dedicated Locale/Copy lanes fill remaining slots in parallel (#3184, #3327)."""
-    ordered = sorted(candidates, key=lambda pair: issue_scan_queue_key(*pair, config, repos))
+    ordered = sorted(candidates, key=lambda pair: issue_scan_queue_key(*pair, config, repos, unblock_counts=unblock_counts))
     if len(ordered) <= 1:
         return ordered
     urgent = []
     rest = []
     for pair in ordered:
-        key = issue_scan_queue_key(*pair, config, repos)
+        key = issue_scan_queue_key(*pair, config, repos, unblock_counts=unblock_counts)
         if key[0] == 0 or key[1] == 0:
             urgent.append(pair)
         else:
@@ -8984,11 +9013,12 @@ def issue_scan_route(issue):
     if bot_target:
         return bot_target, bot_target, None
     large = 'size:L' in labels
+    p0 = 'P0' in labels or 'bug' in labels
     # role:dev is a build, whatever role:secops sits beside it: secops-finops never builds (#2359).
     for label, title_role, pick in () if 'role:dev' in labels else ISSUE_ROLE_ROUTES:
         if label in labels:
-            return title_role, pick, 'strong' if large and pick in STRONG_TIER_ROLES else None
-    if large:
+            return title_role, pick, 'strong' if (large or (p0 and pick == 'fullstack-dev')) and pick in STRONG_TIER_ROLES else None
+    if large or p0:
         return 'fullstack-dev', 'fullstack-dev', 'strong'
     if 'size:S' in labels:
         return 'fullstack-dev-small', 'fullstack-dev-small', None
@@ -9250,16 +9280,18 @@ def small_lane_no_verifier(repo, pr_row, labels_of=None, issue_of=None):
 
 
 def rework_needs_strong(repo, pr, rounds_done):
-    """Owner #1396 Q3: Strong from the second rework round, or from round 1 when the PR or its closing issue is size:L."""
-    if rounds_done >= 1 or pr_has_label(pr, 'size:L'):
+    """Owner #1396 Q3: Strong from round 2, or from round 1 when the PR or its closing issue is size:L or P0/bug."""
+    if rounds_done >= 1 or pr_has_label(pr, 'size:L') or pr_has_label(pr, 'P0') or pr_has_label(pr, 'bug'):
         return True
-    return any('size:L' in issue_label_names(repo, number)
+    return any(bool({'size:L', 'P0', 'bug'} & set(issue_label_names(repo, number)))
                for number in _CLOSING_REF.findall(pr.get('body') or ''))
 
 
-def issue_scan_sorted_eligible(issues):
+def issue_scan_sorted_eligible(issues, unblock_counts=None):
     rows = [row for row in issues if issue_scan_eligible(row)]
-    return sorted(rows, key=issue_scan_sort_key)
+    if unblock_counts is None:
+        unblock_counts = issue_unblock_counts(issues)
+    return sorted(rows, key=lambda row: issue_scan_sort_key(row, unblock_counts=unblock_counts))
 
 
 _ROLLUP_BAD_CONCLUSIONS = frozenset(('FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'CANCELLED'))
@@ -10802,11 +10834,12 @@ def build_issue_start_command(config, repo, issue_row, placement=None, route=Non
         '--repo', repo_arg,
     ]
     if is_builder_scan_role(role):
+        is_strong = bool(labelled and labelled[2] == 'strong')
         if code_build or issue_scan_sensitive(issue_row):
             command.append('--sensitive')
-        if not code_build and issue_scan_bounded(issue_row):
+        if not code_build and not is_strong and issue_scan_bounded(issue_row):
             command.append('--bounded')
-        if labelled and labelled[2] == 'strong':
+        if is_strong:
             command += ['--tier', 'strong']
         if avoid_provider:
             command += ['--avoid-provider', avoid_provider]
@@ -20066,8 +20099,14 @@ def _issue_scan_pass(
             if persist_state:
                 persist_state()
 
+    open_rows_by_repo = {}
     if list_open is not None and not deadline_hit(log_bits, 'issue_scan_deadline'):
-        notices.extend(unlabeled_issues_notices(config, state, now, list_open=list_open, log_bits=log_bits))
+        def _cached_list_open(open_repo):
+            if open_repo not in open_rows_by_repo:
+                fetched = list_open(open_repo)
+                open_rows_by_repo[open_repo] = fetched if isinstance(fetched, list) else None
+            return open_rows_by_repo[open_repo]
+        notices.extend(unlabeled_issues_notices(config, state, now, list_open=_cached_list_open, log_bits=log_bits))
 
     supply_line = None if list_failed else work_order_supply_line(
         config, now, workers, len(candidates), host, admission, waiting_on_coordinator(state, workers),
@@ -20199,7 +20238,20 @@ def _issue_scan_pass(
             log_bits.append('issue_scan_none')
         return notices, log_bits
 
-    candidates = order_candidates_multilane(candidates, config, repos)
+    unblock_sources = {}
+    for src_repo, src_row in ready_rows:
+        if isinstance(src_row, dict) and src_row.get('number') is not None:
+            unblock_sources[(src_repo, int(src_row['number']))] = dict(src_row, _repo=src_repo)
+    for src_repo, src_rows in claimed_by_repo.items():
+        for src_row in src_rows or ():
+            if isinstance(src_row, dict) and src_row.get('number') is not None:
+                unblock_sources.setdefault((src_repo, int(src_row['number'])), dict(src_row, _repo=src_repo))
+    for src_repo, src_rows in open_rows_by_repo.items():
+        for src_row in src_rows or ():
+            if isinstance(src_row, dict) and src_row.get('number') is not None:
+                unblock_sources.setdefault((src_repo, int(src_row['number'])), dict(src_row, _repo=src_repo))
+    unblock_counts = issue_unblock_counts(unblock_sources.values())
+    candidates = order_candidates_multilane(candidates, config, repos, unblock_counts=unblock_counts)
     if at_max_workers(config, workers, host_loads=effective_loads):
         if supply_degraded and 'backlog_sweep_list_failed' not in log_bits:
             log_bits.append('backlog_sweep_list_failed')
