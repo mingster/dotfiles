@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""#3425: emit grill-owner-needed and unblock-ux-sales notices when ready_supply < ready_floor."""
+from __future__ import annotations
+
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fleet_watch_test_env  # noqa: F401  keeps log lines off ~/.orca/logs (#1864)
+
+ROOT = Path(__file__).resolve().parents[2]
+FW_SPEC = importlib.util.spec_from_file_location('fleet_watch_3425', ROOT / 'script/fleet-watch.py')
+fw = importlib.util.module_from_spec(FW_SPEC)
+FW_SPEC.loader.exec_module(fw)
+
+from test_fleet_watch_1204 import fake_rpc  # noqa: E402
+from test_fleet_watch_1216 import row as base_row  # noqa: E402
+from test_fleet_watch_park import scan_config  # noqa: E402
+import test_fleet_watch_triage as triage  # noqa: E402
+
+NOW = triage.NOW
+REPO = 'acme/app'
+
+
+def make_ready(number):
+    out = base_row(number, labels=('ready-for-agent',))
+    out['body'] = (
+        '## Acceptance\n- [ ] ok\n\n## Allowed files\n- `src/file_%d.py`\n' % number
+    )
+    return out
+
+
+def make_open(number, labels, body='', comments=None):
+    out = {
+        'number': number,
+        'title': 'Issue #%d' % number,
+        'body': body,
+        'labels': [{'name': name} for name in labels],
+    }
+    if comments is not None:
+        out['comments'] = [{'body': c} if isinstance(c, str) else c for c in comments]
+    return out
+
+
+def run_scan(ready_rows, open_rows, state, now=NOW, floor=12, fetch_comments=None):
+    cfg = scan_config('/work/app')
+    cfg['work_order'] = {'ready_floor': floor}
+    cfg['host_caps'] = {'local': 4}
+    cfg['issue_scan'].update({'repos': [REPO], 'pr_repos': [REPO], 'repo_roots': {REPO: '/work/app'}})
+    kwargs = {}
+    if fetch_comments is not None:
+        kwargs['fetch_comments'] = fetch_comments
+    with patch.object(fw, 'rpc', side_effect=fake_rpc), \
+            patch.object(fw, 'brief_lint_missing', return_value=[]):
+        fw.begin_pass_counts()
+        return fw.issue_scan_pass(
+            cfg, state, now, [],
+            pr_fetch=lambda _r: [],
+            list_issues=lambda _r: list(ready_rows),
+            list_open=(lambda _r: None) if open_rows is None else (lambda _r: list(open_rows)),
+            gate_check=lambda _c: True,
+            admit_fn=lambda *_a: {'admitted': True, 'occupied': 0, 'cap': 4},
+            start_worker=lambda _c: 0,
+            act=lambda _c: 0,
+            pick_fn=triage.pick,
+            list_backlog=lambda _r: 0,
+            **kwargs,
+        )
+
+
+def notices_with_prefix(notices, prefix):
+    return [str(n) for n in notices if str(n).startswith(prefix)]
+
+
+class OwnerGrillTrigger(unittest.TestCase):
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+        fw.end_pass_clock()
+
+    def test_emits_once_dedupes_unchanged_and_refires_on_new_issue_or_cooldown(self):
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        ready_rows = [make_ready(n) for n in range(1, 5)]
+        owner_101 = make_open(101, ('owner', 'P1'), 'Need owner decision on billing.')
+        owner_102 = make_open(102, ('owner', 'P0'), 'Need owner decision on pricing.')
+
+        # Pass 1: ready_supply=4 < floor=12 -> emits grill-owner-needed with P0 first.
+        n1, b1 = run_scan(ready_rows, [owner_101, owner_102], state, now=NOW)
+        grill1 = notices_with_prefix(n1, 'grill-owner-needed:')
+        self.assertEqual(len(grill1), 1, n1)
+        self.assertEqual(
+            grill1[0],
+            'grill-owner-needed: acme/app has 2 open owner issue(s) (#102, #101) '
+            'while ready_supply=4 < floor=12; batch-grill the owner on highest-unblock issues now',
+        )
+        self.assertIn('grill_owner_needed=acme/app:2', b1)
+        self.assertEqual(state['owner_grill_reminded'][REPO]['issues'], [101, 102])
+
+        # Pass 2: 30 min later, same owner issue set -> deduped.
+        n2, b2 = run_scan(ready_rows, [owner_101, owner_102], state, now=NOW + 1800)
+        self.assertEqual(notices_with_prefix(n2, 'grill-owner-needed:'), [], n2)
+        self.assertNotIn('grill_owner_needed=acme/app:2', b2)
+
+        # Pass 3: 1 hour later, a new owner issue #103 appears -> re-triggers immediately.
+        owner_103 = make_open(103, ('owner', 'P2'), 'Need owner scope decision.')
+        n3, b3 = run_scan(ready_rows, [owner_101, owner_102, owner_103], state, now=NOW + 3600)
+        grill3 = notices_with_prefix(n3, 'grill-owner-needed:')
+        self.assertEqual(len(grill3), 1, n3)
+        self.assertIn('3 open owner issue(s) (#102, #101, #103)', grill3[0])
+        self.assertEqual(state['owner_grill_reminded'][REPO]['issues'], [101, 102, 103])
+
+        # Pass 4: 4 hours after Pass 3 with unchanged set -> cooldown expired, re-triggers.
+        n4, _b4 = run_scan(
+            ready_rows, [owner_101, owner_102, owner_103], state,
+            now=NOW + 3600 + fw.OWNER_GRILL_COOLDOWN_SECONDS,
+        )
+        self.assertEqual(len(notices_with_prefix(n4, 'grill-owner-needed:')), 1, n4)
+
+        # Pass 5: owner issues cleared -> reminder state cleaned up.
+        n5, _b5 = run_scan(ready_rows, [], state, now=NOW + 3600 + fw.OWNER_GRILL_COOLDOWN_SECONDS + 300)
+        self.assertEqual(notices_with_prefix(n5, 'grill-owner-needed:'), [], n5)
+        self.assertNotIn(REPO, state.get('owner_grill_reminded') or {})
+
+
+class UxSalesUnblockTrigger(unittest.TestCase):
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+        fw.end_pass_clock()
+
+    def test_emits_for_pending_ux_sales_and_role_ux_without_pass_and_dedupes(self):
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        ready_rows = [make_ready(n) for n in range(1, 4)]
+        open_rows = [
+            # Waiting on ux-uat via role:ux without UI-MOCKUP: PASS
+            make_open(201, ('needs-triage', 'role:ux', 'P1'), '## Problem\nRedesign modal layout.'),
+            # Waiting on bot:sales-agent via comment
+            make_open(
+                202, ('needs-triage', 'P0'),
+                '## Problem\nUpdate onboarding copy.',
+                comments=['brief-lint: wording/locale brief must be reviewed by bot:sales-agent by default'],
+            ),
+            # Waiting on ux-uat via pending body header
+            make_open(203, ('needs-triage', 'P2'), 'UX reviewed: pending\nSales reviewed: exempt (no copy change)'),
+            # Waiting on bot:sales-agent via self-stamped Sales reviewed header
+            make_open(204, ('needs-triage', 'P2'), 'UX reviewed: exempt (copy only)\nSales reviewed: owner 2026-12-30'),
+            # Negative: already passed both UX and Sales reviews (mentions ux-uat and bot:sales-agent in satisfied lines)
+            make_open(
+                205, ('needs-triage', 'P1'),
+                'UX reviewed: Yes (ux-uat 2026-12-30)\nSales reviewed: Yes (bot:sales-agent 2026-12-30)',
+            ),
+            # Negative: role:ux with UI-MOCKUP: PASS in comments
+            make_open(206, ('needs-triage', 'role:ux', 'P1'), '## Problem\nNew card.', comments=['UI-MOCKUP: PASS']),
+            # Negative: plain backend needs-triage issue (and mentions ux-uat only in code fence)
+            make_open(207, ('needs-triage', 'P2'), '## Problem\nRefactor DB index.\n```\nux-uat pending\n```'),
+            # Negative: ready-for-agent with role:ux is NOT needs-triage
+            make_open(208, ('ready-for-agent', 'role:ux', 'P1'), '## Problem\nAlready ready.'),
+        ]
+
+        # Pass 1: flags #202 (P0), #201 (P1), #203 (P2), #204 (P2), and ignores #205-#208.
+        n1, b1 = run_scan(ready_rows, open_rows, state, now=NOW)
+        ux1 = notices_with_prefix(n1, 'unblock-ux-sales:')
+        self.assertEqual(len(ux1), 1, n1)
+        self.assertEqual(
+            ux1[0],
+            'unblock-ux-sales: acme/app has 4 needs-triage issue(s) waiting on ux-uat/bot:sales-agent '
+            '(#202, #201, #203, #204); dispatch specialist review batch now',
+        )
+        self.assertIn('unblock_ux_sales=acme/app:4', b1)
+        self.assertEqual(state['ux_sales_unblock_reminded'][REPO]['issues'], [201, 202, 203, 204])
+
+        # Pass 2: unchanged set within cooldown -> deduped.
+        n2, _b2 = run_scan(ready_rows, open_rows, state, now=NOW + 1800)
+        self.assertEqual(notices_with_prefix(n2, 'unblock-ux-sales:'), [], n2)
+
+        # Pass 3: new UX-gated issue appears -> re-triggers immediately.
+        open_rows_more = list(open_rows) + [
+            make_open(209, ('needs-triage', 'P1'), '## Notes\nWaiting on ux-uat mockup sign-off.'),
+        ]
+        n3, _b3 = run_scan(ready_rows, open_rows_more, state, now=NOW + 3600)
+        ux3 = notices_with_prefix(n3, 'unblock-ux-sales:')
+        self.assertEqual(len(ux3), 1, n3)
+        self.assertIn('#209', ux3[0])
+
+        # Pass 4: cooldown expires -> re-triggers.
+        n4, _b4 = run_scan(
+            ready_rows, open_rows_more, state,
+            now=NOW + 3600 + fw.UX_SALES_UNBLOCK_COOLDOWN_SECONDS,
+        )
+        self.assertEqual(len(notices_with_prefix(n4, 'unblock-ux-sales:')), 1, n4)
+
+    def test_fetches_comments_when_missing_and_respects_latest_revise_and_pass(self):
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        ready_rows = [make_ready(1)]
+        open_rows = [
+            # Comment fetched via callback says waiting on bot:sales-agent -> flagged
+            make_open(301, ('needs-triage', 'P1'), '## Problem\nUpdate banner text.'),
+            # Comment 1 passed, comment 2 revised -> flagged
+            make_open(302, ('needs-triage', 'role:ux', 'P1'), '## Problem\nSettings drawer.'),
+            # Comment fetched via callback has UI-MOCKUP: PASS -> NOT flagged
+            make_open(303, ('needs-triage', 'role:ux', 'P1'), '## Problem\nProfile card.'),
+            # Already exempt in body -> should NOT even need comment fetch
+            make_open(
+                304, ('needs-triage', 'P2'),
+                'UX reviewed: exempt (script only)\nSales reviewed: exempt (internal workflow)',
+            ),
+        ]
+        fetched_for = []
+
+        def fake_fetch_comments(repo, number):
+            fetched_for.append((repo, number))
+            if number == 301:
+                return [{'body': 'architect-pm: waiting on bot:sales-agent wording review before promoting'}]
+            if number == 302:
+                return [{'body': 'UI-MOCKUP: PASS'}, {'body': 'UI-MOCKUP: REVISE'}]
+            if number == 303:
+                return [{'body': '- `UI-MOCKUP: PASS` (ux-uat)'}]
+            return []
+
+        n1, _b1 = run_scan(ready_rows, open_rows, state, now=NOW, fetch_comments=fake_fetch_comments)
+        ux1 = notices_with_prefix(n1, 'unblock-ux-sales:')
+        self.assertEqual(len(ux1), 1, n1)
+        self.assertIn('#301, #302', ux1[0])
+        self.assertNotIn('#303', ux1[0])
+        self.assertNotIn('#304', ux1[0])
+        self.assertNotIn((REPO, 304), fetched_for)
+
+
+class NegativePaths(unittest.TestCase):
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+        fw.end_pass_clock()
+
+    def test_ready_supply_at_or_above_floor_emits_neither_notice(self):
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        ready_rows = [make_ready(n) for n in range(1, 13)]
+        open_rows = [
+            make_open(401, ('owner', 'P0'), 'Need owner call.'),
+            make_open(402, ('needs-triage', 'role:ux', 'P1'), 'UX reviewed: pending'),
+        ]
+        notices, bits = run_scan(ready_rows, open_rows, state, now=NOW, floor=12)
+        self.assertEqual(notices_with_prefix(notices, 'grill-owner-needed:'), [], notices)
+        self.assertEqual(notices_with_prefix(notices, 'unblock-ux-sales:'), [], notices)
+        self.assertNotIn('owner_grill_reminded', state)
+        self.assertNotIn('ux_sales_unblock_reminded', state)
+        self.assertFalse(any(b.startswith(('grill_owner_needed=', 'unblock_ux_sales=')) for b in bits), bits)
+
+    def test_zero_matching_issues_under_floor_emits_neither_notice(self):
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        ready_rows = [make_ready(1), make_ready(2)]
+        open_rows = [
+            make_open(501, ('needs-triage', 'P2'), 'UX reviewed: exempt (pure logic)\nSales reviewed: exempt (internal)'),
+            make_open(502, ('blocked', 'P1'), 'Blocked by: #999'),
+        ]
+        notices, _bits = run_scan(ready_rows, open_rows, state, now=NOW, floor=12)
+        self.assertEqual(notices_with_prefix(notices, 'grill-owner-needed:'), [], notices)
+        self.assertEqual(notices_with_prefix(notices, 'unblock-ux-sales:'), [], notices)
+
+    def test_finished_review_notes_and_qa_table_rows_emit_no_unblock_notice(self):
+        finished = [
+            'Backlog review 2026-10-21 (architect-pm, sales-marketing, Elon ruling). KEEP.',
+            'Elon 2026-10-23, blocked backlog grill (architect-pm and sales-marketing, two rounds).',
+            'Owner decision (A): wait for 6 weeks of #301 data; then sales-marketing reports.',
+            '| E 3 second glance | HOLD | Design review by ux-uat is separate. iPad not walked |',
+            '| T1 Status honesty | PASS | Unpaid on both screens; ux-uat review pending from manifest.tsv |',
+            'This is no longer waiting on ux-uat.',
+            'It does not need bot:sales-agent wording.',
+            'This needs no ux-uat review.',
+            'No ux-uat review needed.',
+            'A bot:sales-agent review is not required.',
+        ]
+        open_rows = [
+            make_open(700 + i, ('needs-triage', 'P2'), '## Problem\nSlow query.', comments=[line])
+            for i, line in enumerate(finished)
+        ]
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        notices, _bits = run_scan([make_ready(1)], open_rows, state, now=NOW)
+        self.assertEqual(notices_with_prefix(notices, 'unblock-ux-sales:'), [], notices)
+        self.assertNotIn('ux_sales_unblock_reminded', state)
+
+    def test_explicit_pending_review_lines_are_still_flagged(self):
+        for line in (
+            'Backlog review 2026-10-21 (architect-pm). Needs a sales-marketing review.',
+            'It is a new screen element, so it needs a mockup and UI-MOCKUP: PASS from ux-uat.',
+            'The court words need bot:sales-agent wording for tw, en and jp.',
+            'Final strings wait for bot:sales-agent approval on this ticket.',
+            'Blocked on UX review.',
+            'Not yet reviewed by ux-uat.',
+            'ux-uat sign-off is still pending.',
+            'Sales review required before build.',
+            'UI-MOCKUP: REVISE',
+        ):
+            with self.subTest(line=line):
+                row = make_open(801, ('needs-triage', 'P2'), '## Problem\nNew card.', comments=[line])
+                self.assertTrue(fw.issue_waiting_on_ux_or_sales(row))
+
+    def test_floor_disabled_or_unreadable_open_list_emits_neither_notice(self):
+        owner_row = make_open(601, ('owner', 'P0'), 'Need owner.')
+        ux_row = make_open(602, ('needs-triage', 'role:ux', 'P1'), 'Pending mockup.')
+        n_off, _ = run_scan([make_ready(1)], [owner_row, ux_row], {'issue_scan_backlog_sweep_at': NOW}, floor=0)
+        self.assertEqual(notices_with_prefix(n_off, 'grill-owner-needed:'), [])
+        self.assertEqual(notices_with_prefix(n_off, 'unblock-ux-sales:'), [])
+
+        n_none, _ = run_scan([make_ready(1)], None, {'issue_scan_backlog_sweep_at': NOW}, floor=12)
+        self.assertEqual(notices_with_prefix(n_none, 'grill-owner-needed:'), [])
+        self.assertEqual(notices_with_prefix(n_none, 'unblock-ux-sales:'), [])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,33 +1,34 @@
 # Coordinator operations
 
-Read before status reports, dispatch, or wake loops. Supervision and stall recovery follow `.agents/skills/poteto-mode/playbooks/autopilot-full.md` and `.agents/skills/poteto-mode/playbooks/babysit.md` (overlays in `.agents/skills/orca-adapter/playbooks/`). Offload bulk reads (`principle-guard-the-context-window`); use `figure-it-out` when no playbook fits.
+Read before status, dispatch, or wake loops. Follow `.agents/skills/poteto-mode/playbooks/autopilot-full.md` and `.agents/skills/poteto-mode/playbooks/babysit.md` (overlays in `.agents/skills/orca-adapter/playbooks/`). Offload bulk reads (`principle-guard-the-context-window`); use `figure-it-out` when no playbook fits.
 
 ## Status evidence and process improvement
 
-- Quota comes from `python3 ~/dotfiles/script/usage-gate.py show` (summed weekly % left over Claude accounts vs reset time, no daily cap, ADR 0001; `.claude/model-routing.md`). Say "not checked" for unchecked items.
-- Drain deliveries each wake; ack/drop empty `--type heartbeat`. On `consumer_fenced`, run `orca orchestration run-use --id <run>`, then `check --run <run> --wait` with `--ack`. Never scrape `orca orchestration inbox`.
-- Any unit > 10m start to MERGED: log cause/fix via `~/dotfiles/script/team-audit.sh --log "<finding>" "<evidence>"` (`principle-encode-lessons-in-structure`, `correct`). Weekly measures (GitHub/Orca): post-merge errors, median hours ready to MERGED, merged PRs/working day.
-- `long-run-review:` in the digest: MUST review that worker (`worker-read`, PR checks/review timeline, ask waits) for spec/process friction vs thrash, then file a concrete `dotfiles` tune-up or log why it was legitimate.
+- Quota: `python3 ~/dotfiles/script/usage-gate.py show` (summed weekly % left over Claude accounts vs reset, no daily cap, ADR 0001; `.claude/model-routing.md`). Say "not checked" if unchecked.
+- Drain deliveries each wake; ack/drop empty `--type heartbeat`. On `consumer_fenced`: `orca orchestration run-use --id <run>`, then `check --run <run> --wait --ack`. Never scrape `orca orchestration inbox`.
+- Unit > 10m start to MERGED: `~/dotfiles/script/team-audit.sh --log "<finding>" "<evidence>"` (`principle-encode-lessons-in-structure`, `correct`). Weekly: post-merge errors, median ready to MERGED hours, merged PRs/day.
+- `long-run-review:`: MUST review worker (`worker-read`, PR checks/review timeline, ask waits) for friction vs thrash; file `dotfiles` tune-up or log why legitimate.
 
 ## Worker run and watchdog
 
-- Settle unreleased dispatches (`orca orchestration worker-list --run <run> --json`) at start and each wake; adopt live workers first.
-- Dispatch verifiers only after `Review: PASS` at head; release all live verifiers before dispatching a fix (retry failed `worker-release` or stop terminal first).
-- Fix rounds on the PR branch: `worker-startup.sh --run <id> --spec <file> --title "#<issue>|fullstack-dev" --from <handle> --name <name> --repo <owner/name> --pr <n>`. Reply only via `~/dotfiles/script/orca-reply.sh`.
-- `script/fleet-watch.py` (`docs/agents/fleet-watch.md`) is the single Orca automation. `/elon` runs `~/dotfiles/script/elon-startup.sh` (`== 0 coordinator` checks `NO DISPATCH`; `== 6 elon jobs` checks `fleet-watch`, install via `script/install-fleet-automations.sh --install`). Close live `TAKEOVER` terminals. Waiter files (`elon-wait.sh`, `elon-waiter.json`): `~/.local/state/agent-team/`; worker temp files: `~/.cache/agent-team/` or worktree.
+- Settle unreleased dispatches (`orca orchestration worker-list --run <run> --json`) at start and wake; adopt live workers first.
+- Dispatch verifiers only after `Review: PASS` at head; release live verifiers before a fix (retry `worker-release` or stop terminal first).
+- Fix rounds on PR branch: `worker-startup.sh --run <id> --spec <file> --title "#<issue>|fullstack-dev" --from <handle> --name <name> --repo <owner/name> --pr <n>`. Reply via `~/dotfiles/script/orca-reply.sh`.
+- `script/fleet-watch.py` (`docs/agents/fleet-watch.md`) is the single Orca automation. `/elon` runs `~/dotfiles/script/elon-startup.sh` (`== 0 coordinator`: `NO DISPATCH`; `== 6 elon jobs`: `fleet-watch`, install `script/install-fleet-automations.sh --install`). Close live `TAKEOVER` terminals. Waiter (`elon-wait.sh`, `elon-waiter.json`): `~/.local/state/agent-team/`; temp: `~/.cache/agent-team/` or worktree.
 
 ## User asks and wake loop
 
-- **Permission, not hands:** once signed in (Chrome Dev 9223, Keychain, `fileServer/secrets/`), agents finish the step. Log asks/answers in `~/.claude/state/elon-owner-asks.md` (open > 4h without Playground deploy = bottleneck).
-- Wake every 5m (`CronCreate` `*/5 * * * *`) and on worker mail (`elon-wait.sh`, `--timeout-ms 3600000`, re-armed):
-  1. Run `bash ~/dotfiles/script/elon-tick.sh --run <run_id>`; act on every ACTION (`NOT CHECKED` = manual check). Never override fleet-watch's queue key. New mistakes: check in `script/elon-tick.py` + test `script/tests/elon-tick.test.sh` (`elon-mistakes.md`).
-  2. Verify new starts within 2m (`~/.claude/skills/orca-team/worker-start-check.sh <dispatch>`); check `usage-gate.py show`, `worker-list`, ready count, open PRs, `release-manager` screen.
-  3. **GitHub budget (5000/hr):** below 500 (`gh api rate_limit --jq .resources.core.remaining`), stay read-only/local.
-  4. Keep a live PR owner on every open PR; handle `needs-redesign`, `needs-elon`, split review, and unstarted `FAIL: send to architect-pm:` (`fail-to-pm-brief.md`, #2506).
-  5. Run `worker-watch.sh`; replace stalled workers/verifiers. Inspect `unverifiable` (`3+2?`) remote screens (`orca terminal read --environment <id>`) and wake idle prompts via `script/orca-reply.sh`.
-  6. Empty ready queue + free seat: cross-family `architect-pm` triage; remove `needs-triage` same wake after outcomes (#2347). Answer read-only prompts at once. `wrap-up.sh --scheduled` sweeps finished workers.
+- **Permission, not hands:** once signed in (Chrome Dev 9223, Keychain, `fileServer/secrets/`), agents finish. Log asks/answers in `~/.claude/state/elon-owner-asks.md` (open > 4h without Playground deploy = bottleneck).
+- Wake every 5m (`CronCreate` `*/5 * * * *`) and on mail (`elon-wait.sh`, `--timeout-ms 3600000`, re-armed):
+  1. Run `bash ~/dotfiles/script/elon-tick.sh --run <run_id>`; act on every ACTION (`NOT CHECKED` = manual check). Keep fleet-watch queue key. New mistakes: `script/elon-tick.py` + `script/tests/elon-tick.test.sh` (`elon-mistakes.md`).
+  2. Verify starts <2m (`~/.claude/skills/orca-team/worker-start-check.sh <dispatch>`); check `usage-gate.py show`, `worker-list`, ready count, open PRs, `release-manager`.
+  3. **GitHub budget (5000/hr):** <500 (`gh api rate_limit --jq .resources.core.remaining`), stay read-only/local.
+  4. Keep live PR owner on open PRs; handle `needs-redesign`, `needs-elon`, split review, unstarted `FAIL: send to architect-pm:` (`fail-to-pm-brief.md`, #2506).
+  5. Run `worker-watch.sh`; replace stalled workers/verifiers. Inspect `unverifiable` (`3+2?`) remote screens (`orca terminal read --environment <id>`); wake idle prompts via `script/orca-reply.sh`.
+  6. Empty ready + free seat: cross-family `architect-pm` triage; drop `needs-triage` same wake (#2347). Answer read-only prompts at once; `wrap-up.sh --scheduled` sweeps finished workers.
+  7. **Owner grill & UX/Sales unblock (mandatory):** with open `owner` issues (e.g. on `grill-owner-needed:` or `ready_supply < floor`), MUST proactively batch-grill owner with lettered questions (recommended option first, highest-unblock first), never wait to be asked. On `unblock-ux-sales:` with idle seats, MUST immediately dispatch a `ux-uat` / `bot:sales-agent` batch instead of waiting for releases.
 
 ## Production job order and coordinator takeover
 
-- **Production job order:** `release-manager` reads this before moving `production`. Inside matching user approval, run project SQL apply (dry run then apply), secret script, and pending one-time data steps from `docs/agents/deploy-facts.md`; pass any named schema rehearsal at exact SHA before promote.
-- **Takeover:** only on user direction. Run `bash script/take-over-coordinator.sh --yes` (`--dry-run` first) to fence the old host via `coordinator.conf` in `agent-state`. User pairs Orca and starts coordinator; hosts not in `coordinator.conf` refuse `sync.sh push`.
+- **Production job order:** `release-manager` reads before moving `production`. Inside matching user approval, run project SQL apply (dry run then apply), secret script, and data steps from `docs/agents/deploy-facts.md`; pass schema rehearsal at exact SHA before promote.
+- **Takeover:** user direction only. Run `bash script/take-over-coordinator.sh --yes` (`--dry-run` first) to fence old host via `coordinator.conf` in `agent-state`. User pairs Orca and starts coordinator; unlisted hosts refuse `sync.sh push`.

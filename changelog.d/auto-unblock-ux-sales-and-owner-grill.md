@@ -1,0 +1,2 @@
+- fleet-watch: emit `grill-owner-needed:` and `unblock-ux-sales:` coordinator digest notices (deduped with 4 hour cooldown and issue-set change re-trigger) when `ready_supply < ready_floor` and open `owner` or UX/Sales-gated `needs-triage` issues exist (#3425).
+- Coordinator docs (`elon/SKILL.md`, `elon.md`, `coordinator-operations.md`): check open `owner` issues during `/elon watch`, require proactive batched owner grilling on open `owner` issues, and require immediate `ux-uat` / `bot:sales-agent` batch dispatch when `unblock-ux-sales:` fires with idle seats (#3425).
