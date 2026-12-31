@@ -1286,6 +1286,8 @@ def run_workers(run_id):
                 w['_task_title'] = title
             if task and isinstance(task.get('spec'), str):
                 w['_task_spec'] = task['spec']
+            if task and task.get('completed_at'):
+                w['_task_completed_at'] = task['completed_at']
             if isinstance(w, dict) and not worker_run_id(w):
                 w['_fleet_watch_list_run'] = run_id
             workers.append(w)
@@ -8224,14 +8226,27 @@ def worker_limit_minutes(config, role, size):
         for key, default in (('soft_minutes', WORKER_SOFT_MINUTES), ('hard_minutes', WORKER_HARD_MINUTES)))
 
 
+_WORKER_END_KEYS = ('_task_completed_at', 'completedAt', 'endedAt', 'finishedAt', 'done_at')
+
+
+def worker_finished_at(state, w, started, now, done_stamps=()):
+    """Earliest known time the worker finished, else None (#3434).
+
+    Orca's worker rows and concise inbox carry no such time, so in practice it is the task's completed_at. A time
+    before `started` belongs to an earlier dispatch of the same task."""
+    hold = (state.get('done_hold') or {}).get(w.get('dispatchId')) or {}
+    stamps = [_parse_iso_timestamp(token) for token in (*(w.get(key) for key in _WORKER_END_KEYS), *done_stamps)]
+    return min((at for at in (*stamps, hold.get('since')) if at is not None and started <= at <= now), default=None)
+
+
 def worker_duration_pass(config, state, now, workers, messages, repo_of=None, labels_of=None, log_path=None):
     """Log each worker's start and end, and flag a live one past its soft or hard limit once each (#1978)."""
     durations = worker_durations()
     logged = durations.read(log_path)
-    done = {
-        _message_payload(m).get('dispatchId')
-        for m in messages or () if isinstance(m, dict) and m.get('type') == 'worker_done'
-    }
+    done = {did: [] for did in state.get('done_hold') or ()}
+    for m in messages or ():
+        if isinstance(m, dict) and m.get('type') == 'worker_done':
+            done.setdefault(_message_payload(m).get('dispatchId'), []).append(m.get('created_at'))
     flagged = state.setdefault('worker_limits', {})
     notices, log_bits, live = [], [], set()
     for w in workers:
@@ -8239,7 +8254,8 @@ def worker_duration_pass(config, state, now, workers, messages, repo_of=None, la
         if not isinstance(did, str) or not did:
             continue
         row = logged.get(did) or {}
-        running = worker_row_is_live(w) and did not in done
+        finished = worker_finished_at(state, w, row.get('started', now), now, done.get(did, ()))
+        running = worker_row_is_live(w) and did not in done and finished is None
         if 'ended' in row or (not running and 'started' not in row):
             continue
         title = str(w.get('_task_title') or w.get('title') or row.get('title') or '').strip()
@@ -8256,7 +8272,8 @@ def worker_duration_pass(config, state, now, workers, messages, repo_of=None, la
                 outcome = 'done'
             else:
                 outcome = 'failed' if worker_inventory_status(w) == 'failed' else 'released'
-            durations.append(dict(facts, event='end', at=now, outcome=outcome), log_path)
+            at = now if finished is None else finished
+            durations.append(dict(facts, event='end', at=at, logged=now, outcome=outcome), log_path)
             continue
         live.add(did)
         if 'started' not in row or (size and not row.get('size')):
@@ -8336,9 +8353,12 @@ def long_run_review_pass(state, now, workers, prs_by_repo, config=None, started_
         ended = row.get('ended')
         if did in reviewed or 'started' not in row:
             continue
-        if ended is None and not worker_row_is_live(w):
+        if ended is not None and now - row.get('logged', ended) > LONG_RUN_RECENT_SECONDS:
             continue
-        if ended is not None and now - ended > LONG_RUN_RECENT_SECONDS:
+        finished = worker_finished_at(state, w, row['started'], now)
+        if finished is not None:
+            ended = finished if ended is None else min(ended, finished)
+        if ended is None and not worker_row_is_live(w):
             continue
         minutes = ((now if ended is None else ended) - row['started']) / 60
         title = str(w.get('_task_title') or w.get('title') or row.get('title') or '').strip()
