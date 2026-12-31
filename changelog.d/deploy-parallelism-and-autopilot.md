@@ -1,0 +1,2 @@
+- fleet-watch: emit `idle-capacity-unblock:` when 4 or more seats are free and `ready_supply < ready_floor`, even while a deploy or regression worker is live, at most once an hour while that lasts (#3426).
+- Coordinator docs (`elon.md`, `elon-dispatch.md`, `elon/SKILL.md`): a running staging deploy, regression or walk never blocks parallel work, and reversible owner questions with no reply after 5 minutes take the recommended option and go into `~/.local/state/agent-team/morning-brief.md` (#3426).
