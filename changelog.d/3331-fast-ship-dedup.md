@@ -1,0 +1,1 @@
+- dispatch and ship: add shared fail-closed `low_risk_fast_ship` predicate (with segment stem and short-word high-risk path matching and merge audit logging) and deduplicate `head-checks` runs and receipt comments per `(PR, head_sha)` (#3331).
