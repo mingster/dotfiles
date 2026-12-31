@@ -305,6 +305,7 @@ gh_rest="$ship_dir/lib/gh-rest.sh"
 rest_comments_jq='map({
   body: (.body // ""),
   url: (.html_url // .url // ""),
+  createdAt: (.created_at // .createdAt // ""),
   includesCreatedEdit: (
     (.includesCreatedEdit // .edited // false)
     or (((.created_at // "") != "") and ((.updated_at // "") != "") and (.updated_at != .created_at))
@@ -1387,6 +1388,56 @@ sys.exit(0 if ok else 1)
 PY
 }
 
+# Low-risk fast-ship lane (#3331): shared fail-closed allowlist predicate with fleet-watch.py.
+# Accepts ONLY when Checks: PASS at head, cross-family cold Review: PASS at head with zero unresolved blockers,
+# and every changed path (rename old names included) matches the safe allowlist with zero high-risk hits.
+# Prints the audit reason on stdout and returns 0 when eligible.
+low_risk_fast_ship_lane() {
+  local size
+  [ -f "$ship_dir/fleet-watch.py" ] || return 1
+  [ "$(jq 'length' <<<"$files")" -lt 100 ] || return 1
+  size=$(closing_issue_size)
+  python3 -c '
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("fleet_watch", sys.argv[1])
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+pr_row = json.load(sys.stdin)
+ok, reason = fw.low_risk_fast_ship(pr_row, size=sys.argv[2], paths=json.loads(sys.argv[3]))
+if ok:
+    print(reason)
+    sys.exit(0)
+sys.exit(1)
+' "$ship_dir/fleet-watch.py" "$size" "$files_money" <<<"$info"
+}
+
+# True when any changed path (old names included) is a high-risk path that must keep mandatory qa-sdet Verdict
+# on size:S (#3331). Owner-only paths still pass through to step 5 so check_owner_only_paths reports the owner gate.
+size_s_has_high_risk_path() {
+  local non_owner='[]' f
+  [ -f "$ship_dir/fleet-watch.py" ] || return 1
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    owner_only_path "$f" && continue
+    non_owner=$(jq -c --arg p "$f" '. + [$p]' <<<"$non_owner")
+  done < <(jq -r '.[]' <<<"$files_money")
+  [ "$non_owner" != '[]' ] || return 1
+  python3 - "$ship_dir/fleet-watch.py" "$non_owner" <<'PY'
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("fleet_watch", sys.argv[1])
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+sys.exit(0 if any(fw.low_risk_high_risk_path(p) for p in json.loads(sys.argv[2])) else 1)
+PY
+}
+
+record_fast_ship_audit() { # <pr> <head> <merge_sha> <reason>
+  local log=${SHIP_AUDIT_LOG:-$HOME/.claude/state/ship-audit.log}
+  mkdir -p "$(dirname "$log")" 2>/dev/null || return 0
+  printf 'fast-ship %s repo=%s pr=%s head=%s merge_sha=%s reason=%s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$repo" "$1" "$2" "$3" "$4" >>"$log" 2>/dev/null || true
+}
+
 # Issues the PR body closes, one "#n" or "owner/repo#n" per line. Empty when it closes none.
 closing_refs=$(grep -oiE '(^|[^A-Za-z0-9_])(close[sd]?|fix(e[sd])?|resolve[sd]?):? +(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/|([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#)[0-9]+' <<<"$pr_body" \
   | sed -E -e 's|^.*https://github\.com/([^/]+/[^/]+)/issues/([0-9]+)$|\1#\2|' -e 's/^.*[[:space:]]//' | sort -u) || closing_refs=""
@@ -1456,23 +1507,29 @@ cold_review_at_head() {
 lane=verdict
 lane_deletions=""
 lane_why=size:S
+fast_ship_reason=""
 if [ -n "$verdict_from" ]; then
   lane=generated
 elif [ "$mechanical" = true ]; then
   lane=mechanical
 else
-  lane=docs
-  while IFS= read -r f; do
-    case "$f" in changelog.d/*|*/changelog.d/*|*.md) ;; *) lane=verdict ;; esac
-  done < <(jq -r '.[]' <<<"$files")
+  if fast_ship_reason=$(low_risk_fast_ship_lane); then
+    lane=low_risk_fast_ship
+    echo "ship: $fast_ship_reason, cross-family Review PASS and Checks PASS at the head"
+  else
+    lane=docs
+    while IFS= read -r f; do
+      case "$f" in changelog.d/*|*/changelog.d/*|*.md) ;; *) lane=verdict ;; esac
+    done < <(jq -r '.[]' <<<"$files")
+  fi
   # Tier 0 (#1730): only test files and docs, 150 changed lines or fewer, no protected path. It takes the docs lane:
   # a cold Review: PASS at the head (or a Verdict) plus the green Checks read above, no separate verifier.
   if [ "$lane" = verdict ]; then
     tier=$(jq -s . <<<"$file_pages" | python3 "$ship_dir/pr-tier.py") || tier=2
     if [ "$tier" = 0 ]; then lane=docs; echo "ship: tier 0 (tests and docs only), Review PASS and green Checks at the head"; fi
   fi
-  # size:S (#2259): every closing issue is size:S. Same rules as fleet-watch pr_budget_size, so both agree on S.
-  if [ "$lane" = verdict ] && [ "$(closing_issue_size)" = S ]; then
+  # size:S (#2259): every closing issue is size:S and touches no high-risk path (#3331).
+  if [ "$lane" = verdict ] && [ "$(closing_issue_size)" = S ] && ! size_s_has_high_risk_path; then
     lane=small; echo "ship: size:S (#2259), Review PASS and green Checks at the head"
   fi
   # Non-protected dotfiles size:M: the cold Review PASS already read the same diff a qa verifier would, so no second review.
@@ -1487,7 +1544,7 @@ else
   fi
   # A UI sweep keeps its cross-family verifier whatever its size label says (#2971, owner Q2A).
   if [ "$sweep_ui" = true ] && [ "$lane" != verdict ]; then
-    lane=verdict; echo "ship: issue #$sweep_issue is a UI sweep (#2971), so it needs a Verdict"
+    lane=verdict; fast_ship_reason=""; echo "ship: issue #$sweep_issue is a UI sweep (#2971), so it needs a Verdict"
   fi
 fi
 
@@ -1609,7 +1666,7 @@ mechanical)
     || refuse "--mechanical needs a cold 'Review: PASS head=$head model=<name>' as the newest Review at that head (found: $review)"
   echo "ship: mechanical lane, Verdict not required"
   ;;
-docs|small)
+docs|small|low_risk_fast_ship)
   # Docs only (markdown or changelog.d): a cold "Review: PASS head=<head>" at the head, or a Verdict (below). Newest Review at the head decides;
   # an edited or minimized PASS never counts.
   review=$(cold_review_at_head)
@@ -1740,6 +1797,7 @@ final=$(jq "
 merge_sha=$(jq -r '.mergeCommit.oid // empty' <<<"$final")
 [ -n "$merge_sha" ] || refuse "MERGED read-back for PR $pr has no merge commit"
 echo "shipped PR $pr as $merge_sha"
+[ -z "$fast_ship_reason" ] || record_fast_ship_audit "$pr" "$head" "$merge_sha" "$fast_ship_reason"
 clear_in_progress_after_merge "$closing_refs"
 post_merge_schema_hook "$pr" "$merge_sha" "$head" "$files"
 if [ "$repo" = "${SHIP_FLEET_PULL_REPO:-mingster/dotfiles}" ]; then

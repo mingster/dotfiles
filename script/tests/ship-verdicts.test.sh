@@ -934,6 +934,59 @@ run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: before Checked
 gh pr comment "$so_pr" --repo example/repo --body "verified safe: retry limit bounded to 3" >/dev/null
 run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: before Checked locally: label merges after 1 answer" merged
 
+# #3331: low_risk_fast_ship lane accepts copy-only and docs-only PRs with Checks: PASS + cross-family Review: PASS,
+# logs the fast-ship reason to SHIP_AUDIT_LOG, and fails closed on high-risk paths, same-family reviews, or missing Checks: PASS.
+lr_audit="$MF_DIR/ship-audit-3331.log"
+lr_n=33310
+lr_case() { # <files_json> <builder> <review_line> <checks_pass 1|0> <issue_size S|M> <expect ship|refuse> <label> [want_text]
+  local fl=$1 builder=$2 rev=$3 has_checks=$4 sz=$5 expect=$6 label=$7 want=${8:-} h n issue_n
+  lr_n=$((lr_n + 1)); n=$lr_n; issue_n=$((33400 + lr_n - 33310))
+  printf 'plain issue\n' > "$so_dir/issue-$issue_n.txt"
+  printf 'size:%s\n' "$sz" > "$so_dir/issue-$issue_n.labels"
+  mf_pr_add "$n" "feat-lr-$n" "$(printf 'Closes #%s\nBuilder: agent=%s model=%s\n\n## Verification\n$ true\nexit 0\n' "$issue_n" "${builder%%/*}" "${builder#*/}")" "$(jq -r '.[0].filename' <<<"$fl")"
+  jq --argjson f "$fl" '.files = $f' "$MF_GH_DIR/pr-$n.json" > "$MF_GH_DIR/pr-$n.tmp" && mv "$MF_GH_DIR/pr-$n.tmp" "$MF_GH_DIR/pr-$n.json"
+  h=$(jq -r .headRefOid "$MF_GH_DIR/pr-$n.json"); set_checks "$n" "$green_checks"
+  [ "$has_checks" != 1 ] || gh pr comment "$n" --repo example/repo --body "Checks: PASS head=$h main=$h" >/dev/null
+  [ -z "$rev" ] || gh pr comment "$n" --repo example/repo --body "${rev//@HEAD@/$h}" >/dev/null
+  : > "$MF_GH_LOG"; rm -f "$lr_audit"
+  SHIP_OUT=$(SHIP_AUDIT_LOG="$lr_audit" bash "$here/ship.sh" --repo example/repo --pr "$n" 2>&1); SHIP_RC=$?
+  if [ "$expect" = ship ]; then
+    if [ "$SHIP_RC" -eq 0 ] && grep -q "pr merge $n" "$MF_GH_LOG" && grep -Fq "${want:-low_risk_fast_ship}" <<<"$SHIP_OUT" \
+      && [ -f "$lr_audit" ] && grep -Fq "pr=$n " "$lr_audit" && grep -Fq "low_risk_fast_ship" "$lr_audit"; then
+      ok "$label"
+    else
+      bad "$label" "rc=$SHIP_RC out=$SHIP_OUT audit=$(cat "$lr_audit" 2>/dev/null || echo missing)"
+    fi
+  elif [ "$SHIP_RC" -ne 0 ] && grep -Fq "$want" <<<"$SHIP_OUT" && ! grep -q "pr merge" "$MF_GH_LOG"; then
+    ok "$label"
+  else
+    bad "$label" "rc=$SHIP_RC out=$SHIP_OUT"
+  fi
+}
+
+lr_case '[{"filename":"web/src/locales/zh-TW/common.json","additions":3,"deletions":1}]' \
+  antigravity/gemini-helium-high "Review: PASS head=@HEAD@ model=opus" 1 M ship \
+  "low_risk_fast_ship lands i18n copy-only PR on Checks: PASS + cross-family Review: PASS and writes audit log" \
+  "low_risk_fast_ship (i18n copy-only"
+lr_case '[{"filename":"docs/guide.md","additions":10,"deletions":2},{"filename":"changelog.d/3331-note.md","additions":1,"deletions":0}]' \
+  antigravity/gemini-helium-high "Review: PASS head=@HEAD@ model=opus" 1 M ship \
+  "low_risk_fast_ship lands docs-only PR on Checks: PASS + cross-family Review: PASS and writes audit log" \
+  "low_risk_fast_ship (docs-only"
+lr_case '[{"filename":"web/src/locales/en.json","additions":2,"deletions":1}]' \
+  claude/sonnet "Review: PASS head=@HEAD@ model=opus" 1 M refuse \
+  "low_risk_fast_ship rejects same-family Review: PASS on locales copy PR" \
+  "missing Verdict comment"
+lr_case '[{"filename":"web/src/locales/en.json","additions":2,"deletions":1}]' \
+  antigravity/gemini-helium-high "Review: PASS head=@HEAD@ model=opus" 0 M refuse \
+  "low_risk_fast_ship rejects locales copy PR without Checks: PASS receipt" \
+  "missing Verdict comment"
+for hr_path in src/lib/auth/session.ts src/lib/payments/charge.ts web/src/app/api/orders/route.ts prisma/schema.prisma deploy/prod.sh; do
+  lr_case "$(jq -nc --arg p "$hr_path" '[{"filename":"web/src/locales/en.json","additions":1,"deletions":0},{"filename":$p,"additions":2,"deletions":1}]')" \
+    antigravity/gemini-helium-high "Review: PASS head=@HEAD@ model=opus" 1 S refuse \
+    "high-risk path $hr_path in size:S PR still requires Verdict: PASS" \
+    "missing Verdict comment"
+done
+
 rm -rf "$so_dir"
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

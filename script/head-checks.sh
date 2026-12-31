@@ -87,7 +87,7 @@ sweep_dead_runs() {
 }
 # A non-login ssh run has a bare PATH; keep this line the same as in remote-heavy.sh.
 export PATH="$HOME/.bun/bin:$HOME/.asdf/shims:$PATH"
-repo="" pr="" pr_title="" ref="" sha="" worktree="" nm_key="" nm_app="" db_lock="" browser_lock="" refused="" train_heads=""
+repo="" pr="" pr_title="" ref="" sha="" worktree="" nm_key="" nm_app="" db_lock="" browser_lock="" head_lock="" refused="" dedup_skip="" train_heads=""
 override="" changed="" explicit_base="" main_sha="" check_result="" gate_tool="" gate_text="" result_note=""
 usage() { echo "head-checks: $*" >&2; exit 1; }
 need_value() { echo "head-checks: $1 needs a value" >&2; exit 2; }
@@ -261,13 +261,50 @@ print(proc.pid)
   echo "head-checks: triggered pr-review for PR #$pr head ${sha:0:12} (pid $review_pid, log: $review_log)" >&2
   return 0
 }
+# pr_already_has_checks_pass <pr_json> <head_sha> <main_sha>: exit 0 when an unflagged Checks: PASS receipt
+# already covers <head_sha>, so a duplicate run or comment is skipped (#3331).
+# HEAD_CHECKS_FORCE_RECHECK=1 allows a re-check only when main moved (main_sha differs from the PASS receipt).
+pr_already_has_checks_pass() {
+  local pr_json=$1 target_head=$2 target_main=$3 force=${HEAD_CHECKS_FORCE_RECHECK:-0}
+  [ -n "$pr_json" ] && [ -n "$target_head" ] && [ -f "$script_dir/receipt-state.py" ] || return 1
+  python3 -c '
+import importlib.util, json, re, sys
+rs_path, head, main_sha, force = sys.argv[1:5]
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+comments = data.get("comments") if isinstance(data, dict) else None
+if not isinstance(comments, list) or not comments:
+    sys.exit(1)
+spec = importlib.util.spec_from_file_location("receipt_state", rs_path)
+rs = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rs)
+head_lc = head.lower()
+counted = rs.counted_receipt_comments(comments)
+newest = rs.newest_comment_receipt(counted, "Checks", head_lc)
+if not newest:
+    sys.exit(1)
+first = rs.receipt_first_line(newest.get("body"))
+if not first.startswith("Checks: PASS"):
+    sys.exit(1)
+if force in ("1", "true", "yes", "TRUE", "YES"):
+    m = re.search(r"(?:^| )main=([0-9a-f]{40})(?:\s|$)", first)
+    prev_main = m.group(1).lower() if m else ""
+    if main_sha and prev_main != main_sha.lower():
+        sys.exit(1)
+sys.exit(0)
+' "$script_dir/receipt-state.py" "$target_head" "$target_main" "$force" <<<"$pr_json"
+}
 finish() {
-  local status=${1:-$?} result=${check_result:-FAIL}
+  local status=${1:-$?} result=${check_result:-FAIL} skip_dup_comment=0 pre_post_json=""
   trap - EXIT
   set +e
   [ -z "$db_lock" ] || rm -rf "$db_lock"
   [ -z "$browser_lock" ] || rm -rf "$browser_lock"
+  [ -z "$head_lock" ] || rm -rf "$head_lock"
   [ -z "$refused" ] || { [ -z "$worktree" ] || checks_remove "$worktree"; rm -f "$log" "$receipt"; exit 1; }
+  [ -z "$dedup_skip" ] || { [ -z "$worktree" ] || checks_remove "$worktree"; rm -f "$log" "$receipt"; exit 0; }
   printf '\nTotal: %ss\n' "$SECONDS" >> "$log"
   [ "$status" -ne 0 ] || result=PASS
   # A broken gate gets one deduped `red gate: <tool>` issue; the receipt names it so the PR waits on it (#1746).
@@ -368,10 +405,19 @@ sys.stdout.write(text)
 ' "$receipt_cap" "${HEAD_CHECKS_LOG_DIR:-${TMPDIR:-/tmp}}/head-checks-${sha:0:12}.log" > "$receipt"
   cat "$receipt"
   if [ -n "$pr" ] && [ -n "$sha" ]; then
-    if (cd "$repo" && gh pr comment "$pr" --body-file "$receipt"); then
-      [ "$status" -ne 0 ] || trigger_pr_review || true
-    else
-      status=1
+    if [ "$status" -eq 0 ]; then
+      pre_post_json=$(cd "$repo" && gh pr view "$pr" --json comments 2>/dev/null || true)
+      if pr_already_has_checks_pass "$pre_post_json" "$sha" "$main_sha"; then
+        echo "head-checks: PR #$pr head ${sha:0:12} already has Checks: PASS; skipping duplicate comment" >&2
+        skip_dup_comment=1
+      fi
+    fi
+    if [ "$skip_dup_comment" -eq 0 ]; then
+      if (cd "$repo" && gh pr comment "$pr" --body-file "$receipt"); then
+        [ "$status" -ne 0 ] || trigger_pr_review || true
+      else
+        status=1
+      fi
     fi
   fi
   rm -f "$log" "$receipt"
@@ -519,7 +565,7 @@ if [ -n "$pr" ]; then
   gh_head_attempt=0
   pr_local_branch=0
   while :; do
-    if ! info=$(cd "$repo" && gh pr view "$pr" --json headRefOid,baseRefOid,headRefName,title); then
+    if ! info=$(cd "$repo" && gh pr view "$pr" --json headRefOid,baseRefOid,headRefName,title,comments); then
       gh_head_attempt=$((gh_head_attempt + 1))
       [ "$gh_head_attempt" -lt $((pr_head_wait * 2)) ] || {
         refused=1
@@ -596,6 +642,23 @@ wait_seconds="${HEAD_CHECKS_WAIT_SECONDS:-600}"
 mkdir -p "$HOME/orca/workspaces/$name"
 # Until the worktree exists nothing is checked, so a run killed before that posts no verdict.
 refused=1
+if [ -n "$pr" ]; then
+  if pr_already_has_checks_pass "${info:-}" "$sha" "$main_sha"; then
+    echo "head-checks: PR #$pr head ${sha:0:12} already has Checks: PASS; skipping duplicate run" >&2
+    refused=""
+    dedup_skip=1
+    exit 0
+  fi
+  head_lock_path="$HOME/orca/workspaces/$name/_checks-pr${pr}-${sha:0:12}.lock"
+  if ! lock_acquire "$head_lock_path"; then
+    echo "head-checks: PR #$pr head ${sha:0:12} already has an active head-checks run (pid ${lock_holder:-unknown}); skipping duplicate run" >&2
+    refused=""
+    dedup_skip=1
+    exit 0
+  fi
+  head_lock="$head_lock_path"
+  printf '%s\n' "$$" > "$head_lock/pid"
+fi
 sweep_dead_runs
 worktree=$(mktemp -d "$HOME/orca/workspaces/$name/_checks-run-$$-XXXXXX")
 refused=""
