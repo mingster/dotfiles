@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location('fleet_watch', Path(__file__).parent.parent / 'fleet-watch.py')
 fw = importlib.util.module_from_spec(spec)
@@ -792,6 +793,37 @@ class StaleMainReworkStarvation(unittest.TestCase):
             self.assertEqual(len(workers), 1, bits)
             self.assertIn('rework', ' '.join(workers[0]).lower())
             self.assertIn('head_checks_stale_main_capped=' + HEAD[:8], bits)
+
+    def test_capped_failure_waits_for_its_own_running_recheck_before_rework(self):
+        with tempfile.TemporaryDirectory() as td:
+            pusher, local, m0 = self._init_remote_and_clones(td)
+            pr = self._failing_pr(
+                19099, HEAD, m0, self.LOCALE_PATHS,
+                self._head_checks_receipt(self.LOCALE_PATHS, self.LOCALE_STEP, self.LOCALE_OUTPUT))
+            state = {}
+            for move in (1, 2):
+                self._push_main(pusher, 'main-%d' % move)
+                _, detached, _, bits = self._scan(pr, state, local, now=NOW + 60 * move)
+                self.assertEqual(len(detached), 1, bits)
+
+            self._push_main(pusher, 'main-3')
+            own_lock = []
+
+            def own_recheck_running(_root, pr_num, head):
+                own_lock.append((pr_num, head))
+                return True
+
+            with mock.patch.object(fw, 'head_checks_head_lock_live', own_recheck_running):
+                workers, detached, _, bits = self._scan(pr, state, local, now=NOW + 180)
+            self.assertEqual(workers, [], bits)
+            self.assertEqual(detached, [], bits)
+            self.assertIn('head_checks_stale_main_running=' + HEAD[:8], bits)
+            self.assertIn((19099, HEAD), own_lock)
+
+            workers, detached, _, bits = self._scan(pr, state, local, now=NOW + 240)
+            self.assertEqual(detached, [], bits)
+            self.assertEqual(len(workers), 1, bits)
+            self.assertIn('rework', ' '.join(workers[0]).lower())
 
     def test_app_relative_path_in_failing_step_dispatches_rework(self):
         with tempfile.TemporaryDirectory() as td:

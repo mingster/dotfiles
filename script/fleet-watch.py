@@ -21426,6 +21426,10 @@ def _issue_scan_pass(
                             stale_main_head_key = head_count_key
                         else:
                             log_bits.append('head_checks_stale_main_capped=%s' % head[:8])
+                            # Rework waits for this PR's own last rerun, which may still pass. Not the repo-wide
+                            # lock: another PR's run would hold this one back.
+                            if head_checks_head_lock_live(root, pr_num, head):
+                                stale_main_in_flight = True
             if stale_main_in_flight:
                 log_bits.append('head_checks_stale_main_running=%s' % head[:8])
                 continue
