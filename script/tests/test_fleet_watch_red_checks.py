@@ -672,7 +672,7 @@ class StaleMainReworkStarvation(unittest.TestCase):
 
 
     # Shaped like the head-checks.sh receipt on a dotfiles PR: every PR path sits in the files=( ... ) and selector
-    # Command lines, in Unchecked paths and in a Selected line of the step that fails.
+    # Command lines, in Unchecked paths, and in the Selected, Pool order and Timed lines of the step that fails.
     PR_PATHS = ['changelog.d/fix-stale-main-rework-starvation.md', 'script/tests/test_fleet_watch_red_checks.py']
     MAIN_FAILURE = (
         '======================================================================\n'
@@ -684,9 +684,16 @@ class StaleMainReworkStarvation(unittest.TestCase):
         '    self.assertEqual(len(starts), 1)\n'
         'AssertionError: 0 != 1\n'
         '\n'
-        'Ran 212 tests in 41.310s\n'
+        'Ran 108 tests in 15.253s\n'
         '\n'
-        'FAILED (failures=1)'
+        'FAILED (failures=1)\n'
+        'Timed script/tests/test_fleet_watch_routing.py: 16s, exit 1\n'
+        '....................................\n'
+        '----------------------------------------------------------------------\n'
+        'Ran 36 tests in 16.847s\n'
+        '\n'
+        'OK\n'
+        'Timed script/tests/test_fleet_watch_red_checks.py: 17s, exit 0'
     )
     PR_FAILURE = (
         '======================================================================\n'
@@ -698,9 +705,15 @@ class StaleMainReworkStarvation(unittest.TestCase):
         '    self.assertEqual(self.verbs(), [])\n'
         'AssertionError: Lists differ\n'
         '\n'
-        'Ran 212 tests in 41.310s\n'
+        'Ran 36 tests in 16.847s\n'
         '\n'
-        'FAILED (failures=1)'
+        'FAILED (failures=1)\n'
+        'Timed script/tests/test_fleet_watch_red_checks.py: 17s, exit 1\n'
+        '----------------------------------------------------------------------\n'
+        'Ran 108 tests in 15.253s\n'
+        '\n'
+        'OK\n'
+        'Timed script/tests/test_fleet_watch_routing.py: 16s, exit 0'
     )
 
     @classmethod
@@ -726,6 +739,8 @@ class StaleMainReworkStarvation(unittest.TestCase):
             'Scoped tests: 2 of 61\n'
             'Selected: script/tests/test_fleet_watch_red_checks.py\n'
             'Selected: script/tests/test_fleet_watch_routing.py\n'
+            'Script tests: 2\n'
+            'Pool order (4 jobs): script/tests/test_fleet_watch_routing.py script/tests/test_fleet_watch_red_checks.py\n'
             '%s\n'
         ) % (HEAD, OTHER, files, files, failing_output)
 
