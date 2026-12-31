@@ -1100,6 +1100,8 @@ issue_comments_set "$(printf 'Review: FAIL head=%040d model=sonnet\n' 1)" "$(pri
 run
 grep -q 'edit' "$tmp/calls" && grep -q 'needs-redesign' "$tmp/calls" || fail "two failed Verdicts add the redesign label"
 grep -q 'Redesign due' "$tmp/posted" || fail "two failed Verdicts post the redesign message"
+grep -q 'fleet-watch closes this PR after 10 minutes unless a guard holds it.' "$tmp/posted" || fail "redesign message names fleet-watch 10-minute guarded auto-close"
+! grep -q 'The coordinator closes this PR' "$tmp/posted" || fail "redesign message drops old coordinator-closes wording"
 
 # A failing label add must not stop the Review comment
 rm -f "$tmp/posted"
@@ -1351,7 +1353,7 @@ refused() { # $1 what, $2 the exit status of the run
   grep -q "^Redesign due on PR 7: .*No further review on this PR. Stop and report to the coordinator.$" "$tmp/run-err" || fail "$1: prints the stderr line"
 }
 printf 'Review: PASS\nok\n' > "$tmp/answer"
-issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: design agent=claude\n\nRedesign due: second FAIL on this PR, class design.' "$h1")"
+issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: design agent=claude\n\nRedesign due: second FAIL on this PR, class design. No further patch on this PR. fleet-watch closes this PR after 10 minutes unless a guard holds it.' "$h1")"
 rc=0; run || rc=$?; refused "an earlier Redesign due comment" "$rc"
 grep -q 'edit.*needs-redesign' "$tmp/calls" || fail "the refusal makes sure the label is on"
 issue_comments_set
