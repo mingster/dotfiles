@@ -1,8 +1,9 @@
 // Offline tests for script/team-audit-metrics.ts. No network, no gh.
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { computeMetrics, countDispatches, median, parseDispatches, passTimes, percentile, sizeOf, toPr, type Data } from "../team-audit-metrics";
+import { commentDetectors, computeMetrics, countDispatches, median, parseDispatches, passTimes, percentile, sizeOf, toPr, type Data } from "../team-audit-metrics";
 
 const dir = import.meta.dir;
 const script = join(dir, "..", "team-audit-metrics.ts");
@@ -282,4 +283,169 @@ test("worker starts count rows keyed by the PR number as well as the closing iss
   // PR 50: 3 rows under issue 7 plus 1 verifier row under 50. PR 51: only a verifier row under 51.
   const m = computeMetrics(d, 7, new Map(), new Map([[7, 3], [50, 1], [51, 1]]));
   expect([m.worker_starts_per_pr_s_n, m.worker_starts_per_pr_s_max, m.worker_starts_per_pr_s_median]).toEqual(["2", "4", "2.5"]);
+});
+
+test("p0_cycle_time detects >30m open->merge and >1 review rework round", () => {
+  const at = (m: number) => new Date(Date.parse("2026-12-30T00:00:00Z") + m * 60000).toISOString();
+  const m = computeMetrics({
+    now: at(200),
+    issues: [],
+    prs: [
+      { number: 1, title: "p0 slow", labels: ["P0"], createdAt: at(0), mergedAt: at(45), firstChecksConclusion: "success", closingIssue: null, reviewFailCount: 0 },
+      { number: 2, title: "p0 rework", labels: ["P0"], createdAt: at(0), mergedAt: at(20), firstChecksConclusion: "success", closingIssue: null, reviewFailCount: 2 },
+      { number: 3, title: "p0 fast", labels: ["P0"], createdAt: at(0), mergedAt: at(25), firstChecksConclusion: "success", closingIssue: null, reviewFailCount: 1 },
+      { number: 4, title: "p2 slow", labels: ["P2"], createdAt: at(0), mergedAt: at(120), firstChecksConclusion: "success", closingIssue: null, reviewFailCount: 4 },
+    ],
+  }, 7);
+  expect(m.p0_cycle_time_n).toBe("3");
+  expect(m.p0_cycle_time_median_minutes).toBe("25");
+  expect(m.p0_cycle_time_max_minutes).toBe("45");
+  expect(m.p0_review_rework_max).toBe("2");
+  expect(m.p0_cycle_time_breaches).toBe("2");
+});
+
+test("commentDetectors catches duplicate Checks: PASS, allowed-files test bounces, and mechanical redesign kills", () => {
+  const shaA = "a".repeat(40);
+  const shaB = "b".repeat(40);
+  const det = commentDetectors([
+    { createdAt: "2026-12-30T00:01:00Z", body: `Checks: PASS head=${shaA}` },
+    { createdAt: "2026-12-30T00:02:00Z", body: `Checks: PASS head=${shaA}` },
+    { createdAt: "2026-12-30T00:03:00Z", body: `Checks: PASS head=${shaA}` },
+    { createdAt: "2026-12-30T00:04:00Z", body: `Checks: PASS head=${shaB}` },
+    { createdAt: "2026-12-30T00:05:00Z", body: `Review: FAIL head=${shaB} model=opus\nscript/tests/foo.test.ts is outside Allowed files` },
+    { createdAt: "2026-12-30T00:06:00Z", body: `Verdict: FAIL head=${shaB}\nRedesign due: mechanical fix broke seed assumptions` },
+  ]);
+  expect(det).toEqual({
+    reviewFailCount: 1,
+    duplicateChecksPassMax: 3,
+    allowedFilesTestBounces: 1,
+    mechanicalRedesignKills: 1,
+  });
+
+  // Negative case: passing comments, normal first-round Class: design Review: FAIL, and passing Allowed files mentions do not fire.
+  const clean = commentDetectors([
+    { createdAt: "2026-12-30T00:01:00Z", body: `Checks: PASS head=${shaA} runner=linux` },
+    { createdAt: "2026-12-30T00:02:00Z", body: `Checks: PASS head=${shaA} runner=mac` },
+    { createdAt: "2026-12-30T00:03:00Z", body: `Review: PASS head=${shaA} model=opus\nAllowed files and tests look good` },
+    { createdAt: "2026-12-30T00:04:00Z", body: `Review: FAIL head=${shaB} model=gemini-4-neon-high\nClass: design agent=antigravity\nAllowed files are fine. Fix the tests.` },
+  ]);
+  expect(clean).toEqual({
+    reviewFailCount: 1,
+    duplicateChecksPassMax: 0,
+    allowedFilesTestBounces: 0,
+    mechanicalRedesignKills: 0,
+  });
+
+  // Positive case: explicit needs-redesign escalation or label/header signal counts as a mechanical redesign kill.
+  const redesign = commentDetectors([
+    { createdAt: "2026-12-30T00:05:00Z", body: `Review: FAIL head=${shaB} model=gemini-4-neon-high\nClass: design agent=antigravity\nEscalated to needs-redesign` },
+  ]);
+  expect(redesign.mechanicalRedesignKills).toBe(1);
+  const redesignLabel = commentDetectors([
+    { createdAt: "2026-12-30T00:05:00Z", body: `Review: FAIL head=${shaB} model=gemini-4-neon-high\nLabels: P1, needs-redesign` },
+  ]);
+  expect(redesignLabel.mechanicalRedesignKills).toBe(1);
+
+  // Negative case: pr-review.sh 2nd mechanical FAIL warning and bare prose needs-redesign mentions do not fire.
+  const secondMechFail = commentDetectors([
+    {
+      createdAt: "2026-12-30T00:05:00Z",
+      body: `Review: FAIL head=${shaB} model=opus\nClass: mechanical\nThird patch allowed: one more fix on this PR. The next FAIL is Redesign due.`,
+    },
+    {
+      createdAt: "2026-12-30T00:06:00Z",
+      body: `Review: FAIL head=${shaB} model=opus\nFix the guard so it does not trigger needs-redesign by mistake.`,
+    },
+  ]);
+  expect(secondMechFail.mechanicalRedesignKills).toBe(0);
+  expect(secondMechFail.reviewFailCount).toBe(2);
+
+  const m = computeMetrics({
+    now: "2026-12-30T01:00:00Z",
+    issues: [],
+    prs: [
+      { number: 10, title: "bad", mergedAt: "2026-12-30T00:30:00Z", labels: [], firstChecksConclusion: "success", closingIssue: null, ...det },
+      { number: 11, title: "clean", mergedAt: "2026-12-30T00:40:00Z", labels: [], firstChecksConclusion: "success", closingIssue: null, ...clean },
+    ],
+  }, 7);
+  expect(m.duplicate_head_checks_prs).toBe("1");
+  expect(m.duplicate_head_checks_max).toBe("3");
+  expect(m.allowed_files_test_bounces).toBe("1");
+  expect(m.mechanical_redesign_kills).toBe("1");
+});
+
+test("p0_overlap_downstream_starvation flags waiting unblocker P0 only when wait >20m and overlap is non-shared", () => {
+  const at = (m: number) => new Date(Date.parse("2026-12-30T00:00:00Z") + m * 60000).toISOString();
+  const m = computeMetrics({
+    now: at(60),
+    prs: [],
+    issues: [
+      // Starving P0 (#100): 2 open dependents, overlapping claimed #101 (0 dependents), waited min(50, 35)=35m
+      { number: 100, createdAt: at(10), state: "OPEN", labels: ["P0", "ready-for-agent"], body: "## Allowed files\n- script/core.py\n- changelog.d/\n" },
+      { number: 101, createdAt: at(25), state: "OPEN", labels: ["P2", "status:\u9032\u884c\u4e2d"], body: "## Allowed files\n- script/core.py\n" },
+      { number: 102, createdAt: at(20), state: "OPEN", labels: ["P1"], body: "Blocked by: #100\n" },
+      { number: 103, createdAt: at(20), state: "OPEN", labels: ["P2"], body: "Blocked by: #100\n" },
+      // Non-starving P0 (#110): shares only changelog.d/
+      { number: 110, createdAt: at(10), state: "OPEN", labels: ["P0", "ready-for-agent"], body: "## Allowed files\n- script/a.py\n- changelog.d/\n" },
+      { number: 111, createdAt: at(10), state: "OPEN", labels: ["P2", "status:\u9032\u884c\u4e2d"], body: "## Allowed files\n- script/b.py\n- changelog.d/\n" },
+      { number: 112, createdAt: at(15), state: "OPEN", labels: ["P2"], body: "Blocked by: #110\n" },
+      // Non-starving P0 (#120): runner only 15m old (<=20m)
+      { number: 120, createdAt: at(10), state: "OPEN", labels: ["P0", "ready-for-agent"], body: "## Allowed files\n- script/c.py\n" },
+      { number: 121, createdAt: at(45), state: "OPEN", labels: ["P2", "status:\u9032\u884c\u4e2d"], body: "## Allowed files\n- script/c.py\n" },
+      { number: 122, createdAt: at(15), state: "OPEN", labels: ["P2"], body: "Blocked by: #120\n" },
+      // Non-starving P0s: hold labels or missing ready-for-agent
+      { number: 130, createdAt: at(10), state: "OPEN", labels: ["P0", "ready-for-agent", "blocked"], body: "## Allowed files\n- script/core.py\n" },
+      { number: 131, createdAt: at(15), state: "OPEN", labels: ["P1"], body: "Blocked by: #130\n" },
+      { number: 132, createdAt: at(10), state: "OPEN", labels: ["P0", "owner"], body: "## Allowed files\n- script/core.py\n" },
+      { number: 133, createdAt: at(15), state: "OPEN", labels: ["P1"], body: "Blocked by: #132\n" },
+      { number: 134, createdAt: at(10), state: "OPEN", labels: ["P0", "ready-for-agent", "needs-triage"], body: "## Allowed files\n- script/core.py\n" },
+      { number: 135, createdAt: at(15), state: "OPEN", labels: ["P1"], body: "Blocked by: #134\n" },
+    ],
+  }, 7);
+  expect(m.p0_overlap_downstream_starvation).toBe("1");
+  expect(m.p0_overlap_downstream_starvation_max_wait_minutes).toBe("35");
+});
+
+test("fetchData reads open issues inside the GraphQL call and keeps gh calls at two", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "audit-metrics-"));
+  const ghCalls = join(tmp, "gh-calls.log");
+  try {
+    const ghPath = join(tmp, "gh");
+    writeFileSync(
+      ghPath,
+      `#!/usr/bin/env bash
+echo "$1 $2" >> "${ghCalls}"
+if [ "$1" = "api" ]; then
+  cat <<'EOF'
+{"data":{"search":{"nodes":[]},"repository":{"issues":{"nodes":[
+  {"number":1,"createdAt":"2026-11-15T00:00:00Z","labels":{"nodes":[{"name":"P0"},{"name":"ready-for-agent"}]},"state":"OPEN","body":"## Allowed files\\n- script/old.py\\n"},
+  {"number":2,"createdAt":"2026-11-20T00:00:00Z","labels":{"nodes":[{"name":"P2"},{"name":"status:\\u9032\\u884c\\u4e2d"}]},"state":"OPEN","body":"## Allowed files\\n- script/old.py\\n"},
+  {"number":3,"createdAt":"2026-11-25T00:00:00Z","labels":{"nodes":[{"name":"P1"}]},"state":"OPEN","body":"Blocked by: #1\\n"}
+]}}}}
+EOF
+elif [ "$1" = "issue" ]; then
+  echo '[{"number":4,"createdAt":"2026-12-01T01:00:00Z","labels":[{"name":"P0"}],"state":"OPEN","body":""}]'
+fi
+`,
+    );
+    chmodSync(ghPath, 0o755);
+    const out = Bun.spawnSync(
+      [process.execPath, script, "--repo", "mingster/dotfiles", "--json"],
+      {
+        env: {
+          ...process.env,
+          PATH: `${tmp}:${process.env.PATH ?? ""}`,
+          TEAM_AUDIT_NOW: "2026-12-01T02:00:00Z",
+        },
+      },
+    );
+    expect(out.exitCode).toBe(0);
+    const calls = readFileSync(ghCalls, "utf8").trim().split("\n");
+    expect(calls).toEqual(["api graphql", "issue list"]);
+    const m = JSON.parse(out.stdout.toString()) as Record<string, string>;
+    expect(m.p0_filed_this_month).toBe("1");
+    expect(m.p0_overlap_downstream_starvation).toBe("1");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
