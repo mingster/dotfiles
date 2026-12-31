@@ -3973,5 +3973,318 @@ class ClaudeModelLimitFailover(unittest.TestCase):
             self.assertEqual(len(summary['restarted']), 1)
 
 
+class CiChurnInfraOnlyRetryAndActionsDedup(unittest.TestCase):
+    """#3372: stop blind Checks: FAIL retries, skip superseded workflow_notices runs, and dedup active Actions head-checks."""
+
+    APP_REPO = 'owner/app'
+    NOW = 1_700_000_000.0
+    OLD_HEAD = '1' * 40
+    NEW_HEAD = '2' * 40
+    MAIN_SHA = '9' * 40
+
+    @classmethod
+    def _iso(cls, ts):
+        return fw.time.strftime('%Y-%m-%dT%H:%M:%SZ', fw.time.gmtime(ts))
+
+    def _config(self, root):
+        return {
+            'work_order': None,
+            'pr_watch': {'repos': [self.APP_REPO], 'workflows': ['Checks', 'Review']},
+            'issue_scan': {
+                'enabled': True,
+                'repos': [self.APP_REPO],
+                'pr_repos': [self.APP_REPO],
+                'run': 'run_3372',
+                'from_terminal': 'term_coord',
+                'host': 'local',
+                'agent': 'antigravity',
+                'model': 'gemini-helium-high',
+                'rework_agent': 'antigravity',
+                'rework_model': 'gemini-helium-high',
+                'repo_roots': {self.APP_REPO: root},
+            },
+            'host_caps': {'local': 4},
+            'worker_stall': {'needs_elon_label': 'needs-elon', 'needs_redesign_label': 'needs-redesign'},
+        }
+
+    def _pr(self, number=42, head=None, comments=(), rollup=(), files=None):
+        head = head or self.NEW_HEAD
+        return {
+            'number': number,
+            'state': 'OPEN',
+            'isDraft': False,
+            'headRefOid': head,
+            'headRefName': 'mingster/issue-%d' % number,
+            'mergeable': 'MERGEABLE',
+            'labels': [],
+            'comments': list(comments),
+            'statusCheckRollup': list(rollup),
+            'files': files if files is not None else [{'path': 'web/src/app.tsx', 'additions': 5, 'deletions': 1}],
+            'body': '## Verification\n$ bun test\nexit 0\nBuilder: agent=antigravity model=gemini-helium-high',
+        }
+
+    def _failed_run(self, run_id=101, head=None, workflow='Checks', attempt=1, age=60):
+        return {
+            'databaseId': run_id,
+            'workflowName': workflow,
+            'attempt': attempt,
+            'headSha': head or self.NEW_HEAD,
+            'url': 'https://github.com/%s/actions/runs/%d' % (self.APP_REPO, run_id),
+            'createdAt': self._iso(self.NOW - age),
+        }
+
+    def _scan(self, pr_row, state, root, now=None, actions_runs_fetch=None):
+        now = self.NOW if now is None else now
+        workers_started = []
+        detached_started = []
+        if 'issue_scan_backlog_sweep_at' not in state:
+            state['issue_scan_backlog_sweep_at'] = now + 300
+        notices, log_bits = fw.issue_scan_pass(
+            self._config(root),
+            state,
+            now,
+            [],
+            list_issues=lambda _r: [],
+            list_claimed=lambda _r: [],
+            list_backlog=lambda _r: [],
+            list_blocked=lambda _r: [],
+            list_needs_triage=lambda _r: [],
+            list_open=lambda _r: [],
+            pr_fetch=lambda _r: [pr_row],
+            gate_check=lambda _c: True,
+            admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0},
+            start_worker=lambda cmd: (workers_started.append(cmd), 0)[1],
+            start_detached=lambda cmd, **_kw: (detached_started.append(cmd), 0)[1],
+            checks_lock_live=lambda _r: False,
+            actions_runs_fetch=actions_runs_fetch,
+        )
+        return workers_started, detached_started, notices, log_bits
+
+    def test_checks_fail_never_auto_retries_and_routes_directly_to_rework(self):
+        fail_comment = {
+            'body': 'Checks: FAIL head=%s main=%s\n\nweb/src/app.tsx:10: error TS2322' % (self.NEW_HEAD, self.MAIN_SHA),
+            'createdAt': self._iso(self.NOW - 30),
+        }
+        pr_row = self._pr(comments=[fail_comment])
+
+        # head_checks_duplicate_suppressed suppresses same-head Checks: FAIL even after prior dispatch.
+        state_dup = {'head_checks_dispatched': {self.APP_REPO: {'42': {'head': self.NEW_HEAD, 'at': self.NOW - 120, 'stale_main_key': ''}}}}
+        self.assertEqual(
+            fw.head_checks_duplicate_suppressed(state_dup, self.APP_REPO, pr_row, self.NOW),
+            (True, 'checks_fail_exists'),
+        )
+        self.assertTrue(fw._head_checks_dispatch_in_flight(state_dup, self.APP_REPO, pr_row, self.NOW))
+
+        # issue_scan_pass does not launch head-checks.sh and routes straight to rework.
+        with tempfile.TemporaryDirectory() as td:
+            workers, detached, _notices, log_bits = self._scan(pr_row, {}, td)
+        self.assertEqual(detached, [], log_bits)
+        self.assertEqual(len(workers), 1, log_bits)
+        self.assertIn('rework', ' '.join(workers[0]).lower())
+
+        # workflow_notices skips blind gh run rerun when PR has Checks: FAIL at current head.
+        commands = []
+        wf_state = {}
+        fw.workflow_notices(
+            self._config('/tmp/app'),
+            wf_state,
+            self.NOW,
+            fetch=lambda _r: [self._failed_run(run_id=201, head=self.NEW_HEAD)],
+            act=lambda cmd: (commands.append(cmd), 0)[1],
+            pr_fetch=lambda _r: [pr_row],
+        )
+        self.assertEqual(commands, [])
+
+    def test_checks_infra_still_gets_automatic_retry_once(self):
+        infra_comment = {
+            'body': 'Checks: INFRA head=%s\nResult: exit 137; retryable infra failure' % self.NEW_HEAD,
+            'createdAt': self._iso(self.NOW - 30),
+        }
+        pr_row = self._pr(comments=[infra_comment])
+
+        # Checks: INFRA landing after dispatch clears already_dispatched so retry runs.
+        state_dup = {'head_checks_dispatched': {self.APP_REPO: {'42': {'head': self.NEW_HEAD, 'at': self.NOW - 120, 'stale_main_key': ''}}}}
+        self.assertEqual(
+            fw.head_checks_duplicate_suppressed(state_dup, self.APP_REPO, pr_row, self.NOW),
+            (False, ''),
+        )
+
+        # issue_scan_pass retries head-checks.sh on Checks: INFRA without dispatching rework.
+        with tempfile.TemporaryDirectory() as td:
+            workers, detached, _notices, log_bits = self._scan(pr_row, {}, td)
+        self.assertEqual(workers, [], log_bits)
+        self.assertEqual(len(detached), 1, log_bits)
+        self.assertIn('head_checks_start=' + self.NEW_HEAD[:8], log_bits)
+
+        # workflow_notices still reruns Checks: INFRA once on current head (and never twice).
+        commands = []
+        wf_state = {}
+        for run_id in (301, 302):
+            fw.workflow_notices(
+                self._config('/tmp/app'),
+                wf_state,
+                self.NOW,
+                fetch=lambda _r, rid=run_id: [self._failed_run(run_id=rid, head=self.NEW_HEAD)],
+                act=lambda cmd: (commands.append(cmd), 0)[1],
+                pr_fetch=lambda _r: [pr_row],
+            )
+        self.assertEqual(commands, [['gh', 'run', 'rerun', '301', '--repo', self.APP_REPO, '--failed']])
+
+    def test_workflow_notices_skips_superseded_head_and_processes_current_head(self):
+        pr_row = self._pr(head=self.NEW_HEAD, comments=[])
+        commands = []
+        state = {}
+        fw.workflow_notices(
+            self._config('/tmp/app'),
+            state,
+            self.NOW,
+            fetch=lambda _r: [
+                self._failed_run(run_id=401, head=self.OLD_HEAD),
+                self._failed_run(run_id=402, head=self.NEW_HEAD),
+            ],
+            act=lambda cmd: (commands.append(cmd), 0)[1],
+            pr_fetch=lambda _r: [pr_row],
+        )
+        self.assertEqual(commands, [['gh', 'run', 'rerun', '402', '--repo', self.APP_REPO, '--failed']])
+        self.assertNotIn('401', state['workflow_watch'][self.APP_REPO])
+        self.assertEqual(state['workflow_watch'][self.APP_REPO]['402'], 'rerun')
+
+        # Superseded-only runs trigger nothing and leave pr_fetch error fail-closed.
+        commands_old = []
+        fw.workflow_notices(
+            self._config('/tmp/app'),
+            {},
+            self.NOW,
+            fetch=lambda _r: [self._failed_run(run_id=403, head=self.OLD_HEAD)],
+            act=lambda cmd: (commands_old.append(cmd), 0)[1],
+            pr_fetch=lambda _r: [pr_row],
+        )
+        self.assertEqual(commands_old, [])
+
+        commands_err = []
+        fw.workflow_notices(
+            self._config('/tmp/app'),
+            state,
+            self.NOW,
+            fetch=lambda _r: [self._failed_run(run_id=404, head=self.NEW_HEAD)],
+            act=lambda cmd: (commands_err.append(cmd), 0)[1],
+            pr_fetch=lambda _r: None,
+        )
+        self.assertEqual(commands_err, [])
+        self.assertEqual(state['workflow_watch'][self.APP_REPO], {'402': 'rerun'})
+
+    def test_actions_active_head_checks_suppresses_local_duplicate(self):
+        # Active statusCheckRollup (queued and in_progress) blocks local head-checks.sh without extra API calls.
+        for status in ('QUEUED', 'IN_PROGRESS'):
+            with self.subTest(source='rollup', status=status):
+                pr_row = self._pr(rollup=[{
+                    'name': 'head-checks',
+                    'status': status,
+                    'conclusion': '',
+                    'headSha': self.NEW_HEAD,
+                }])
+                self.assertEqual(
+                    fw.head_checks_duplicate_suppressed({}, self.APP_REPO, pr_row, self.NOW),
+                    (True, 'actions_in_flight'),
+                )
+                with tempfile.TemporaryDirectory() as td:
+                    _w, detached, _n, log_bits = self._scan(pr_row, {}, td)
+                self.assertEqual(detached, [], log_bits)
+                self.assertIn('head_checks_dedup=%s:actions_in_flight' % self.NEW_HEAD[:8], log_bits)
+
+        # Active GitHub Actions workflow run via actions_runs_fetch (queued and in_progress) blocks local launch.
+        for status in ('queued', 'in_progress'):
+            with self.subTest(source='actions_api', status=status):
+                pr_row = self._pr(rollup=[])
+                fetched = []
+
+                def fetch_runs(repo, sha, st=status):
+                    fetched.append((repo, sha))
+                    return [{
+                        'databaseId': 501,
+                        'workflowName': 'head-checks',
+                        'status': st,
+                        'conclusion': '',
+                        'headSha': self.NEW_HEAD,
+                    }]
+
+                with tempfile.TemporaryDirectory() as td:
+                    _w, detached, _n, log_bits = self._scan(pr_row, {}, td, actions_runs_fetch=fetch_runs)
+                self.assertEqual(fetched, [(self.APP_REPO, self.NEW_HEAD)])
+                self.assertEqual(detached, [], log_bits)
+                self.assertIn('head_checks_dedup=%s:actions_in_flight' % self.NEW_HEAD[:8], log_bits)
+
+    def test_completed_or_non_matching_actions_runs_do_not_block_fresh_head_checks(self):
+        cases = (
+            ('completed-head-checks', [], [{'databaseId': 601, 'workflowName': 'head-checks', 'status': 'completed', 'conclusion': 'failure', 'headSha': self.NEW_HEAD}]),
+            ('different-sha-in-progress', [], [{'databaseId': 602, 'workflowName': 'head-checks', 'status': 'in_progress', 'conclusion': '', 'headSha': self.OLD_HEAD}]),
+            ('review-workflow-in-progress', [], [{'databaseId': 603, 'workflowName': 'Review', 'status': 'in_progress', 'conclusion': '', 'headSha': self.NEW_HEAD}]),
+            ('rollup-different-sha', [{'name': 'head-checks', 'status': 'IN_PROGRESS', 'conclusion': '', 'headSha': self.OLD_HEAD}], []),
+            ('rollup-completed-failure', [{'name': 'head-checks', 'status': 'COMPLETED', 'conclusion': 'FAILURE', 'headSha': self.NEW_HEAD}], []),
+        )
+        for label, rollup, runs in cases:
+            with self.subTest(case=label):
+                pr_row = self._pr(rollup=rollup)
+                self.assertFalse(fw.actions_head_checks_active(pr_row, actions_runs=runs))
+                with tempfile.TemporaryDirectory() as td:
+                    _w, detached, _n, log_bits = self._scan(
+                        pr_row, {}, td, actions_runs_fetch=lambda _r, _s, rows=runs: rows,
+                    )
+                self.assertEqual(len(detached), 1, (label, log_bits))
+                self.assertIn('head_checks_start=' + self.NEW_HEAD[:8], log_bits)
+
+    def test_workflow_notices_keeps_main_schedule_draft_and_local_pass_github_failures(self):
+        # 1. Non-PR runs (main push and scheduled runs) still get their 1x rerun.
+        main_run = dict(self._failed_run(run_id=701, head=self.MAIN_SHA), headBranch='main', event='push')
+        sched_run = dict(self._failed_run(run_id=702, head='3' * 40), headBranch='release', event='schedule')
+        pr_old_run = dict(self._failed_run(run_id=703, head=self.OLD_HEAD), headBranch='mingster/issue-42', event='pull_request')
+        commands = []
+        fw.workflow_notices(
+            self._config('/tmp/app'),
+            {},
+            self.NOW,
+            fetch=lambda _r: [main_run, sched_run, pr_old_run],
+            act=lambda cmd: (commands.append(cmd), 0)[1],
+            pr_fetch=lambda _r: [self._pr(head=self.NEW_HEAD)],
+        )
+        self.assertEqual(
+            commands,
+            [
+                ['gh', 'run', 'rerun', '701', '--repo', self.APP_REPO, '--failed'],
+                ['gh', 'run', 'rerun', '702', '--repo', self.APP_REPO, '--failed'],
+            ],
+        )
+
+        # 2. A PR with local Checks: PASS still gets a 1x rerun when a GitHub Actions workflow fails.
+        pass_comment = {'body': 'Checks: PASS head=%s main=%s' % (self.NEW_HEAD, self.MAIN_SHA), 'createdAt': self._iso(self.NOW - 60)}
+        pr_local_pass = self._pr(head=self.NEW_HEAD, comments=[pass_comment])
+        commands_pass = []
+        fw.workflow_notices(
+            self._config('/tmp/app'),
+            {},
+            self.NOW,
+            fetch=lambda _r: [self._failed_run(run_id=704, head=self.NEW_HEAD)],
+            act=lambda cmd: (commands_pass.append(cmd), 0)[1],
+            pr_fetch=lambda _r: [pr_local_pass],
+        )
+        self.assertEqual(commands_pass, [['gh', 'run', 'rerun', '704', '--repo', self.APP_REPO, '--failed']])
+
+        # 3. Draft PR current head keeps its 1x rerun; superseded draft commit is skipped.
+        draft_pr = dict(self._pr(head=self.NEW_HEAD), isDraft=True)
+        commands_draft = []
+        fw.workflow_notices(
+            self._config('/tmp/app'),
+            {},
+            self.NOW,
+            fetch=lambda _r: [
+                self._failed_run(run_id=705, head=self.OLD_HEAD),
+                self._failed_run(run_id=706, head=self.NEW_HEAD),
+            ],
+            act=lambda cmd: (commands_draft.append(cmd), 0)[1],
+            pr_fetch=lambda _r: [draft_pr],
+        )
+        self.assertEqual(commands_draft, [['gh', 'run', 'rerun', '706', '--repo', self.APP_REPO, '--failed']])
+
+
 if __name__ == '__main__':
     unittest.main()
