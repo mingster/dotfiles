@@ -648,10 +648,10 @@ team_audit_weekly_precheck() {
 
 self_regression_bottleneck_precheck() {
   # The schedule shell is bare: name the orca CLI and fleet-watch config so alerts reach the coordinator run.
-  # Redirect stdin from /dev/null so non-TTY runs never block, and fail non-zero on missing config,
-  # escalation=failed, escalation=skipped, or bottlenecks=unknown even when the brief exits 0.
+  # Redirect stdin from /dev/null so non-TTY runs never block. Allowlist only escalation=none|deduped|sent
+  # and fail non-zero on missing config, missing/other escalation status, or bottlenecks=unknown even when exit is 0.
   # shellcheck disable=SC2016 # Expanded inside the nested bash -c command.
-  local inner='cfg=${FLEET_WATCH_CONFIG:-}; if [ -z "$cfg" ] || [ ! -r "$cfg" ]; then echo "self-regression-bottleneck: missing or unreadable FLEET_WATCH_CONFIG: ${cfg:-<unset>}" >&2; exit 2; fi; out=$(python3 "$BRIEF_SCRIPT" --bottleneck-check </dev/null 2>&1); rc=$?; [ -z "$out" ] || printf "%s\n" "$out"; if [ "$rc" -ne 0 ]; then exit "$rc"; fi; fail_reason=""; case "$out" in *escalation=failed*) fail_reason="escalation=failed" ;; esac; case "$out" in *escalation=skipped*) fail_reason="${fail_reason:+$fail_reason }escalation=skipped" ;; esac; case "$out" in *bottlenecks=unknown*) fail_reason="${fail_reason:+$fail_reason }bottlenecks=unknown" ;; esac; if [ -n "$fail_reason" ]; then echo "self-regression-bottleneck: $fail_reason" >&2; exit 2; fi'
+  local inner='cfg=${FLEET_WATCH_CONFIG:-}; if [ -z "$cfg" ] || [ ! -r "$cfg" ]; then echo "self-regression-bottleneck: missing or unreadable FLEET_WATCH_CONFIG: ${cfg:-<unset>}" >&2; exit 2; fi; out=$(python3 "$BRIEF_SCRIPT" --bottleneck-check </dev/null 2>&1); rc=$?; [ -z "$out" ] || printf "%s\n" "$out"; if [ "$rc" -ne 0 ]; then exit "$rc"; fi; esc=""; case "$out" in *escalation=*) esc=${out##*escalation=}; esc=${esc%%[[:space:]]*} ;; esac; fail_reason=""; case "$esc" in none|deduped|sent) ;; "") fail_reason="missing escalation status" ;; *) fail_reason="escalation=$esc" ;; esac; case "$out" in *bottlenecks=unknown*) fail_reason="${fail_reason:+$fail_reason }bottlenecks=unknown" ;; esac; if [ -n "$fail_reason" ]; then echo "self-regression-bottleneck: $fail_reason" >&2; exit 2; fi'
   automation_wrap self-regression-bottleneck "$SELF_REGRESSION_BOTTLENECK_LOG" \
     env "ORCA_CLI_COMMAND=$orca_cli" "FLEET_WATCH_CONFIG=$FLEET_WATCH_CONFIG" \
     "BRIEF_SCRIPT=$DOTFILES_DIR/script/self-regression-daily-brief.py" \

@@ -502,12 +502,40 @@ sr_ef_out=$(DOTFILES_FRESH_DONE=1 SR_STUB_OUT='bottlenecks=1 new=1 escalation=fa
 check 'self-regression-bottleneck escalation=failed with exit 0 exits 2' test "$sr_ef_rc" -eq 2
 echo "$sr_ef_out" | grep -q '^FAILED self-regression-bottleneck:' && echo "$sr_ef_out" | grep -q 'escalation=failed' && check 'self-regression-bottleneck escalation=failed prints FAILED line and reason' true || check 'self-regression-bottleneck escalation=failed prints FAILED line and reason' false
 
-# Negative path: escalation=skipped (e.g. empty runs:[] or corrupt JSON config) with exit 0 must exit 2 (FAILED).
+# Control: escalation=sent with exit 0 exits 1 (ok).
+sr_sent_rc=0
+sr_sent_out=$(DOTFILES_FRESH_DONE=1 SR_STUB_OUT='bottlenecks=1 new=1 escalation=sent' SR_STUB_EXIT=0 \
+  bash -c "$sr_real_cmd" 2>&1) || sr_sent_rc=$?
+check 'self-regression-bottleneck escalation=sent with exit 0 exits 1' test "$sr_sent_rc" -eq 1
+echo "$sr_sent_out" | grep -q '^ok self-regression-bottleneck:' && check 'self-regression-bottleneck escalation=sent prints ok line' true || check 'self-regression-bottleneck escalation=sent prints ok line' false
+
+# Control: escalation=deduped with exit 0 exits 1 (ok).
+sr_dedup_rc=0
+sr_dedup_out=$(DOTFILES_FRESH_DONE=1 SR_STUB_OUT='bottlenecks=2 escalation=deduped' SR_STUB_EXIT=0 \
+  bash -c "$sr_real_cmd" 2>&1) || sr_dedup_rc=$?
+check 'self-regression-bottleneck escalation=deduped with exit 0 exits 1' test "$sr_dedup_rc" -eq 1
+echo "$sr_dedup_out" | grep -q '^ok self-regression-bottleneck:' && check 'self-regression-bottleneck escalation=deduped prints ok line' true || check 'self-regression-bottleneck escalation=deduped prints ok line' false
+
+# D1: escalation=skipped (e.g. empty runs:[] or corrupt JSON config) with exit 0 must exit 2 (FAILED).
 sr_es_rc=0
 sr_es_out=$(DOTFILES_FRESH_DONE=1 SR_STUB_OUT='bottlenecks=1 new=1 escalation=skipped' SR_STUB_EXIT=0 \
   bash -c "$sr_real_cmd" 2>&1) || sr_es_rc=$?
 check 'self-regression-bottleneck escalation=skipped with exit 0 exits 2' test "$sr_es_rc" -eq 2
 echo "$sr_es_out" | grep -q '^FAILED self-regression-bottleneck:' && echo "$sr_es_out" | grep -q 'escalation=skipped' && check 'self-regression-bottleneck escalation=skipped prints FAILED line and reason' true || check 'self-regression-bottleneck escalation=skipped prints FAILED line and reason' false
+
+# D2: empty output with exit 0 must exit 2 (FAILED).
+sr_empty_rc=0
+sr_empty_out=$(DOTFILES_FRESH_DONE=1 SR_STUB_OUT='' SR_STUB_EXIT=0 \
+  bash -c "$sr_real_cmd" 2>&1) || sr_empty_rc=$?
+check 'self-regression-bottleneck empty output with exit 0 exits 2' test "$sr_empty_rc" -eq 2
+echo "$sr_empty_out" | grep -q '^FAILED self-regression-bottleneck:' && echo "$sr_empty_out" | grep -q 'missing escalation status' && check 'self-regression-bottleneck empty output prints FAILED line and reason' true || check 'self-regression-bottleneck empty output prints FAILED line and reason' false
+
+# Negative path: unknown escalation status with exit 0 must exit 2 (FAILED).
+sr_unk_rc=0
+sr_unk_out=$(DOTFILES_FRESH_DONE=1 SR_STUB_OUT='bottlenecks=1 new=1 escalation=weird' SR_STUB_EXIT=0 \
+  bash -c "$sr_real_cmd" 2>&1) || sr_unk_rc=$?
+check 'self-regression-bottleneck unknown escalation status with exit 0 exits 2' test "$sr_unk_rc" -eq 2
+echo "$sr_unk_out" | grep -q '^FAILED self-regression-bottleneck:' && echo "$sr_unk_out" | grep -q 'escalation=weird' && check 'self-regression-bottleneck unknown escalation status prints FAILED line and reason' true || check 'self-regression-bottleneck unknown escalation status prints FAILED line and reason' false
 
 # Negative path: bottlenecks=unknown with exit 0 must exit 2 (FAILED).
 sr_bu_rc=0
