@@ -569,8 +569,36 @@ class HardwareDrivenConcurrency(unittest.TestCase):
             fw._PASS = None
         placed_hosts = [cmd[cmd.index('--on') + 1] for cmd in starts]
         self.assertEqual(len(placed_hosts), 5, bits)
-        self.assertEqual(placed_hosts.count('host-a'), 1, bits)
-        self.assertEqual(placed_hosts.count('host-b'), 4, bits)
+        # Freest-host placement keeps all 5 starts on host-b (10 free) instead of pushing near-ceiling host-a (1 free) (#3341).
+        self.assertEqual(placed_hosts.count('host-a'), 0, bits)
+        self.assertEqual(placed_hosts.count('host-b'), 5, bits)
+
+        # When host-b is also near ceiling (1 free slot each), host-a takes 1 (tie -> config order) then shrinks to 0.
+        tight_loads = {
+            'local': (4.0, 4, 4.0, 16.0),
+            'host-a': (13.0, 14, 12.0, 32.0),
+            'host-b': (13.0, 14, 12.0, 32.0),
+        }
+        starts_tight = []
+        with patch.object(fw, 'run_gh', return_value=0), \
+                patch.object(fw, 'brief_lint_missing', return_value=[]), \
+                patch.object(fw, '_host_maps_repo', return_value=True):
+            fw.begin_pass_counts()
+            fw.set_pass_host_loads(tight_loads)
+            _n, bits_tight = fw.issue_scan_pass(
+                cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, workers,
+                list_issues=lambda repo: issues.get(repo, []),
+                pr_fetch=lambda _r: [],
+                list_claimed=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=fake_admit,
+                repo_id_lookup=lambda _h, _r: 'repo-1',
+                start_worker=lambda cmd: (starts_tight.append(cmd), 0)[1],
+                host_loads=tight_loads,
+            )
+            fw._PASS = None
+        placed_tight = [cmd[cmd.index('--on') + 1] for cmd in starts_tight]
+        self.assertEqual(placed_tight, ['host-a', 'host-b'], bits_tight)
 
         # A verifier/earlier pass start recorded via count_host_started consumes host-a's 1 spare slot too.
         starts_after_verifier = []
@@ -578,7 +606,7 @@ class HardwareDrivenConcurrency(unittest.TestCase):
                 patch.object(fw, 'brief_lint_missing', return_value=[]), \
                 patch.object(fw, '_host_maps_repo', return_value=True):
             fw.begin_pass_counts()
-            fw.set_pass_host_loads(loads)
+            fw.set_pass_host_loads(tight_loads)
             fw.count_host_started('host-a', cfg)
             _n, bits2 = fw.issue_scan_pass(
                 cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, workers,
@@ -589,12 +617,11 @@ class HardwareDrivenConcurrency(unittest.TestCase):
                 admit_fn=fake_admit,
                 repo_id_lookup=lambda _h, _r: 'repo-1',
                 start_worker=lambda cmd: (starts_after_verifier.append(cmd), 0)[1],
-                host_loads=loads,
+                host_loads=tight_loads,
             )
             fw._PASS = None
         placed_after = [cmd[cmd.index('--on') + 1] for cmd in starts_after_verifier]
-        self.assertEqual(placed_after.count('host-a'), 0, bits2)
-        self.assertEqual(placed_after.count('host-b'), 5, bits2)
+        self.assertEqual(placed_after, ['host-b'], bits2)
 
     def test_local_headroom_shrinks_with_each_start(self):
         # Blocker 3: same numbers on the local host only -> starts exactly 1 issue and holds the rest.
