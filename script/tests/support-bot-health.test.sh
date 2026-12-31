@@ -1249,4 +1249,203 @@ for name in ("malformed-no-cwd", "malformed-spaces-no-cwd", "bad-tilde-user", "b
 ' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "3114-malformed-nocwd: expected failed heal with clear detail"; }
 no_leak 3114-tilde-worktree
 
+# --- Issue #3379: advance log_offsets after verified auto-heal of linked terminal/launchagent faults.
+seed_log_heal_attempt() {
+  local target=$1
+  python3 - "$tmp/state/state.json" "$target" <<'PY'
+import hashlib, json, os, sys
+path, target = sys.argv[1], sys.argv[2]
+fp = hashlib.sha256(f"test-host:log:{target}:no_sender_terminal".encode("utf-8")).hexdigest()[:16]
+doc = {"schema": 1, "active": {}, "heal_attempts": {fp: {"kind": "log", "target": target, "code": "no_sender_terminal", "status": "failed", "attempted_at": "2026-12-31T00:00:00Z"}}, "log_offsets": {}, "log_terminal_state": {}}
+os.makedirs(os.path.dirname(path), exist_ok=True)
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(doc, f)
+PY
+}
+
+# 1. Terminal heal recovers a linked log whose own no_sender_terminal attempt was already capped.
+reset_fake
+rm -f "$tmp/state/state.json"
+printf '100 0 com.example.support-ticket-relay\n' > "$FAKE_STATE/launchctl.list"
+printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.support-ticket-relay"
+printf 'fatal: no_sender_terminal\n' > "$FAKE_STATE/logs/ticket-relay.log"
+touch_epoch "$FAKE_STATE/logs/ticket-relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "launchagents": [
+    {"label": "com.example.support-ticket-relay", "require_running": true}
+  ],
+  "logs": [
+    {"name": "support-ticket-relay", "path": "$FAKE_STATE/logs/ticket-relay.log", "max_age_seconds": 900, "tail_lines": 50, "sender_terminal": "app-support-relay", "launchagent": "com.example.support-ticket-relay"}
+  ],
+  "terminals": [
+    {"name": "app-support-relay", "worktree": "path:/tmp/example", "launchagent": "com.example.support-ticket-relay"}
+  ]
+}
+EOF
+seed_log_heal_attempt "support-ticket-relay"
+run_check --auto-heal --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3379-terminal: verified terminal heal should advance log offset and exit 0 (got $rc)"; }
+[ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log")" = 1 ] || fail "3379-terminal: expected 1 terminal create"
+[ "$(grep -c '^kickstart ' "$FAKE_STATE/launchctl.log")" = 1 ] || fail "3379-terminal: expected 1 kickstart"
+python3 - "$tmp/state/state.json" "$FAKE_STATE/logs/ticket-relay.log" <<'PY' || fail "3379-terminal: log_offsets not advanced to current size/inode"
+import json, os, sys
+st = os.stat(sys.argv[2])
+s = json.load(open(sys.argv[1]))
+lo = s["log_offsets"]["support-ticket-relay"]
+assert lo["offset"] == st.st_size, (lo, st.st_size)
+assert lo["inode"] == st.st_ino, (lo, st.st_ino)
+assert lo["recovered_at"] and lo["reason"] == "auto_heal", lo
+PY
+run_check --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3379-terminal: next pass should stay healthy (got $rc)"; }
+grep -Fq '"status": "healthy"' "$tmp/stdout" || fail "3379-terminal: next pass status not healthy"
+
+# 2. LaunchAgent kickstart heal recovers a linked log whose own no_sender_terminal attempt was already capped.
+reset_fake
+rm -f "$tmp/state/state.json"
+printf '%s 0 com.example.support-ticket-relay\n' '-' > "$FAKE_STATE/launchctl.list"
+printf 'state = not running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.support-ticket-relay"
+echo '{"ok":true,"result":{"terminals":[{"handle":"term_existing","title":"app-support-relay","connected":true}],"truncated":false}}' > "$FAKE_STATE/orca.terminals.json"
+printf 'fatal: no_sender_terminal\n' > "$FAKE_STATE/logs/ticket-relay.log"
+touch_epoch "$FAKE_STATE/logs/ticket-relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+seed_log_heal_attempt "support-ticket-relay"
+run_check --auto-heal --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3379-launchagent: verified kickstart heal should advance log offset and exit 0 (got $rc)"; }
+[ "$(grep -c '^kickstart ' "$FAKE_STATE/launchctl.log")" = 1 ] || fail "3379-launchagent: expected 1 kickstart"
+python3 - "$tmp/state/state.json" "$FAKE_STATE/logs/ticket-relay.log" <<'PY' || fail "3379-launchagent: log_offsets not advanced to current size/inode"
+import json, os, sys
+st = os.stat(sys.argv[2])
+lo = json.load(open(sys.argv[1]))["log_offsets"]["support-ticket-relay"]
+assert lo["offset"] == st.st_size and lo["inode"] == st.st_ino, (lo, st.st_size, st.st_ino)
+PY
+run_check --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3379-launchagent: next pass should stay healthy (got $rc)"; }
+
+# 3. pass failed on the same line as no_sender_terminal clears after verified heal; a later standalone pass failed still fires P1.
+reset_fake
+rm -f "$tmp/state/state.json"
+printf '100 0 com.example.support-ticket-relay\n' > "$FAKE_STATE/launchctl.list"
+printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.support-ticket-relay"
+printf 'pass failed: no_sender_terminal\n' > "$FAKE_STATE/logs/ticket-relay.log"
+touch_epoch "$FAKE_STATE/logs/ticket-relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --auto-heal --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3379-same-line: verified heal should clear pass failed on no_sender_terminal line (got $rc)"; }
+python3 - "$tmp/state/state.json" "$FAKE_STATE/logs/ticket-relay.log" <<'PY' || fail "3379-same-line: expected log-wide offset advance"
+import json, os, sys
+st = os.stat(sys.argv[2])
+lo = json.load(open(sys.argv[1]))["log_offsets"]["support-ticket-relay"]
+assert lo["offset"] == st.st_size and lo["inode"] == st.st_ino, (lo, st.st_size)
+assert "patterns" not in lo, lo
+PY
+run_check --json
+[ "$rc" = 0 ] || fail "3379-same-line: next pass should stay healthy"
+printf 'pass failed: upstream timeout\n' >> "$FAKE_STATE/logs/ticket-relay.log"
+touch_epoch "$FAKE_STATE/logs/ticket-relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --json
+[ "$rc" = 1 ] || fail "3379-same-line: new standalone pass failed after heal must fire P1"
+grep -Fq '"code": "pass failed"' "$tmp/stdout" || fail "3379-same-line: missing new pass failed fault"
+
+# 4. Log linked only via launchagent advances when a terminal configured for that launchagent heals.
+reset_fake
+rm -f "$tmp/state/state.json"
+printf '100 0 com.example.support-ticket-relay\n' > "$FAKE_STATE/launchctl.list"
+printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.support-ticket-relay"
+printf 'fatal: no_sender_terminal\n' > "$FAKE_STATE/logs/ticket-relay.log"
+touch_epoch "$FAKE_STATE/logs/ticket-relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "launchagents": [
+    {"label": "com.example.support-ticket-relay", "require_running": true}
+  ],
+  "logs": [
+    {"name": "support-ticket-relay", "path": "$FAKE_STATE/logs/ticket-relay.log", "max_age_seconds": 900, "tail_lines": 50, "launchagent": "com.example.support-ticket-relay"}
+  ],
+  "terminals": [
+    {"name": "app-support-relay", "worktree": "path:/tmp/example", "launchagent": "com.example.support-ticket-relay"}
+  ]
+}
+EOF
+seed_log_heal_attempt "support-ticket-relay"
+run_check --auto-heal --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3379-la-only: expected exit 0 after linked terminal heal (got $rc)"; }
+python3 - "$tmp/state/state.json" "$FAKE_STATE/logs/ticket-relay.log" <<'PY' || fail "3379-la-only: log_offsets not advanced"
+import json, os, sys
+st = os.stat(sys.argv[2])
+lo = json.load(open(sys.argv[1]))["log_offsets"]["support-ticket-relay"]
+assert lo["offset"] == st.st_size and lo["inode"] == st.st_ino, (lo, st.st_size)
+PY
+
+# 5. Negative path: new no_sender_terminal appended during heal keeps P1 and does NOT advance offset.
+reset_fake
+rm -f "$tmp/state/state.json"
+printf '100 0 com.example.support-ticket-relay\n' > "$FAKE_STATE/launchctl.list"
+printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.support-ticket-relay"
+printf 'fatal: no_sender_terminal before heal\n' > "$FAKE_STATE/logs/ticket-relay.log"
+touch_epoch "$FAKE_STATE/logs/ticket-relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "launchagents": [
+    {"label": "com.example.support-ticket-relay", "require_running": true}
+  ],
+  "logs": [
+    {"name": "support-ticket-relay", "path": "$FAKE_STATE/logs/ticket-relay.log", "max_age_seconds": 900, "tail_lines": 50, "sender_terminal": "app-support-relay", "launchagent": "com.example.support-ticket-relay"}
+  ],
+  "terminals": [
+    {"name": "app-support-relay", "worktree": "path:/tmp/example", "launchagent": "com.example.support-ticket-relay"}
+  ]
+}
+EOF
+cat > "$tmp/bin/orca-append" <<'EOF'
+#!/usr/bin/env bash
+rc=0
+"$FAKE_ORIG_ORCA" "$@" || rc=$?
+if [ "$1 $2" = "terminal create" ] && [ "$rc" = 0 ]; then
+  printf 'fatal: no_sender_terminal after heal\n' >> "$FAKE_APPEND_LOG"
+fi
+exit "$rc"
+EOF
+chmod +x "$tmp/bin/orca-append"
+seed_log_heal_attempt "support-ticket-relay"
+FAKE_ORIG_ORCA="$tmp/bin/orca" FAKE_APPEND_LOG="$FAKE_STATE/logs/ticket-relay.log" SUPPORT_BOT_HEALTH_ORCA="$tmp/bin/orca-append" run_check --auto-heal --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3379-neg-new-nst: new fatal after heal must keep exit 1 (got $rc)"; }
+python3 - "$tmp/state/state.json" <<'PY' || fail "3379-neg-new-nst: offset advanced despite new fatal line after heal"
+import json, sys
+assert "support-ticket-relay" not in json.load(open(sys.argv[1])).get("log_offsets", {})
+PY
+run_check --auto-heal --json
+[ "$rc" = 1 ] || fail "3379-neg-new-nst: next pass must remain P1"
+grep -Fq '"heal_class": "escalate"' "$tmp/stdout" || fail "3379-neg-new-nst: next pass must escalate"
+[ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log")" = 1 ] || fail "3379-neg-new-nst: duplicate terminal created"
+
+# 6. Negative path: new standalone pass failed appended during heal keeps pass failed P1 and offset at 0.
+reset_fake
+rm -f "$tmp/state/state.json"
+printf '100 0 com.example.support-ticket-relay\n' > "$FAKE_STATE/launchctl.list"
+printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.support-ticket-relay"
+printf 'pass failed: no_sender_terminal\n' > "$FAKE_STATE/logs/ticket-relay.log"
+touch_epoch "$FAKE_STATE/logs/ticket-relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+cat > "$tmp/bin/orca-append-pf" <<'EOF'
+#!/usr/bin/env bash
+rc=0
+"$FAKE_ORIG_ORCA" "$@" || rc=$?
+if [ "$1 $2" = "terminal create" ] && [ "$rc" = 0 ]; then
+  printf 'pass failed: db unreachable\n' >> "$FAKE_APPEND_LOG"
+fi
+exit "$rc"
+EOF
+chmod +x "$tmp/bin/orca-append-pf"
+FAKE_ORIG_ORCA="$tmp/bin/orca" FAKE_APPEND_LOG="$FAKE_STATE/logs/ticket-relay.log" SUPPORT_BOT_HEALTH_ORCA="$tmp/bin/orca-append-pf" run_check --auto-heal --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3379-neg-new-pf: new pass failed during heal must keep exit 1 (got $rc)"; }
+grep -Fq '"code": "pass failed"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "3379-neg-new-pf: missing pass failed P1"; }
+python3 - "$tmp/state/state.json" <<'PY' || fail "3379-neg-new-pf: log-wide offset should stay 0 when pass failed remains"
+import json, sys
+lo = json.load(open(sys.argv[1])).get("log_offsets", {}).get("support-ticket-relay", {})
+assert lo.get("offset", 0) == 0, lo
+PY
+no_leak 3379-offset-on-heal
+
 echo "PASS: support-bot-health"
