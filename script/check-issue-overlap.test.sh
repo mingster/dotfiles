@@ -233,7 +233,11 @@ jq -n '{ok: true, result: {workers: [
   {taskId: "t1", state: "ready", projection: {liveness: {verdict: "exited"}}},
   {taskId: "t2", state: "ready", projection: {liveness: {verdict: "live"}}},
   {taskId: "t3", state: "ready", liveness: "exited"}]}}' >"$FAKE/workers.json"
-awk '/^worker_liveness_py=/,/^}$/ { if (/^live_issue_numbers\(\)/) f=1; print; if (f && /^}$/) exit }' "$WS" >"$TMP/live.sh"
+awk '
+  /^worker_liveness_py=/,/^'\''$/ { print; next }
+  /^fleet_worker_pages\(\)/,/^}$/ { print; next }
+  /^live_issue_numbers\(\)/,/^}$/ { print }
+' "$WS" >"$TMP/live.sh"
 live=$(orca="$TMP/bin/orca" python3=python3 bash -c '. "$1"; live_issue_numbers run' _ "$TMP/live.sh")
 [ "$live" = "72" ] && ok "live_issue_numbers drops a ready worker whose projection verdict is exited" || bad "live_issue_numbers (got '$live', want 72)"
 
