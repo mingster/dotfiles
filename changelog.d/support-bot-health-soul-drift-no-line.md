@@ -1,0 +1,1 @@
+support-bot-health no longer pushes SOUL.md drift to the owner. With `--auto-heal` a newer repo source is copied over the installed file. A newer installed file is kept and reported as a plain `P2` notice in fleet health and a GitHub issue (#3413).
