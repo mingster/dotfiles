@@ -280,18 +280,14 @@ def classify_issue(labels: Iterable[str]) -> IssueDecision:
         if manual:
             return IssueDecision(target_state=None, manual_choices=tuple(manual))
 
-        if 'status:等你決定' in have:
+        if has_owner_signal:
             target_state = 'owner'
         elif has_blocked_signal and 'ready-for-human' in have:
             target_state = 'owner'
-        elif has_tracking_signal and not has_owner_signal:
+        elif has_tracking_signal:
             target_state = 'tracking'
         elif has_in_progress:
             target_state = 'status:進行中'
-        elif has_owner_signal:
-            target_state = 'owner'
-        elif has_tracking_signal:
-            target_state = 'tracking'
         elif 'ready-for-human' in have:
             target_state = 'owner'
         elif has_blocked_signal:

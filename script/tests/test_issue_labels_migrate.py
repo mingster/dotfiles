@@ -190,6 +190,7 @@ class Step3AndStep4Rules(unittest.TestCase):
             _issue(114, 'needs-triage', 'role:dev', 'P2'),
             _issue(115),
             _issue(116, 'status:進行中', 'owner', 'P2'),
+            _issue(117, 'tracking', 'owner', 'status:進行中', 'P2'),
         ]
         fake = FakeGh(existing_labels=list(mig.ALL_LABELS), issues=issues)
         code, out, err, fake = run_main(['o/r', '--apply'], fake=fake)
@@ -218,8 +219,9 @@ class Step3AndStep4Rules(unittest.TestCase):
         self.assertEqual(fake.labels_for_issue(114), {'needs-triage', 'P2'})
         # Unlabeled issue gets needs-triage
         self.assertEqual(fake.labels_for_issue(115), {'needs-triage'})
-        # status:進行中 + owner (without status:等你決定) follows HEAL_PRECEDENCE and keeps status:進行中
-        self.assertEqual(fake.labels_for_issue(116), {'status:進行中', 'P2'})
+        # Without live-worker proof, owner beats status:進行中 (and tracking + status:進行中) so holds are never dropped
+        self.assertEqual(fake.labels_for_issue(116), {'owner', 'P2'})
+        self.assertEqual(fake.labels_for_issue(117), {'owner', 'P2'})
         # Temporary 2-step marker label is cleaned up after a successful run
         self.assertNotIn('migrate:pending-owner', {e['name'] for e in fake.existing_labels})
 
