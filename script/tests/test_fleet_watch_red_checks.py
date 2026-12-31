@@ -482,6 +482,195 @@ class CancelledChecksRerun(unittest.TestCase):
         self.assertEqual(notices, [])
 
 
+class StaleMainReworkStarvation(unittest.TestCase):
+    """#3410: PR-diff Checks: FAIL skips stale-main reruns; unrelated main failures cap at 2 per (repo, pr, head)."""
+
+    APP_REPO = 'acme/app'
+
+    def setUp(self):
+        fleet_env.guard_gh_writes(self)
+
+    @staticmethod
+    def _iso(epoch):
+        return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
+
+    @staticmethod
+    def _init_remote_and_clones(base_dir):
+        base = Path(base_dir)
+        remote = str(base / 'origin.git')
+        pusher = str(base / 'pusher')
+        local = str(base / 'local')
+        subprocess.run(['git', 'init', '--bare', '-q', '-b', 'main', remote], check=True)
+        subprocess.run(['git', 'clone', '-q', remote, pusher], check=True)
+        subprocess.run(['git', '-C', pusher, 'config', 'user.email', 'test@example.com'], check=True)
+        subprocess.run(['git', '-C', pusher, 'config', 'user.name', 'Test'], check=True)
+        subprocess.run(['git', '-C', pusher, 'commit', '--allow-empty', '-m', 'main-0', '-q'], check=True)
+        subprocess.run(['git', '-C', pusher, 'push', '-q', 'origin', 'main'], check=True)
+        sha0 = subprocess.run(
+            ['git', '-C', pusher, 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        subprocess.run(['git', 'clone', '-q', remote, local], check=True)
+        return pusher, local, sha0
+
+    @staticmethod
+    def _push_main(pusher, message):
+        subprocess.run(['git', '-C', pusher, 'commit', '--allow-empty', '-m', message, '-q'], check=True)
+        subprocess.run(['git', '-C', pusher, 'push', '-q', 'origin', 'main'], check=True)
+        return subprocess.run(
+            ['git', '-C', pusher, 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+    @classmethod
+    def _failing_pr(cls, number, head, main_sha, diff_paths, failure_body):
+        return {
+            'number': number,
+            'state': 'OPEN',
+            'isDraft': False,
+            'headRefOid': head,
+            'headRefName': 'issue-%d' % number,
+            'statusCheckRollup': [],
+            'comments': [{
+                'body': 'Checks: FAIL head=%s main=%s\n\n%s' % (head, main_sha, failure_body),
+                'createdAt': cls._iso(NOW - 600),
+            }],
+            'labels': [],
+            'mergeable': 'MERGEABLE',
+            'files': [{'path': p, 'additions': 5, 'deletions': 1} for p in diff_paths],
+            'body': '## Verification\n$ pytest\nexit 0\nBuilder: agent=antigravity model=gemini-helium-high',
+        }
+
+    @classmethod
+    def _config(cls, root):
+        return {
+            'work_order': None,
+            'issue_scan': {
+                'enabled': True,
+                'repos': [cls.APP_REPO],
+                'pr_repos': [cls.APP_REPO],
+                'run': 'run_3410',
+                'from_terminal': 'term_coord',
+                'host': 'local',
+                'agent': 'cursor',
+                'model': 'm1',
+                'rework_agent': 'cursor',
+                'rework_model': 'm1',
+                'repo_roots': {cls.APP_REPO: root},
+            },
+            'host_caps': {'local': 4},
+            'worker_stall': {'needs_elon_label': 'needs-elon', 'needs_redesign_label': 'needs-redesign'},
+        }
+
+    def _scan(self, pr, state, root, now=NOW, checks_lock_live=None, detached_rc=0):
+        worker_starts = []
+        detached_starts = []
+        if 'issue_scan_backlog_sweep_at' not in state:
+            state['issue_scan_backlog_sweep_at'] = now + 300
+        notices, log_bits = fw.issue_scan_pass(
+            self._config(root),
+            state,
+            now,
+            [],
+            list_issues=lambda _r: [],
+            pr_fetch=lambda _r: [pr],
+            gate_check=lambda _c: True,
+            admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0},
+            start_worker=lambda cmd: (worker_starts.append(cmd), 0)[1],
+            start_detached=lambda cmd, extra_env=None: (detached_starts.append(cmd), detached_rc)[1],
+            checks_lock_live=checks_lock_live or (lambda _r: False),
+        )
+        return worker_starts, detached_starts, notices, log_bits
+
+    def test_pr_diff_failure_dispatches_rework_instead_of_stale_main_rerun(self):
+        with tempfile.TemporaryDirectory() as td:
+            pusher, local, old_main = self._init_remote_and_clones(td)
+            self._push_main(pusher, 'advance main')
+            pr = self._failing_pr(
+                19089,
+                HEAD,
+                old_main,
+                diff_paths=['web/src/components/CartDrawer.tsx'],
+                failure_body='check-ux-scar failed:\nweb/src/components/CartDrawer.tsx: missing regression test',
+            )
+            self.assertTrue(fw.pr_red_check_in_diff(pr))
+
+            state = {}
+            workers, detached, _notices, bits = self._scan(pr, state, local)
+            self.assertEqual(detached, [], bits)
+            self.assertEqual(len(workers), 1, bits)
+            self.assertIn('rework', ' '.join(workers[0]).lower())
+            self.assertNotIn('head_checks_stale_main=' + HEAD[:8], bits)
+            self.assertNotIn('head_checks_stale_main_running=' + HEAD[:8], bits)
+            self.assertEqual(state.get('head_checks_stale_main_reruns', {}).get(self.APP_REPO, {}), {})
+
+    def test_unrelated_main_failure_reruns_stale_main_up_to_cap_of_two_per_head(self):
+        with tempfile.TemporaryDirectory() as td:
+            pusher, local, m0 = self._init_remote_and_clones(td)
+            pr = self._failing_pr(
+                19090,
+                HEAD,
+                m0,
+                diff_paths=['web/src/components/CartDrawer.tsx'],
+                failure_body='FAIL api/tests/unrelated_main_suite.test.ts\nAssertionError: expected 1 to be 2',
+            )
+            self.assertFalse(fw.pr_red_check_in_diff(pr))
+
+            state = {}
+            # First main advance: failed start must not burn a cap slot; subsequent success takes slot 1.
+            m1 = self._push_main(pusher, 'main-1')
+            workers_fail, detached_fail, _, bits_fail = self._scan(pr, state, local, now=NOW, detached_rc=1)
+            self.assertEqual(workers_fail, [], bits_fail)
+            self.assertEqual(len(detached_fail), 1, bits_fail)
+            # Clear park so the retry against m1 can succeed and consume slot 1.
+            state.pop('parked', None)
+
+            workers_1, detached_1, _, bits_1 = self._scan(pr, state, local, now=NOW + 60)
+            self.assertEqual(workers_1, [], bits_1)
+            self.assertEqual(len(detached_1), 1, bits_1)
+            self.assertIn('head_checks_stale_main=' + HEAD[:8], bits_1)
+            self.assertIn(fw.stale_main_rerun_key(HEAD, m1), state['head_checks_stale_main_reruns'][self.APP_REPO])
+
+            # Second main advance: consumes slot 2.
+            m2 = self._push_main(pusher, 'main-2')
+            workers_2, detached_2, _, bits_2 = self._scan(pr, state, local, now=NOW + 120)
+            self.assertEqual(workers_2, [], bits_2)
+            self.assertEqual(len(detached_2), 1, bits_2)
+            self.assertIn('head_checks_stale_main=' + HEAD[:8], bits_2)
+            self.assertIn(fw.stale_main_rerun_key(HEAD, m2), state['head_checks_stale_main_reruns'][self.APP_REPO])
+
+            # Third main advance: cap of 2 reached for (repo, pr 19090, HEAD), no 3rd rerun.
+            m3 = self._push_main(pusher, 'main-3')
+            workers_3, detached_3, _, bits_3 = self._scan(pr, state, local, now=NOW + 180)
+            self.assertEqual(workers_3, [], bits_3)
+            self.assertEqual(detached_3, [], bits_3)
+            self.assertNotIn('head_checks_stale_main=' + HEAD[:8], bits_3)
+            self.assertIn('head_checks_stale_main_capped=' + HEAD[:8], bits_3)
+            self.assertNotIn(fw.stale_main_rerun_key(HEAD, m3), state['head_checks_stale_main_reruns'][self.APP_REPO])
+
+            # Same PR on a new head gets a fresh cap of 2.
+            new_head_pr = self._failing_pr(
+                19090,
+                OTHER,
+                m0,
+                diff_paths=['web/src/components/CartDrawer.tsx'],
+                failure_body='FAIL api/tests/unrelated_main_suite.test.ts',
+            )
+            _, detached_new_head, _, bits_new_head = self._scan(new_head_pr, state, local, now=NOW + 240)
+            self.assertEqual(len(detached_new_head), 1, bits_new_head)
+            self.assertIn('head_checks_stale_main=' + OTHER[:8], bits_new_head)
+
+            # Different PR number in the same repo with HEAD has its own per-(repo, pr_num, head) cap.
+            other_pr = self._failing_pr(
+                19091,
+                HEAD,
+                m0,
+                diff_paths=['web/src/components/CartDrawer.tsx'],
+                failure_body='FAIL api/tests/unrelated_main_suite.test.ts',
+            )
+            _, detached_other_pr, _, bits_other_pr = self._scan(other_pr, state, local, now=NOW + 300)
+            self.assertEqual(len(detached_other_pr), 1, bits_other_pr)
+            self.assertIn('head_checks_stale_main=' + HEAD[:8], bits_other_pr)
+
+
 class GhWriteGuardTrips(unittest.TestCase):
     """The gh guard fails a test that writes to GitHub and lets a read through."""
 
