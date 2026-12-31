@@ -1327,6 +1327,40 @@ class TestRuleChecksAndOwnerStopR21(HookTestBase):
         dev_first = "You are a dispatched worker.\nWorker role: fullstack-dev\nBuild #7."
         self.assertIsNone(self.run_owner_stop("Should we take A or B on #7?", first_user=dev_first))
 
+    def test_r21_owner_stop_allows_goal_blocking_resource_asks_and_blocks_routine_chatter(self):
+        # Positive paths: explicit goal-blocking resource asks to the owner are allowed
+        for allowed_reply in (
+            "Claude quota is exhausted and blocking the release goal. Please provide more Claude quota or an extra subscription.",
+            "We hit a verified Antigravity quota shortage with no unused fleet accounts, blocking the goal.\n"
+            "Could you add an extra subscription or more AI quota so we can continue?",
+            "Need you to approve adding a Gemini subscription or quota to unblock #123 (no unused account left).",
+            "配額已耗盡（Claude），確認沒有閒置帳號，目前卡住目標。請協助提供額外的 Claude 訂閱或配額。",
+            "Claude quota is exhausted on every account and #8 is blocked.\n\nPlease add one Claude subscription.",
+        ):
+            with self.subTest(allowed=allowed_reply):
+                self.assertIsNone(self.run_owner_stop(allowed_reply))
+
+        # Negative paths: routine chatter, percentages, headroom, usage-gate, weekly pool, cooldown stay blocked
+        for blocked_reply in (
+            "Ran usage-gate.py and Claude quota is at 95% weekly limit.",
+            "Claude headroom is low (12% left) and resets in 4h.",
+            "Antigravity weekly pool is at 92% right now.",
+            "Provider ceiling hit on Claude; waiting out the cooldown.",
+            "Claude quota is exhausted and blocking the goal. Please provide more quota (usage-gate.py shows 99%).",
+            "Claude quota is depleted.",
+            "Claude quota is exhausted and blocking the goal. Please provide an extra subscription.\n\nAntigravity quota is fine.",
+            "Claude 配額目前剩餘 95%，週上限預計重置。",
+            "Claude quota is healthy and the release goal is on track. Please approve PR #8.",
+            "Claude quota is low today. PR #8 is blocked on review. Could you approve it?",
+            "Antigravity quota is fine.\nClaude quota is exhausted and blocking #8. Please add a subscription.",
+            "Claude quota is exhausted on every account and #8 is blocked.\n\nPlease approve PR #9.",
+        ):
+            with self.subTest(blocked=blocked_reply):
+                res = self.run_owner_stop(blocked_reply)
+                self.assertIsNotNone(res)
+                self.assertEqual(res["decision"], "block")
+                self.assertIn("quota", res["reason"].lower())
+
 
 class TestSessionStartMd(unittest.TestCase):
     def test_session_start_has_no_dead_orchestrate_reference(self):
