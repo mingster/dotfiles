@@ -10329,8 +10329,10 @@ def _file_set(items):
     return out
 
 
-_CHECKS_RECEIPT_RAN_PREFIXES = (
-    'Command: ', 'Selected: ', 'Scoped tests: ', 'Unchecked paths: ', 'Skipped, not failed: ', 'Checklist: ',
+_CHECKS_RECEIPT_RAN_RE = re.compile(
+    r'(?:Command|Selected|Scoped tests|Unchecked paths|Skipped, not failed|Checklist'
+    r'|Fallback|UNCHECKED|Skipped|Pool order \(\d+ jobs\)): '
+    r'|Timed .*: \d+s, exit 0$'
 )
 
 
@@ -10340,14 +10342,16 @@ def checks_fail_step_output(lines):
     None when no line is a step Result, so the caller reads a receipt of another shape whole.
     head-checks.sh stops at the first failing step, so that step's output is whatever follows the last
     `Result: exit 0`. A receipt cut to the comment cap lifts the failing Result under the header and keeps that order.
-    Command, Selected, Scoped tests, Unchecked paths and Checklist lines name what ran, the PR's own paths among them
-    (`files=( ... )`, selector arguments), not what failed, so they are left out of the failing step too.
+    Command, Selected, Scoped tests, Unchecked paths and Checklist lines, and the test selector's Fallback, Skipped,
+    Pool order and `Timed <path>: <n>s, exit 0` lines, name what ran, the PR's own paths among them (`files=( ... )`,
+    selector arguments), not what failed, so they are left out of the failing step too. A Timed line with another
+    exit code names a test file that failed and stays.
     """
     if not any(line.startswith('Result: ') for line in lines):
         return None
     passed = [i for i, line in enumerate(lines) if line.startswith('Result: exit 0')]
     step = lines[passed[-1] + 1:] if passed else lines
-    return '\n'.join(line for line in step if not line.startswith(_CHECKS_RECEIPT_RAN_PREFIXES))
+    return '\n'.join(line for line in step if not _CHECKS_RECEIPT_RAN_RE.match(line))
 
 
 def pr_red_check_in_diff(pr_row, workflow_watch_state=None, repo=''):
