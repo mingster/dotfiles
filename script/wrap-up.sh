@@ -46,7 +46,7 @@ defer_item() {
   else printf '  deferred %s: %s\n' "$1" "$2" >&2; fi
 }
 # After a failed lookup: deferred when the last bounded call timed out or had no budget left, else a failure.
-bounded_rc=0 bounded_skipped=0 bounded_noted=0 inventory_late=0
+bounded_rc=0 bounded_skipped=0 bounded_noted=0 inventory_late=0 active_fail=0
 lookup_failed() {
   if [ "$bounded_rc" -ne 124 ]; then fail_item "$1" "$2"; return; fi
   case "$1" in worktrees|dispatch\ *) inventory_late=1 ;; esac
@@ -58,7 +58,7 @@ fail_item() {
   # sweep-finished-worktrees.sh reports through here: its follow-on of a deferred lookup or a timed out rm is deferred too.
   # The '*' inside the rm message keeps the destructive command lint from reading this pattern as a command.
   case "$1: $2" in
-    'finished worktrees: Orca inventory incomplete'*) if [ "$inventory_late" -eq 1 ]; then defer_item "$1" "$2"; return; fi ;;
+    'finished worktrees: Orca inventory incomplete'*) if [ "$inventory_late" -eq 1 ] && [ "$active_fail" -eq 0 ]; then defer_item "$1" "$2"; return; fi ;;
     'finished worktrees: worktree list unreadable'*|'finished worktree '*': orca worktree '*' failed') if [ "$bounded_rc" -eq 124 ]; then defer_item "$1" "$2"; return; fi ;;
   esac
   if [ -n "${failures_file:-}" ] && [ -f "$failures_file" ]; then
@@ -2901,16 +2901,18 @@ bounded() {
 # Called after terminal close so a slow fetch or PR lookup cannot spend the round before any terminal is closed.
 refresh_refs() {
   begin_optional "${WRAP_UP_SCHEDULED_CALL_TIMEOUT:-30}"
-  bounded git fetch --prune origin || { lookup_failed 'git fetch' 'failed or timed out; refs may be stale, so fewer items qualify'; fetch_ok=0; }
+  fetch_ok=1; fetch_late=0
+  bounded git fetch --prune origin || { [ "$bounded_rc" -ne 124 ] || fetch_late=1; lookup_failed 'git fetch' 'failed or timed out; refs may be stale, so fewer items qualify'; fetch_ok=0; }
   git for-each-ref --format='%(refname) %(objectname)' refs/remotes/origin > "$tmp/remote-planned"
   git rev-parse --verify origin/main >/dev/null
   # One PR lookup for all local and remote branches. An open PR wins over an older closed PR.
   local prs_len=0 prs_rc=0 n=0
-  pr_ok=1
+  pr_ok=1; pr_late=0
   merged_prs_ok=0
-  open_prs_ok=1
+  open_prs_ok=1; open_prs_late=0
   if ! bounded gh pr list --state all --limit 1000 --json headRefName,headRefOid,state > "$tmp/prs"; then
     prs_rc=$bounded_rc
+    [ "$prs_rc" -ne 124 ] || pr_late=1
     echo 'Warning: PR lookup unavailable; using ancestry only, stale branches not listed.' >&2
     lookup_failed 'PR lookup' 'unavailable; closed-PR branches not cleaned this run'
     echo '[]' > "$tmp/prs"; pr_ok=0
@@ -2929,7 +2931,9 @@ refresh_refs() {
       && n=$(jq -e 'if type == "array" then length else error end' "$tmp/open-prs" 2>/dev/null) && [ "$n" -lt 1000 ]; then
       { cat "$tmp/open"; jq -r '.[] | .headRefName // empty' "$tmp/open-prs"; } | sort -u > "$tmp/open.all" && mv "$tmp/open.all" "$tmp/open"
       { cat "$tmp/open-heads"; jq -r '.[] | .headRefOid // empty' "$tmp/open-prs"; } | sort -u > "$tmp/open-heads.all" && mv "$tmp/open-heads.all" "$tmp/open-heads"
-    else open_prs_ok=0
+    else
+      open_prs_ok=0
+      [ "$bounded_rc" -ne 124 ] || open_prs_late=1
     fi
   fi
   # When the full PR list failed (not timed out) or hit its 1000-row cap, batch-fetch merged PR head SHAs so squash-merged
@@ -2952,15 +2956,21 @@ refresh_refs() {
     fi
   fi
 }
-fetch_ok=1; open_prs_ok=1
-pr_ok=1; merged_prs_ok=0
+fetch_ok=1; fetch_late=0; open_prs_ok=1; open_prs_late=0
+pr_ok=1; pr_late=0; merged_prs_ok=0
 echo '[]' > "$tmp/prs"
 : > "$tmp/open"
 : > "$tmp/closed"
 : > "$tmp/merged-heads"
 : > "$tmp/open-heads"
 : > "$tmp/active"
-inventory_read=0
+inventory_read=0; inventory_unavailable_late=0; active_late=0; active_fail=0
+# Records why $tmp/active got '*': "late" (timed out or budget spent) vs "fail" (any other reason).
+mark_active_incomplete() {
+  echo '*' >> "$tmp/active"
+  if [ "$1" = late ]; then active_late=1; inventory_late=1
+  else active_fail=1; fi
+}
 # A dispatch of an unpaired peer counts as ended once this host has seen it unpaired for 7 days (#2590). Orca cannot show its
 # age here, so the first sighting is recorded in the state dir, on --apply only: a dry run never writes state.
 unpaired_seen=${WRAP_UP_STATE_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}/wrap-up-unpaired-seen
@@ -3010,7 +3020,7 @@ resolve_dispatch_rows() {
       fi
     else
       echo "Warning: worker-show failed for $dispatch; retaining all worktrees." >&2; lookup_failed "dispatch $dispatch" 'worker-show failed; all worktrees kept'
-      echo '*' >> "$tmp/active"
+      if [ "$bounded_rc" -eq 124 ]; then mark_active_incomplete late; else mark_active_incomplete fail; fi
     fi
   done < <(jq -r "$(jq_dispatch_ended_def)"'.result.workers[]? | select(ended | not) | . as $row | ($row | '"$(jq_worker_row_path_expr)"') as $p | [$row.dispatchId // empty, $row.dispatchStatus // $row.state // "", (if ($row.terminal // "") != "" or ($p | length > 0) then "owned" else "free" end), $p] | @tsv' "$1")
 }
@@ -3546,7 +3556,7 @@ gone_dispatches=${WRAP_UP_STATE_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/agent-
 if [ "$host_wide" -eq 1 ] && [ "$local_dispatches_ok" -eq 0 ] && terminal_budget_spent; then
   echo 'Warning: Orca dispatch discovery hit terminal time limit; retaining all worktrees this run.' >&2
   defer_item 'worktrees' 'terminal discovery time limit used; all kept'
-  echo '*' >> "$tmp/active"
+  inventory_unavailable_late=1; mark_active_incomplete late
 elif command -v "$orca_bin" >/dev/null 2>&1; then
   # One terminal listing per scheduled round: the first repo's child reuses the listing its close step already made (no
   # second call), saves it, and later children read that file. A terminal this run closed or planned to close is dropped,
@@ -3597,11 +3607,11 @@ elif command -v "$orca_bin" >/dev/null 2>&1; then
         cat "$tmp/open-new" >> "$tmp/workers-cached"; cached="$tmp/workers-cached" ;;
       9) ;;
       3) echo 'Warning: worker-list paging incomplete; retaining all worktrees.' >&2; fail_item 'worktrees' 'worker-list paging incomplete; all kept'
-         echo '*' >> "$tmp/active" ;;
+         mark_active_incomplete fail ;;
       2) echo 'Warning: unexpected worker-list page shape; retaining all worktrees.' >&2; fail_item 'worktrees' 'worker-list page unreadable; all kept'
-         echo '*' >> "$tmp/active" ;;
+         mark_active_incomplete fail ;;
       *) echo 'Warning: dispatch discovery failed; retaining all worktrees.' >&2; lookup_failed 'worktrees' 'dispatch discovery failed; all kept'
-         echo '*' >> "$tmp/active" ;;
+         if [ "$bounded_rc" -eq 124 ]; then mark_active_incomplete late; else mark_active_incomplete fail; fi ;;
     esac
     cursor=''
     while [ "$open_rc" -eq 0 ] || [ "$open_rc" -eq 9 ]; do
@@ -3610,11 +3620,11 @@ elif command -v "$orca_bin" >/dev/null 2>&1; then
       cp "$tmp/h-page" "$tmp/workers"
       if [ "$page_rc" -eq 1 ]; then
         echo 'Warning: dispatch discovery failed; retaining all worktrees.' >&2; lookup_failed 'worktrees' 'dispatch discovery failed; all kept'
-        echo '*' >> "$tmp/active"; break
+        if [ "$bounded_rc" -eq 124 ]; then mark_active_incomplete late; else mark_active_incomplete fail; fi; break
       fi
       if [ "$page_rc" -ne 0 ]; then
         echo 'Warning: unexpected worker-list page shape; retaining all worktrees.' >&2; fail_item 'worktrees' 'worker-list page unreadable; all kept'
-        echo '*' >> "$tmp/active"; break
+        mark_active_incomplete fail; break
       fi
       if [ -n "$cached" ]; then
         jq -c --slurpfile old "$cached" '([$old[].result.workers[] | {key: (.dispatchId // ""), value: .}] | from_entries) as $seen
@@ -3630,7 +3640,7 @@ elif command -v "$orca_bin" >/dev/null 2>&1; then
       [ "$open_rc" -ne 0 ] || break
       if ! cursor=$(next_page_cursor "$tmp/workers") || grep -Fxq -- "$cursor" "$tmp/w-cursors"; then
         echo 'Warning: worker-list paging incomplete; retaining all worktrees.' >&2; fail_item 'worktrees' 'worker-list paging incomplete; all kept'
-        echo '*' >> "$tmp/active"; break
+        mark_active_incomplete fail; break
       fi
       [ -n "$cursor" ] || break
       printf '%s\n' "$cursor" >> "$tmp/w-cursors"
@@ -3648,12 +3658,12 @@ elif command -v "$orca_bin" >/dev/null 2>&1; then
     jq -r --slurpfile ended "$tmp/ended-handles" --slurpfile closing "$tmp/closing-handles" '.result.terminals[] | select(.handle as $h | ($ended[0] | index($h) | not) and ($closing[0] | index($h) | not)) | .cwd // .worktreePath // empty' "$tmp/terminals" >> "$tmp/active"
   else
     echo 'Warning: Orca terminal inventory incomplete; retaining all worktrees.' >&2; lookup_failed 'worktrees' 'terminal inventory incomplete; all kept'
-    echo '*' >> "$tmp/active"
+    if [ "$bounded_rc" -eq 124 ]; then inventory_unavailable_late=1; mark_active_incomplete late; else mark_active_incomplete fail; fi
   fi
 elif [ "$worktrees_only" -eq 1 ]; then
   # A fleet host with no Orca CLI cannot prove a worktree is idle, so it keeps them all.
   echo 'Warning: Orca unavailable; retaining all worktrees.' >&2
-  echo '*' >> "$tmp/active"
+  mark_active_incomplete fail
 else
   echo 'Warning: Orca unavailable; skipping active dispatch check.' >&2
 fi
@@ -3666,30 +3676,37 @@ while IFS= read -r active_path; do
 done < "$tmp/active" > "$tmp/active-normalized"
 mv "$tmp/active-normalized" "$tmp/active"
 # Missing or malformed safety metadata never authorizes a branch deletion.
-protection_ok=1
+protection_ok=1; protection_late=0; protection_fail=0
 : > "$tmp/protected"
-default_branch=''
+default_branch=''; default_rc=0
 if bounded gh repo view --json defaultBranchRef > "$tmp/default" 2>/dev/null; then
   default_branch=$(jq -er '.defaultBranchRef.name | select(type == "string" and length > 0)' "$tmp/default" 2>/dev/null) || default_branch=''
+else default_rc=$bounded_rc
 fi
 if [ -z "$default_branch" ]; then
   default_branch=$(git symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null) || default_branch=''
   default_branch=${default_branch#refs/remotes/origin/}
 fi
-[ -n "$default_branch" ] || protection_ok=0
+if [ -z "$default_branch" ]; then
+  protection_ok=0
+  if [ "$default_rc" -eq 124 ]; then protection_late=1; else protection_fail=1; fi
+fi
 pages_branch=''
 if bounded gh api 'repos/{owner}/{repo}/pages' > "$tmp/pages" 2> "$tmp/pages-err"; then
   if jq -e 'type == "object" and (.source == null or (.source.branch | type == "string" and length > 0))' "$tmp/pages" >/dev/null 2>&1; then
     pages_branch=$(jq -r '.source.branch // empty' "$tmp/pages")
-  else protection_ok=0
+  else protection_ok=0; protection_fail=1
   fi
 elif ! grep -Eq 'HTTP 404|HTTP/[^ ]+ 404' "$tmp/pages-err"; then
   protection_ok=0
+  if [ "$bounded_rc" -eq 124 ]; then protection_late=1; else protection_fail=1; fi
 fi
 if bounded gh api --paginate 'repos/{owner}/{repo}/branches?protected=true&per_page=100' > "$tmp/protection-pages" 2>/dev/null \
   && jq -es 'length > 0 and all(.[]; type == "array" and all(.[]; .name | type == "string" and length > 0))' "$tmp/protection-pages" >/dev/null 2>&1; then
   jq -rs '.[][] | .name' "$tmp/protection-pages" > "$tmp/protected"
-else protection_ok=0
+else
+  protection_ok=0
+  if [ "$bounded_rc" -eq 124 ]; then protection_late=1; else protection_fail=1; fi
 fi
 protected() {
   protected_reason=protected
@@ -4214,17 +4231,25 @@ keep() { printf 'Kept %s (%s)\n' "$1" "$2"; kept=$((kept+1)); }
 refresh_refs
 # The prune deletes on missing proof of activity, so any lookup it cannot read stops it: nothing is deleted in this repo.
 if [ "$prune" -eq 1 ]; then
-  if [ "$fetch_ok" -eq 0 ]; then prune_block='git fetch failed'
-  elif [ "$pr_ok" -eq 0 ] || [ "$open_prs_ok" -eq 0 ]; then prune_block='open PR list unreadable'
-  elif [ "$inventory_read" -ne 1 ]; then prune_block='Orca worker inventory unavailable'
-  elif grep -Fxq '*' "$tmp/active"; then prune_block='Orca worker or terminal inventory incomplete'
-  elif [ "$protection_ok" -eq 0 ]; then prune_block='branch protection lookup failed'
+  prune_block_late=0
+  # Check real failures before timeouts so a real failure in the same run is never hidden by a deferred lookup.
+  if [ "$fetch_ok" -eq 0 ] && [ "$fetch_late" -eq 0 ]; then prune_block='git fetch failed'
+  elif { [ "$pr_ok" -eq 0 ] && [ "$pr_late" -eq 0 ]; } || { [ "$open_prs_ok" -eq 0 ] && [ "$open_prs_late" -eq 0 ]; }; then prune_block='open PR list unreadable'
+  elif [ "$inventory_read" -ne 1 ] && [ "$inventory_unavailable_late" -eq 0 ]; then prune_block='Orca worker inventory unavailable'
+  elif grep -Fxq '*' "$tmp/active" && { [ "$active_fail" -ne 0 ] || [ "$active_late" -eq 0 ]; }; then prune_block='Orca worker or terminal inventory incomplete'
+  elif [ "$protection_ok" -eq 0 ] && { [ "$protection_fail" -ne 0 ] || [ "$protection_late" -eq 0 ]; }; then prune_block='branch protection lookup failed'
   elif [ "$apply" -eq 1 ] && ! { mkdir -p "$(dirname "$prune_log")" && [ -w "$(dirname "$prune_log")" ] && { [ ! -e "$prune_log" ] || [ -w "$prune_log" ]; }; } 2>/dev/null; then
     prune_block='restore log not writable'
+  elif [ "$fetch_ok" -eq 0 ]; then prune_block='git fetch failed'; prune_block_late=1
+  elif [ "$pr_ok" -eq 0 ] || [ "$open_prs_ok" -eq 0 ]; then prune_block='open PR list unreadable'; prune_block_late=1
+  elif [ "$inventory_read" -ne 1 ]; then prune_block='Orca worker inventory unavailable'; prune_block_late=1
+  elif grep -Fxq '*' "$tmp/active"; then prune_block='Orca worker or terminal inventory incomplete'; prune_block_late=1
+  elif [ "$protection_ok" -eq 0 ]; then prune_block='branch protection lookup failed'; prune_block_late=1
   fi
   if [ -n "$prune_block" ]; then
     echo "Warning: prune stopped in this repo ($prune_block); nothing deleted." >&2
-    fail_item 'prune' "$prune_block; nothing deleted in this repo"
+    if [ "$prune_block_late" -eq 1 ]; then defer_item 'prune' "$prune_block; nothing deleted in this repo"
+    else fail_item 'prune' "$prune_block; nothing deleted in this repo"; fi
   fi
 fi
 git worktree list --porcelain -z > "$tmp/worktrees"
@@ -4891,16 +4916,23 @@ flush_remote() {
 # omitted hosts are its peers, not this host's (#1853): this host reads each of its environments directly, so they are ignored.
 prune_fleet_checkouts() {
   local env scope
+  prune_fleet_late=0
   : > "$tmp/fleet-checkouts"
-  orca_call environment list --json > "$tmp/prune-envs" 2>/dev/null \
-    && jq -e '.ok != false and (.result.environments | type == "array") and (.result.truncated != true)' "$tmp/prune-envs" >/dev/null 2>&1 || return 1
+  if ! orca_call environment list --json > "$tmp/prune-envs" 2>/dev/null; then
+    [ "$bounded_rc" -ne 124 ] || prune_fleet_late=1
+    return 1
+  fi
+  jq -e '.ok != false and (.result.environments | type == "array") and (.result.truncated != true)' "$tmp/prune-envs" >/dev/null 2>&1 || return 1
   jq '[.result.environments[] | "runtime:" + (.id // "")]' "$tmp/prune-envs" > "$tmp/prune-env-ids"
   jq -R . "$tmp/removed-paths" | jq -s . > "$tmp/prune-removed"
   while IFS= read -r env; do
     scope=(); [ -z "$env" ] || scope=(--environment "$env")
-    orca_call worktree list ${scope[@]+"${scope[@]}"} --json > "$tmp/prune-wt" 2>/dev/null \
-      && jq -e --slurpfile envs "$tmp/prune-env-ids" --arg remote "$env" '.ok != false and (.result.worktrees | type == "array") and (.result.truncated != true)
-        and ($remote != "" or all((.result.hostScope.omittedHostIds // [])[]; . as $h | $envs[0] | index($h)))' "$tmp/prune-wt" >/dev/null 2>&1 || return 1
+    if ! orca_call worktree list ${scope[@]+"${scope[@]}"} --json > "$tmp/prune-wt" 2>/dev/null; then
+      [ "$bounded_rc" -ne 124 ] || prune_fleet_late=1
+      return 1
+    fi
+    jq -e --slurpfile envs "$tmp/prune-env-ids" --arg remote "$env" '.ok != false and (.result.worktrees | type == "array") and (.result.truncated != true)
+      and ($remote != "" or all((.result.hostScope.omittedHostIds // [])[]; . as $h | $envs[0] | index($h)))' "$tmp/prune-wt" >/dev/null 2>&1 || return 1
     jq -r --slurpfile gone "$tmp/prune-removed" --arg local "$([ -z "$env" ] && echo 1)" '.result.worktrees[]
       | select($local != "1" or ((.path // "") as $p | $gone[0] | index($p) | not)) | .branch // empty | sub("^refs/heads/"; "")' "$tmp/prune-wt" >> "$tmp/fleet-checkouts"
   done < <(printf '\n'; jq -r '.result.environments[] | .id // .name // empty' "$tmp/prune-envs")
@@ -4909,7 +4941,8 @@ prune_remote_block=''
 if [ "$prune" -eq 1 ] && [ "$prune_remote" -eq 1 ] && [ -z "$prune_block" ] && ! prune_fleet_checkouts; then
   prune_remote_block='Orca worktree list of the fleet unreadable'
   echo "Warning: $prune_remote_block; deleting no origin branch." >&2
-  fail_item 'prune remote' "$prune_remote_block; no origin branch deleted"
+  if [ "$prune_fleet_late" -eq 1 ]; then defer_item 'prune remote' "$prune_remote_block; no origin branch deleted"
+  else fail_item 'prune remote' "$prune_remote_block; no origin branch deleted"; fi
 fi
 [ "$prune" -eq 0 ] || [ "$prune_remote" -eq 1 ] || echo 'Origin branches: left to the coordinator host round.'
 # The prune deletes in batches of 50 that each stay done, so it gets a longer step than the 20 s default (#1923).

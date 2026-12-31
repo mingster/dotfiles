@@ -31,7 +31,7 @@ case "$*" in
   'status --json') echo '{"ok":true,"result":{"runtime":{"state":"ready"}}}' ;;
   'repo list --json') jq -n --arg p "$ROUND_REPO" --arg q "${ROUND_REPO_EXTRA:-}" '{ok:true,result:{repos:([$p, $q] | map(select(. != "") | {path:., kind:"git"}))}}' ;;
   'environment list --json') cat "$FAKE_DIR/envs.json" ;;
-  'worktree list --environment peer --json') cat "$FAKE_DIR/peer-worktrees.json" ;;
+  'worktree list --environment peer --json') [ -z "${FAKE_PEER_WT_SLEEP:-}" ] || exec sleep "$FAKE_PEER_WT_SLEEP"; cat "$FAKE_DIR/peer-worktrees.json" ;;
   'orchestration worker-list --json') [ -z "${FAKE_ORCA_WORKERS_FAIL:-}" ] || exit 1; echo '{"ok":true,"result":{"workers":[],"page":{"hasMore":false}}}' ;;
   *) echo '{"ok":true,"result":{"workers":[],"worktrees":[],"page":{"hasMore":false}}}' ;;
 esac
@@ -62,7 +62,8 @@ exit 1
 FAKE
 printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/bin/ps"
 # Fake git: FAKE_GIT_SLOW=1 makes every branch delete take a second, so a round can run out of time (#1923).
-printf '#!/usr/bin/env bash\n[ -z "${FAKE_GIT_SLOW:-}" ] || [ "${1:-}" != branch ] || sleep 1\nexec %q "$@"\n' "$(command -v git)" > "$tmp/bin/git"
+# FAKE_GIT_FETCH_SLEEP makes git fetch sleep so the daily round can test timed out prune lookups (#3373).
+printf '#!/usr/bin/env bash\n[ -z "${FAKE_GIT_SLOW:-}" ] || [ "${1:-}" != branch ] || sleep 1\n[ -z "${FAKE_GIT_FETCH_SLEEP:-}" ] || [ "${1:-}" != fetch ] || exec sleep "$FAKE_GIT_FETCH_SLEEP"\nexec %q "$@"\n' "$(command -v git)" > "$tmp/bin/git"
 chmod +x "$tmp/bin/"*
 export FAKE_DIR="$tmp" ROUND_REPO="$tmp/repo"
 export PATH="$tmp/bin:$PATH" HOME="$tmp/home" ORCA_CLI_COMMAND="$tmp/bin/orca"
@@ -404,6 +405,24 @@ echo '{"ok":false}' > "$tmp/peer-worktrees.json"
 bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || true
 check 'an unreadable paired host keeps every origin branch' origin_has fc-pr
 check 'an unreadable paired host still prunes local branches' local_gone fc-pr
+
+# #3373: a timed out prune lookup or fleet worktree list still deletes nothing, but defers instead of failing the daily round.
+rm -f "$tmp/state/wrap-up-daily.failures"
+echo '{"ok":true,"result":{"worktrees":[],"hostScope":{"omittedHostIds":[]}}}' > "$tmp/peer-worktrees.json"
+mkbr timeout-fetch push; : > "$tmp/round-detail.log"
+rc=0; WRAP_UP_SCHEDULED_CALL_TIMEOUT=2 FAKE_GIT_FETCH_SLEEP=20 bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || rc=$?
+check 'daily prune: timed out git fetch exits 0' test "$rc" -eq 0
+check 'daily prune: timed out git fetch logs round ok with deferred=' bash -c 'last_round "$1" | grep -Fq "round ok" && last_round "$1" | grep -Fq "deferred="' _ "$tmp/round.log"
+check 'daily prune: timed out git fetch leaves no failure streak' test ! -s "$tmp/state/wrap-up-daily.failures"
+check 'daily prune: timed out git fetch has no Failures in detail log' bash -c '! grep -Fq "Failures" "$1"' _ "$tmp/round-detail.log"
+check 'daily prune: timed out git fetch deletes nothing' both_have timeout-fetch
+mkbr timeout-fleet push; : > "$tmp/round-detail.log"
+rc=0; WRAP_UP_SCHEDULED_CALL_TIMEOUT=2 FAKE_PEER_WT_SLEEP=20 bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || rc=$?
+check 'daily prune remote: timed out fleet worktree list exits 0' test "$rc" -eq 0
+check 'daily prune remote: timed out fleet worktree list logs round ok with deferred=' bash -c 'last_round "$1" | grep -Fq "round ok" && last_round "$1" | grep -Fq "deferred="' _ "$tmp/round.log"
+check 'daily prune remote: timed out fleet worktree list leaves no failure streak' test ! -s "$tmp/state/wrap-up-daily.failures"
+check 'daily prune remote: timed out fleet worktree list has no Failures in detail log' bash -c '! grep -Fq "Failures" "$1"' _ "$tmp/round-detail.log"
+check 'daily prune remote: timed out fleet worktree list deletes no origin branch' origin_has timeout-fleet
 
 # A paired host reports hosts paired with it, not with the coordinator, as omitted (seen on the coordinator). The coordinator
 # reads each of its own environments directly, so a remote's foreign omitted hosts do not stop origin deletes.

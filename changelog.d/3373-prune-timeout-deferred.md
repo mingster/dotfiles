@@ -1,0 +1,1 @@
+- wrap-up: prune stops (`prune_block` and `prune_remote_block`) caused by a timed out lookup or a spent time budget are now deferred (`deferred=`) with exit 0 instead of failing the round, while keeping every stop fail closed and keeping real lookup failures and unwritable restore logs as `Failures` (#3373).
