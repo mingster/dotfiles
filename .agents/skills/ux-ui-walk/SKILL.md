@@ -206,7 +206,7 @@ Every walk, DELTA included, runs all four. The muggle opens the screens and save
    - **Non-blocking warnings:** static visual, copy, density or wording findings that do not cause `HOLD` may be confirmed from the full-resolution PNG (never downscaled) plus code, without a live device repeat.
    - A finding you cannot repeat (or confirm, for warnings) goes back to the coordinator with what you saw.
 2. Find the cause in code and grade it with the project's severity rubric.
-3. Search open issues first, then file one issue per fix batch: exact screen and device, steps, screenshot paths, evidence, `Allowed files`, acceptance and a `ux-invariants` regression case. Label `ready-for-agent` when the correct result is clear and `ready-for-human` when the owner must choose.
+3. Search open issues first, then file one issue per fix batch: exact screen and device, steps, screenshot paths, evidence, `Allowed files`, acceptance and a `ux-invariants` regression case. Label `ready-for-agent` when the correct result is clear and `owner` when the owner must choose.
 4. **Targeted re-walk rounds:** after the fix lands, a `muggle` walks only the fixed flows plus the screen immediately before and after each fixed flow on the same device, unless a reason for a full re-walk is recorded on the issue.
 
 ## Verdict (`qa-sdet`)

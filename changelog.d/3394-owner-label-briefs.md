@@ -1,0 +1,1 @@
+- PM briefs, `daily-run.md`, `architect-pm-work.md`, and `ux-ui-walk/SKILL.md` now use `owner` (and `needs-triage` where the PM can find the answer) instead of adding retired `ready-for-human` or `needs-info` labels, while preserving cleanup paths for legacy `ready-for-human` issues until board migration completes (#3394).

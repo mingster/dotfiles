@@ -1,4 +1,5 @@
-"""#3337: backlog-refill-brief.md template, authority, Jobs 1a/1b/1c/2, fold rule, and unreadable-brief failure path."""
+"""#3337, #3394: PM briefs, owner-only transitions, Jobs 1a/1b/1c/2, fold rule, and unreadable-brief failure path."""
+import importlib.util
 import os
 import re
 import subprocess
@@ -14,9 +15,34 @@ from test_fleet_watch_scan import NOW, REPO, fw  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 REFILL_TEMPLATE = ROOT / 'templates/agent-team/docs/agents/backlog-refill-brief.md'
 TRIAGE_TEMPLATE = ROOT / 'templates/agent-team/docs/agents/triage-worker-brief.md'
+DAILY_RUN_DOC = ROOT / 'templates/agent-team/docs/agents/daily-run.md'
 PM_WORK_DOC = ROOT / 'templates/agent-team/docs/agents/architect-pm-work.md'
+UX_WALK_SKILL = ROOT / '.agents/skills/ux-ui-walk/SKILL.md'
+OWNER_BRIEF_FILES = (REFILL_TEMPLATE, TRIAGE_TEMPLATE, DAILY_RUN_DOC, PM_WORK_DOC, UX_WALK_SKILL)
+RETIRED_LABELS = ('ready-for-human', 'needs-info', 'deferred', 'needs-elon')
 LINT = ROOT / 'script/brief-lint.sh'
 PICK = {'selected': {'provider': 'antigravity', 'model': 'gemini-m', 'eligible': True}}
+
+_RETIRED_ALT = '|'.join(re.escape(lbl) for lbl in RETIRED_LABELS)
+BANNED_ADD_RETIRED_PATTERNS = (
+    re.compile(r'--add-label\s+[^\s`"\']*?(?:' + _RETIRED_ALT + r')\b', re.I),
+    re.compile(r'also\s+tagged\s+`?(?:' + _RETIRED_ALT + r')`?', re.I),
+    re.compile(r'(?<!remove-label\s)owner,(?:' + _RETIRED_ALT + r')\b', re.I),
+    re.compile(r'keep\s+off\s+`ready-for-agent`\s*\(`ready-for-human`\)', re.I),
+    re.compile(r'posted\s+on\s+`(?:' + _RETIRED_ALT + r')`', re.I),
+    re.compile(r'\b(?:label|tag|add|assign|apply)\b[^\n.;]*\b(?:and|or|as|with)\s+`(?:' + _RETIRED_ALT + r')`', re.I),
+    re.compile(r'\b(?:add|assign|apply|tag)\s+(?:the\s+)?`(?:' + _RETIRED_ALT + r')`', re.I),
+    re.compile(r'\blabel\s+(?:it\s+)?`(?:' + _RETIRED_ALT + r')`', re.I),
+    re.compile(r'\b(?:to|into)\s+(?:`[^`]+`,?\s*(?:or\s+)?)*`(?:' + _RETIRED_ALT + r')`', re.I),
+    re.compile(r'until\s+the\s+board\s+migration\s+retires\s+`ready-for-human`', re.I),
+)
+
+
+def _load_issue_state():
+    spec = importlib.util.spec_from_file_location('issue_state_brief_test', ROOT / 'script/issue_state.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 BANNED_HOLD_PATTERNS = (
     re.compile(r'only reports', re.I),
@@ -145,27 +171,93 @@ class BacklogRefillBrief(unittest.TestCase):
                     self.assertNotIn('issue_scan_backlog_sweep_at', state)
                     self.assertNotIn('issue_scan_backlog_sweep_pending', state)
 
+    def test_no_file_tells_agent_to_add_retired_labels(self):
+        # Guard patterns must catch every retired-label add form (#3394).
+        for bad_sample in (
+            'bash ~/dotfiles/script/issue-label-gate.sh --add-label ready-for-human',
+            'bash ~/dotfiles/script/issue-label-gate.sh --add-label owner,ready-for-human',
+            'bash ~/dotfiles/script/issue-label-gate.sh --add-label needs-info',
+            'bash ~/dotfiles/script/issue-label-gate.sh --add-label deferred',
+            'bash ~/dotfiles/script/issue-label-gate.sh --add-label needs-elon',
+            'also tagged `ready-for-human` and listed in `worker_done`',
+            'move to `needs-triage`, or `owner,ready-for-human`',
+            'keep off `ready-for-agent` (`ready-for-human`)',
+            'lettered questions posted on `ready-for-human`',
+            'Label `ready-for-agent` when clear and `ready-for-human` when the owner must choose.',
+            'Label `ready-for-human` when unclear.',
+            'add `needs-info` and wait for a reply',
+            'triages `needs-triage` to `ready-for-agent`, `ready-for-human`, or `needs-info`',
+            'until the board migration retires `ready-for-human`',
+        ):
+            with self.subTest(sample=bad_sample):
+                self.assertTrue(
+                    any(p.search(bad_sample) for p in BANNED_ADD_RETIRED_PATTERNS),
+                    'guard pattern missed bad sample: %s' % bad_sample,
+                )
+
+        # Every file in scope must pass all banned-add patterns and never pass a retired label to --add-label.
+        add_label_re = re.compile(r'--add-label\s+([^\s`"\']+)')
+        for path in OWNER_BRIEF_FILES:
+            text = path.read_text(encoding='utf-8')
+            for pattern in BANNED_ADD_RETIRED_PATTERNS:
+                with self.subTest(file=path.name, pattern=pattern.pattern):
+                    self.assertIsNone(
+                        pattern.search(text),
+                        '%s still tells an agent to add a retired label (%s)' % (path.name, pattern.pattern),
+                    )
+            for match in add_label_re.finditer(text):
+                added = [lbl.strip() for lbl in match.group(1).split(',') if lbl.strip()]
+                for lbl in added:
+                    self.assertNotIn(lbl, RETIRED_LABELS, '%s passes retired label %s to --add-label' % (path.name, lbl))
+
+        # daily-run.md, architect-pm-work.md, and ux-ui-walk/SKILL.md have no retired labels at all.
+        for path in (DAILY_RUN_DOC, PM_WORK_DOC, UX_WALK_SKILL):
+            text = path.read_text(encoding='utf-8')
+            for retired in RETIRED_LABELS:
+                with self.subTest(file=path.name, retired=retired):
+                    self.assertNotIn(retired, text, '%s still mentions retired label %s' % (path.name, retired))
+
+        daily_text = DAILY_RUN_DOC.read_text(encoding='utf-8')
+        self.assertIn('to `ready-for-agent` or `owner`', daily_text)
+        self.assertIn('keep on `needs-triage` when the PM can find the answer', daily_text)
+
+        pm_work_text = PM_WORK_DOC.read_text(encoding='utf-8')
+        self.assertIn(
+            'workflow state labels: `ready-for-agent`, `needs-triage`, `status:進行中`, `blocked`, `owner`, `tracking`',
+            pm_work_text,
+        )
+
+        ux_text = UX_WALK_SKILL.read_text(encoding='utf-8')
+        self.assertIn('Label `ready-for-agent` when the correct result is clear and `owner` when the owner must choose.', ux_text)
+
     def test_triage_and_refill_label_moves_align_with_issue_state_table(self):
         # Verify every transition prescribed by triage-worker-brief.md and backlog-refill-brief.md
-        # is accepted by issue_state.py, and ready-for-human visibility is preserved.
-        import importlib.util
-        spec = importlib.util.spec_from_file_location('issue_state_d1', ROOT / 'script/issue_state.py')
-        issue_state = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(issue_state)
+        # is accepted for pm by issue_state.check_transition, and legacy ready-for-human issues have
+        # a written path to one of the six canonical states.
+        issue_state = _load_issue_state()
 
         # Direct ready-for-human -> ready-for-agent is refused; two-step via needs-triage succeeds.
         ok_direct, _ = issue_state.check_transition(['ready-for-human'], 'ready-for-agent', 'pm')
         self.assertFalse(ok_direct)
-        ok_step1, _ = issue_state.check_transition(['ready-for-human'], 'needs-triage', 'pm')
-        ok_step2, _ = issue_state.check_transition(['needs-triage'], 'ready-for-agent', 'pm')
-        self.assertTrue(ok_step1 and ok_step2)
 
-        # All other PM moves prescribed in Job 2 and triage are allowed by issue_state.py.
+        # Every PM transition prescribed by triage-worker-brief.md and backlog-refill-brief.md.
         for current, target in (
+            (['needs-triage'], 'ready-for-agent'),
+            (['needs-triage'], 'owner'),
+            (['needs-triage'], 'blocked'),
+            (['needs-triage'], 'closed'),
+            (['ready-for-human'], 'needs-triage'),
+            (['ready-for-human'], 'owner'),
+            (['ready-for-human'], 'closed'),
+            (['needs-triage', 'ready-for-human'], 'owner'),
+            (['owner', 'ready-for-human'], 'owner'),
+            (['owner', 'ready-for-human'], 'needs-triage'),
             (['blocked'], 'ready-for-agent'),
             (['blocked'], 'needs-triage'),
             (['blocked'], 'owner'),
+            (['blocked'], 'closed'),
             (['owner'], 'needs-triage'),
+            (['owner'], 'closed'),
             (['deferred'], 'needs-triage'),
             (['deferred'], 'blocked'),
             (['tracking'], 'needs-triage'),
@@ -175,14 +267,31 @@ class BacklogRefillBrief(unittest.TestCase):
                 allowed, note = issue_state.check_transition(current, target, 'pm')
                 self.assertTrue(allowed, note)
 
+        # Failure path: a legacy ready-for-human issue transitions cleanly to a canonical state with ready-for-human removed.
+        for target in ('needs-triage', 'owner'):
+            with self.subTest(legacy_target=target):
+                self.assertIn(target, issue_state.STATES)
+                allowed, note = issue_state.check_transition(['ready-for-human'], target, 'pm')
+                self.assertTrue(allowed, note)
+                to_add, to_remove = issue_state.plan_edit(['ready-for-human'], target, remove_labels=['ready-for-human'])
+                self.assertEqual(to_add, [target])
+                self.assertEqual(to_remove, ['ready-for-human'])
+
         triage_text = TRIAGE_TEMPLATE.read_text(encoding='utf-8')
-        self.assertIn('keep off `ready-for-agent` (`ready-for-human`)', triage_text)
         self.assertIn('--add-label needs-triage --remove-label ready-for-human', triage_text)
+        self.assertIn('--add-label owner --remove-label ready-for-human', triage_text)
+        self.assertNotIn('keep off `ready-for-agent` (`ready-for-human`)', triage_text)
+        self.assertRegex(triage_text, r'Never answer an owner question')
 
         refill_text = REFILL_TEMPLATE.read_text(encoding='utf-8')
-        self.assertIn('also tagged `ready-for-human`', refill_text)
+        self.assertIn('--add-label needs-triage --remove-label owner,ready-for-human', refill_text)
+        self.assertIn('--add-label owner --remove-label ready-for-human', refill_text)
         self.assertIn('--remove-label deferred', refill_text)
+        self.assertIn('Skip one that also carries `ready-for-human`', refill_text)
         self.assertIn('counts against the {room} limit', refill_text)
+        self.assertNotIn('also tagged `ready-for-human`', refill_text)
+        self.assertNotIn('until the board migration retires', refill_text)
+        self.assertRegex(refill_text, r'Never answer an owner question')
 
 
 if __name__ == '__main__':
