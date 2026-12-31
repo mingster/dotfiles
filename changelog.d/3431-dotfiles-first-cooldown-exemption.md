@@ -1,0 +1,1 @@
+- **fleet-watch:** A ready dotfiles issue that the scan skips because it started recently, is parked after a failed start or has an unreadable PR list, or whose start is held for an Antigravity sign-in, no longer blocks starts in the other repos. A runnable dotfiles issue still goes first (#3431).

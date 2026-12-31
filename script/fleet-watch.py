@@ -21344,6 +21344,7 @@ def _issue_scan_pass(
             log_bits.append('issue_start_agy_signin=%d' % number)
             if notify:
                 notices.append(Urgent(_agy_signin_line(held_host)))
+            exempt_dotfiles_issue(state, now, repo, number)
             if persist_state:
                 persist_state()
             return
@@ -22542,9 +22543,11 @@ def _issue_scan_pass(
                 # An unreadable PR list could hide the PR this start opened, so it still blocks.
                 log_bits.append('issue_restart_skipped=%d:pr_list' % row['number'])
                 note_issue_skip(state, now, repo, row['number'], 'pr_list_unreadable')
+                exempt_dotfiles_issue(state, now, repo, row['number'], persist_state)
                 continue
             if restart and not started_is_stale(repo, row['number']):
                 note_issue_skip(state, now, repo, row['number'], 'starting')
+                exempt_dotfiles_issue(state, now, repo, row['number'], persist_state)
                 continue
             open_blockers, unknown_blockers = issue_open_blockers(row, repo, issue_state, blocker_states)
             if open_blockers or unknown_blockers:
@@ -22566,6 +22569,7 @@ def _issue_scan_pass(
                 log_bits.append('issue_parked=%d' % row['number'])
                 park_why = (state.get('parked', {}).get(park_key) or {}).get('reason')
                 note_issue_skip(state, now, repo, row['number'], 'parked %s' % park_why if park_why else 'parked')
+                exempt_dotfiles_issue(state, now, repo, row['number'], persist_state)
                 continue
             if fix_round_pr is None and overlap_hold(state, repo, row, listed[repo]):
                 # check-issue-overlap refused this brief against these PRs: no start time until either changes (#2062).
