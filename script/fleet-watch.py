@@ -10329,13 +10329,38 @@ def _file_set(items):
     return out
 
 
+_CHECKS_RECEIPT_RAN_PREFIXES = (
+    'Command: ', 'Selected: ', 'Scoped tests: ', 'Unchecked paths: ', 'Skipped, not failed: ', 'Checklist: ',
+)
+
+
+def checks_fail_step_output(lines):
+    """What the failing step printed, from the lines under the header of a head-checks.sh Checks: FAIL receipt (#3410).
+
+    None when no line is a step Result, so the caller reads a receipt of another shape whole.
+    head-checks.sh stops at the first failing step, so that step's output is whatever follows the last
+    `Result: exit 0`. A receipt cut to the comment cap lifts the failing Result under the header and keeps that order.
+    Command, Selected, Scoped tests, Unchecked paths and Checklist lines name what ran, the PR's own paths among them
+    (`files=( ... )`, selector arguments), not what failed, so they are left out of the failing step too.
+    """
+    if not any(line.startswith('Result: ') for line in lines):
+        return None
+    passed = [i for i, line in enumerate(lines) if line.startswith('Result: exit 0')]
+    step = lines[passed[-1] + 1:] if passed else lines
+    return '\n'.join(line for line in step if not line.startswith(_CHECKS_RECEIPT_RAN_PREFIXES))
+
+
 def pr_red_check_in_diff(pr_row, workflow_watch_state=None, repo=''):
     diff_files = _file_set(pr_row['files']) if 'files' in pr_row and pr_row['files'] is not None else None
     if checks_fail_at_head(pr_row):
         if diff_files is None:
             return True
         comment = newest_comment_receipt(pr_row.get('comments') or [], 'Checks', pr_row.get('headRefOid') or '')
-        rest = '\n'.join(((comment or {}).get('body') or '').splitlines()[1:]).strip()
+        lines = ((comment or {}).get('body') or '').splitlines()[1:]
+        output = checks_fail_step_output(lines)
+        if output is not None:
+            return any(f in output for f in diff_files)
+        rest = '\n'.join(lines).strip()
         return any(f in rest for f in diff_files) if rest else bool(diff_files)
     for check in pr_row.get('statusCheckRollup') or []:
         if not isinstance(check, dict):
