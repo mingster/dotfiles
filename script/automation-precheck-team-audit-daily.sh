@@ -31,10 +31,16 @@ if [ "$bottleneck_mode" -eq 1 ]; then
     printf '%s %s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "team-audit-bottleneck" "$msg" >>"$log"
     exit 0
   fi
-  bc_out=$(python3 "$brief_script" --bottleneck-check </dev/null 2>>"$log") || bc_out="bottlenecks=unknown escalation=failed"
-  set_trace_summary "${bc_out:-bottlenecks=unknown escalation=failed}"
-  printf '%s team-audit-bottleneck %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "${bc_out:-bottlenecks=unknown escalation=failed}" >>"$log"
-  exit $?
+  bc_out=$(python3 "$brief_script" --bottleneck-check </dev/null 2>>"$log")
+  bc_rc=$?
+  if [ "$bc_rc" -ne 0 ] && [ -z "$bc_out" ]; then
+    bc_out="bottlenecks=unknown escalation=failed"
+  elif [ -z "$bc_out" ]; then
+    bc_out="bottlenecks=unknown escalation=empty"
+  fi
+  set_trace_summary "$bc_out"
+  printf '%s team-audit-bottleneck %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$bc_out" >>"$log"
+  exit "$bc_rc"
 fi
 
 script_path="$DOTFILES/script/team-audit.sh"

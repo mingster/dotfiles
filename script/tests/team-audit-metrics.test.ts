@@ -1,6 +1,7 @@
 // Offline tests for script/team-audit-metrics.ts. No network, no gh.
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { commentDetectors, computeMetrics, countDispatches, median, parseDispatches, passTimes, percentile, sizeOf, toPr, type Data } from "../team-audit-metrics";
 
@@ -321,18 +322,25 @@ test("commentDetectors catches duplicate Checks: PASS, allowed-files test bounce
     mechanicalRedesignKills: 1,
   });
 
-  // Negative case: passing comments mentioning Allowed files/tests and different runner lines do not fire.
+  // Negative case: passing comments, normal first-round Class: design Review: FAIL, and passing Allowed files mentions do not fire.
   const clean = commentDetectors([
     { createdAt: "2026-12-30T00:01:00Z", body: `Checks: PASS head=${shaA} runner=linux` },
     { createdAt: "2026-12-30T00:02:00Z", body: `Checks: PASS head=${shaA} runner=mac` },
     { createdAt: "2026-12-30T00:03:00Z", body: `Review: PASS head=${shaA} model=opus\nAllowed files and tests look good` },
+    { createdAt: "2026-12-30T00:04:00Z", body: `Review: FAIL head=${shaB} model=gemini-4-neon-high\nClass: design agent=antigravity\nAllowed files are fine. Fix the tests.` },
   ]);
   expect(clean).toEqual({
-    reviewFailCount: 0,
+    reviewFailCount: 1,
     duplicateChecksPassMax: 0,
     allowedFilesTestBounces: 0,
     mechanicalRedesignKills: 0,
   });
+
+  // Positive case: explicit needs-redesign escalation counts as a mechanical redesign kill.
+  const redesign = commentDetectors([
+    { createdAt: "2026-12-30T00:05:00Z", body: `Review: FAIL head=${shaB} model=gemini-4-neon-high\nClass: design agent=antigravity\nEscalated to needs-redesign` },
+  ]);
+  expect(redesign.mechanicalRedesignKills).toBe(1);
 
   const m = computeMetrics({
     now: "2026-12-30T01:00:00Z",
@@ -360,15 +368,64 @@ test("p0_overlap_downstream_starvation flags waiting unblocker P0 only when wait
       { number: 102, createdAt: at(20), state: "OPEN", labels: ["P1"], body: "Blocked by: #100\n" },
       { number: 103, createdAt: at(20), state: "OPEN", labels: ["P2"], body: "Blocked by: #100\n" },
       // Non-starving P0 (#110): shares only changelog.d/
-      { number: 110, createdAt: at(10), state: "OPEN", labels: ["P0"], body: "## Allowed files\n- script/a.py\n- changelog.d/\n" },
+      { number: 110, createdAt: at(10), state: "OPEN", labels: ["P0", "ready-for-agent"], body: "## Allowed files\n- script/a.py\n- changelog.d/\n" },
       { number: 111, createdAt: at(10), state: "OPEN", labels: ["P2", "status:\u9032\u884c\u4e2d"], body: "## Allowed files\n- script/b.py\n- changelog.d/\n" },
       { number: 112, createdAt: at(15), state: "OPEN", labels: ["P2"], body: "Blocked by: #110\n" },
       // Non-starving P0 (#120): runner only 15m old (<=20m)
-      { number: 120, createdAt: at(10), state: "OPEN", labels: ["P0"], body: "## Allowed files\n- script/c.py\n" },
+      { number: 120, createdAt: at(10), state: "OPEN", labels: ["P0", "ready-for-agent"], body: "## Allowed files\n- script/c.py\n" },
       { number: 121, createdAt: at(45), state: "OPEN", labels: ["P2", "status:\u9032\u884c\u4e2d"], body: "## Allowed files\n- script/c.py\n" },
       { number: 122, createdAt: at(15), state: "OPEN", labels: ["P2"], body: "Blocked by: #120\n" },
+      // Non-starving P0s: hold labels or missing ready-for-agent
+      { number: 130, createdAt: at(10), state: "OPEN", labels: ["P0", "ready-for-agent", "blocked"], body: "## Allowed files\n- script/core.py\n" },
+      { number: 131, createdAt: at(15), state: "OPEN", labels: ["P1"], body: "Blocked by: #130\n" },
+      { number: 132, createdAt: at(10), state: "OPEN", labels: ["P0", "owner"], body: "## Allowed files\n- script/core.py\n" },
+      { number: 133, createdAt: at(15), state: "OPEN", labels: ["P1"], body: "Blocked by: #132\n" },
+      { number: 134, createdAt: at(10), state: "OPEN", labels: ["P0", "ready-for-agent", "needs-triage"], body: "## Allowed files\n- script/core.py\n" },
+      { number: 135, createdAt: at(15), state: "OPEN", labels: ["P1"], body: "Blocked by: #134\n" },
     ],
   }, 7);
   expect(m.p0_overlap_downstream_starvation).toBe("1");
   expect(m.p0_overlap_downstream_starvation_max_wait_minutes).toBe("35");
+});
+
+test("fetchData includes open issues created before the 1st of the month", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "audit-metrics-"));
+  try {
+    const ghPath = join(tmp, "gh");
+    writeFileSync(
+      ghPath,
+      `#!/usr/bin/env bash
+if [ "$1" = "api" ]; then
+  echo '{"data":{"search":{"nodes":[]}}}'
+elif [ "$1" = "issue" ]; then
+  if [[ "$*" == *"--state open"* ]]; then
+    cat <<'EOF'
+[{"number":1,"createdAt":"2026-11-15T00:00:00Z","labels":[{"name":"P0"},{"name":"ready-for-agent"}],"state":"OPEN","body":"## Allowed files\\n- script/old.py\\n"},
+ {"number":2,"createdAt":"2026-11-20T00:00:00Z","labels":[{"name":"P2"},{"name":"status:\\u9032\\u884c\\u4e2d"}],"state":"OPEN","body":"## Allowed files\\n- script/old.py\\n"},
+ {"number":3,"createdAt":"2026-11-25T00:00:00Z","labels":[{"name":"P1"}],"state":"OPEN","body":"Blocked by: #1\\n"}]
+EOF
+  else
+    echo '[{"number":4,"createdAt":"2026-12-01T01:00:00Z","labels":[{"name":"P0"}],"state":"OPEN","body":""}]'
+  fi
+fi
+`,
+    );
+    chmodSync(ghPath, 0o755);
+    const out = Bun.spawnSync(
+      [process.execPath, script, "--repo", "mingster/dotfiles", "--json"],
+      {
+        env: {
+          ...process.env,
+          PATH: `${tmp}:${process.env.PATH ?? ""}`,
+          TEAM_AUDIT_NOW: "2026-12-01T02:00:00Z",
+        },
+      },
+    );
+    expect(out.exitCode).toBe(0);
+    const m = JSON.parse(out.stdout.toString()) as Record<string, string>;
+    expect(m.p0_filed_this_month).toBe("1");
+    expect(m.p0_overlap_downstream_starvation).toBe("1");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

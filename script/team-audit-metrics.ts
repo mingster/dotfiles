@@ -6,10 +6,9 @@
 //   bun script/team-audit-metrics.ts --repo <owner/name> [--days <n>] [--json] [--dispatches <tsv>]
 //   bun script/team-audit-metrics.ts --fixture <data.json> [--dispatches <tsv>] [--json]
 //
-// --repo makes two gh calls: one GraphQL search for the merged PRs (first commit GitHub Actions
+// --repo makes three gh calls: one GraphQL search for the merged PRs (first commit GitHub Actions
 // check runs, app id 15368, the PR body Builder line, the earliest Verdict comment, and the
-// closing issue timeline inline; at most 100 PRs) and one gh
-// issue list for the month.
+// closing issue timeline inline; at most 100 PRs) and two gh issue lists (month + all open).
 // --fixture reads the data from a JSON file instead of GitHub (offline tests):
 //   { "now": ISO, "prs": [{ "number", "title", "mergedAt", "labels": [name],
 //       "firstChecksConclusion": "success"|"failure"|null, "firstChecksAt": ISO|null,
@@ -69,15 +68,26 @@ export type Data = { now: string; prs: Pr[]; issues: Issue[] };
 
 const UNKNOWN = "unknown";
 const CLAIM_LABEL = "status:\u9032\u884c\u4e2d";
+const READY_LABEL = "ready-for-agent";
+const STARVATION_HOLD_LABELS = [
+  "blocked",
+  "owner",
+  "needs-triage",
+  "ready-for-human",
+  "deferred",
+  "needs-elon",
+  "needs-redesign",
+  "tracking",
+  "status:\u7b49\u4f60\u6c7a\u5b9a",
+];
 const HEAD_RE = /\bhead=([0-9a-f]{7,40})\b/i;
 const REVIEW_FAIL_RE = /^Review:\s*FAIL\b/;
 const VERDICT_FAIL_RE = /^Verdict:\s*FAIL\b/;
 const CHECKS_PASS_RE = /^Checks:\s*PASS\b/;
 const SHIP_REFUSED_RE = /\bSHIP REFUSED\b/;
-const ALLOWED_FILES_REF_RE = /\ballowed\s+files\b/i;
-const ALLOWED_FILES_BOUNCE_RE = /(?:\b(?:outside|not\s+in|not\s+covered\s+by|missing\s+from|exceeds?|violat(?:es?|ed))\b[\s\S]{0,40}\ballowed\s+files\b|\ballowed\s+files\b[\s\S]{0,40}\b(?:bounce[sd]?|reject(?:ed|s)?|refuse[sd]?|block(?:ed|s)?|out\s+of\s+scope)\b)/i;
+const ALLOWED_FILES_BOUNCE_RE = /(?:\b(?:outside|not\s+in|not\s+covered\s+by|missing\s+from|exceeds?|violat(?:es?|ed)|omitted\s+from)\b[\s\S]{0,40}\ballowed\s+files\b|\ballowed\s+files\b[\s\S]{0,40}\b(?:bounce[sd]?|reject(?:ed|s)?|refuse[sd]?|block(?:ed|s)?|out\s+of\s+scope|missing|omits?|lacks?)\b)/i;
 const TEST_SEED_PATH_RE = /(?:^|[\s/`'"(])(?:tests?|specs?|seeds?|fixtures?)(?:\/|\b)|\.test\.|\.spec\.|_test\.|\btest_[A-Za-z0-9_]+/i;
-const MECHANICAL_REDESIGN_KILL_RE = /(?:\bredesign\s+due\b|\bmechanical\b[\s\S]{0,40}\bredesign\b[\s\S]{0,40}\b(?:kill(?:ed|s)?|stop(?:ped|s)?|refus(?:ed|es)?|clos(?:ed|es)?)\b|\b(?:kill(?:ed|s)?|stop(?:ped|s)?|abort(?:ed|s)?)\b[\s\S]{0,40}\b(?:mechanical|class:\s*mechanical)\b|\bclass:\s*design\b)/i;
+const MECHANICAL_REDESIGN_KILL_RE = /(?:\bredesign\s+due\b|\bneeds-redesign\b|\bkill(?:ed|s)?\b[\s\S]{0,40}\bredesign\b|\bmechanical\b[\s\S]{0,40}\bredesign\b[\s\S]{0,40}\b(?:kill(?:ed|s)?|stop(?:ped|s)?|refus(?:ed|es)?|clos(?:ed|es)?)\b|\b(?:kill(?:ed|s)?|stop(?:ped|s)?|abort(?:ed|s)?)\b[\s\S]{0,40}\b(?:mechanical|class:\s*mechanical)\b)/i;
 const BLOCKED_BY_LINE_RE = /^\s*(?:[-*]\s+)?blocked\s+by\b:?(?!\s+(?:red\s+gate|deploy)\b)(.*)$/i;
 const BLOCKED_BY_HEADING_RE = /^#{1,6}\s*blocked\s+by\b:?(.*)$/i;
 const ALLOWED_START_RE = /^(?:#{1,6}\s*allowed\s+files\b:?|\*\*allowed\s+files:?\*\*|allowed\s+files:)(.*)$/i;
@@ -183,15 +193,12 @@ export function commentDetectors(comments: { createdAt: string; body: string | n
         checksPassCounts.set(key, (checksPassCounts.get(key) ?? 0) + 1);
       }
     }
-    if (TEST_SEED_PATH_RE.test(body) && ((isFailOrRefuse && ALLOWED_FILES_REF_RE.test(body)) || ALLOWED_FILES_BOUNCE_RE.test(body))) {
+    const isPassOnly = /^(?:Review|Checks|Verdict):\s*PASS\b/.test(first) && !SHIP_REFUSED_RE.test(body);
+    if (!isPassOnly && TEST_SEED_PATH_RE.test(body) && ALLOWED_FILES_BOUNCE_RE.test(body)) {
       allowedFilesTestBounces += 1;
     }
-    const isKillComment = isFailOrRefuse || /\b(?:kill(?:ed)?|clos(?:ed|ing)|stop(?:ped)?|redesign\s+due)\b/i.test(body);
-    if (
-      isKillComment &&
-      MECHANICAL_REDESIGN_KILL_RE.test(body) &&
-      !( /^(?:Review|Checks|Verdict):\s*PASS\b/.test(first) && !SHIP_REFUSED_RE.test(body) )
-    ) {
+    const isKillComment = isFailOrRefuse || /\b(?:kill(?:ed)?|clos(?:ed|ing)|stop(?:ped)?|redesign\s+due|needs-redesign)\b/i.test(body);
+    if (!isPassOnly && isKillComment && MECHANICAL_REDESIGN_KILL_RE.test(body)) {
       mechanicalRedesignKills += 1;
     }
   }
@@ -404,7 +411,14 @@ export function computeMetrics(
   let starvationCount = 0;
   let starvationMaxWait: number | null = null;
   for (const p0 of openIssues) {
-    if (!hasLabel(p0.labels, "P0") || hasLabel(p0.labels, CLAIM_LABEL)) continue;
+    if (
+      !hasLabel(p0.labels, "P0") ||
+      !hasLabel(p0.labels, READY_LABEL) ||
+      hasLabel(p0.labels, CLAIM_LABEL) ||
+      STARVATION_HOLD_LABELS.some((lbl) => hasLabel(p0.labels, lbl))
+    ) {
+      continue;
+    }
     const p0Deps = dependents.get(p0.number)?.size ?? 0;
     if (p0Deps < 1) continue;
     const p0Paths = allowedByNum.get(p0.number) ?? [];
@@ -572,10 +586,18 @@ export function fetchData(repo: string, days: number): Data {
     "api", "graphql", "-f", `query=${PR_QUERY}`, "-f", `q=repo:${repo} is:pr is:merged merged:>=${since}`,
   ]) as { data: { search: { nodes: RawPr[] } } };
   const prs = res.data.search.nodes.filter((p) => p && p.number).map(toPr);
-  const issues = (gh([
+  type RawIssue = { number: number; createdAt: string; labels: { name: string }[]; state?: string; body?: string };
+  const monthIssues = gh([
     "issue", "list", "--repo", repo, "--state", "all", "--limit", "500",
     "--search", `created:>=${monthStart}`, "--json", "number,createdAt,labels,state,body",
-  ]) as { number: number; createdAt: string; labels: { name: string }[]; state?: string; body?: string }[]).map((i) => ({
+  ]) as RawIssue[];
+  const openIssues = gh([
+    "issue", "list", "--repo", repo, "--state", "open", "--limit", "500",
+    "--json", "number,createdAt,labels,state,body",
+  ]) as RawIssue[];
+  const issueByNum = new Map<number, RawIssue>();
+  for (const i of [...monthIssues, ...openIssues]) issueByNum.set(i.number, i);
+  const issues = [...issueByNum.values()].map((i) => ({
     number: i.number,
     createdAt: i.createdAt,
     labels: i.labels.map((l) => l.name),

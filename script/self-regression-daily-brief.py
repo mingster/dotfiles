@@ -74,10 +74,9 @@ OWNER_ONLY_RECEIPT_PATHS_RE = re.compile(
     r"script/lib/protected-paths\.sh\b|script/agent-hooks/guard\.sh\b|docs/intent(?:/|\b)|\.rules\b)",
     re.I,
 )
-ALLOWED_FILES_REF_RE = re.compile(r"\ballowed\s+files\b", re.I)
 ALLOWED_FILES_BOUNCE_RE = re.compile(
-    r"(?:\b(?:outside|not\s+in|not\s+covered\s+by|missing\s+from|exceeds?|violat(?:es?|ed))\b.{0,40}\ballowed\s+files\b|"
-    r"\ballowed\s+files\b.{0,40}\b(?:bounce[sd]?|reject(?:ed|s)?|refuse[sd]?|block(?:ed|s)?|out\s+of\s+scope)\b)",
+    r"(?:\b(?:outside|not\s+in|not\s+covered\s+by|missing\s+from|exceeds?|violat(?:es?|ed)|omitted\s+from)\b.{0,40}\ballowed\s+files\b|"
+    r"\ballowed\s+files\b.{0,40}\b(?:bounce[sd]?|reject(?:ed|s)?|refuse[sd]?|block(?:ed|s)?|out\s+of\s+scope|missing|omits?|lacks?)\b)",
     re.I | re.S,
 )
 TEST_SEED_PATH_RE = re.compile(
@@ -86,9 +85,10 @@ TEST_SEED_PATH_RE = re.compile(
 )
 MECHANICAL_REDESIGN_KILL_RE = re.compile(
     r"(?:\bredesign\s+due\b|"
+    r"\bneeds-redesign\b|"
+    r"\bkill(?:ed|s)?\b.{0,40}\bredesign\b|"
     r"\bmechanical\b.{0,40}\bredesign\b.{0,40}\b(?:kill(?:ed|s)?|stop(?:ped|s)?|refus(?:ed|es)?|clos(?:ed|es)?)\b|"
-    r"\b(?:kill(?:ed|s)?|stop(?:ped|s)?|abort(?:ed|s)?)\b.{0,40}\b(?:mechanical|class:\s*mechanical)\b|"
-    r"\bclass:\s*design\b)",
+    r"\b(?:kill(?:ed|s)?|stop(?:ped|s)?|abort(?:ed|s)?)\b.{0,40}\b(?:mechanical|class:\s*mechanical)\b)",
     re.I | re.S,
 )
 _BLOCKED_BY_FALLBACK_RE = re.compile(r"^\s*(?:[-*]\s+)?blocked\s+by\b:?(?!\s+(?:red\s+gate|deploy)\b)(.*)$", re.I)
@@ -136,6 +136,17 @@ WORKFLOW_STATE_LABELS = frozenset((
     "deferred",
     "needs-elon",
     "needs-redesign",
+    "status:\u7b49\u4f60\u6c7a\u5b9a",
+))
+STARVATION_HOLD_LABELS = frozenset((
+    "blocked",
+    "owner",
+    "needs-triage",
+    "ready-for-human",
+    "deferred",
+    "needs-elon",
+    "needs-redesign",
+    "tracking",
     "status:\u7b49\u4f60\u6c7a\u5b9a",
 ))
 _FW_CACHE = {}
@@ -306,12 +317,12 @@ def _gh_budget():
     return GH_BUDGET
 
 
-def gh_list(args, deadline, budget=GH_BUDGET):
+def gh_list(args, deadline, budget=GH_BUDGET, limit=LIST_LIMIT):
     timeout = min(CALL_TIMEOUT, deadline - time.monotonic())
     if timeout <= 0:
         raise RuntimeError(f"skipped, the {budget:g}s limit for gh was used up")
     try:
-        proc = subprocess.run(["gh", *args, "--limit", str(LIST_LIMIT)], capture_output=True, text=True,
+        proc = subprocess.run(["gh", *args, "--limit", str(limit)], capture_output=True, text=True,
                               timeout=timeout, check=False)
         if proc.returncode != 0:
             raise RuntimeError(((proc.stderr or proc.stdout).strip().splitlines() or [f"exit {proc.returncode}"])[-1])
@@ -507,14 +518,16 @@ def _analyze_pr_comments_detectors(comments, cutoff=None):
         if CHECKS_PASS_RE.match(first_line) and head_sha:
             norm_line = re.sub(r"\s+", " ", first_line.strip())
             checks_pass_counts[(head_sha.lower(), norm_line)] += 1
-        if not allowed_bounce and TEST_SEED_PATH_RE.search(body):
-            if (is_fail_or_refuse and ALLOWED_FILES_REF_RE.search(body)) or ALLOWED_FILES_BOUNCE_RE.search(body):
+        is_pass_only = bool(re.match(r"^(?:Review|Checks|Verdict):\s*PASS\b", first_line) and not SHIP_REFUSED_RE.search(body))
+        if not allowed_bounce and TEST_SEED_PATH_RE.search(body) and not is_pass_only:
+            if ALLOWED_FILES_BOUNCE_RE.search(body):
                 allowed_bounce = first_line[:140] or "allowed-files test/seed bounce"
-        if not mechanical_kill:
-            is_kill_comment = is_fail_or_refuse or bool(re.search(r"\b(?:kill(?:ed)?|clos(?:ed|ing)|stop(?:ped)?|redesign\s+due)\b", body, re.I))
+        if not mechanical_kill and not is_pass_only:
+            is_kill_comment = is_fail_or_refuse or bool(
+                re.search(r"\b(?:kill(?:ed)?|clos(?:ed|ing)|stop(?:ped)?|redesign\s+due|needs-redesign)\b", body, re.I)
+            )
             if is_kill_comment and MECHANICAL_REDESIGN_KILL_RE.search(body):
-                if not (re.match(r"^(?:Review|Checks|Verdict):\s*PASS\b", first_line) and not SHIP_REFUSED_RE.search(body)):
-                    mechanical_kill = first_line[:140] or "mechanical redesign kill"
+                mechanical_kill = first_line[:140] or "mechanical redesign kill"
     dup_by_sha = {}
     for (sha, _line), count in checks_pass_counts.items():
         if count >= DUPLICATE_CHECKS_PASS_MIN:
@@ -713,7 +726,12 @@ def detect_p0_overlap_starvation(open_issues_by_repo, open_prs_by_repo, now, fw=
 
     breaches = []
     for key, issue in issues_by_key.items():
-        if not _has_label(issue, "P0") or _has_label(issue, CLAIM_LABEL):
+        if (
+            not _has_label(issue, "P0")
+            or not _has_label(issue, READY_LABEL)
+            or _has_label(issue, CLAIM_LABEL)
+            or any(_has_label(issue, lbl) for lbl in STARVATION_HOLD_LABELS)
+        ):
             continue
         p0_deps = len(dependents.get(key) or ())
         if p0_deps < 1:
@@ -728,7 +746,9 @@ def detect_p0_overlap_starvation(open_issues_by_repo, open_prs_by_repo, now, fw=
         p0_url = issue.get("url") or ""
         worst = None
         for runner in runners:
-            if runner["repo"] == key[0] and runner["kind"] == "issue" and runner["number"] == key[1]:
+            if runner["repo"] != key[0]:
+                continue
+            if runner["kind"] == "issue" and runner["number"] == key[1]:
                 continue
             if p0_url and p0_url in runner["issue_urls"]:
                 continue
@@ -780,9 +800,20 @@ def read_github(repos, now, config=None, gh_budget=None, fast_bottleneck=False):
     for repo in repos:
         try:
             opened = gh_list(["issue", "list", "--repo", repo, "--state", "open", "--json", issue_fields], deadline, budget)
-            closed = [] if fast_bottleneck else gh_list(
-                ["issue", "list", "--repo", repo, "--state", "closed", "--search", f"closed:>={stamp}",
-                 "--json", issue_fields], deadline, budget)
+            if fast_bottleneck:
+                try:
+                    closed = gh_list(
+                        ["issue", "list", "--repo", repo, "--state", "closed", "--label", "P0",
+                         "--search", f"closed:>={stamp}", "--json", "number,title,url,labels"],
+                        deadline, budget, limit=50,
+                    )
+                except RuntimeError as exc:
+                    result.notes.append(f"gh: closed P0 issues in {repo} were not read ({exc}).")
+                    closed = []
+            else:
+                closed = gh_list(
+                    ["issue", "list", "--repo", repo, "--state", "closed", "--search", f"closed:>={stamp}",
+                     "--json", issue_fields], deadline, budget)
             merged = gh_list(["pr", "list", "--repo", repo, "--state", "merged", "--search", f"merged:>={stamp}",
                               "--json", "number,title,url,createdAt,mergedAt,labels,closingIssuesReferences"], deadline, budget)
         except RuntimeError as exc:
@@ -816,12 +847,6 @@ def read_github(repos, now, config=None, gh_budget=None, fast_bottleneck=False):
                 age_minutes = (now - created).total_seconds() / 60.0 if created is not None else None
                 if age_minutes is not None and age_minutes > 60.0:
                     result.open_prs_over_60m.append({**row, "repo": repo, "age_minutes": age_minutes})
-                if row.get("mergeable") != "CONFLICTING":
-                    is_p0 = _is_p0_pr(row, issue_labels_by_url)
-                    if age_minutes is not None and age_minutes <= AWAITING_CLOSE_MINUTES and not is_p0:
-                        result.awaiting_close_checked += 1
-                    else:
-                        open_candidates.append({**row, "repo": repo, "_age_minutes": age_minutes})
 
         ready_rows = []
         claimed_rows = []
@@ -846,12 +871,27 @@ def read_github(repos, now, config=None, gh_budget=None, fast_bottleneck=False):
         if LIST_LIMIT in (len(opened), len(closed), len(merged)):
             result.notes.append(f"gh: {repo} hit the {LIST_LIMIT} row limit, so its counts may be low.")
         for row in opened + closed:
-            if is_self_regression(row["title"]):
+            if is_self_regression(row.get("title") or ""):
                 issues[row["url"]] = {**row, "repo": repo}
         result.backlog += [issues[row["url"]] for row in opened if row["url"] in issues]
         repo_merged = [{**row, "repo": repo} for row in merged]
         pulls += repo_merged
         merged_by_repo[repo] = repo_merged
+
+    for repo, prs in open_prs_by_repo.items():
+        for row in prs:
+            if row.get("isDraft"):
+                continue
+            created = parse_time(row.get("createdAt"))
+            age_minutes = (now - created).total_seconds() / 60.0 if created is not None else None
+            is_p0 = _is_p0_pr(row, issue_labels_by_url)
+            if row.get("mergeable") == "CONFLICTING":
+                if is_p0:
+                    open_candidates.append({**row, "repo": repo, "_age_minutes": age_minutes})
+            elif age_minutes is not None and age_minutes <= AWAITING_CLOSE_MINUTES and not is_p0:
+                result.awaiting_close_checked += 1
+            else:
+                open_candidates.append({**row, "repo": repo, "_age_minutes": age_minutes})
 
     result.p0_overlap_starvation = detect_p0_overlap_starvation(
         open_issues_by_repo, open_prs_by_repo, now, fw=fw, config=config,
@@ -884,99 +924,112 @@ def read_github(repos, now, config=None, gh_budget=None, fast_bottleneck=False):
         for bucket in per_repo_samples:
             if idx < len(bucket):
                 merged_candidates.append(bucket[idx])
-    open_candidates.sort(key=lambda row: -(row["_age_minutes"] if row["_age_minutes"] is not None else -1.0))
+    open_candidates.sort(key=lambda row: (
+        not _is_p0_pr(row, issue_labels_by_url),
+        -(row["_age_minutes"] if row["_age_minutes"] is not None else -1.0),
+    ))
 
     comment_error = ""
     budget_hit = False
-    for idx, row in enumerate(merged_candidates):
-        if budget_hit:
-            result.stage_skipped += len(merged_candidates) - idx
-            break
-        try:
-            comments = gh_api_comments(row["repo"], row["number"], deadline, budget)
-        except _BudgetExhausted as exc:
-            comment_error = str(exc)
-            budget_hit = True
-            result.stage_skipped += len(merged_candidates) - idx
-            break
-        except RuntimeError as exc:
-            comment_error = str(exc)
-            result.stage_skipped += 1
-            continue
-        result.stage_sampled += 1
-        stages, had_checks_fail, had_verdict, had_verdict_bounce = _analyze_merged_pr_comments(row, comments)
-        if "open_to_review" in stages:
-            result.stage_open_to_review.append(stages["open_to_review"])
-        if "open_to_checks" in stages:
-            result.stage_open_to_checks.append(stages["open_to_checks"])
-        if "open_to_verdict" in stages:
-            result.stage_open_to_verdict.append(stages["open_to_verdict"])
-        if "last_gate_to_merge" in stages:
-            result.stage_last_gate_to_merge.append(stages["last_gate_to_merge"])
-        if had_checks_fail:
-            result.checks_fail_prs += 1
-        if had_verdict:
-            result.verdict_prs += 1
-        if had_verdict_bounce:
-            result.verdict_bounce_prs += 1
 
-        merged_at = parse_time(row.get("mergedAt"))
-        created_at = parse_time(row.get("createdAt"))
-        review_fails, dup_checks, allowed_bounce, mech_kill = _analyze_pr_comments_detectors(comments, cutoff=merged_at)
-        cycle_min = (merged_at - created_at).total_seconds() / 60.0 if (created_at is not None and merged_at is not None and merged_at >= created_at) else None
-        if _is_p0_pr(row, issue_labels_by_url):
-            if (cycle_min is not None and cycle_min > P0_CYCLE_TIME_LIMIT_MINUTES) or review_fails > P0_REVIEW_REWORK_LIMIT:
-                result.p0_cycle_breaches.append({
-                    **row,
-                    "state": "merged",
-                    "cycle_minutes": cycle_min,
-                    "review_fails": review_fails,
-                })
-        if dup_checks:
-            sha, count = dup_checks[0]
-            result.duplicate_head_checks.append({**row, "head_sha": sha, "count": count})
-        if allowed_bounce:
-            result.allowed_files_test_bounces.append({**row, "reason": allowed_bounce})
-        if mech_kill:
-            result.mechanical_redesign_kills.append({**row, "reason": mech_kill})
+    def _scan_merged():
+        nonlocal comment_error, budget_hit
+        for idx, row in enumerate(merged_candidates):
+            if budget_hit:
+                result.stage_skipped += len(merged_candidates) - idx
+                break
+            try:
+                comments = gh_api_comments(row["repo"], row["number"], deadline, budget)
+            except _BudgetExhausted as exc:
+                comment_error = str(exc)
+                budget_hit = True
+                result.stage_skipped += len(merged_candidates) - idx
+                break
+            except RuntimeError as exc:
+                comment_error = str(exc)
+                result.stage_skipped += 1
+                continue
+            result.stage_sampled += 1
+            stages, had_checks_fail, had_verdict, had_verdict_bounce = _analyze_merged_pr_comments(row, comments)
+            if "open_to_review" in stages:
+                result.stage_open_to_review.append(stages["open_to_review"])
+            if "open_to_checks" in stages:
+                result.stage_open_to_checks.append(stages["open_to_checks"])
+            if "open_to_verdict" in stages:
+                result.stage_open_to_verdict.append(stages["open_to_verdict"])
+            if "last_gate_to_merge" in stages:
+                result.stage_last_gate_to_merge.append(stages["last_gate_to_merge"])
+            if had_checks_fail:
+                result.checks_fail_prs += 1
+            if had_verdict:
+                result.verdict_prs += 1
+            if had_verdict_bounce:
+                result.verdict_bounce_prs += 1
 
-    for idx, row in enumerate(open_candidates):
-        if budget_hit:
-            result.awaiting_close_skipped += len(open_candidates) - idx
-            break
-        try:
-            comments = gh_api_comments(row["repo"], row["number"], deadline, budget)
-        except _BudgetExhausted as exc:
-            comment_error = str(exc)
-            budget_hit = True
-            result.awaiting_close_skipped += len(open_candidates) - idx
-            break
-        except RuntimeError as exc:
-            comment_error = str(exc)
-            result.awaiting_close_skipped += 1
-            continue
-        result.awaiting_close_checked += 1
-        idle_minutes = _open_pr_awaiting_close(row, comments, now)
-        if idle_minutes is not None:
-            result.open_prs_awaiting_close.append({**row, "idle_minutes": idle_minutes})
+            merged_at = parse_time(row.get("mergedAt"))
+            created_at = parse_time(row.get("createdAt"))
+            review_fails, dup_checks, allowed_bounce, mech_kill = _analyze_pr_comments_detectors(comments, cutoff=merged_at)
+            cycle_min = (merged_at - created_at).total_seconds() / 60.0 if (created_at is not None and merged_at is not None and merged_at >= created_at) else None
+            if _is_p0_pr(row, issue_labels_by_url):
+                if (cycle_min is not None and cycle_min > P0_CYCLE_TIME_LIMIT_MINUTES) or review_fails > P0_REVIEW_REWORK_LIMIT:
+                    result.p0_cycle_breaches.append({
+                        **row,
+                        "state": "merged",
+                        "cycle_minutes": cycle_min,
+                        "review_fails": review_fails,
+                    })
+            if dup_checks:
+                sha, count = dup_checks[0]
+                result.duplicate_head_checks.append({**row, "head_sha": sha, "count": count})
+            if allowed_bounce:
+                result.allowed_files_test_bounces.append({**row, "reason": allowed_bounce})
+            if mech_kill:
+                result.mechanical_redesign_kills.append({**row, "reason": mech_kill})
 
-        review_fails, dup_checks, allowed_bounce, mech_kill = _analyze_pr_comments_detectors(comments)
-        age_min = row.get("_age_minutes")
-        if _is_p0_pr(row, issue_labels_by_url):
-            if (age_min is not None and age_min > P0_CYCLE_TIME_LIMIT_MINUTES) or review_fails > P0_REVIEW_REWORK_LIMIT:
-                result.p0_cycle_breaches.append({
-                    **row,
-                    "state": "open",
-                    "cycle_minutes": age_min,
-                    "review_fails": review_fails,
-                })
-        if dup_checks:
-            sha, count = dup_checks[0]
-            result.duplicate_head_checks.append({**row, "head_sha": sha, "count": count})
-        if allowed_bounce:
-            result.allowed_files_test_bounces.append({**row, "reason": allowed_bounce})
-        if mech_kill:
-            result.mechanical_redesign_kills.append({**row, "reason": mech_kill})
+    def _scan_open():
+        nonlocal comment_error, budget_hit
+        for idx, row in enumerate(open_candidates):
+            if budget_hit:
+                result.awaiting_close_skipped += len(open_candidates) - idx
+                break
+            try:
+                comments = gh_api_comments(row["repo"], row["number"], deadline, budget)
+            except _BudgetExhausted as exc:
+                comment_error = str(exc)
+                budget_hit = True
+                result.awaiting_close_skipped += len(open_candidates) - idx
+                break
+            except RuntimeError as exc:
+                comment_error = str(exc)
+                result.awaiting_close_skipped += 1
+                continue
+            result.awaiting_close_checked += 1
+            if row.get("mergeable") != "CONFLICTING":
+                idle_minutes = _open_pr_awaiting_close(row, comments, now)
+                if idle_minutes is not None:
+                    result.open_prs_awaiting_close.append({**row, "idle_minutes": idle_minutes})
+
+            review_fails, dup_checks, allowed_bounce, mech_kill = _analyze_pr_comments_detectors(comments)
+            age_min = row.get("_age_minutes")
+            if _is_p0_pr(row, issue_labels_by_url):
+                if (age_min is not None and age_min > P0_CYCLE_TIME_LIMIT_MINUTES) or review_fails > P0_REVIEW_REWORK_LIMIT:
+                    result.p0_cycle_breaches.append({
+                        **row,
+                        "state": "open",
+                        "cycle_minutes": age_min,
+                        "review_fails": review_fails,
+                    })
+            if dup_checks:
+                sha, count = dup_checks[0]
+                result.duplicate_head_checks.append({**row, "head_sha": sha, "count": count})
+            if allowed_bounce:
+                result.allowed_files_test_bounces.append({**row, "reason": allowed_bounce})
+            if mech_kill:
+                result.mechanical_redesign_kills.append({**row, "reason": mech_kill})
+
+    # Inspect live open PRs before merged PRs under the tight bottleneck budget.
+    for scan in ((_scan_open, _scan_merged) if fast_bottleneck else (_scan_merged, _scan_open)):
+        scan()
 
     result.open_prs_awaiting_close.sort(key=lambda row: -row["idle_minutes"])
     total_comment_skipped = result.stage_skipped + result.awaiting_close_skipped
@@ -1499,6 +1552,11 @@ def run_bottleneck_check(args, now):
     github = read_github(repos, now, config=config, gh_budget=budget, fast_bottleneck=True)
     items = collect_actionable_bottlenecks(audit, github)
     if not items:
+        if not audit_text.strip() and github.read == 0 and github.notes:
+            print("bottlenecks=unknown escalation=none")
+            for note in github.notes:
+                print(f"self-regression-daily-brief: {note}", file=sys.stderr)
+            return 0
         print("bottlenecks=0 escalation=none")
         return 0
     state_path = pathlib.Path(args.state_file) if args.state_file else default_alert_state_path()

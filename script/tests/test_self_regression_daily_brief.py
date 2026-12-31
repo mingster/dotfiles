@@ -878,7 +878,7 @@ class DailyBriefTest(unittest.TestCase):
                     {"created_at": mins_ago(50), "body": f"Review: FAIL head={sha_other} model=opus\nFix second case"},
                 ],
                 "mingster/dotfiles#203": [
-                    {"created_at": mins_ago(45), "body": f"Review: FAIL head={sha_dup} model=opus\nMinor fix"},
+                    {"created_at": mins_ago(45), "body": f"Review: FAIL head={sha_dup} model=gemini-4-neon-high\nClass: design agent=antigravity\nAllowed files are fine. Fix the tests."},
                     {"created_at": mins_ago(40), "body": f"Review: PASS head={sha_other} model=opus"},
                 ],
                 "mingster/dotfiles#204": [
@@ -1043,6 +1043,167 @@ class DailyBriefTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(summary.read_text().strip(), "bottlenecks=0 escalation=none")
         self.assertIn("team-audit-bottleneck bottlenecks=0 escalation=none", log.read_text())
+
+    def test_needs_redesign_triggers_mechanical_redesign_kills(self):
+        mins_ago = lambda m: (NOW - dt.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        sha = "d" * 40
+        self.github({
+            "mingster/dotfiles": {
+                "pr merged": [
+                    {"number": 401, "title": "fix: redesign kill", "url": "https://example.test/pull/401",
+                     "createdAt": mins_ago(60), "mergedAt": mins_ago(30), "labels": [{"name": "P2"}],
+                     "closingIssuesReferences": []},
+                    {"number": 402, "title": "fix: normal design class fail", "url": "https://example.test/pull/402",
+                     "createdAt": mins_ago(60), "mergedAt": mins_ago(30), "labels": [{"name": "P2"}],
+                     "closingIssuesReferences": []},
+                ],
+            },
+            "comments": {
+                "mingster/dotfiles#401": [
+                    {"created_at": mins_ago(45), "body": f"Review: FAIL head={sha} model=gemini-4-neon-high\nClass: design agent=antigravity\nEscalated to needs-redesign after repeated failures"},
+                ],
+                "mingster/dotfiles#402": [
+                    {"created_at": mins_ago(45), "body": f"Review: FAIL head={sha} model=gemini-4-neon-high\nClass: design agent=antigravity\nAllowed files are fine. Fix tests in script/foo.py."},
+                ],
+            },
+        })
+        cap = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
+        self.assertIn("mechanical_redesign_kills=1", cap)
+        self.assertIn("allowed_files_test_bounces=0", cap)
+        self.assertIn("pull/401", cap)
+        self.assertNotIn("pull/402", cap)
+
+    def test_starvation_ignores_cross_repo_overlap_and_hold_labels(self):
+        mins_ago = lambda m: (NOW - dt.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.configure({
+            "runs": [{"id": "run_1", "terminal": "term_1"}],
+            "pr_watch": {"repos": ["example-org/repo-a", "example-org/repo-b"]},
+        })
+        self.github({
+            "example-org/repo-a": {
+                "issue open": [
+                    # Ready P0 in repo-a with 1 dependent and common relative paths
+                    {"number": 10, "title": "P0 in repo A", "url": "https://example.test/a/i/10",
+                     "createdAt": mins_ago(50), "labels": [{"name": "P0"}, {"name": "ready-for-agent"}],
+                     "body": "## Allowed files\n- README.md\n- package.json\n- script/\n"},
+                    {"number": 11, "title": "Dep in repo A", "url": "https://example.test/a/i/11",
+                     "createdAt": mins_ago(45), "labels": [{"name": "P1"}], "body": "Blocked by: #10\n"},
+                    # Hold-labeled P0s in repo-a sharing hold/blocked.py with claimed leaf in repo-a
+                    {"number": 20, "title": "Blocked P0", "url": "https://example.test/a/i/20",
+                     "createdAt": mins_ago(50), "labels": [{"name": "P0"}, {"name": "ready-for-agent"}, {"name": "blocked"}],
+                     "body": "## Allowed files\n- hold/blocked.py\n"},
+                    {"number": 21, "title": "Dep on 20", "url": "https://example.test/a/i/21",
+                     "createdAt": mins_ago(45), "labels": [{"name": "P1"}], "body": "Blocked by: #20\n"},
+                    {"number": 22, "title": "Owner P0", "url": "https://example.test/a/i/22",
+                     "createdAt": mins_ago(50), "labels": [{"name": "P0"}, {"name": "owner"}],
+                     "body": "## Allowed files\n- hold/blocked.py\n"},
+                    {"number": 23, "title": "Dep on 22", "url": "https://example.test/a/i/23",
+                     "createdAt": mins_ago(45), "labels": [{"name": "P1"}], "body": "Blocked by: #22\n"},
+                    {"number": 24, "title": "Triage P0", "url": "https://example.test/a/i/24",
+                     "createdAt": mins_ago(50), "labels": [{"name": "P0"}, {"name": "ready-for-agent"}, {"name": "needs-triage"}],
+                     "body": "## Allowed files\n- hold/blocked.py\n"},
+                    {"number": 25, "title": "Dep on 24", "url": "https://example.test/a/i/25",
+                     "createdAt": mins_ago(45), "labels": [{"name": "P1"}], "body": "Blocked by: #24\n"},
+                    {"number": 26, "title": "Leaf in repo A", "url": "https://example.test/a/i/26",
+                     "createdAt": mins_ago(40), "labels": [{"name": "P2"}, {"name": "status:\u9032\u884c\u4e2d"}],
+                     "body": "## Allowed files\n- hold/blocked.py\n"},
+                ],
+            },
+            "example-org/repo-b": {
+                "issue open": [
+                    # Claimed issue in repo-b with identical relative paths
+                    {"number": 50, "title": "Leaf in repo B", "url": "https://example.test/b/i/50",
+                     "createdAt": mins_ago(40), "labels": [{"name": "P2"}, {"name": "status:\u9032\u884c\u4e2d"}],
+                     "body": "## Allowed files\n- README.md\n- package.json\n- script/\n"},
+                ],
+                "pr open": [
+                    # Open PR in repo-b with identical relative paths
+                    {"number": 60, "title": "PR in repo B", "url": "https://example.test/b/pull/60",
+                     "createdAt": mins_ago(40), "isDraft": False, "mergeable": "MERGEABLE",
+                     "files": [{"path": "README.md"}, {"path": "script/main.py"}]},
+                ],
+            },
+        })
+        cap = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
+        self.assertIn("p0_overlap_downstream_starvation=0", cap)
+
+    def test_bottleneck_check_reads_closed_p0_issue_labels_conflicting_open_and_open_first_order(self):
+        mins_ago = lambda m: (NOW - dt.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        gh_log = self.home / "bc-gh.log"
+        self.github({
+            "mingster/dotfiles": {
+                "issue closed": [
+                    {"number": 700, "title": "P0 bug", "url": "https://example.test/i/700",
+                     "labels": [{"name": "P0"}]},
+                ],
+                "pr merged": [
+                    # No P0 label on PR itself; P0 lives on closing issue #700
+                    {"number": 701, "title": "fix: close p0 issue", "url": "https://example.test/pull/701",
+                     "createdAt": mins_ago(90), "mergedAt": mins_ago(40), "labels": [],
+                     "closingIssuesReferences": [{"url": "https://example.test/i/700"}]},
+                ],
+                "pr open": [
+                    # Conflicting open P0 PR stuck >30m
+                    {"number": 702, "title": "fix: conflicting p0", "url": "https://example.test/pull/702",
+                     "headRefName": "dev/702", "mergeable": "CONFLICTING", "createdAt": mins_ago(45),
+                     "isDraft": False, "labels": [{"name": "P0"}], "closingIssuesReferences": []},
+                ],
+            },
+            "comments": {
+                "mingster/dotfiles#701": [],
+                "mingster/dotfiles#702": [],
+            },
+        })
+        state_path = self.home / "alerts.json"
+        out = self._run_bottleneck_check(NOW, state_path, FAKE_GH_LOG=str(gh_log))
+        self.assertEqual(out, "bottlenecks=2 new=2 escalation=sent")
+        call = json.loads(self.call.read_text())
+        option = dict(zip(call[2::2], call[3::2]))
+        self.assertIn("mingster/dotfiles#701", option["--body"])
+        self.assertIn("mingster/dotfiles#702", option["--body"])
+
+        gh_lines = gh_log.read_text().splitlines()
+        closed_cmd = [line for line in gh_lines if "issue list" in line and "--repo mingster/dotfiles" in line and "--state closed" in line]
+        self.assertEqual(len(closed_cmd), 1)
+        self.assertIn("--label P0", closed_cmd[0])
+        self.assertIn("--limit 50", closed_cmd[0])
+
+        api_calls = [line for line in gh_lines if line.startswith("api ")]
+        self.assertEqual(len(api_calls), 2)
+        self.assertIn("/issues/702/comments", api_calls[0])
+        self.assertIn("/issues/701/comments", api_calls[1])
+
+    def test_bottleneck_check_total_gh_failure_reports_unknown(self):
+        self.github({"fail": ["mingster/dotfiles", "example-org/app"]})
+        state_path = self.home / "alerts.json"
+        out = self._run_bottleneck_check(NOW, state_path)
+        self.assertEqual(out, "bottlenecks=unknown escalation=none")
+        self.assertFalse(self.call.exists())
+        self.assertFalse(state_path.exists())
+
+        tree = self.home / "dotfiles-bc-fail"
+        (tree / "script").mkdir(parents=True)
+        self.executable(tree / "script/team-audit.sh", "#!/usr/bin/env bash\nexit 99\n")
+        (tree / "script/self-regression-daily-brief.py").symlink_to(SCRIPT)
+        summary, log = self.home / "bc-fail-summary.txt", self.home / "bc-fail.log"
+        proc = subprocess.run(
+            ["bash", str(PRECHECK), "--bottleneck-check"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={
+                **self.env,
+                "DOTFILES": str(tree),
+                "TEAM_AUDIT_DAILY_LOG": str(log),
+                "AUTOMATION_TRACE_SUMMARY_FILE": str(summary),
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(summary.read_text().strip(), "bottlenecks=unknown escalation=none")
+        log_text = log.read_text()
+        self.assertIn("team-audit-bottleneck bottlenecks=unknown escalation=none", log_text)
+        self.assertIn("HTTP 401: Bad credentials", log_text)
+        self.assertNotIn("bottlenecks=0", log_text)
 
 
 if __name__ == "__main__":
