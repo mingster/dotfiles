@@ -49,6 +49,10 @@ case " \$* " in
       printf '%s\n' '{"ok":true,"result":{"tasks":[{"id":"task_h1","status":"dispatched","title":"hand start","spec":"Refs acme/app#1810\n"},{"id":"task_h2","status":"dispatched","title":""}]}}'
       exit 0
     fi
+    if [ -n "\${DUP_PM:-}" ]; then
+      printf '%s\n' '{"ok":true,"result":{"tasks":[{"id":"task_pm","status":"dispatched","task_title":"#1900|architect-pm","spec":"Refs acme/app#1900\nPR #1905\n"},{"id":"task_sweep","status":"dispatched","task_title":"#0|architect-pm","spec":"## Issues\n- #1910\n"}]}}'
+      exit 0
+    fi
     if [ -n "\${DUP_SIB:-}" ]; then
       printf '%s\n' '{"ok":true,"result":{"tasks":[{"id":"task_s","status":"dispatched","task_title":"#1749|fullstack-dev","spec":"Refs acme/app#1745\n"},{"id":"task_sec","status":"dispatched","task_title":"#1850|fullstack-dev|bundle","spec":"Refs acme/app#1850\n## Issues\n- #1851\n## Notes\n#1852 is only mentioned here\n## Issues: #1860\n"}]}}'
       exit 0
@@ -62,6 +66,14 @@ case " \$* " in
     fi
     if [ -n "\${DUP_HAND:-}" ]; then
       printf '%s\n' '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_hand1","taskId":"task_h1","state":"ready","liveness":"live","terminalState":"active","workspace":"ws_1::/workspaces/app/hand"},{"dispatchId":"ctx_hand2","taskId":"task_h2","state":"ready","liveness":"live","terminalState":"active","workspace":"ws_2::/workspaces/app/b1820"}]}}'
+      exit 0
+    fi
+    if [ "\${DUP_PM:-}" = done ]; then
+      printf '%s\n' '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_pm1","taskId":"task_pm","dispatchStatus":"completed","liveness":"live","terminalState":"active"}]}}'
+      exit 0
+    fi
+    if [ -n "\${DUP_PM:-}" ]; then
+      printf '%s\n' '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_pm1","taskId":"task_pm","state":"running","liveness":"live","terminalState":"active"},{"dispatchId":"ctx_sweep","taskId":"task_sweep","state":"running","liveness":"live","terminalState":"active"}]}}'
       exit 0
     fi
     if [ -n "\${DUP_SIB:-}" ]; then
@@ -144,6 +156,31 @@ DUP_SIB=1 sib_run "#1851|fullstack-dev" claude claude-sonnet-5-5-medium
 DUP_SIB=1 spec_refs_only 1860 "issues line 1860"
 DUP_SIB=1 sib_run "#1860|fullstack-dev" claude claude-sonnet-5-5-medium
 [ "$route_ec" = 2 ] && grep -Fq 'refused: acme/app#1860 already has live fullstack-dev worker ctx_sec1' "$tmp/route.err" && ok || bad "2104: a ## Issues: line number is refused (ec=$route_ec) $(cat "$tmp/route.err")"
+# #3417: a builder or rework start waits while architect-pm is still live for the same issue or a bundled one.
+DUP_PM=1 dup_run "#1900|fullstack-dev"
+[ "$route_ec" = 2 ] && grep -Fq 'refused: architect-pm is still live for #1900; wait for its Fix round before starting rework' "$tmp/route.err" \
+  && ok || bad "3417: a builder is refused while architect-pm is live on its issue (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -Fq 'ctx_pm1' "$tmp/route.err" && ok || bad "3417: the refusal names the live architect-pm dispatch ($(cat "$tmp/route.err"))"
+grep -q 'worker-start' "$tmp/orca-route.log" && bad "3417: a refused start must not reach worker-start" || ok
+DUP_PM=1 dup_run "#1900|fullstack-dev-strong" --route-override "test"
+[ "$route_ec" = 2 ] && ok || bad "3417: every builder role waits for architect-pm (ec=$route_ec) $(cat "$tmp/route.err")"
+printf 'Refs acme/app#1901\nIssues: #1901 #1900\n\n# bundle\n\n%s\n' "$dup_spec_saved" >"$spec_file"
+DUP_PM=1 sib_run "#1901|fullstack-dev" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 2 ] && grep -Fq 'architect-pm is still live for #1900' "$tmp/route.err" && ok || bad "3417: a bundle that covers the planned issue is refused (ec=$route_ec) $(cat "$tmp/route.err")"
+DUP_PM=done dup_run "#1900|fullstack-dev"
+[ "$route_ec" = 0 ] && ok || bad "3417: a finished architect-pm lets the builder start (ec=$route_ec) $(cat "$tmp/route.err")"
+DUP_PM=1 dup_run "#1902|fullstack-dev"
+[ "$route_ec" = 0 ] && ok || bad "3417: architect-pm on another issue does not block (ec=$route_ec) $(cat "$tmp/route.err")"
+DUP_PM=1 dup_run "#1910|fullstack-dev"
+[ "$route_ec" = 0 ] && ok || bad "3417: a #0 backlog sweep that lists the issue does not block (ec=$route_ec) $(cat "$tmp/route.err")"
+DUP_PM=1 dup_run "#1900|qa-sdet"
+[ "$route_ec" = 0 ] && ok || bad "3417: a verifier is not held by architect-pm (ec=$route_ec) $(cat "$tmp/route.err")"
+printf 'Refs other/repo#1900\n\n# other\n\n%s\n' "$dup_spec_saved" >"$spec_file"
+DUP_PM=1 sib_run "#1900|fullstack-dev" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 0 ] && ok || bad "3417: the same number in another repo starts (ec=$route_ec) $(cat "$tmp/route.err")"
+DUP_PM=1 dup_run "#1900|fullstack-dev" --allow-overlap "owner asked"
+[ "$route_ec" = 0 ] && grep -Fq 'allow-overlap: architect-pm is still live for #1900' "$tmp/route.err" \
+  && ok || bad "3417: --allow-overlap starts beside a live architect-pm and says so (ec=$route_ec) $(cat "$tmp/route.err")"
 # (d) an unreadable task list fails closed: FLEET_WATCH=1 exits 2 even with --allow-overlap; a hand start needs --allow-overlap.
 DUP_LIST_FAIL=1 FLEET_WATCH=1 dup_run "#1748|fullstack-dev"
 [ "$route_ec" = 2 ] && grep -q 'refused: cannot read the live task list' "$tmp/route.err" && ok || bad "1839d: fleet-watch start exits 2 on an unreadable list (ec=$route_ec) $(cat "$tmp/route.err")"

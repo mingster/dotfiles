@@ -916,5 +916,55 @@ class DenyMessagesNameRewrite(ProjectConfigGuardTest):
                 self.assertAllowed(command)
 
 
+class LiteralTypeCheckText(GuardTest):
+    """#3417: `tsc` and `typecheck` text that no shell runs is data; a direct type check still needs the gate."""
+    MEASURE = "heavy-gate.sh --measure"
+
+    def test_direct_type_checks_denied(self):
+        for command in ("bun run typecheck", "bunx tsc --noEmit", "bun run tsc", "tsc --noEmit", "npx tsc -p .",
+                        "cd web && bun run typecheck", 'bash -c "bun run typecheck"', 'echo "$(bunx tsc --noEmit)"'):
+            with self.subTest(command=command):
+                self.assertDenied(command, self.MEASURE)
+
+    def test_gated_type_checks_allowed(self):
+        for command in ("~/dotfiles/script/heavy-gate.sh --measure -- bun run typecheck",
+                        "~/dotfiles/script/heavy-gate.sh --measure -- bunx tsc --noEmit"):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_quoted_fixture_text_allowed(self):
+        for command in ("python3 -m unittest tests.test_x -k 'bun run typecheck'",
+                        'grep -n "bunx tsc --noEmit" tests/test_x.py',
+                        "python3 -c 'print(\"bunx tsc --noEmit\")'"):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_quoted_heredoc_read_by_an_interpreter_allowed(self):
+        for command in ("python3 - <<'PY'\ntsc = 'bunx tsc --noEmit'\nprint(tsc)\nPY",
+                        "python3 - <<'PY'\ncases = '''\nbunx tsc --noEmit\nbun run typecheck\n'''\nprint(cases)\nPY",
+                        "cd web && python3 - <<'PY'\ntsc = 1\nPY",
+                        "python3 fixtures.py <<'EOF' > ~/.cache/agent-team/tmp/out.txt\nbun run typecheck\nEOF",
+                        "node <<\"JS\"\nconst tsc = 'tsc --noEmit'\nJS"):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_heredoc_a_shell_could_run_still_denied(self):
+        for command in ("python3 - <<'PY'\nprint(1)\nPY\nbunx tsc --noEmit",
+                        "python3 - <<'PY'\nbunx tsc --noEmit\nPY\nbunx tsc --noEmit",
+                        "python3 - <<PY\nbunx tsc --noEmit\nPY",
+                        "python3 - <<'PY'\nbunx tsc --noEmit",
+                        "bash <<'EOF'\nbunx tsc --noEmit\nEOF",
+                        "python3 - <<'PY' | bash\nbunx tsc --noEmit\nPY",
+                        "cat <<'EOF' | bash\nbun run typecheck\nEOF",
+                        "ssh host python3 - <<'PY'\nbunx tsc --noEmit\nPY",
+                        "echo $(\npython3 - <<'PY'\nbunx tsc --noEmit\nPY\n)"):
+            with self.subTest(command=command):
+                self.assertDenied(command, self.MEASURE)
+
+    def test_interpreter_heredoc_that_starts_a_process_still_denied(self):
+        self.assertDenied("python3 - <<'PY'\nimport subprocess\nsubprocess.run(['bunx', 'tsc', '--noEmit'])\nPY",
+                          "starts a process")
+
+
 if __name__ == "__main__":
     unittest.main()
