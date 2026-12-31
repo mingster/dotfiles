@@ -30,6 +30,7 @@ class FakeGh:
         fail_on=None,
         bad_json_on=None,
         fail_issue_edit_numbers=None,
+        fail_issue_edit_calls=None,
     ):
         self.calls = []
         self.existing_labels = (
@@ -48,7 +49,9 @@ class FakeGh:
         self.fail_on = dict(fail_on or {})
         self.bad_json_on = dict(bad_json_on or {})
         self.fail_issue_edit_numbers = set(fail_issue_edit_numbers or ())
+        self.fail_issue_edit_calls = set(fail_issue_edit_calls or ())
         self._counts = {}
+        self._issue_edit_counts = {}
 
     def labels_for_issue(self, number):
         for row in self.issues:
@@ -98,9 +101,11 @@ class FakeGh:
             proc.stdout = json.dumps(self.prs)
         elif key == ('issue', 'edit'):
             num = int(args[2])
-            if num in self.fail_issue_edit_numbers:
+            edit_idx = self._issue_edit_counts.get(num, 0) + 1
+            self._issue_edit_counts[num] = edit_idx
+            if num in self.fail_issue_edit_numbers or (num, edit_idx) in self.fail_issue_edit_calls:
                 proc.returncode = 1
-                proc.stderr = 'simulated edit failure on #%d' % num
+                proc.stderr = 'simulated edit failure on #%d (call %d)' % (num, edit_idx)
                 return proc
             add = []
             remove = []
@@ -184,6 +189,7 @@ class Step3AndStep4Rules(unittest.TestCase):
             _issue(113, 'status:進行中', 'P1'),
             _issue(114, 'needs-triage', 'role:dev', 'P2'),
             _issue(115),
+            _issue(116, 'status:進行中', 'owner', 'P2'),
         ]
         fake = FakeGh(existing_labels=list(mig.ALL_LABELS), issues=issues)
         code, out, err, fake = run_main(['o/r', '--apply'], fake=fake)
@@ -212,6 +218,10 @@ class Step3AndStep4Rules(unittest.TestCase):
         self.assertEqual(fake.labels_for_issue(114), {'needs-triage', 'P2'})
         # Unlabeled issue gets needs-triage
         self.assertEqual(fake.labels_for_issue(115), {'needs-triage'})
+        # status:進行中 + owner (without status:等你決定) follows HEAL_PRECEDENCE and keeps status:進行中
+        self.assertEqual(fake.labels_for_issue(116), {'status:進行中', 'P2'})
+        # Temporary 2-step marker label is cleaned up after a successful run
+        self.assertNotIn('migrate:pending-owner', {e['name'] for e in fake.existing_labels})
 
         # Step 5: tracking replacing blocked is printed so blocker line moves to a child
         self.assertIn('#102: tracking replaces blocked', out)
@@ -234,6 +244,7 @@ class Step3AndStep4Rules(unittest.TestCase):
             _issue(209, 'bug', 'ready-for-agent'),
             _issue(210, 'hotfix', 'needs-triage'),
             _issue(211, 'incident'),
+            _issue(215, 'deferred', 'ready-for-agent', 'P2'),
             # Non-ambiguous bug/hotfix/incident with P label: keep P, drop old label
             _issue(212, 'bug', 'P2', 'ready-for-agent'),
             _issue(213, 'hotfix', 'P1', 'P3', 'needs-triage'),
@@ -245,12 +256,13 @@ class Step3AndStep4Rules(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(err, '')
 
-        # Issues 201..211 are printed with their issue numbers and choices, and untouched
+        # Issues 201..211 and 215 are printed with their issue numbers and choices, and untouched
         edited_nums = {int(c[2]) for c in fake.calls if c[:2] == ['issue', 'edit']}
-        for num in range(201, 212):
+        for num in list(range(201, 212)) + [215]:
             self.assertIn('#%d:' % num, out)
             self.assertNotIn(num, edited_nums)
             self.assertEqual(fake.labels_for_issue(num), before[num])
+        self.assertIn('#215: deferred with ready-for-agent:', out)
 
         # Specific choice text present
         self.assertIn('blocked with a date, or closed with status:ideas', out)
@@ -410,6 +422,41 @@ class DeleteOldAndFailurePaths(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('#702', err)
         self.assertEqual([c for c in fake.calls if c[:2] == ['label', 'delete']], [])
+
+    def test_two_step_move_second_edit_fails_then_rerun_recovers(self):
+        issues = [_issue(703, 'status:等你決定', 'P2')]
+        existing = list(mig.ALL_LABELS) + ['status:等你決定', 'role:dev']
+        # Step 1 (cron -> needs-triage + migrate:pending-owner) succeeds; step 2 (pm -> owner) fails.
+        fake = FakeGh(
+            existing_labels=existing,
+            issues=issues,
+            prs=[],
+            fail_issue_edit_calls={(703, 2)},
+        )
+        code1, _out1, err1, fake = run_main(['o/r', '--apply', '--delete-old'], fake=fake)
+        self.assertEqual(code1, 1)
+        self.assertIn('#703', err1)
+        self.assertIn('migrate:pending-owner', err1)
+        self.assertIn('rerun --apply', err1)
+        # No label deleted on failure, and marker stays on #703 so owner-wait status is not lost.
+        self.assertEqual([c for c in fake.calls if c[:2] == ['label', 'delete']], [])
+        self.assertEqual(fake.labels_for_issue(703), {'needs-triage', 'migrate:pending-owner', 'P2'})
+
+        # Rerun recovers #703 -> owner, cleans up the marker, and deletes unused retired labels.
+        fake.calls.clear()
+        code2, out2, err2, fake = run_main(['o/r', '--apply', '--delete-old'], fake=fake)
+        self.assertEqual(code2, 0, err2)
+        self.assertEqual(err2, '')
+        self.assertEqual(fake.labels_for_issue(703), {'owner', 'P2'})
+        deleted = {c[2] for c in fake.calls if c[:2] == ['label', 'delete']}
+        self.assertEqual(deleted, {'migrate:pending-owner', 'status:等你決定', 'role:dev'})
+        self.assertIn('done: 0 created, 1 relabeled, 2 deleted', out2)
+
+        # Third run is a complete no-op.
+        fake.calls.clear()
+        code3, _out3, err3, fake = run_main(['o/r', '--apply'], fake=fake)
+        self.assertEqual(code3, 0, err3)
+        self.assertEqual([c for c in fake.calls if c[:2] in (['issue', 'edit'], ['label', 'create'], ['label', 'delete'])], [])
 
     def test_delete_old_keeps_label_still_on_open_issue_and_exits_1(self):
         # Issue #801 has deferred alone (Step 4 -> unchanged), so deferred stays on open issue #801.

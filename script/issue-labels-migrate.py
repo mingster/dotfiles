@@ -121,6 +121,20 @@ RETIRED: Dict[str, Optional[str]] = {
 
 MIGRATE_REASON = 'board label migration (dotfiles#3390)'
 
+# Temporary marker labels kept across the first move of a 2-step transition so a failure on the
+# second move stays visible on GitHub and is recovered by the next --apply run.
+PENDING_MARKERS: Dict[str, str] = {
+    'owner': 'migrate:pending-owner',
+    'blocked': 'migrate:pending-blocked',
+    'tracking': 'migrate:pending-tracking',
+}
+MARKER_TO_STATE: Dict[str, str] = {marker: state for state, marker in PENDING_MARKERS.items()}
+MARKER_META: Dict[str, Tuple[str, str]] = {
+    'migrate:pending-owner': ('Migration in progress: move to owner; do not promote', 'e99695'),
+    'migrate:pending-blocked': ('Migration in progress: move to blocked; do not promote', 'e99695'),
+    'migrate:pending-tracking': ('Migration in progress: move to tracking; do not promote', 'cccccc'),
+}
+
 
 @dataclass(frozen=True)
 class IssueDecision:
@@ -218,69 +232,81 @@ def classify_issue(labels: Iterable[str]) -> IssueDecision:
 
     p_sources_present = [s for s in P_SOURCES if s in have]
     p_present = [p for p in PRIORITY if p in have]
-    if p_sources_present and not p_present:
-        manual.append('%s with no P label: PM picks P0/P1/P2/P3' % ', '.join(p_sources_present))
 
-    if 'needs-info' in have:
-        manual.append('needs-info: owner, or needs-triage if the PM can find out')
-
-    has_owner_signal = 'owner' in have or bool(have & set(OWNER_SOURCES))
-    has_tracking_signal = 'tracking' in have or bool(have & set(TRACKING_SOURCES))
-    has_blocked_signal = 'blocked' in have or bool(have & set(BLOCKED_SOURCES))
-    has_in_progress = 'status:進行中' in have
-    has_ready = 'ready-for-agent' in have
-    has_triage = 'needs-triage' in have
-
-    deferred_present = [s for s in DEFERRED_SOURCES if s in have]
-    has_other_state = (
-        has_owner_signal or has_tracking_signal or has_blocked_signal or has_in_progress or has_triage
-    )
-    if deferred_present and not has_other_state:
-        manual.append(
-            '%s with no other state: blocked with a date, or closed with status:ideas'
-            % ', '.join(deferred_present)
-        )
-
-    if 'ready-for-human' in have:
-        has_resolving = (
-            has_owner_signal or has_tracking_signal or has_blocked_signal or has_in_progress or has_ready
-        )
-        if not has_resolving:
-            if has_triage:
-                manual.append(
-                    'needs-triage with ready-for-human: owner if a question is posted, else needs-triage'
-                )
-            else:
-                manual.append(
-                    'ready-for-human alone: owner if a question is posted, else needs-triage'
-                )
-
-    if manual:
-        return IssueDecision(target_state=None, manual_choices=tuple(manual))
-
-    if has_owner_signal:
-        target_state = 'owner'
-    elif has_blocked_signal and 'ready-for-human' in have:
-        target_state = 'owner'
-    elif has_tracking_signal:
-        target_state = 'tracking'
-    elif has_in_progress:
-        target_state = 'status:進行中'
-    elif 'ready-for-human' in have:
-        target_state = 'owner'
-    elif has_blocked_signal:
-        target_state = 'blocked'
-    elif has_triage:
-        target_state = 'needs-triage'
-    elif has_ready:
-        if 'needs-elon' in have or 'needs-redesign' in have:
-            target_state = 'needs-triage'
-        else:
-            target_state = 'ready-for-agent'
+    # Recover an interrupted 2-step migration marked during step 1.
+    pending_markers_present = [m for m in MARKER_TO_STATE if m in have]
+    if pending_markers_present:
+        target_state = MARKER_TO_STATE[pending_markers_present[0]]
+        blocker_to_child = target_state == 'tracking' and 'blocked' in have
     else:
-        target_state = 'needs-triage'
+        if p_sources_present and not p_present:
+            manual.append('%s with no P label: PM picks P0/P1/P2/P3' % ', '.join(p_sources_present))
 
-    blocker_to_child = target_state == 'tracking' and 'blocked' in have
+        if 'needs-info' in have:
+            manual.append('needs-info: owner, or needs-triage if the PM can find out')
+
+        has_owner_signal = 'owner' in have or bool(have & set(OWNER_SOURCES))
+        has_tracking_signal = 'tracking' in have or bool(have & set(TRACKING_SOURCES))
+        has_blocked_signal = 'blocked' in have or bool(have & set(BLOCKED_SOURCES))
+        has_in_progress = 'status:進行中' in have
+        has_ready = 'ready-for-agent' in have
+        has_triage = 'needs-triage' in have
+
+        deferred_present = [s for s in DEFERRED_SOURCES if s in have]
+        has_other_state = (
+            has_owner_signal or has_tracking_signal or has_blocked_signal or has_in_progress or has_triage
+        )
+        if deferred_present and not has_other_state:
+            qualifier = 'with ready-for-agent' if has_ready else 'with no other state'
+            manual.append(
+                '%s %s: blocked with a date, or closed with status:ideas'
+                % (', '.join(deferred_present), qualifier)
+            )
+
+        if 'ready-for-human' in have:
+            has_resolving = (
+                has_owner_signal or has_tracking_signal or has_blocked_signal or has_in_progress or has_ready
+            )
+            if not has_resolving:
+                if has_triage:
+                    manual.append(
+                        'needs-triage with ready-for-human: owner if a question is posted, else needs-triage'
+                    )
+                else:
+                    manual.append(
+                        'ready-for-human alone: owner if a question is posted, else needs-triage'
+                    )
+
+        if manual:
+            return IssueDecision(target_state=None, manual_choices=tuple(manual))
+
+        if 'status:等你決定' in have:
+            target_state = 'owner'
+        elif has_blocked_signal and 'ready-for-human' in have:
+            target_state = 'owner'
+        elif has_tracking_signal and not has_owner_signal:
+            target_state = 'tracking'
+        elif has_in_progress:
+            target_state = 'status:進行中'
+        elif has_owner_signal:
+            target_state = 'owner'
+        elif has_tracking_signal:
+            target_state = 'tracking'
+        elif 'ready-for-human' in have:
+            target_state = 'owner'
+        elif has_blocked_signal:
+            target_state = 'blocked'
+        elif has_triage:
+            target_state = 'needs-triage'
+        elif has_ready:
+            if 'needs-elon' in have or 'needs-redesign' in have:
+                target_state = 'needs-triage'
+            else:
+                target_state = 'ready-for-agent'
+        else:
+            target_state = 'needs-triage'
+
+        blocker_to_child = target_state == 'tracking' and 'blocked' in have
 
     managed = set(STATES) | set(issue_state.RETIRED_BOARD_LABELS)
     extra_add: Set[str] = set()
@@ -293,7 +319,7 @@ def classify_issue(labels: Iterable[str]) -> IssueDecision:
             extra_remove.add(name)
             if replacement and replacement not in have:
                 extra_add.add(replacement)
-        elif name in RETIRED or name == 'needs-redesign':
+        elif name in RETIRED or name == 'needs-redesign' or name in MARKER_TO_STATE:
             extra_remove.add(name)
 
     if len(p_present) > 1:
@@ -348,18 +374,23 @@ def plan_moves(current_labels: Iterable[str], decision: IssueDecision) -> List[P
             return [PlannedMove(actor=actor, to_state=target, add_labels=extra_add, remove_labels=extra_remove)]
 
     if target != 'needs-triage':
+        marker = PENDING_MARKERS.get(target)
         for actor1 in ('pm', 'cron'):
             ok1, _note1 = issue_state.check_transition(cur, 'needs-triage', actor1)
             if not ok1:
                 continue
+            step1_add = (marker,) if (marker and marker not in cur) else ()
             step1_rm = tuple(h for h in issue_state.old_holds_on(cur) if h in extra_remove) if actor1 == 'pm' else ()
-            mid, _a1, _r1 = _apply_planned_edit(cur, 'needs-triage', (), step1_rm)
-            rem_remove = tuple(lbl for lbl in extra_remove if lbl not in step1_rm)
+            mid, _a1, _r1 = _apply_planned_edit(cur, 'needs-triage', step1_add, step1_rm)
+            rem_remove_set = {lbl for lbl in extra_remove if lbl not in step1_rm}
+            if marker:
+                rem_remove_set.add(marker)
+            rem_remove = tuple(sorted(rem_remove_set))
             for actor2 in ('pm', 'cron'):
                 ok2, _note2 = issue_state.check_transition(mid, target, actor2)
                 if ok2:
                     return [
-                        PlannedMove(actor=actor1, to_state='needs-triage', add_labels=(), remove_labels=step1_rm),
+                        PlannedMove(actor=actor1, to_state='needs-triage', add_labels=step1_add, remove_labels=step1_rm),
                         PlannedMove(actor=actor2, to_state=target, add_labels=extra_add, remove_labels=rem_remove),
                     ]
 
@@ -424,6 +455,16 @@ def _format_refs(kind: str, nums: List[int]) -> str:
     return 'open %s %s' % (label, ', '.join('#%d' % n for n in nums))
 
 
+def _half_done_note(number: int, prev_step: Optional[PlannedMove], apply: bool) -> str:
+    if not apply or prev_step is None:
+        return ''
+    markers = [m for m in prev_step.add_labels if m in MARKER_TO_STATE]
+    marker_note = (' with marker %s' % ', '.join(markers)) if markers else ''
+    return ' (step 1 already moved #%d to %s%s; rerun --apply to finish)' % (
+        number, prev_step.to_state, marker_note
+    )
+
+
 def _execute_moves(
     repo: str,
     changes: Iterable[PlannedChange],
@@ -436,6 +477,7 @@ def _execute_moves(
     for change in changes:
         cur = set(change.current)
         issue_ok = True
+        prev_step: Optional[PlannedMove] = None
         for step in change.moves:
             try:
                 res = issue_state.move_issue(
@@ -451,9 +493,10 @@ def _execute_moves(
                     run=run,
                 )
             except (issue_state.IssueStateUsageError, issue_state.IssueReadError) as exc:
+                suffix = _half_done_note(change.number, prev_step, apply)
                 print(
-                    'issue-labels-migrate: #%d move to %s (%s) failed: %s'
-                    % (change.number, step.to_state, step.actor, exc),
+                    'issue-labels-migrate: #%d move to %s (%s) failed: %s%s'
+                    % (change.number, step.to_state, step.actor, exc, suffix),
                     file=sys.stderr,
                 )
                 had_error = True
@@ -461,15 +504,17 @@ def _execute_moves(
                 break
             if res.exit_code != 0:
                 kind = 'refused' if res.refused else 'failed'
+                suffix = _half_done_note(change.number, prev_step, apply)
                 print(
-                    'issue-labels-migrate: #%d move to %s (%s) %s: %s'
-                    % (change.number, step.to_state, step.actor, kind, res.message),
+                    'issue-labels-migrate: #%d move to %s (%s) %s: %s%s'
+                    % (change.number, step.to_state, step.actor, kind, res.message, suffix),
                     file=sys.stderr,
                 )
                 had_error = True
                 issue_ok = False
                 break
             cur = (cur | set(res.to_add)) - set(res.to_remove)
+            prev_step = step
         if issue_ok:
             relabeled += 1
     return relabeled, had_error
@@ -549,10 +594,23 @@ def main(argv: Optional[List[str]] = None, run: Callable[..., Any] = subprocess.
         _count, had_dry_error = _execute_moves(args.repo, migration.changes, apply=False, run=run)
         return 1 if had_dry_error else 0
 
+    needed_markers = sorted({
+        lbl
+        for change in migration.changes
+        for step in change.moves
+        for lbl in step.add_labels
+        if lbl in MARKER_TO_STATE
+    })
+    markers_to_create = [m for m in needed_markers if m not in existing]
+    markers_present = sorted({m for m in MARKER_TO_STATE if m in existing} | set(needed_markers))
+
     try:
         for name in to_create:
             description, color = ALL_LABELS[name]
             gh(['label', 'create', name, '--repo', args.repo, '--description', description, '--color', color], run)
+        for marker in markers_to_create:
+            description, color = MARKER_META[marker]
+            gh(['label', 'create', marker, '--repo', args.repo, '--description', description, '--color', color], run)
     except RuntimeError as exc:
         print('issue-labels-migrate: %s' % exc, file=sys.stderr)
         return 1
@@ -563,39 +621,45 @@ def main(argv: Optional[List[str]] = None, run: Callable[..., Any] = subprocess.
 
     deleted = 0
     kept: List[str] = []
-    if args.delete_old:
+    if markers_present or args.delete_old:
         try:
             live_issues = _parse_item_list(gh(
                 ['issue', 'list', '--repo', args.repo, '--state', 'open', '--limit', '1000',
                  '--json', 'number,labels'], run
             ), 'open issues')
-            live_prs = _parse_item_list(gh(
-                ['pr', 'list', '--repo', args.repo, '--state', 'open', '--limit', '1000',
-                 '--json', 'number,labels'], run
-            ), 'open PRs')
+            live_prs: List[Dict[str, Any]] = []
+            if args.delete_old:
+                live_prs = _parse_item_list(gh(
+                    ['pr', 'list', '--repo', args.repo, '--state', 'open', '--limit', '1000',
+                     '--json', 'number,labels'], run
+                ), 'open PRs')
         except RuntimeError as exc:
             print('issue-labels-migrate: %s' % exc, file=sys.stderr)
             return 1
 
         issue_usage = _index_label_usage(live_issues)
-        pr_usage = _index_label_usage(live_prs)
+        pr_usage = _index_label_usage(live_prs) if args.delete_old else {}
 
         try:
-            for name in old_present:
-                reasons: List[str] = []
-                if name in issue_usage:
-                    reasons.append(_format_refs('issue', issue_usage[name]))
-                if name in pr_usage:
-                    reasons.append(_format_refs('PR', pr_usage[name]))
-                if reasons:
-                    print(
-                        'issue-labels-migrate: keep %s: still on %s' % (name, '; '.join(reasons)),
-                        file=sys.stderr,
-                    )
-                    kept.append(name)
-                    continue
-                gh(['label', 'delete', name, '--repo', args.repo, '--yes'], run)
-                deleted += 1
+            for marker in markers_present:
+                if marker not in issue_usage:
+                    gh(['label', 'delete', marker, '--repo', args.repo, '--yes'], run)
+            if args.delete_old:
+                for name in old_present:
+                    reasons: List[str] = []
+                    if name in issue_usage:
+                        reasons.append(_format_refs('issue', issue_usage[name]))
+                    if name in pr_usage:
+                        reasons.append(_format_refs('PR', pr_usage[name]))
+                    if reasons:
+                        print(
+                            'issue-labels-migrate: keep %s: still on %s' % (name, '; '.join(reasons)),
+                            file=sys.stderr,
+                        )
+                        kept.append(name)
+                        continue
+                    gh(['label', 'delete', name, '--repo', args.repo, '--yes'], run)
+                    deleted += 1
         except RuntimeError as exc:
             print('issue-labels-migrate: %s' % exc, file=sys.stderr)
             return 1
