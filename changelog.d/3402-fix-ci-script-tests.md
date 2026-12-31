@@ -1,0 +1,1 @@
+- Fix `script/check-issue-overlap.test.sh` extraction of `worker_liveness_py`, `fleet_worker_pages`, and `live_issue_numbers`, and update `case11` usage-gate expected test count from 9 to 11 in `script/tests/select-changed-script-tests.test.sh` (#3402).
