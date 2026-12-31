@@ -12,6 +12,7 @@ PR_BODY_RULE = """Before `gh pr create`, or `gh pr edit` with a new body, run bo
 """
 
 MUGGLE_ROLES = frozenset({'muggle'})
+READ_ONLY_ROLES = frozenset({'qa-sdet', 'ux-uat', 'muggle', 'release-manager'})
 WORKER_LINE_RE = re.compile(r'^Read (?:.+/)?poteto-mode/worker\.md before anything else\.$')
 SKILL_BULLET_RE = re.compile(r'^-\s+.*poteto-mode/SKILL\.md\s*$')
 ADAPTER_BULLET_RE = re.compile(r'^-\s+.*ORCA-ADAPTER\.md\s*$')
@@ -61,6 +62,16 @@ def _resolve_skill_file(rel, home, dotfiles, repo=None):
 
 def _is_muggle(role):
     return (role or '').strip().lower() in MUGGLE_ROLES
+
+
+def _is_read_only_role(role):
+    return (role or '').strip().lower() in READ_ONLY_ROLES
+
+
+def _maybe_append_pr_body_rule(text, role):
+    if _is_read_only_role(role) or PR_BODY_RULE in text:
+        return text
+    return text.rstrip('\n') + '\n\n' + PR_BODY_RULE
 
 
 def kickoff_paths(role, home=None, dotfiles=None, repo=None):
@@ -149,7 +160,10 @@ def block(role, home=None, dotfiles=None, repo=None):
     ]
     if role_file:
         lines.append('- %s' % role_file)
-    return '\n'.join(lines) + '\n\n' + PR_BODY_RULE
+    header = '\n'.join(lines) + '\n'
+    if _is_read_only_role(role):
+        return header
+    return header + '\n' + PR_BODY_RULE
 
 
 def prepend(text, role, home=None, dotfiles=None, repo=None):
@@ -162,10 +176,10 @@ def prepend(text, role, home=None, dotfiles=None, repo=None):
     )
     _require_kickoff_files(worker, poteto, adapter, resolved_home, resolved_dotfiles, repo)
     if _has_worker_kickoff_line(text):
-        return text if PR_BODY_RULE in text else text.rstrip('\n') + '\n\n' + PR_BODY_RULE
+        return _maybe_append_pr_body_rule(text, role)
     if _has_skill_header(text):
         result = _worker_line(worker) + '\n\n' + text
-        return result if PR_BODY_RULE in result else result.rstrip('\n') + '\n\n' + PR_BODY_RULE
+        return _maybe_append_pr_body_rule(result, role)
     return block(role, home=home, dotfiles=dotfiles, repo=repo) + '\n' + text
 
 

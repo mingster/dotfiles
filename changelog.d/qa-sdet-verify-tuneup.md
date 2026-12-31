@@ -1,0 +1,2 @@
+- `qa-sdet` verify briefs (fresh and standing) omit redundant `script/checks-local.sh` runs when GitHub Checks are green at head and use a 3-step structure covering diff review, targeted adversarial/live probes, and `script/post-verdict.sh --ship` (#3412).
+- `worker-preamble.py` omits `PR_BODY_RULE` for read-only roles (`qa-sdet`, `ux-uat`, `muggle`, `release-manager`) while failing safe to keep it for builder, unknown, and empty roles (#3412).

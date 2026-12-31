@@ -193,5 +193,77 @@ else
   bad "Python API prepend/paths failed"
 fi
 
+# 8. Read-only verification/review roles skip PR_BODY_RULE while keeping pstack kickoff lines (except muggle).
+H8="$TMP/h8"
+seed_pstack "$H8" \
+  .agents/skills/poteto-mode/worker.md \
+  .agents/skills/poteto-mode/SKILL.md \
+  .agents/skills/orca-adapter/ORCA-ADAPTER.md \
+  .claude/agents/qa-sdet.md \
+  .claude/agents/ux-uat.md \
+  .claude/agents/muggle.md \
+  .claude/agents/release-manager.md
+ro_ok=1
+for role in qa-sdet ux-uat muggle release-manager " QA-SDET "; do
+  out=$(python3 "$SUT" --role "$role" --home "$H8" --dotfiles "$D1" 2>"$TMP/e8")
+  rc=$?
+  if [ "$rc" -ne 0 ] \
+    || grep -qF 'check-pr-body.sh' <<<"$out" \
+    || grep -qF 'gh pr create' <<<"$out"; then
+    bad "read-only role ($role) skips PR_BODY_RULE" "rc=$rc out=$out err=$(cat "$TMP/e8")"
+    ro_ok=0
+  fi
+done
+if [ "$ro_ok" -eq 1 ]; then
+  ok "read-only roles (qa-sdet, ux-uat, muggle, release-manager) omit PR_BODY_RULE"
+fi
+
+# 9. Negative path (fail-safe): builder, unknown, and empty roles always keep PR_BODY_RULE.
+fs_ok=1
+for role in fullstack-dev architect-pm unknown-role qa-sdet-extra ""; do
+  out=$(python3 "$SUT" --role "$role" --home "$H1" --dotfiles "$D1" 2>"$TMP/e9")
+  rc=$?
+  if [ "$rc" -ne 0 ] \
+    || ! grep -qF 'bash ~/dotfiles/script/check-pr-body.sh' <<<"$out" \
+    || ! grep -qF 'bash bin/check-pr-body.sh <body file>' <<<"$out"; then
+    bad "fail-safe role ($role) keeps PR_BODY_RULE" "rc=$rc out=$out err=$(cat "$TMP/e9")"
+    fs_ok=0
+  fi
+done
+if [ "$fs_ok" -eq 1 ]; then
+  ok "builder, unknown, and empty roles fail safe by keeping PR_BODY_RULE"
+fi
+
+# 10. Python API prepend(): read-only roles omit PR_BODY_RULE across all branches; unknown/empty keep it.
+if python3 - "$SUT" "$H8" "$D1" "$R2" <<'PY'
+import importlib.util, sys
+sut, h8, d1, r2 = sys.argv[1:]
+spec = importlib.util.spec_from_file_location('worker_preamble', sut)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+legacy = 'Read:\n- /x/poteto-mode/SKILL.md\n- /x/ORCA-ADAPTER.md\n\nRefs o/r#1\n'
+already = 'Read .agents/skills/poteto-mode/worker.md before anything else.\n\nRefs o/r#1\n'
+
+for role in ('qa-sdet', 'ux-uat', 'release-manager'):
+    for sample in ('Refs o/r#1\n', legacy, already):
+        res = mod.prepend(sample, role, home=h8, dotfiles=d1, repo=r2)
+        assert res.splitlines()[0] == 'Read .agents/skills/poteto-mode/worker.md before anything else.', (role, res)
+        assert 'check-pr-body.sh' not in res, (role, res)
+        assert 'gh pr create' not in res, (role, res)
+        assert mod.prepend(res, role, home=h8, dotfiles=d1, repo=r2) == res, (role, 'not idempotent')
+
+for role in ('fullstack-dev', 'unknown-role', '', None):
+    for sample in ('Refs o/r#1\n', legacy, already):
+        res = mod.prepend(sample, role, home=h8, dotfiles=d1, repo=r2)
+        assert 'bash ~/dotfiles/script/check-pr-body.sh' in res, (role, res)
+        assert mod.prepend(res, role, home=h8, dotfiles=d1, repo=r2) == res, (role, 'not idempotent')
+PY
+then
+  ok "Python API prepend() omits PR_BODY_RULE for read-only roles and fails safe for builder/unknown/empty roles"
+else
+  bad "Python API prepend() read-only/fail-safe PR_BODY_RULE check failed"
+fi
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
