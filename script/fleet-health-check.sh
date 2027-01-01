@@ -3649,8 +3649,10 @@ def _fresh_agy_account_keys(state_dir, now_ts, max_age_sec):
 
 def probe_stale_secondary_agy_accounts(hosts, max_age_min=60):
     """Non-disruptively refresh saved Antigravity accounts whose cached reading is missing or
-    older than max_age_min via an idle host (delegating lock/worker/restore guardrails to
-    usage-gate.py probe-agy). Never leaks emails or fails fleet-health-check."""
+    older than max_age_min via an idle remote host (delegating lock/worker/restore guardrails to
+    usage-gate.py probe-agy). Never leaks emails or fails fleet-health-check. The host running this
+    check is the coordinator, where an account switch ends its session, so it is probed only with
+    FLEET_HEALTH_PROBE_AGY_LOCAL=1."""
     if TIER not in ("fast", "deep") or ENV.get("FLEET_HEALTH_PROBE_AGY", "1") == "0":
         return
     if not AGY_SAVED_ACCOUNTS:
@@ -3665,9 +3667,11 @@ def probe_stale_secondary_agy_accounts(hosts, max_age_min=60):
     if not missing:
         return
     reachable = {h["host"] for h in hosts if h.get("reachable")}
+    probe_local = ENV.get("FLEET_HEALTH_PROBE_AGY_LOCAL") == "1"
     candidates = [
         h for h in reachable
-        if len(AGY_SAVED_ACCOUNTS.get(h, ())) >= 2 and (AGY_SAVED_ACCOUNTS[h] & missing)
+        if (probe_local or not is_local(h))
+        and len(AGY_SAVED_ACCOUNTS.get(h, ())) >= 2 and (AGY_SAVED_ACCOUNTS[h] & missing)
     ]
     if not candidates:
         return

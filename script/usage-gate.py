@@ -111,6 +111,7 @@ ANTIGRAVITY_MIN_PACE = 5.0  # points per day to the pool reset under which an An
 MIN_DAYS = 0.25  # floor on days left, so a reset minutes away does not rank infinitely high
 ORCA = os.environ.get("USAGE_GATE_ORCA", "orca")
 SSH = os.environ.get("USAGE_GATE_SSH", "ssh")
+PS = os.environ.get("USAGE_GATE_PS", "ps")
 NOT_GATED = ()
 CONFIG = os.environ.get("USAGE_GATE_CONFIG", os.path.join(os.path.dirname(os.path.abspath(__file__)), "usage-gate.config.json"))
 LAUNCHES = os.environ.get("WORKER_STARTUP_STATE", HOME + "/.local/state/worker-startup") + "/launches"
@@ -202,6 +203,8 @@ LOW_HEADROOM_PCT = 10.0
 AGY_SWITCH_MIN_ADVANTAGE_PCT = 10.0
 AGY_SWITCH_COOLDOWN_SEC = 300.0
 AGY_AUTH_BROKEN_TTL_SEC = 3600.0
+AGY_PROBE_BACKOFF_SEC = 3600.0  # probe-agy leaves an account alone this long after a probe that read nothing
+AGY_SESSION_NAMES = ("agy", "antigravity-cli")
 AGY_SELECT_TIMEOUT_SEC = 4.5
 AGY_VERIFY_TIMEOUT_SEC = 5.0
 AGY_ROLLBACK_VERIFY_TIMEOUT_SEC = 4.0
@@ -640,7 +643,7 @@ def _load_agy_switch_state(now=None):
     now = time.time() if now is None else now
     empty = {
         "last_switch_at": None, "last_switch_from": None, "last_switch_to": None,
-        "broken_accounts": {}, "pending_switch": None, "rollback_failed": None,
+        "broken_accounts": {}, "pending_switch": None, "rollback_failed": None, "probe_backoff_until": {},
     }
     try:
         with open(_agy_switch_state_path(), encoding="utf-8") as handle:
@@ -665,6 +668,13 @@ def _load_agy_switch_state(now=None):
                     "reason": _safe_cooldown_reason(entry.get("reason"), fallback="auth verification failed"),
                     "recorded_at": epoch(entry.get("recorded_at")) or now,
                 }
+    probe_backoff = {}
+    raw_backoff = data.get("probe_backoff_until")
+    if isinstance(raw_backoff, dict):
+        for key, raw_until in raw_backoff.items():
+            until = epoch(raw_until)
+            if isinstance(key, str) and key.strip() and until is not None and math.isfinite(until) and until > now:
+                probe_backoff[key.strip()] = until
     raw_pending = data.get("pending_switch")
     pending_switch = None
     if isinstance(raw_pending, dict) and isinstance(raw_pending.get("to_id"), str) and raw_pending["to_id"].strip():
@@ -694,6 +704,7 @@ def _load_agy_switch_state(now=None):
         "broken_accounts": broken,
         "pending_switch": pending_switch,
         "rollback_failed": rollback_failed,
+        "probe_backoff_until": probe_backoff,
     }
 
 
@@ -3032,12 +3043,17 @@ def _agy_show_account_readings(agy_accts, pool, ceiling, now):
     return rows
 
 
-def _stale_agy_probe_candidates(accts, now, max_age_sec):
-    """Return inactive saved accounts whose primary reading is missing, stale (> max_age_sec), or past reset."""
+def _stale_agy_probe_candidates(accts, now, max_age_sec, backoff_until=None):
+    """Return inactive saved accounts whose primary reading is missing, stale (> max_age_sec), or past reset.
+    An account whose last probe read nothing is left out until its back-off window ends."""
+    if backoff_until is None:
+        backoff_until = _load_agy_switch_state(now)["probe_backoff_until"]
     active_id = accts.get("active_id")
     candidates = []
     for acct in accts.get("accounts") or []:
         if acct.get("id") == active_id or acct.get("auth_broken") or not acct.get("id"):
+            continue
+        if acct.get("account_key") in backoff_until:
             continue
         pools = acct.get("pools") or {}
         primary = pools.get("gemini-pro") or pools.get("gemini-flash") or next(iter(pools.values()), None)
@@ -3135,10 +3151,47 @@ def _probe_remote_antigravity_accounts(remote, max_age_min, now, live_clock=True
     return payload
 
 
+def _record_agy_probe_backoff(account_key, now):
+    state = _load_agy_switch_state(now)
+    state["probe_backoff_until"][account_key] = now + AGY_PROBE_BACKOFF_SEC
+    return _save_agy_switch_state(state)
+
+
+def _coordinator_run_here():
+    """True when this host holds the fleet-watch coordinator config with a run in it."""
+    path = os.environ.get("FLEET_WATCH_COORDINATOR_CONFIG") or HOME + "/.claude/state/fleet-watch-elon.json"
+    try:
+        with open(path, encoding="utf-8") as handle:
+            config = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    return isinstance(config, dict) and isinstance(config.get("runs"), list) and bool(config["runs"])
+
+
+def local_antigravity_session():
+    """Why switching the Antigravity account on this host would break a live session, else None.
+    A switch restarts the local Antigravity server: it ends every agy session here and fences the
+    coordinator's Orca terminal. An unreadable process table counts as a session."""
+    if os.environ.get("ORCA_TERMINAL_HANDLE") or _coordinator_run_here():
+        return "coordinator session bound to this host"
+    try:
+        done = subprocess.run([PS, "-eo", "pid=,args="], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return "antigravity process state unreadable"
+    if done.returncode != 0:
+        return "antigravity process state unreadable"
+    for line in done.stdout.splitlines():
+        # The program, or the script an interpreter runs (`node /path/antigravity-cli`).
+        if any(os.path.basename(word) in AGY_SESSION_NAMES for word in line.split()[1:3]):
+            return "active antigravity process running"
+    return None
+
+
 def probe_stale_antigravity_accounts(now=None, max_age_min=60.0, host=None, live_clock=None):
     """Non-disruptively refresh cached quota for saved Antigravity accounts whose reading is missing
-    or stale (> max_age_min). Never switches when active AGY workers are running or unreadable,
-    serializes via _agy_switch_lock, and always restores the original account selection."""
+    or stale (> max_age_min). Never switches when active AGY workers are running or unreadable, or
+    while a live Antigravity or coordinator session is on this host, serializes via _agy_switch_lock,
+    always restores the original account selection, and backs off an account that read nothing."""
     if live_clock is None:
         live_clock = now is None
     now = time.time() if now is None else now
@@ -3154,9 +3207,15 @@ def probe_stale_antigravity_accounts(now=None, max_age_min=60.0, host=None, live
     accts = orca_antigravity_accounts(now=now)
     if not accts or not accts.get("active_in_saved") or len(accts.get("accounts") or []) < 2:
         return {"host": this_host(), "probed": [], "skipped": "fewer than 2 saved accounts", "restored": True}
-    candidates = _stale_agy_probe_candidates(accts, now, max(0.0, float(max_age_min)) * 60.0)
+    max_age_sec = max(0.0, float(max_age_min)) * 60.0
+    candidates = _stale_agy_probe_candidates(accts, now, max_age_sec)
     if not candidates:
-        return {"host": this_host(), "probed": [], "skipped": "all accounts fresh", "restored": True}
+        waiting = _stale_agy_probe_candidates(accts, now, max_age_sec, backoff_until={})
+        reason = "stale accounts in probe back-off" if waiting else "all accounts fresh"
+        return {"host": this_host(), "probed": [], "skipped": reason, "restored": True}
+    session = local_antigravity_session()
+    if session:
+        return {"host": this_host(), "probed": [], "skipped": session, "restored": True}
     live = live_workers("antigravity")
     if live is None:
         return {"host": this_host(), "probed": [], "skipped": "worker state unreadable", "restored": True}
@@ -3215,6 +3274,9 @@ def probe_stale_antigravity_accounts(now=None, max_age_min=60.0, host=None, live
                     probed.append({"account_key": cand["account_key"], "status": "unread", "reason": err or "unreadable"})
             else:
                 probed.append({"account_key": cand["account_key"], "status": "unread", "reason": select_err})
+            if probed[-1]["status"] == "unread":
+                # Without this the next run switches again: every five minutes under fleet-health-fast.
+                _record_agy_probe_backoff(cand["account_key"], now)
             ok_rest, rest_err = _restore_agy_after_probe(active_id, active_key, active_aliases, now, live_clock=live_clock)
             if not ok_rest:
                 restored = False
