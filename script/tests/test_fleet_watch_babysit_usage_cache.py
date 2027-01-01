@@ -262,8 +262,9 @@ class BabysitUsageCacheTest(unittest.TestCase):
                 owner_check=lambda *_a, **_kw: None,
                 sibling_fetch=lambda _c: [],
             )
-        # Reused the exact _PASS cache entries from above -> ZERO additional subprocesses!
-        self.assertEqual(len(calls), 3, calls)
+        # Reused the _PASS cache entries from above; only the remote host for the Claude-built PR is a new probe (#3440).
+        self.assertEqual(len(calls), 4, calls)
+        self.assertEqual(calls[3][-2:], ['--host', 'mini1'])
         self.assertEqual(len(started), 1, log_bits)
         self.assertIn('verifier=303', log_bits)
         self.assertTrue(any(b.startswith('pick_fail=301:') for b in log_bits), log_bits)
