@@ -48,8 +48,8 @@ STARTED = {'ctx_b': {'started': float(T0), 'title': '#3|fullstack-dev'}}
 
 
 class Run:
-    def __init__(self, size='S', workers=(OWNER,), sent=True):
-        self.size, self.workers, self.sent = size, list(workers), sent
+    def __init__(self, size='S', workers=(OWNER,), sent=True, config=None):
+        self.size, self.workers, self.sent, self.config = size, list(workers), sent, config
         self.nudges, self.escalations, self.state = [], [], {}
 
     def nudge(self, handle, text):
@@ -62,37 +62,37 @@ class Run:
 
     def __call__(self, row, now, started=STARTED):
         return fw.stage_budget_pass(self.state, now, REPO, [row], self.workers, lambda _r, _p: self.size,
-                                    self.nudge, self.escalate, started)
+                                    self.nudge, self.escalate, started, config=self.config)
 
 
 class StageBudget(unittest.TestCase):
     def test_s_pr_past_review_pass_gets_one_nudge_then_one_escalation(self):
-        # Review PASS at minute 10, so the Total (30) stays inside budget through minute 24.
-        run, review = Run(), T0 + 10 * MIN
-        row = pr(green=T0 + 8 * MIN, review=review)
-        self.assertEqual(run(row, review + 7 * MIN), [], 'Verify 7 of 7 is inside budget')
-        notices = run(row, review + 8 * MIN)
+        # Review PASS at minute 6, so the Total (20) stays inside budget through minute 18.
+        run, review = Run(), T0 + 6 * MIN
+        row = pr(green=T0 + 4 * MIN, review=review)
+        self.assertEqual(run(row, review + 6 * MIN), [], 'Verify 6 of 6 is inside budget')
+        notices = run(row, review + 7 * MIN)
         self.assertEqual(len(run.nudges), 1)
         self.assertEqual(run.nudges[0][0], 'term_builder')
-        self.assertIn('Verify budget: 8 of 7 min', run.nudges[0][1])
+        self.assertIn('Verify budget: 7 of 6 min', run.nudges[0][1])
         self.assertEqual(len(notices), 1)
-        self.assertIn('over budget o/r #7 (size S, Verify): Verify 8 of 7 min', notices[0])
-        run(row, review + 10 * MIN)
+        self.assertIn('over budget o/r #7 (size S, Verify): Verify 7 of 6 min', notices[0])
+        run(row, review + 9 * MIN)
         self.assertEqual((len(run.nudges), run.escalations), (1, []), 'one nudge per stage')
-        run(row, review + 14 * MIN)
+        run(row, review + 12 * MIN)
         self.assertEqual(len(run.escalations), 1)
-        self.assertIn('Verify 14 min, twice its 7 min budget (size S): no verifier start', run.escalations[0])
-        run(row, review + 19 * MIN)
+        self.assertIn('Verify 12 min, twice its 6 min budget (size S): no verifier start', run.escalations[0])
+        run(row, review + 14 * MIN)
         verify = [e for e in run.escalations if ' Verify ' in e]
         self.assertEqual(len(verify), 1, 'not a second escalation')
 
     def test_l_pr_inside_every_budget_gets_nothing(self):
         run = Run('L')
         stages = [
-            (pr(), T0 + 30 * MIN),                                                   # Build 30 of 35
-            (pr(green=T0 + 34 * MIN), T0 + 41 * MIN),                                # Review 7 of 8
-            (pr(green=T0 + 34 * MIN, review=T0 + 41 * MIN), T0 + 52 * MIN),          # Verify 11 of 12
-            (pr(green=T0 + 34 * MIN, review=T0 + 41 * MIN, verdict=T0 + 52 * MIN), T0 + 57 * MIN),  # Merge 5, Total 57
+            (pr(), T0 + 20 * MIN),                                                   # Build 20 of 25
+            (pr(green=T0 + 22 * MIN), T0 + 26 * MIN),                                # Review 4 of 5
+            (pr(green=T0 + 22 * MIN, review=T0 + 26 * MIN), T0 + 35 * MIN),          # Verify 9 of 10
+            (pr(green=T0 + 22 * MIN, review=T0 + 26 * MIN, verdict=T0 + 35 * MIN), T0 + 38 * MIN),  # Merge 3, Total 38
         ]
         for row, now in stages:
             self.assertEqual(run(row, now), [], now)
@@ -105,40 +105,40 @@ class StageBudget(unittest.TestCase):
                                            lambda _r, n: ['size:S'] if n == 3 else ['size:L']), 'L', 'the largest wins')
         self.assertEqual(fw.pr_budget_size(REPO, pr(), lambda _r, _n: None), '', 'unknown is not M')
         run = Run('M')
-        self.assertEqual(run(pr(), T0 + 25 * MIN), [], 'Build 25 of 25 under M')
-        self.assertIn('Build 26 of 25 min', run(pr(), T0 + 26 * MIN)[0])
+        self.assertEqual(run(pr(), T0 + 15 * MIN), [], 'Build 15 of 15 under M')
+        self.assertIn('Build 16 of 15 min', run(pr(), T0 + 16 * MIN)[0])
 
     def test_unknown_size_uses_m_and_is_not_cached(self):
         run = Run('')
-        self.assertIn('size M?', run(pr(), T0 + 26 * MIN)[0])
+        self.assertIn('size M?', run(pr(), T0 + 16 * MIN)[0])
         self.assertNotIn('size', run.state['stage_budget'][REPO]['7'])
         run.size = 'S'
-        run(pr(), T0 + 27 * MIN)
+        run(pr(), T0 + 17 * MIN)
         self.assertEqual(run.state['stage_budget'][REPO]['7']['size'], 'S')
 
     def test_rework_round_restarts_review_and_verify_but_not_the_total(self):
         run = Run('M')
-        first = pr(green=T0 + 10 * MIN, review=T0 + 12 * MIN)
-        run(first, T0 + 13 * MIN)
-        # Verdict FAIL, then a new head at minute 20: Review restarts at its first sighting.
+        first = pr(green=T0 + 6 * MIN, review=T0 + 8 * MIN)
+        run(first, T0 + 9 * MIN)
+        # Verdict FAIL, then a new head at minute 12: Review restarts at its first sighting.
         second = pr(head=HEAD2)
-        self.assertEqual(run(second, T0 + 20 * MIN), [])
+        self.assertEqual(run(second, T0 + 12 * MIN), [])
         entry = run.state['stage_budget'][REPO]['7']
         self.assertEqual((entry['round'], entry['start']), (1, T0))
-        self.assertEqual(run(second, T0 + 26 * MIN), [], 'Review 6 of 6 from the new head')
-        self.assertIn('Review 7 of 6 min', run(second, T0 + 27 * MIN)[0])
-        reviewed = pr(head=HEAD2, review=T0 + 28 * MIN)
-        self.assertEqual(run(reviewed, T0 + 38 * MIN), [], 'Verify 10 of 10 from the new Review PASS')
-        notices = run(reviewed, T0 + 46 * MIN)
-        self.assertIn('Total 46 of 45 min', notices[0], 'the Total kept its start')
-        self.assertIn('Verify 18 of 10 min', notices[0], 'Verify runs from the new head\'s Review PASS, not minute 12')
+        self.assertEqual(run(second, T0 + 16 * MIN), [], 'Review 4 of 4 from the new head')
+        self.assertIn('Review 5 of 4 min', run(second, T0 + 17 * MIN)[0])
+        reviewed = pr(head=HEAD2, review=T0 + 18 * MIN)
+        self.assertEqual(run(reviewed, T0 + 26 * MIN), [], 'Verify 8 of 8 from the new Review PASS')
+        notices = run(reviewed, T0 + 29 * MIN)
+        self.assertIn('Total 29 of 28 min', notices[0], 'the Total kept its start')
+        self.assertIn('Verify 11 of 8 min', notices[0], 'Verify runs from the new head\'s Review PASS, not minute 8')
 
     def test_rework_escalation_names_the_round(self):
         run = Run('S')
-        run(pr(green=T0 + 5 * MIN, review=T0 + 6 * MIN), T0 + 7 * MIN)
-        run(pr(head=HEAD2), T0 + 8 * MIN)
-        run(pr(head=HEAD2), T0 + 18 * MIN)
-        self.assertTrue(any('Review 10 min' in e and 'rework round 1' in e for e in run.escalations), run.escalations)
+        run(pr(green=T0 + 3 * MIN, review=T0 + 4 * MIN), T0 + 5 * MIN)
+        run(pr(head=HEAD2), T0 + 6 * MIN)
+        run(pr(head=HEAD2), T0 + 12 * MIN)
+        self.assertTrue(any('Review 6 min' in e and 'rework round 1' in e for e in run.escalations), run.escalations)
 
     def test_later_worker_for_the_same_issue_does_not_move_the_total_start(self):
         run = Run('L')
@@ -152,16 +152,16 @@ class StageBudget(unittest.TestCase):
 
     def test_no_live_owner_skips_the_nudge_but_keeps_the_digest_line(self):
         run = Run('S', workers=())
-        notices = run(pr(), T0 + 16 * MIN)
+        notices = run(pr(), T0 + 11 * MIN)
         self.assertEqual(run.nudges, [])
-        self.assertIn('Build 16 of 15 min', notices[0])
+        self.assertIn('Build 11 of 10 min', notices[0])
         run.workers = [OWNER]
-        run(pr(), T0 + 17 * MIN)
+        run(pr(), T0 + 12 * MIN)
         self.assertEqual(run.nudges, [], 'the stage was already counted as nudged')
 
     def test_checks_fail_is_named_and_a_failed_send_falls_back_to_urgent(self):
         run = Run('S', sent=False)
-        notices = run(pr(checks_fail=True), T0 + 30 * MIN)
+        notices = run(pr(checks_fail=True), T0 + 20 * MIN)
         urgent = [n for n in notices if isinstance(n, fw.Urgent)]
         self.assertTrue(urgent and 'Checks FAIL' in urgent[0], notices)
 
@@ -177,13 +177,28 @@ class StageBudget(unittest.TestCase):
 
     def test_digest_line_replaces_the_older_one(self):
         run, queue = Run('S'), {}
-        for minute in (16, 20):
+        for minute in (11, 14):
             for notice in run(pr(), T0 + minute * MIN):
                 fw.queue_notice(queue, 'run:x', str(notice), isinstance(notice, fw.Urgent), 0, '',
                                 getattr(notice, 'key', None))
         lines = [item['text'] for item in queue['run:x'] if 'over budget' in item['text']]
         self.assertEqual(len(lines), 1, queue)
-        self.assertIn('Build 20 of 15', lines[0])
+        self.assertIn('Build 14 of 10', lines[0])
+
+    def test_stage_budgets_config_override_tightens_only_and_rejects_invalid(self):
+        cfg = {
+            'stage_budgets': {
+                'S': {'Build': 8, 'Review': 9, 'Verify': 0, 'Merge': True, 'Total': 'bad'},
+                'M': {'Review': -3, 'Verify': 6, 'Build': float('nan')},
+            },
+        }
+        s = fw.stage_budget_minutes(cfg, 'S')
+        self.assertEqual(s, {'Build': 8, 'Review': 3, 'Verify': 6, 'Merge': 2, 'Total': 20})
+        m = fw.stage_budget_minutes(cfg, 'M')
+        self.assertEqual(m, {'Build': 15, 'Review': 4, 'Verify': 6, 'Merge': 2, 'Total': 28})
+        run = Run('S', config=cfg)
+        self.assertEqual(run(pr(), T0 + 8 * MIN), [])
+        self.assertIn('Build 9 of 8 min', run(pr(), T0 + 9 * MIN)[0])
 
     def test_pr_list_fetches_created_at(self):
         self.assertIn('createdAt', fw._PR_LIST_FIELDS.split(','))
