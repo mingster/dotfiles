@@ -193,22 +193,23 @@ else
   bad "held-open dirty checkout should fail closed (ec=$ec): $out"
 fi
 
-# 3d. Negative: missing or failing lsof fails closed without losing data
+# 3d. Negative: missing or failing lsof with an unusable proc folder fails closed without losing data
 bad_lsof="$tmp/bad-lsof"
 printf '#!/usr/bin/env bash\nexit 1\n' >"$bad_lsof"
 chmod +x "$bad_lsof"
 set +e
-out_miss=$(HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+out_miss=$(HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" FLEET_PULL_PROC_ROOT="$tmp/no-such-proc" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
 ec_miss=$?
-out_fail=$(HOME="$test_home" FLEET_PULL_LSOF="$bad_lsof" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+out_fail=$(HOME="$test_home" FLEET_PULL_LSOF="$bad_lsof" FLEET_PULL_PROC_ROOT="$tmp/no-such-proc" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
 ec_fail=$?
 set -e
 if [ "$ec_miss" -ne 0 ] && [ "$ec_fail" -ne 0 ] \
-  && grep -q "lsof" <<<"$out_miss" && grep -q "lsof" <<<"$out_fail" \
+  && grep -q "lsof" <<<"$out_miss" && grep -q "/proc" <<<"$out_miss" \
+  && grep -q "lsof" <<<"$out_fail" && grep -q "/proc" <<<"$out_fail" \
   && grep -q "held-edit" "$repo1/file.txt" && [ -f "$repo1/held.tmp" ]; then
   ok "missing or failing lsof fails closed without losing data"
 else
-  bad "missing/failing lsof should fail closed (ec=$ec_miss/$ec_fail): $out_miss / $out_fail"
+  bad "missing/failing lsof should fail closed naming lsof and /proc (ec=$ec_miss/$ec_fail): $out_miss / $out_fail"
 fi
 
 # 3e. Negative: blocked rescue path fails closed without losing data
@@ -403,6 +404,387 @@ if [ "$ec" -ne 0 ] && grep -q "collides" <<<"$out" \
   ok "origin/main adding child under local gitignored regular file fails closed without overwriting it"
 else
   bad "ancestor ignored file collision should fail closed (ec=$ec): $out"
+fi
+
+# 3l. /proc fallback: lsof missing and idle proc folder rescues local changes and updates checkout (#3472)
+real_repo1=$(cd "$repo1" && pwd -P)
+elsewhere_dir="$tmp/proc-elsewhere"
+mkdir -p "$elsewhere_dir"
+real_elsewhere=$(cd "$elsewhere_dir" && pwd -P)
+proc_idle="$tmp/proc-idle"
+mkdir -p "$proc_idle/123/fd"
+ln -s "$real_elsewhere" "$proc_idle/123/cwd"
+ln -s / "$proc_idle/123/root"
+ln -s "$real_elsewhere/other.txt" "$proc_idle/123/fd/0"
+
+echo proc-idle-edit >>"$repo1/file.txt"
+echo proc-idle-untracked >"$repo1/proc-idle.tmp"
+advance_origin "$repo1_bare" "proc-idle-advance"
+repo1_tip=$(git --git-dir="$repo1_bare" rev-parse refs/heads/main)
+set +e
+out=$(HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" FLEET_PULL_PROC_ROOT="$proc_idle" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+rescue_proc=$(sed -n 's/^fix  local .* (rescued to \(.*\))$/\1/p' <<<"$out" | tail -n 1)
+if [ "$ec" -eq 0 ] \
+  && [ "$(git -C "$repo1" rev-parse HEAD)" = "$repo1_tip" ] \
+  && [ -z "$(git -C "$repo1" status --porcelain)" ] \
+  && [ ! -e "$repo1/proc-idle.tmp" ] \
+  && [ -n "$rescue_proc" ] && [ -f "$rescue_proc/tracked.patch" ] \
+  && grep -q "proc-idle-edit" "$rescue_proc/tracked.patch" \
+  && [ -f "$rescue_proc/untracked/proc-idle.tmp" ]; then
+  ok "proc fallback rescues and updates dirty checkout when lsof is missing and proc is idle"
+else
+  bad "proc fallback with missing lsof and idle proc failed (ec=$ec): $out"
+fi
+
+# 3m. /proc fallback: failing lsof falls back to proc and rescues/updates dirty checkout
+echo proc-fail-lsof-edit >>"$repo1/file.txt"
+echo proc-fail-lsof-tmp >"$repo1/proc-fail-lsof.tmp"
+advance_origin "$repo1_bare" "proc-fail-lsof-advance"
+repo1_tip=$(git --git-dir="$repo1_bare" rev-parse refs/heads/main)
+set +e
+out=$(HOME="$test_home" FLEET_PULL_LSOF="$bad_lsof" FLEET_PULL_PROC_ROOT="$proc_idle" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+if [ "$ec" -eq 0 ] \
+  && [ "$(git -C "$repo1" rev-parse HEAD)" = "$repo1_tip" ] \
+  && [ -z "$(git -C "$repo1" status --porcelain)" ] \
+  && [ ! -e "$repo1/proc-fail-lsof.tmp" ]; then
+  ok "proc fallback rescues and updates dirty checkout when lsof fails"
+else
+  bad "proc fallback with failing lsof failed (ec=$ec): $out"
+fi
+
+# 3n. Negative: /proc fallback detects cwd, root, open fd, and (deleted) holders and keeps every local change
+echo proc-held-edit >>"$repo1/file.txt"
+echo proc-held-untracked >"$repo1/proc-held.tmp"
+advance_origin "$repo1_bare" "proc-held-advance"
+head_before=$(git -C "$repo1" rev-parse HEAD)
+held_cases=(
+  "cwd:$real_repo1"
+  "cwd:$real_repo1/nested"
+  "cwd:$real_repo1 (deleted)"
+  "root:$real_repo1"
+  "fd/0:$real_repo1/file.txt"
+  "fd/0:$real_repo1/file.txt (deleted)"
+)
+held_all_ok=1
+for hc in "${held_cases[@]}"; do
+  h_link=${hc%%:*}
+  h_dest=${hc#*:}
+  proc_held="$tmp/proc-held-case"
+  rm -rf "$proc_held"
+  mkdir -p "$proc_held/123/fd"
+  ln -s "$real_elsewhere" "$proc_held/123/cwd"
+  ln -s / "$proc_held/123/root"
+  ln -s "$real_elsewhere/other.txt" "$proc_held/123/fd/0"
+  rm -f "$proc_held/123/$h_link"
+  ln -s "$h_dest" "$proc_held/123/$h_link"
+  set +e
+  out=$(HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" FLEET_PULL_PROC_ROOT="$proc_held" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+  ec=$?
+  set -e
+  if [ "$ec" -eq 0 ] || ! grep -qF "fail local $repo1 (held open)" <<<"$out" \
+    || [ "$(git -C "$repo1" rev-parse HEAD)" != "$head_before" ] \
+    || ! grep -q "proc-held-edit" "$repo1/file.txt" || [ ! -f "$repo1/proc-held.tmp" ]; then
+    bad "proc holder $h_link -> $h_dest should report held open and keep changes (ec=$ec): $out"
+    held_all_ok=0
+  fi
+done
+[ "$held_all_ok" -eq 1 ] && ok "proc fallback detects cwd, root, open file, and deleted holders and keeps local changes"
+
+# 3o. Negative: missing, unreadable, or empty proc folder fails closed, names both checks, and keeps local changes
+unreadable_proc="$tmp/proc-unreadable"
+empty_proc="$tmp/proc-empty"
+mkdir -p "$unreadable_proc" "$empty_proc"
+chmod 000 "$unreadable_proc"
+proc_bad_ok=1
+for bad_proc in "$tmp/proc-missing" "$unreadable_proc" "$empty_proc"; do
+  set +e
+  out=$(HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" FLEET_PULL_PROC_ROOT="$bad_proc" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+  ec=$?
+  set -e
+  if [ "$ec" -eq 0 ] || ! grep -q "open-file check failed" <<<"$out" \
+    || ! grep -q "lsof" <<<"$out" || ! grep -q "/proc" <<<"$out" \
+    || [ "$(git -C "$repo1" rev-parse HEAD)" != "$head_before" ] \
+    || ! grep -q "proc-held-edit" "$repo1/file.txt" || [ ! -f "$repo1/proc-held.tmp" ]; then
+    bad "unusable proc dir $bad_proc should fail closed naming both checks (ec=$ec): $out"
+    proc_bad_ok=0
+  fi
+done
+chmod 700 "$unreadable_proc"
+[ "$proc_bad_ok" -eq 1 ] && ok "missing, unreadable, or empty proc folder fails closed naming lsof and /proc"
+
+# 3p. Negative: sibling prefix folder (repo-old next to repo) does not count as held
+proc_sib="$tmp/proc-sibling"
+mkdir -p "$proc_sib/123/fd"
+ln -s "${real_repo1}-old" "$proc_sib/123/cwd"
+ln -s / "$proc_sib/123/root"
+ln -s "${real_repo1}-old/file.txt" "$proc_sib/123/fd/0"
+ln -s "${real_repo1}-old (deleted)" "$proc_sib/123/fd/1"
+repo1_tip=$(git --git-dir="$repo1_bare" rev-parse refs/heads/main)
+set +e
+out=$(HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" FLEET_PULL_PROC_ROOT="$proc_sib" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ "$(git -C "$repo1" rev-parse HEAD)" = "$repo1_tip" ] \
+  && [ -z "$(git -C "$repo1" status --porcelain)" ]; then
+  ok "proc fallback ignores sibling prefix folder such as repo-old"
+else
+  bad "proc fallback falsely matched sibling prefix folder (ec=$ec): $out"
+fi
+
+# 3q. Exclusions: lock file, parent process, and self process do not count as held
+# 3q-1: lock file excluded, while another open fd on the same pid still counts as held
+proc_lock="$tmp/proc-lock"
+mkdir -p "$proc_lock/123/fd"
+ln -s "$real_elsewhere" "$proc_lock/123/cwd"
+ln -s / "$proc_lock/123/root"
+ln -s "$real_repo1/.git/fleet-pull.lock" "$proc_lock/123/fd/9"
+echo proc-lock-edit >>"$repo1/file.txt"
+advance_origin "$repo1_bare" "proc-lock-advance"
+repo1_tip=$(git --git-dir="$repo1_bare" rev-parse refs/heads/main)
+set +e
+out=$(HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" FLEET_PULL_PROC_ROOT="$proc_lock" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ "$(git -C "$repo1" rev-parse HEAD)" = "$repo1_tip" ]; then
+  ok "proc fallback excludes .git/fleet-pull.lock"
+else
+  bad "proc fallback should exclude .git/fleet-pull.lock (ec=$ec): $out"
+fi
+
+ln -s "$real_repo1/file.txt" "$proc_lock/123/fd/10"
+echo proc-lock-plus-fd >>"$repo1/file.txt"
+set +e
+out=$(HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" FLEET_PULL_PROC_ROOT="$proc_lock" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+if [ "$ec" -ne 0 ] && grep -qF "fail local $repo1 (held open)" <<<"$out"; then
+  ok "proc fallback still reports held when a pid holds both lock file and another checkout file"
+else
+  bad "proc fallback should report held when pid also holds checkout file (ec=$ec): $out"
+fi
+git -C "$repo1" checkout -q -- file.txt
+
+# 3q-2: parent process excluded
+proc_parent="$tmp/proc-parent"
+mkdir -p "$proc_parent/123/fd"
+ln -s "$real_elsewhere" "$proc_parent/123/cwd"
+ln -s / "$proc_parent/123/root"
+ln -s "$real_elsewhere/other.txt" "$proc_parent/123/fd/0"
+echo proc-parent-edit >>"$repo1/file.txt"
+advance_origin "$repo1_bare" "proc-parent-advance"
+repo1_tip=$(git --git-dir="$repo1_bare" rev-parse refs/heads/main)
+set +e
+out=$(
+  p=$(sh -c 'echo $PPID')
+  mkdir -p "$proc_parent/$p/fd"
+  ln -s "$real_repo1" "$proc_parent/$p/cwd"
+  ln -s / "$proc_parent/$p/root"
+  ln -s "$real_repo1/file.txt" "$proc_parent/$p/fd/0"
+  exec env -u FLEET_PULL_CONFIG HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" FLEET_PULL_PROC_ROOT="$proc_parent" AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1
+)
+ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ "$(git -C "$repo1" rev-parse HEAD)" = "$repo1_tip" ]; then
+  ok "proc fallback excludes parent fleet-pull process"
+else
+  bad "proc fallback should exclude parent process (ec=$ec): $out"
+fi
+
+# 3q-3: self process (remote bash $$) excluded
+proc_self="$tmp/proc-self"
+mkdir -p "$proc_self/123/fd"
+ln -s "$real_elsewhere" "$proc_self/123/cwd"
+ln -s / "$proc_self/123/root"
+ln -s "$real_elsewhere/other.txt" "$proc_self/123/fd/0"
+self_lsof="$tmp/self-lsof"
+cat >"$self_lsof" <<EOS
+#!/usr/bin/env bash
+mkdir -p "$proc_self/\$PPID/fd"
+ln -sfn "$real_repo1" "$proc_self/\$PPID/cwd"
+ln -sfn / "$proc_self/\$PPID/root"
+ln -sfn "$real_repo1/file.txt" "$proc_self/\$PPID/fd/0"
+exit 1
+EOS
+chmod +x "$self_lsof"
+echo proc-self-edit >>"$repo1/file.txt"
+advance_origin "$repo1_bare" "proc-self-advance"
+repo1_tip=$(git --git-dir="$repo1_bare" rev-parse refs/heads/main)
+set +e
+out=$(HOME="$test_home" FLEET_PULL_LSOF="$self_lsof" FLEET_PULL_PROC_ROOT="$proc_self" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ "$(git -C "$repo1" rev-parse HEAD)" = "$repo1_tip" ]; then
+  ok "proc fallback excludes script own process"
+else
+  bad "proc fallback should exclude script own process (ec=$ec): $out"
+fi
+
+# 3r. /proc error handling: other-uid, own-uid permission denied, and vanished pid are skipped; unexpected I/O error fails closed
+proc_err="$tmp/proc-err"
+mkdir -p "$proc_err/123/fd" "$proc_err/456/fd" "$proc_err/789/fd"
+ln -s "$real_elsewhere" "$proc_err/123/cwd"
+ln -s / "$proc_err/123/root"
+ln -s "$real_elsewhere/other.txt" "$proc_err/123/fd/0"
+chmod 000 "$proc_err/456/fd"
+ln -s "$real_elsewhere" "$proc_err/789/cwd"
+ln -s / "$proc_err/789/root"
+ln -s "$real_elsewhere/other.txt" "$proc_err/789/fd/0"
+
+proc_err_bin="$tmp/proc-err-bin"
+mkdir -p "$proc_err_bin"
+real_stat=$(command -v stat)
+real_find=$(command -v find)
+real_readlink=$(command -v readlink)
+cat >"$proc_err_bin/stat" <<EOS
+#!/usr/bin/env bash
+case "\$*" in
+  *"$proc_err/789")
+    if [ "\${FAKE_PROC_MODE:-}" = vanished ]; then
+      echo "stat: $proc_err/789: No such file or directory" >&2
+      exit 1
+    fi ;;
+  *"$proc_err/456")
+    case "\$*" in
+      '-c %u -- '*|'-f %u '*) echo "\$(( \$(id -u) + 1 ))"; exit 0 ;;
+    esac ;;
+esac
+exec "$real_stat" "\$@"
+EOS
+cat >"$proc_err_bin/find" <<EOS
+#!/usr/bin/env bash
+if [ "\$1" = "$proc_err/789/fd" ]; then
+  case "\${FAKE_PROC_MODE:-}" in
+    fd-denied) echo "find: \$1: Permission denied" >&2; exit 1 ;;
+    fd-error) echo "find: \$1: Input/output error" >&2; exit 1 ;;
+  esac
+fi
+exec "$real_find" "\$@"
+EOS
+cat >"$proc_err_bin/readlink" <<EOS
+#!/usr/bin/env bash
+for link; do
+  case "\$link" in
+    "$proc_err/789/"*)
+      case "\${FAKE_PROC_MODE:-}" in
+        "\${link##*/}-denied") echo "readlink: \$link: Permission denied" >&2; exit 1 ;;
+        "\${link##*/}-vanished") echo "readlink: \$link: No such file or directory" >&2; exit 1 ;;
+        "\${link##*/}-error") echo "readlink: \$link: Input/output error" >&2; exit 1 ;;
+      esac ;;
+  esac
+done
+exec "$real_readlink" "\$@"
+EOS
+chmod +x "$proc_err_bin/stat" "$proc_err_bin/find" "$proc_err_bin/readlink"
+
+proc_skip_ok=1
+for pmode in vanished fd-denied cwd-denied 0-denied 0-vanished; do
+  echo "proc-skip-$pmode" >>"$repo1/file.txt"
+  advance_origin "$repo1_bare" "proc-skip-$pmode"
+  repo1_tip=$(git --git-dir="$repo1_bare" rev-parse refs/heads/main)
+  set +e
+  out=$(PATH="$proc_err_bin:$PATH" FAKE_PROC_MODE="$pmode" HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" FLEET_PULL_PROC_ROOT="$proc_err" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+  ec=$?
+  set -e
+  if [ "$ec" -ne 0 ] || [ "$(git -C "$repo1" rev-parse HEAD)" != "$repo1_tip" ]; then
+    bad "proc mode $pmode should be skipped and allow update (ec=$ec): $out"
+    proc_skip_ok=0
+  fi
+done
+[ "$proc_skip_ok" -eq 1 ] && ok "proc fallback skips other-uid, own-uid permission denied, and vanished pid errors"
+
+# A vanished fd/0 must not skip checking fd/1 of the same live process
+ln -s "$real_repo1/file.txt" "$proc_err/789/fd/1"
+echo proc-vanished-fd-check >>"$repo1/file.txt"
+set +e
+out=$(PATH="$proc_err_bin:$PATH" FAKE_PROC_MODE=0-vanished HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" FLEET_PULL_PROC_ROOT="$proc_err" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+if [ "$ec" -ne 0 ] && grep -qF "fail local $repo1 (held open)" <<<"$out"; then
+  ok "proc fallback keeps scanning remaining fds of a live pid after one fd vanishes"
+else
+  bad "proc fallback missed fd/1 after fd/0 vanished (ec=$ec): $out"
+fi
+rm -f "$proc_err/789/fd/1"
+
+proc_err_ok=1
+for pmode in fd-error cwd-error 0-error; do
+  set +e
+  out=$(PATH="$proc_err_bin:$PATH" FAKE_PROC_MODE="$pmode" HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" FLEET_PULL_PROC_ROOT="$proc_err" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+  ec=$?
+  set -e
+  if [ "$ec" -eq 0 ] || ! grep -q "open-file check failed" <<<"$out" \
+    || ! grep -q "lsof" <<<"$out" || ! grep -q "/proc" <<<"$out" \
+    || ! grep -q "proc-vanished-fd-check" "$repo1/file.txt"; then
+    bad "proc mode $pmode should fail closed naming both checks (ec=$ec): $out"
+    proc_err_ok=0
+  fi
+done
+[ "$proc_err_ok" -eq 1 ] && ok "proc fallback fails closed on unexpected I/O errors naming lsof and /proc"
+chmod 700 "$proc_err/456/fd"
+
+# 3s. macOS unchanged: with no lsof and no FLEET_PULL_PROC_ROOT set, non-Linux still fails closed without /proc fallback
+set +e
+out=$(OSTYPE=darwin22 HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" env -u FLEET_PULL_PROC_ROOT -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+if [ "$ec" -ne 0 ] && grep -qF "open-file check failed: lsof unavailable or failed)" <<<"$out" \
+  && grep -q "proc-vanished-fd-check" "$repo1/file.txt"; then
+  ok "macOS with no lsof and no FLEET_PULL_PROC_ROOT fails closed unchanged"
+else
+  bad "macOS without lsof or FLEET_PULL_PROC_ROOT should fail closed unchanged (ec=$ec): $out"
+fi
+
+# 3t. Working lsof takes priority over /proc; on real Linux, real /proc fallback detects holder and updates when free
+good_lsof="$tmp/good-lsof"
+printf '#!/usr/bin/env bash\nprintf "p99999\\nn/tmp/not-this-repo\\n"\n' >"$good_lsof"
+chmod +x "$good_lsof"
+advance_origin "$repo1_bare" "lsof-first-advance"
+repo1_tip=$(git --git-dir="$repo1_bare" rev-parse refs/heads/main)
+set +e
+out=$(HOME="$test_home" FLEET_PULL_LSOF="$good_lsof" FLEET_PULL_PROC_ROOT="$tmp/no-such-proc" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ "$(git -C "$repo1" rev-parse HEAD)" = "$repo1_tip" ]; then
+  ok "working lsof is used first even when FLEET_PULL_PROC_ROOT is unusable"
+else
+  bad "working lsof should take priority over proc fallback (ec=$ec): $out"
+fi
+
+if [ "$(uname -s)" = Linux ]; then
+  echo linux-real-proc-edit >>"$repo1/file.txt"
+  advance_origin "$repo1_bare" "linux-real-proc-advance"
+  head_before=$(git -C "$repo1" rev-parse HEAD)
+  repo1_tip=$(git --git-dir="$repo1_bare" rev-parse refs/heads/main)
+  (cd "$repo1" && exec sleep 30) &
+  linux_holder=$!
+  sleep 0.2
+  set +e
+  out_held=$(HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" env -u FLEET_PULL_PROC_ROOT -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+  ec_held=$?
+  set -e
+  kill "$linux_holder" 2>/dev/null || true
+  wait "$linux_holder" 2>/dev/null || true
+  if [ "$ec_held" -ne 0 ] && grep -qF "fail local $repo1 (held open)" <<<"$out_held" \
+    && [ "$(git -C "$repo1" rev-parse HEAD)" = "$head_before" ] \
+    && grep -q "linux-real-proc-edit" "$repo1/file.txt"; then
+    ok "real Linux /proc keeps dirty checkout when a process is inside it"
+  else
+    bad "real Linux /proc should keep held checkout (ec=$ec_held): $out_held"
+  fi
+  set +e
+  out_free=$(HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" env -u FLEET_PULL_PROC_ROOT -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+  ec_free=$?
+  set -e
+  if [ "$ec_free" -eq 0 ] && [ "$(git -C "$repo1" rev-parse HEAD)" = "$repo1_tip" ] \
+    && [ -z "$(git -C "$repo1" status --porcelain)" ]; then
+    ok "real Linux /proc rescues and updates dirty checkout once process exits"
+  else
+    bad "real Linux /proc should rescue and update free checkout (ec=$ec_free): $out_free"
+  fi
 fi
 
 # 4. Diverged checkout exits non-zero and names host and repo
