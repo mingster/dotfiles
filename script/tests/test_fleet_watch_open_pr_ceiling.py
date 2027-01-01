@@ -460,7 +460,9 @@ class IssueScanOpenPrCeilingIntegrationTests(unittest.TestCase):
 
     def test_unreadable_pr_list_emits_no_false_pileup_and_preserves_safety_gates(self):
         issues = [_ready_issue(101)]
-        notices, bits, _started = self._run_scan(None, issues, owner_check=lambda _pr, **_kw: None)
+        notices, bits, started = self._run_scan(None, issues, owner_check=lambda _pr, **_kw: None)
+        self.assertEqual(started, [], (notices, bits))
+        self.assertIn('issue_start_skipped=101:pr_list', bits)
         self.assertFalse(any('open_pr_pileup:' in str(n) for n in notices), notices)
         self.assertFalse(any(b.startswith('open_pr_pileup=') for b in bits), bits)
 
@@ -716,12 +718,13 @@ class IssueScanOpenPrCeilingIntegrationTests(unittest.TestCase):
         older_open = _pr(10, age_min=30, files=['src/new_101.py'], body='Closes #101\n')
         issue_101 = _ready_issue(101, files=['src/new_101.py'])
         issue_102 = _ready_issue(102, files=['src/new_102.py'])
+        issue_103 = _ready_issue(103, files=['src/new_103.py'])
         started_cmds = []
         with tempfile.TemporaryDirectory() as root:
             cfg = _scan_config(root)
             cfg['work_order']['ready_floor'] = 2
             snap_with_old = fw.capture_refill_inputs_snapshot(
-                cfg, [REPO], open_rows_by_repo={REPO: [issue_101, issue_102]}, prs_by_repo={REPO: [older_open]},
+                cfg, [REPO], open_rows_by_repo={REPO: [issue_101, issue_102, issue_103]}, prs_by_repo={REPO: [older_open]},
             )
             state = {
                 'issue_scan_backlog_sweep_at': NOW,
@@ -736,8 +739,8 @@ class IssueScanOpenPrCeilingIntegrationTests(unittest.TestCase):
                     patch.object(fw, 'brief_lint_missing', return_value=[]):
                 notices, bits = fw.issue_scan_pass(
                     cfg, state, NOW, [],
-                    list_issues=lambda _r: [issue_101, issue_102],
-                    list_open=lambda _r: [issue_101, issue_102],
+                    list_issues=lambda _r: [issue_101, issue_102, issue_103],
+                    list_open=lambda _r: [issue_101, issue_102, issue_103],
                     gate_check=lambda _c: True,
                     admit_fn=lambda *_a, **_k: {'admitted': True, 'occupied': 0, 'cap': 6},
                     start_worker=lambda cmd: (started_cmds.append(cmd), 0)[1],
@@ -747,12 +750,14 @@ class IssueScanOpenPrCeilingIntegrationTests(unittest.TestCase):
                 )
         self.assertIn('issue_scan_pr_list_failed=%s' % REPO, bits)
         self.assertIn('issue_restart_skipped=101:pr_list', bits)
+        self.assertIn('issue_start_skipped=103:pr_list', bits)
         self.assertIn('102', state['issue_scan_overlap'][REPO])
         self.assertEqual(started_cmds, [], (notices, bits))
         self.assertEqual(state['issue_scan_backlog_sweep_exhausted'][REPO]['count'], 2)
         self.assertTrue(any('supply_degraded' in str(n) for n in notices), notices)
         self.assertFalse(any('backlog_floor_low' in str(n) for n in notices), notices)
         self.assertFalse(any('open_pr_pileup:' in str(n) for n in notices), notices)
+        self.assertFalse(any(str(n).startswith('free slots:') for n in notices), notices)
 
 
 class OpenPrCeilingDocTests(unittest.TestCase):

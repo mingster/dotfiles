@@ -24275,6 +24275,16 @@ def _issue_scan_pass(
                 continue
             if repo not in listed:
                 listed[repo] = pr_fetch(repo)
+            if listed[repo] is None:
+                # An unreadable open PR list could hide an open PR for this issue or overlapping work (#3533).
+                restart = row['number'] in started.get(repo, [])
+                log_bits.append(
+                    ('issue_restart_skipped=%d:pr_list' if restart else 'issue_start_skipped=%d:pr_list')
+                    % row['number']
+                )
+                note_issue_skip(state, now, repo, row['number'], 'pr_list_unreadable')
+                exempt_dotfiles_issue(state, now, repo, row['number'], persist_state)
+                continue
             open_pr = open_pr_for_issue(listed[repo], row['number'])
             fix_round_pr = None
             if open_pr is not None:
@@ -24287,12 +24297,6 @@ def _issue_scan_pass(
                     exempt_dotfiles_issue(state, now, repo, row['number'], persist_state)
                     continue
             restart = (not fix_round_pr) and (row['number'] in started.get(repo, []))
-            if restart and listed[repo] is None:
-                # An unreadable PR list could hide the PR this start opened, so it still blocks.
-                log_bits.append('issue_restart_skipped=%d:pr_list' % row['number'])
-                note_issue_skip(state, now, repo, row['number'], 'pr_list_unreadable')
-                exempt_dotfiles_issue(state, now, repo, row['number'], persist_state)
-                continue
             if restart and not started_is_stale(repo, row['number']):
                 note_issue_skip(state, now, repo, row['number'], 'starting')
                 exempt_dotfiles_issue(state, now, repo, row['number'], persist_state)
@@ -24583,7 +24587,13 @@ def _issue_scan_pass(
         return total_wip >= wip_cap, total_wip
 
     def _note_all_repos_wip_full():
-        if wip_cap is not None and repos and all(_repo_wip_full(r)[0] for r in repos):
+        if not repos:
+            return
+        if all(
+            (r in listed and listed[r] is None)
+            or (wip_cap is not None and _repo_wip_full(r)[0])
+            for r in repos
+        ):
             log_bits.append('issue_scan_wip_all_full')
 
     if refused and not remote_hosts:
@@ -24594,6 +24604,7 @@ def _issue_scan_pass(
             count_local_refusal_once()
         for repo, row in candidates:
             defer_issue(state, now, repo, row['number'], refusal_token(reason) or 'host_cap', deferred, notices, log_bits, persist_state)
+        _note_all_repos_wip_full()
         return notices, log_bits
 
     attempts = 0
@@ -24739,6 +24750,7 @@ def _issue_scan_pass(
         count_refused(MAX_WORKERS_REASON)
         for repo, row in candidates:
             defer_issue(state, now, repo, row['number'], MAX_WORKERS_REASON, deferred, notices, log_bits, persist_state)
+        _note_all_repos_wip_full()
         return notices, log_bits
     if not spill_hosts:
         local_why = local_block_reason()
@@ -24751,6 +24763,7 @@ def _issue_scan_pass(
                 log_bits.append('issue_scan_refused_%s=%s' % (host, local_why))
             for repo, row in candidates:
                 defer_issue(state, now, repo, row['number'], refusal_tok, deferred, notices, log_bits, persist_state)
+            _note_all_repos_wip_full()
             return notices, log_bits
 
     per_pass = issue_starts_per_pass(config)
