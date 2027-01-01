@@ -803,16 +803,30 @@ class RefillSchedulingHostSupplyAndStop(unittest.TestCase):
                 worker = {'dispatchId': 'ctx_r', 'state': outcome, 'terminalState': 'released', '_task_title': '#0|architect-pm'}
                 msg = {'id': 'm1', 'type': 'worker_done', 'body': body, 'payload': {'dispatchId': 'ctx_r', 'outcome': outcome}}
                 rec2 = run_wave(
-                    {REPO: []}, state=st, now=NOW + 300, workers=[worker], messages=[msg],
+                    {REPO: []}, state=st, now=NOW + 119, workers=[worker], messages=[msg],
                     list_needs_triage=lambda _r: {},
                 )
                 self.assertNotIn('issue_scan_backlog_sweep_exhausted', st, label)
                 self.assertIn('backlog_sweep_skip_recent', rec2['bits'], label)
                 rec3 = run_wave(
-                    {REPO: []}, state=st, now=NOW + 600, workers=[], messages=[],
+                    {REPO: []}, state=st, now=NOW + 120, workers=[], messages=[],
                     list_needs_triage=lambda _r: {},
                 )
                 self.assertIn('backlog_sweep_start=architect-pm', rec3['bits'], label)
+
+    def test_between_floor_and_target_refill_does_not_steal_wave_one_seat(self):
+        cfg = fleet_config(
+            local_host='coord',
+            host_caps={'coord': 2, 'host-a': 4},
+            work_order={'min_active': 12, 'target_workers': 18, 'max_workers': 18, 'max_starts_per_pass': 10},
+        )
+        rec = run_wave(
+            {REPO: [make_issue(n) for n in range(1, 13)]},
+            config=cfg, state={}, elapsed=20.0, start_seconds=10.0,
+        )
+        self.assertEqual(len(rec['commands']), 6, rec['bits'])
+        self.assertEqual([c for c in rec['commands'] if flag(c, '--name') == 'backlog-architect-pm'], [])
+        self.assertIn('backlog_sweep_skip_load', rec['bits'])
 
     def test_refill_negative_paths_unreadable_live_and_caps(self):
         st = {}
