@@ -1,0 +1,1 @@
+fleet-watch: exclude open PRs labeled `needs-redesign` or `needs-elon` (or their configured `worker_stall` label names) from `evaluate_open_pr_pileup` and `count_open_non_draft_prs`, so held redesign PRs no longer trigger `open_pr_pileup` or consume the open-PR ceiling while awaiting close (#3490).

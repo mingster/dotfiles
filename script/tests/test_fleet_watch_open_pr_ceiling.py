@@ -48,8 +48,13 @@ def _pr(
     head=HEAD,
     state='OPEN',
     body=None,
+    labels=None,
 ):
     pr_files = [{'path': p} if isinstance(p, str) else p for p in (files if files is not None else ['src/app_%d.py' % number])]
+    pr_labels = [
+        {'name': l} if isinstance(l, str) else l
+        for l in (labels if labels is not None else [])
+    ]
     return {
         'number': number,
         'state': state,
@@ -63,7 +68,7 @@ def _pr(
             'Closes #%d\nBuilder: agent=claude model=opus\n## Verification\nexit 0\n' % number
         ),
         'files': pr_files,
-        'labels': [],
+        'labels': pr_labels,
         'comments': list(comments if comments is not None else []),
         'statusCheckRollup': list(rollup if rollup is not None else _green_rollup()),
     }
@@ -275,6 +280,86 @@ class OpenPrCeilingHelperTests(unittest.TestCase):
         with patch.object(fw, 'pr_owner_only_reason', side_effect=AssertionError('should short-circuit')):
             self.assertTrue(fw._is_open_pr_owner_gated(pr_hook))
 
+    def test_needs_redesign_and_needs_elon_prs_excluded_from_pileup_and_wip_count(self):
+        fail_comment = [{'body': 'Review: FAIL head=%s model=claude\nredesign' % HEAD, 'createdAt': _iso_ago(30)}]
+        prs = [
+            _pr(1, age_min=5),
+            _pr(2, age_min=6),
+            _pr(3, age_min=7),
+            _pr(4, age_min=8),
+            _pr(50, age_min=60, labels=['needs-redesign'], comments=fail_comment),
+            _pr(51, age_min=90, labels=['needs-elon'], comments=fail_comment),
+        ]
+        res = fw.evaluate_open_pr_pileup({REPO: prs}, {}, NOW, owner_check=lambda _pr, **_kw: None)
+        self.assertIsNotNone(res)
+        self.assertFalse(res['breached'])
+        self.assertEqual(res['open_count'], 4)
+        self.assertEqual(res['overdue_count'], 0)
+        self.assertIsNone(fw.format_open_pr_pileup_line(res))
+        self.assertEqual(
+            fw.count_open_non_draft_prs(REPO, prs, {}, owner_check=lambda _pr, **_kw: None),
+            4,
+        )
+
+    def test_configured_hold_label_names_excluded_from_pileup_and_wip_count(self):
+        cfg = {
+            'worker_stall': {
+                'needs_redesign_label': 'hold-redesign',
+                'needs_elon_label': 'hold-elon',
+            },
+        }
+        fail_comment = [{'body': 'Review: FAIL head=%s model=claude\nredesign' % HEAD, 'createdAt': _iso_ago(20)}]
+        prs_custom = [
+            _pr(50, age_min=45, labels=['hold-redesign'], comments=fail_comment),
+            _pr(51, age_min=50, labels=['hold-elon'], comments=fail_comment),
+        ]
+        res = fw.evaluate_open_pr_pileup({REPO: prs_custom}, cfg, NOW, owner_check=lambda _pr, **_kw: None)
+        self.assertIsNotNone(res)
+        self.assertFalse(res['breached'])
+        self.assertEqual(res['open_count'], 0)
+        self.assertEqual(res['overdue_count'], 0)
+        self.assertEqual(
+            fw.count_open_non_draft_prs(REPO, prs_custom, cfg, owner_check=lambda _pr, **_kw: None),
+            0,
+        )
+        # Default label name is not excluded when overridden to a custom name.
+        prs_default_name = [_pr(52, age_min=45, labels=['needs-redesign'], comments=fail_comment)]
+        res_default = fw.evaluate_open_pr_pileup(
+            {REPO: prs_default_name}, cfg, NOW, owner_check=lambda _pr, **_kw: None,
+        )
+        self.assertTrue(res_default['breached'])
+        self.assertEqual(res_default['open_count'], 1)
+        self.assertEqual(res_default['overdue_count'], 1)
+
+    def test_elon_tick_excludes_needs_redesign_and_needs_elon_prs(self):
+        et_spec = importlib.util.spec_from_file_location('elon_tick_pileup_test', SCRIPT_DIR / 'elon-tick.py')
+        et = importlib.util.module_from_spec(et_spec)
+        et_spec.loader.exec_module(et)
+        fail_comment = [{'body': 'Review: FAIL head=%s model=claude\nredesign' % HEAD, 'createdAt': _iso_ago(25)}]
+        snap = {
+            'config': {'issue_scan': {'repos': [REPO], 'pr_repos': [REPO]}},
+            'now': NOW,
+            'repos': {
+                REPO: {
+                    'prs': [
+                        _pr(60, age_min=40, labels=['needs-redesign'], comments=fail_comment),
+                        _pr(61, age_min=45, labels=['needs-elon'], comments=fail_comment),
+                    ],
+                    'issues': [],
+                },
+            },
+            'workers': [],
+            'tasks': {},
+            'state': {},
+        }
+        self.assertEqual(et.check_open_pr_pileup(snap), [])
+        snap['repos'][REPO]['prs'].append(_pr(62, age_min=30, comments=fail_comment))
+        lines = et.check_open_pr_pileup(snap)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn('[W3] open_pr_pileup: open=1 ceiling=4 overdue_15m=1 (o/r#62 30m needs-rework)', lines[0])
+        self.assertNotIn('#60', lines[0])
+        self.assertNotIn('#61', lines[0])
+
 
 class IssueScanOpenPrCeilingIntegrationTests(unittest.TestCase):
     def setUp(self):
@@ -284,8 +369,12 @@ class IssueScanOpenPrCeilingIntegrationTests(unittest.TestCase):
     def tearDown(self):
         fw.end_pass_clock()
 
-    def _run_scan(self, prs, issues, *, cfg_kw=None, owner_check=None, workers=None, open_issues=None, fetch_issue=None):
+    def _run_scan(
+        self, prs, issues, *, cfg_kw=None, owner_check=None, workers=None, open_issues=None,
+        fetch_issue=None, now=None, worker_stall=None,
+    ):
         started_cmds = []
+        pass_now = NOW if now is None else now
 
         def fake_start(cmd):
             started_cmds.append(cmd)
@@ -293,13 +382,15 @@ class IssueScanOpenPrCeilingIntegrationTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as root:
             cfg = _scan_config(root, **(cfg_kw or {}))
-            state = {'issue_scan_backlog_sweep_at': NOW}
+            if worker_stall is not None:
+                cfg['worker_stall'] = dict(worker_stall)
+            state = {'issue_scan_backlog_sweep_at': pass_now}
             with patch.object(fw, 'pick_role', return_value={'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}}), \
                  patch.object(fw, 'brief_lint_missing', return_value=[]):
                 notices, bits = fw.issue_scan_pass(
                     cfg,
                     state,
-                    NOW,
+                    pass_now,
                     workers or [],
                     list_issues=lambda _r: list(issues),
                     list_open=(lambda _r: list(open_issues)) if open_issues is not None else None,
@@ -423,6 +514,67 @@ class IssueScanOpenPrCeilingIntegrationTests(unittest.TestCase):
         self.assertIn('o/r#71 20m needs-secops', pileup_lines[0])
         self.assertIn('open_pr_pileup=2:2', bits)
 
+    def test_one_overdue_needs_redesign_pr_does_not_fire_pileup_and_starts_new_builders(self):
+        fail_comment = [{'body': 'Review: FAIL head=%s model=claude\nredesign' % HEAD, 'createdAt': _iso_ago(25)}]
+        prs = [_pr(80, age_min=30, labels=['needs-redesign'], comments=fail_comment)]
+        issues = [_ready_issue(101)]
+        notices, bits, started = self._run_scan(prs, issues, owner_check=lambda _pr, **_kw: None)
+        self.assertFalse(any('open_pr_pileup:' in str(n) for n in notices), notices)
+        self.assertFalse(any(b.startswith('open_pr_pileup=') for b in bits), bits)
+        self.assertFalse(any(b.startswith('pr_drain_backpressure=') for b in bits), bits)
+        self.assertIn('issue_start=101', bits)
+        self.assertEqual(len(started), 1, (notices, bits))
+
+    def test_overdue_unlabeled_needs_rework_pr_still_pauses_builders_beside_labeled_pr(self):
+        fail_comment = [{'body': 'Review: FAIL head=%s model=claude\nbug' % HEAD, 'createdAt': _iso_ago(25)}]
+        prs = [
+            _pr(81, age_min=35, labels=['needs-redesign'], comments=fail_comment),
+            _pr(82, age_min=30, labels=[], comments=fail_comment),
+        ]
+        issues = [_ready_issue(101)]
+        notices, bits, started = self._run_scan(prs, issues, owner_check=lambda _pr, **_kw: None)
+        pileup_lines = [str(n) for n in notices if 'open_pr_pileup:' in str(n)]
+        self.assertEqual(len(pileup_lines), 1, notices)
+        self.assertIn('open_pr_pileup: open=1 ceiling=4 overdue_15m=1 (o/r#82 30m needs-rework)', pileup_lines[0])
+        self.assertNotIn('#81', pileup_lines[0])
+        self.assertIn('open_pr_pileup=1:1', bits)
+        self.assertIn('pr_drain_backpressure=open_pr_pileup:1:1', bits)
+        self.assertIn('issue_start_pr_drain=101', bits)
+        self.assertEqual(started, [], (notices, bits))
+
+    def test_removing_hold_label_recounts_pr_with_original_age_on_next_pass(self):
+        fail_comment = [{'body': 'Review: FAIL head=%s model=claude\nredesign' % HEAD, 'createdAt': _iso_ago(20)}]
+        pr_labeled = _pr(83, age_min=25, labels=['needs-redesign'], comments=fail_comment)
+        notices_1, bits_1, started_1 = self._run_scan(
+            [pr_labeled], [_ready_issue(101)], owner_check=lambda _pr, **_kw: None, now=NOW,
+        )
+        self.assertFalse(any('open_pr_pileup:' in str(n) for n in notices_1), notices_1)
+        self.assertEqual(len(started_1), 1, (notices_1, bits_1))
+
+        # Five minutes later the label is removed; the PR counts again with its original age (25 + 5 = 30m).
+        pr_unlabeled = dict(pr_labeled, labels=[])
+        notices_2, bits_2, started_2 = self._run_scan(
+            [pr_unlabeled], [_ready_issue(102)], owner_check=lambda _pr, **_kw: None, now=NOW + 300,
+        )
+        pileup_lines = [str(n) for n in notices_2 if 'open_pr_pileup:' in str(n)]
+        self.assertEqual(len(pileup_lines), 1, notices_2)
+        self.assertIn('open_pr_pileup: open=1 ceiling=4 overdue_15m=1 (o/r#83 30m needs-rework)', pileup_lines[0])
+        self.assertIn('pr_drain_backpressure=open_pr_pileup:1:1', bits_2)
+        self.assertIn('issue_start_pr_drain=102', bits_2)
+        self.assertEqual(started_2, [], (notices_2, bits_2))
+
+    def test_held_redesign_prs_do_not_consume_inflight_wip_cap(self):
+        fail_comment = [{'body': 'Review: FAIL head=%s model=claude\nredesign' % HEAD, 'createdAt': _iso_ago(25)}]
+        prs = [
+            _pr(90 + i, age_min=30, labels=['needs-redesign'], comments=fail_comment)
+            for i in range(6)
+        ]
+        issues = [_ready_issue(101)]
+        notices, bits, started = self._run_scan(prs, issues, owner_check=lambda _pr, **_kw: None)
+        self.assertFalse(any(b.startswith('issue_start_wip_cap=') for b in bits), bits)
+        self.assertIn('issue_start=101', bits)
+        self.assertEqual(len(started), 1, (notices, bits))
+
 
 class OpenPrCeilingDocTests(unittest.TestCase):
     def test_team_docs_document_process_without_dash_punctuation(self):
@@ -439,6 +591,17 @@ class OpenPrCeilingDocTests(unittest.TestCase):
             self.assertNotIn('\u2013', text, '%s contains en-dash' % rel)
             for idx, line in enumerate(text.splitlines(), 1):
                 self.assertNotRegex(line, r'\S\s+-\s+\S', '%s:%d contains spaced hyphen dash' % (rel, idx))
+
+    def test_fleet_watch_doc_lists_hold_labels_excluded_from_open_pr_count(self):
+        text = (REPO_ROOT / 'docs/agents/fleet-watch.md').read_text(encoding='utf-8')
+        matching = [line for line in text.splitlines() if 'Open-PR ceiling and SLA:' in line]
+        self.assertEqual(len(matching), 1, matching)
+        line = matching[0]
+        self.assertIn('needs-redesign', line)
+        self.assertIn('needs-elon', line)
+        self.assertNotIn('\u2014', line)
+        self.assertNotIn('\u2013', line)
+        self.assertNotRegex(line, r'\S\s+-\s+\S')
 
 
 if __name__ == '__main__':
