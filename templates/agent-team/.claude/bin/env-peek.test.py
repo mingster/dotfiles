@@ -108,11 +108,28 @@ class EnvPeekIvMaskingTest(unittest.TestCase):
                 self.assertEqual(got[key], f"<set, {len(value)} chars, fp {fp(value)}>")
                 self.assertNotIn(value, self.last_stdout)
 
+    def test_masks_iv_joined_to_a_word_starting_with_a_vowel(self) -> None:
+        names = (
+            "AESIVUTF8", "IVOUTPUT", "IVINPUT", "IVOUT", "IVURL", "IVINIT", "IVOFFSET", "IVARRAY", "IVOLD", "IVALT",
+            "AES_IVOUTPUT", "ivoutput", "aesivutf8", "aesIvutf8", "IVORDER", "IVANSI",
+            # A crypto word before the IV, with any word after it.
+            "HASHIVOWNER", "DESIVUPLOAD", "CBCIVEXPORT",
+            # Any other word before the IV.
+            "MERCHANTIVUTF8", "merchantivoutput", "PAYMENTIVINPUT", "MERCHANTIVINIT", "MERCHANTIVURL",
+        )
+        cases = [(name, f"fake-vowel-{i:04d}") for i, name in enumerate(names)]
+        got = self.run_peek(cases)
+        for key, value in cases:
+            with self.subTest(key=key):
+                self.assertEqual(got[key], f"<set, {len(value)} chars, fp {fp(value)}>")
+                self.assertNotIn(value, self.last_stdout)
+
     def test_leaves_ordinary_words_ending_or_starting_in_iv_unmasked(self) -> None:
         names = (
             "DIV", "DIVS", "div_id", "headerDiv", "divColor", "SUBDIV_NAME", "UNIV_NAME", "IVR_ENABLED", "ivrEnabled",
             "IVFFLAT_LISTS", "APIV2_ENABLED", "apiV2", "OPENAPIV3_MODE", "APIVERSION", "IVORYColor", "IVY_THEME",
             "RECEIVER", "PIVOT", "UNIVERSE", "VECTOR_DB", "INITIAL_STATE",
+            "ivy_theme", "IVAN_NAME", "IVANTI_HOST", "DIVINITY", "ACTIVITY_LOG", "NATIVE_BUILD", "INDIVIDUAL", "FIVE",
         )
         cases = [(name, "plain") for name in names]
         got = self.run_peek(cases)
