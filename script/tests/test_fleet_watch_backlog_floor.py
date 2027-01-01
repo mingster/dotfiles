@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import re
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -257,7 +258,7 @@ class Refill(unittest.TestCase):
     def refills(self, starts):
         return [c for c in starts if flag(c, '--name') == 'backlog-architect-pm']
 
-    def test_supply_eleven_refills_last_with_issues_left_over_and_twelve_does_not(self):
+    def test_supply_eleven_and_twelve_refill_while_target_twenty_four_does_not(self):
         for refused in ((), ('local',)):
             with self.subTest(refused=refused):
                 self.state = {}
@@ -267,7 +268,195 @@ class Refill(unittest.TestCase):
                 self.assertEqual(len(self.refills(starts)), 1, starts)
                 self.state = {}
                 starts, log = self.run_pass(ready(12), refused=refused)
+                self.assertEqual([b for b in log if 'floor_low' in b], [])
+                self.assertEqual(len(starts), 11, log)  # 10 issues plus 1 refill between floor 12 and target 24
+                self.assertEqual(len(self.refills(starts)), 1, starts)
+                self.state = {}
+                starts, log = self.run_pass(ready(24), refused=refused)
                 self.assertEqual((self.refills(starts), [b for b in log if 'floor_low' in b]), ([], []))
+                self.assertIn('backlog_sweep_skip_queue', log)
+
+    def test_between_floor_and_target_ready_builders_keep_every_usable_seat(self):
+        # Supply 12 (floor 12, target 24): ready builders take all 6 seats; refill gets none.
+        self.state = {}
+        starts, log = self.run_pass(ready(12), caps={'local': 2, 'host-b': 4})
+        self.assertEqual((len(starts), self.refills(starts)), (6, []), log)
+        self.assertIn('backlog_sweep_skip_load', log)
+
+        # Target ceiling 6 (under max_workers 10): ready builders take all 6 seats; refill gets none.
+        self.state = {}
+        starts, log = self.run_pass(ready(12), order={'target_workers': 6, 'max_workers': 10})
+        self.assertEqual((len(starts), self.refills(starts)), (6, []), log)
+        self.assertIn('backlog_sweep_target_workers', log)
+
+        # Max ceiling 6: ready builders take all 6 seats; refill gets none.
+        self.state = {}
+        starts, log = self.run_pass(ready(12), order={'target_workers': 6, 'max_workers': 6})
+        self.assertEqual((len(starts), self.refills(starts)), (6, []), log)
+        self.assertIn('backlog_sweep_max_workers', log)
+
+        # 10 seats with per_pass=10: ready builders take all 10 seats; refill gets none.
+        self.state = {}
+        starts, log = self.run_pass(ready(12), caps={'local': 4, 'host-b': 6})
+        self.assertEqual((len(starts), self.refills(starts)), (10, []), log)
+        self.assertIn('backlog_sweep_skip_load', log)
+
+        # 11 seats with per_pass=10: ready builders take 10 seats, refill takes the 1 leftover seat.
+        self.state = {}
+        starts, log = self.run_pass(ready(12), caps={'local': 4, 'host-b': 7})
+        self.assertEqual((len(starts), len(self.refills(starts))), (11, 1), log)
+
+    def test_pending_builder_start_does_not_block_refill_but_counts_as_used_seat(self):
+        # 2 local seats, 1 pending builder -> 1 free seat -> refill starts (no skip_issue_pending).
+        self.state = {'issue_scan_pending': {REPO: [8]}}
+        starts, log = self.run_pass([], caps={'local': 2})
+        self.assertEqual(len(self.refills(starts)), 1, log)
+        self.assertNotIn('backlog_sweep_skip_issue_pending', log)
+
+        # 1 local seat, 1 pending builder -> 0 free seats -> refill refused by host cap.
+        self.state = {'issue_scan_pending': {REPO: [8]}}
+        starts, log = self.run_pass([], caps={'local': 1})
+        self.assertEqual(self.refills(starts), [], log)
+        self.assertIn('backlog_sweep_skip_load', log)
+
+        # Fleet ceilings count pending builder starts as used seats.
+        live = triage.TriageWorker.live(None, 1, title='#99|fullstack-dev')
+        self.state = {'issue_scan_pending': {REPO: [8]}}
+        starts, log = self.run_pass([], order={'max_workers': 2}, workers=live, caps={'local': 4})
+        self.assertEqual(self.refills(starts), [], log)
+        self.assertIn('backlog_sweep_max_workers', log)
+
+        self.state = {'issue_scan_pending': {REPO: [8]}}
+        starts, log = self.run_pass([], order={'target_workers': 2, 'max_workers': 4}, workers=live, caps={'local': 4})
+        self.assertEqual(self.refills(starts), [], log)
+        self.assertIn('backlog_sweep_target_workers', log)
+
+        # Pending refill on the repo still blocks a second refill.
+        self.state = {'issue_scan_backlog_sweep_pending_repos': {REPO: NOW}}
+        starts, log = self.run_pass([], caps={'local': 4})
+        self.assertEqual(self.refills(starts), [], log)
+        self.assertIn('backlog_sweep_skip_pending', log)
+
+    def test_detached_in_flight_builder_counts_once_and_does_not_block_refill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / 'ok-startup.sh'
+            stub.write_text('#!/usr/bin/env bash\necho \'{"dispatchId": "ctx_d1"}\'\n', encoding='utf-8')
+            stub.chmod(0o755)
+            rec_dir = Path(tmp) / 'records'
+            cfg = scan_config('/work/app')
+            cfg['work_order'] = {}
+            cfg['host_caps'] = {'local': 12}
+            cfg['issue_scan'].update({
+                'repos': [REPO], 'pr_repos': [REPO], 'repo_roots': {REPO: '/work/app'},
+                'startup_script': str(stub),
+            })
+            st = {}
+            with patch.object(fw, 'rpc', side_effect=fake_rpc), \
+                    patch.object(fw, 'local_repo_selector', return_value='id:app'):
+                fw.begin_pass_counts()
+                _, log = fw.issue_scan_pass(
+                    cfg, st, NOW, [], pr_fetch=lambda _r: [], list_issues=lambda _r: ready(12),
+                    issue_state=lambda _r, _n: 'CLOSED', gate_check=lambda _c: True,
+                    admit_fn=lambda *_a: {'admitted': True, 'occupied': 0, 'cap': 12},
+                    act=lambda _c: 0, pick_fn=triage.pick, list_backlog=lambda _r: 0,
+                    records_dir=rec_dir,
+                )
+            # 10 builders launched detached (all remain in issue_scan_pending) + 1 refill launched in the leftover seat.
+            self.assertEqual(len(st.get('issue_scan_pending', {}).get(REPO, [])), 10, st)
+            self.assertIn('backlog_sweep_launch=architect-pm', log)
+            self.assertNotIn('backlog_sweep_skip_issue_pending', log)
+
+            # With only 10 local seats, the 10 detached builders fill all 10 seats -> refill gets none.
+            rec_dir2 = Path(tmp) / 'records2'
+            cfg_tight = dict(cfg, host_caps={'local': 10})
+            st2 = {}
+            with patch.object(fw, 'rpc', side_effect=fake_rpc), \
+                    patch.object(fw, 'local_repo_selector', return_value='id:app'):
+                fw.begin_pass_counts()
+                _, log2 = fw.issue_scan_pass(
+                    cfg_tight, st2, NOW, [], pr_fetch=lambda _r: [], list_issues=lambda _r: ready(12),
+                    issue_state=lambda _r, _n: 'CLOSED', gate_check=lambda _c: True,
+                    admit_fn=lambda *_a: {'admitted': True, 'occupied': 0, 'cap': 10},
+                    act=lambda _c: 0, pick_fn=triage.pick, list_backlog=lambda _r: 0,
+                    records_dir=rec_dir2,
+                )
+            self.assertEqual(len(st2.get('issue_scan_pending', {}).get(REPO, [])), 10, st2)
+            self.assertNotIn('backlog_sweep_launch=architect-pm', log2)
+            self.assertIn('backlog_sweep_skip_load', log2)
+
+            # Let detached stub processes finish before tempdir cleanup.
+            deadline = fw.time.monotonic() + 5.0
+            while fw.time.monotonic() < deadline:
+                c1 = fw.classify_start_records(rec_dir, NOW)
+                c2 = fw.classify_start_records(rec_dir2, NOW)
+                if not c1['in_flight'] and not c2['in_flight']:
+                    break
+                fw.time.sleep(0.05)
+
+    def test_under_floor_finished_refill_uses_120s_interval_and_other_cases_keep_600s(self):
+        config = scan_config('/work/app')
+        config.update({'work_order': {}, 'host_caps': self.CAPS})
+        config['issue_scan'].update({'repos': [REPO], 'pr_repos': [REPO], 'repo_roots': {REPO: '/work/app'}})
+
+        def step(issues, now_ts, workers=(), messages=None, dispatch_id='ctx_r', order=None):
+            cfg = dict(config)
+            if order is not None:
+                cfg['work_order'] = order
+            starts = []
+
+            def start(cmd):
+                starts.append(cmd)
+                if '#0|architect-pm' in cmd:
+                    return fw.BabysitStartResult(0, '', dispatch_id)
+                return 0
+
+            with patch.object(fw, 'rpc', side_effect=fake_rpc):
+                fw.begin_pass_counts()
+                _, log = fw.issue_scan_pass(
+                    cfg, self.state, now_ts, list(workers), pr_fetch=lambda _r: [],
+                    list_issues=lambda _r: issues, issue_state=lambda _r, _n: 'CLOSED',
+                    gate_check=lambda _c: True, start_worker=start, act=lambda _c: 0,
+                    repo_id_lookup=lambda _h, _r: 'repo-id',
+                    admit_fn=lambda *_a: {'admitted': True, 'occupied': 0},
+                    pick_fn=triage.pick, list_backlog=lambda _r: 0, messages=messages,
+                )
+            return starts, log
+
+        # 1. Start refill at NOW with supply under floor.
+        s1, log1 = step(ready(5), NOW, dispatch_id='ctx_1')
+        self.assertEqual(len(self.refills(s1)), 1, log1)
+
+        # 2. Refill finishes before 120s -> at NOW + 119 still recent, at NOW + 120 starts again.
+        done_w1 = {'dispatchId': 'ctx_1', 'state': 'succeeded', 'terminalState': 'released', '_task_title': '#0|architect-pm'}
+        done_m1 = {'id': 'm1', 'type': 'worker_done', 'body': 'Promoted #10', 'payload': {'dispatchId': 'ctx_1', 'outcome': 'succeeded'}}
+        s2, log2 = step(ready(5), NOW + 119, workers=[done_w1], messages=[done_m1], dispatch_id='ctx_2')
+        self.assertEqual(self.refills(s2), [], log2)
+        self.assertIn('backlog_sweep_skip_recent', log2)
+
+        s3, log3 = step(ready(5), NOW + 120, workers=[], messages=[], dispatch_id='ctx_2')
+        self.assertEqual(len(self.refills(s3)), 1, log3)
+
+        # 3. Finish ctx_2, then check supply=12 (between floor 12 and target 24): 600s applies, not 120s.
+        done_w2 = {'dispatchId': 'ctx_2', 'state': 'succeeded', 'terminalState': 'released', '_task_title': '#0|architect-pm'}
+        done_m2 = {'id': 'm2', 'type': 'worker_done', 'body': 'Promoted #11', 'payload': {'dispatchId': 'ctx_2', 'outcome': 'succeeded'}}
+        s4, log4 = step(ready(12), NOW + 120 + 300, workers=[done_w2], messages=[done_m2], dispatch_id='ctx_3')
+        self.assertEqual(self.refills(s4), [], log4)
+        self.assertIn('backlog_sweep_skip_recent', log4)
+
+        s5, log5 = step(ready(12), NOW + 120 + 600, workers=[], messages=[], dispatch_id='ctx_3')
+        self.assertEqual(len(self.refills(s5)), 1, log5)
+
+        # 4. With work_order=False (no floor), finished refill still waits 600s.
+        self.state = {}
+        s6, log6 = step([], NOW, dispatch_id='ctx_off', order=False)
+        self.assertEqual(len(self.refills(s6)), 1, log6)
+        done_off = {'dispatchId': 'ctx_off', 'state': 'succeeded', 'terminalState': 'released', '_task_title': '#0|architect-pm'}
+        done_off_m = {'id': 'm_off', 'type': 'worker_done', 'body': 'Checked', 'payload': {'dispatchId': 'ctx_off', 'outcome': 'succeeded'}}
+        s7, log7 = step([], NOW + 300, workers=[done_off], messages=[done_off_m], dispatch_id='ctx_off2', order=False)
+        self.assertEqual(self.refills(s7), [], log7)
+        self.assertIn('backlog_sweep_skip_recent', log7)
+        s8, log8 = step([], NOW + 600, workers=[], messages=[], dispatch_id='ctx_off2', order=False)
+        self.assertEqual(len(self.refills(s8)), 1, log8)
 
     def test_no_ready_issue_and_a_refused_local_host_refills_on_a_remote_one(self):
         starts, _log = self.run_pass([], refused=('local', 'host-b'))

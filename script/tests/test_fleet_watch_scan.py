@@ -598,6 +598,24 @@ class IssueScanPass(unittest.TestCase):
         self.assertEqual(starts, [])
         self.assertIn('backlog_sweep_skip_queue', ','.join(log))
 
+    def test_queue_of_two_with_pending_builder_starts_backlog_sweep_when_seat_is_free(self):
+        state = {'issue_scan_pending': {REPO: [99]}}
+        issues = {
+            REPO: [
+                issue(i, ['ready-for-agent'], 'no acceptance') for i in range(1, 3)
+            ],
+        }
+        cfg_two = {**self.CONFIG, 'host_caps': {'local': 2}}
+        _, log, starts, _ = self.run_pass(state, issues, config=cfg_two, suppress_backlog_sweep=False)
+        self.assertEqual([cmd[cmd.index('--title') + 1] for cmd in starts], ['#0|architect-pm'])
+        self.assertIn('backlog_sweep_start=architect-pm', log)
+
+        state_full = {'issue_scan_pending': {REPO: [99]}}
+        cfg_one = {**self.CONFIG, 'host_caps': {'local': 1}}
+        _, log_full, starts_full, _ = self.run_pass(state_full, issues, config=cfg_one, suppress_backlog_sweep=False)
+        self.assertEqual(starts_full, [])
+        self.assertIn('backlog_sweep_skip_load', ','.join(log_full))
+
     def test_recent_backlog_sweep_skips_a_second_one(self):
         state = {'issue_scan_backlog_sweep_at': NOW - 300}
         _, log, starts, _ = self.run_pass(state, {REPO: []}, suppress_backlog_sweep=False)

@@ -171,6 +171,12 @@ class BacklogSweep(unittest.TestCase):
         self.assertIn('backlog_sweep_start=architect-pm', self.run_pass(now=NOW + 300))
         self.assertIn('backlog_sweep_skip_recent', self.run_pass(now=NOW + 600))
 
+    def test_pending_builder_start_still_counts_as_a_seat_without_blocking_a_free_seat(self):
+        self.state = {'issue_scan_pending': {REPO: [8]}}
+        self.assertIn('backlog_sweep_start=architect-pm', self.run_pass(host_cap=2))
+        self.state = {'issue_scan_pending': {REPO: [8]}}
+        self.assert_refused(self.run_pass(host_cap=1), 'backlog_sweep_skip_load')
+
 
 if __name__ == '__main__':
     unittest.main()
