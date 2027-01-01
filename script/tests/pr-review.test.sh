@@ -1377,6 +1377,100 @@ printf 'Review: PASS\nFixed: the guard\n' > "$tmp/answer"
 run
 grep -q "^Review: PASS head=$sha" "$tmp/posted" || fail "a Review FAIL plus a Verdict FAIL still allows a PASS"
 
+# #3460: parallel FAIL verdicts on the same head SHA count as one round toward Redesign due.
+hb=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+hb_upper=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+issue_comments_set \
+  "Review: FAIL head=$h1 model=sonnet" \
+  "Verdict: FAIL head=$hb verifier=secops-finops author=builder agent=claude model=opus" \
+  "Verdict: FAIL head=$hb_upper verifier=qa-sdet author=builder agent=claude model=fable"
+printf 'Review: PASS\nFixed: the guard\n' > "$tmp/answer"
+run
+[ -e "$tmp/claude-args" ] || fail "two parallel Verdict FAILs on one head plus one earlier Review FAIL must not refuse"
+grep -q "^Review: PASS head=$sha" "$tmp/posted" || fail "deduplicated 2-round history allows PASS on next head"
+! grep -q 'needs-redesign' "$tmp/calls" || fail "deduplicated 2-round history adds no needs-redesign"
+
+# #3460: mixed classes on one head count as 1 redesign-class round when ANY FAIL on that head is redesign-class,
+# and prior_fail_classes audit trail stays unchanged.
+issue_comments_set \
+  "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude\nfirst' "$h1")" \
+  "Verdict: FAIL head=$h1 verifier=qa-sdet author=builder agent=claude model=opus" \
+  "Review: FAIL head=$h2 model=sonnet"
+printf 'Review: FAIL\nClass: design\nStill broken.\n' > "$tmp/answer"
+run
+grep -q '^Redesign due: FAIL 3 on this PR (3 design/repeat; earlier classes: mechanical, design, design; this one: design)' "$tmp/posted" \
+  || fail "same-head mixed classes count as 1 redesign round and preserve prior_fail_classes: $(cat "$tmp/posted")"
+
+# #3460: two non-redesign FAILs on the same head count as 1 total round and 0 redesign rounds.
+issue_comments_set \
+  "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude\nfirst' "$h1")" \
+  "$(printf 'Review: FAIL head=%s model=sonnet\nClass: lazy-test agent=claude\nsecond' "$h1")"
+printf 'Review: FAIL\nClass: design\nNew design issue.\n' > "$tmp/answer"
+run
+! grep -q '^Redesign due:' "$tmp/posted" || fail "two non-redesign FAILs on one head plus one design FAIL do not trigger Redesign due"
+grep -q 'Third patch allowed' "$tmp/posted" || fail "two non-redesign FAILs on one head plus one design FAIL count as round 2"
+
+# #3460: FAIL comments across three distinct head SHAs refuse the fourth head with Redesign due (exit 3) and add needs-redesign.
+issue_comments_set \
+  "Review: FAIL head=$h1 model=sonnet" \
+  "Verdict: FAIL head=$h2 verifier=secops-finops author=builder agent=claude model=opus" \
+  "Verdict: FAIL head=$h3 verifier=qa-sdet author=builder agent=claude model=fable"
+printf 'Review: PASS\nok\n' > "$tmp/answer"
+rc=0; run || rc=$?; refused "three distinct head FAILs" "$rc"
+grep -q 'edit.*needs-redesign' "$tmp/calls" || fail "three distinct head FAILs add needs-redesign"
+
+# #3460: missing or malformed 40-hex head=<sha> FAIL comments never collapse into one round (fail-closed).
+issue_comments_set \
+  "Review: FAIL head=$h1 model=sonnet" \
+  "Verdict: FAIL (missing head)" \
+  "Verdict: FAIL head=${h2}a verifier=qa-sdet author=builder"
+printf 'Review: PASS\nok\n' > "$tmp/answer"
+rc=0; run || rc=$?; refused "one valid head plus two malformed-head FAILs" "$rc"
+grep -q 'edit.*needs-redesign' "$tmp/calls" || fail "malformed-head FAILs add needs-redesign when count reaches 3"
+
+issue_comments_set \
+  "Verdict: FAIL (missing head 1)" \
+  "Verdict: FAIL head=short123"
+printf 'Review: FAIL\nClass: design\nDefect.\n' > "$tmp/answer"
+run
+grep -q '^Redesign due: FAIL 3 on this PR (3 design/repeat;' "$tmp/posted" \
+  || fail "two headless FAILs stay distinct rounds (fail_n=3): $(cat "$tmp/posted")"
+
+# #3460: existing needs-redesign label or earlier Redesign due comment still refuses even when all FAILs share one head SHA.
+issue_comments_set \
+  "Verdict: FAIL head=$h1 verifier=secops-finops author=builder agent=claude model=opus" \
+  "Verdict: FAIL head=$h1 verifier=qa-sdet author=builder agent=claude model=fable"
+printf 'Review: PASS\nok\n' > "$tmp/answer"
+rc=0; FAKE_LABEL_REDESIGN=1 run || rc=$?; refused "same-head FAILs with needs-redesign label" "$rc"
+
+issue_comments_set \
+  "$(printf 'Review: FAIL head=%s model=sonnet\nClass: design agent=claude\n\nRedesign due: earlier' "$h1")" \
+  "Verdict: FAIL head=$h1 verifier=qa-sdet author=builder agent=claude model=fable"
+rc=0; run || rc=$?; refused "same-head FAILs with earlier Redesign due comment" "$rc"
+grep -q 'edit.*needs-redesign' "$tmp/calls" || fail "same-head Redesign due comment ensures needs-redesign label"
+
+# #3460: a new Review FAIL on the current head does not double-count an already-counted FAIL on the same head SHA.
+issue_comments_set "Verdict: FAIL head=$sha verifier=qa-sdet author=builder agent=claude model=opus"
+printf 'Review: FAIL\nClass: design\nDefect on same head.\n' > "$tmp/answer"
+run
+grep -q "^Review: FAIL head=$sha" "$tmp/posted" || fail "Review FAIL posts on current head that already had Verdict FAIL"
+! grep -q '^Redesign due:' "$tmp/posted" || fail "same-head Verdict FAIL + Review FAIL must not double-count into Redesign due"
+! grep -q 'needs-redesign' "$tmp/calls" || fail "same-head Verdict FAIL + Review FAIL adds no needs-redesign"
+! grep -q 'Third patch allowed' "$tmp/posted" || fail "same-head Verdict FAIL + Review FAIL stays at round 1 (no Third patch allowed)"
+
+# #3460: edited mechanical FAIL on current head + new design FAIL on current head does not double-count total rounds,
+# but upgrades that head round to redesign-class.
+jq -n --arg h1 "$h1" --arg sha "$sha" '[
+  {id: 1, user: {login: "reviewer"}, body: ("Review: FAIL head=" + $h1 + " model=sonnet\nClass: design agent=claude\nfirst"),
+    created_at: "2026-01-01T00:01:00Z", updated_at: "2026-01-01T00:01:00Z"},
+  {id: 2, user: {login: "reviewer"}, body: ("Review: FAIL head=" + $sha + " model=sonnet\nClass: mechanical agent=claude\nedited"),
+    created_at: "2026-01-01T00:02:00Z", updated_at: "2026-01-02T00:00:00Z"}
+]' >"$tmp/issue-comments.json"
+printf 'Review: FAIL\nClass: design\nDesign defect on same head.\n' > "$tmp/answer"
+run
+grep -q '^Redesign due: FAIL 2 on this PR (2 design/repeat;' "$tmp/posted" \
+  || fail "same-head mechanical->design upgrade counts as FAIL 2 (2 design/repeat): $(cat "$tmp/posted")"
+
 # Fix round: prior-fails.md, incr.patch from the compare API and the fix round block.
 issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude\nthe guard is empty' "$h1")"
 printf 'Review: PASS\nFixed, no test: the guard is empty\n' > "$tmp/answer"

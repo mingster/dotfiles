@@ -1,0 +1,1 @@
+* pr-review: deduplicate `Review: FAIL` and `Verdict: FAIL` comments by lowercase 40-hex `head=<sha>` when counting `prior_fail_count`, `prior_redesign_fail_count`, and current-head FAIL increments toward `Redesign due`, while keeping missing-head comments as separate fail-closed rounds (#3460).
