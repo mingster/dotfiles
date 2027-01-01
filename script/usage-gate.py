@@ -195,6 +195,10 @@ AGY_CLAUDE_STRONG_VERIFIERS = (
 
 
 LOW_HEADROOM_PCT = 10.0
+AGY_POOLS = ("claude", "gemini-flash", "gemini-pro")
+AGY_SWITCH_ADVANTAGE_PCT = 10.0
+AGY_SWITCH_COOLDOWN_SEC = 300
+AGY_AUTH_BROKEN_COOLDOWN_SEC = 1800
 
 
 def load_config():
@@ -1407,28 +1411,112 @@ def _agy_window_reading(entry, observed_at, now):
     return reading
 
 
-def antigravity_telemetry_pools(path=None, now=None):
-    """Read fresh per-pool Antigravity quota from host-telemetry.json ahead of legacy GetUserStatus."""
-    now = time.time() if now is None else now
-    target = path or os.environ.get("HOST_TELEMETRY_FILE") or HOST_TELEMETRY_FILE
+def agy_account_key(subject=None, email=None):
+    """Canonical Antigravity account key: non-empty subject, else lowercased email, else None."""
+    if isinstance(subject, str) and subject.strip():
+        return subject.strip()
+    if isinstance(email, str) and email.strip():
+        return email.strip().lower()
+    return None
+
+
+def _agy_identity_tokens(subject=None, email=None, account_key=None):
+    tokens = set()
+    if isinstance(subject, str) and subject.strip():
+        tokens.add(("sub", subject.strip()))
+    if isinstance(email, str) and email.strip():
+        tokens.add(("email", email.strip().lower()))
+    if isinstance(account_key, str) and account_key.strip():
+        ak = account_key.strip()
+        tokens.add(("email", ak.lower()) if "@" in ak else ("sub", ak))
+    return tokens
+
+
+def _agy_identities_match(a_sub=None, a_email=None, a_key=None, b_sub=None, b_email=None, b_key=None):
+    ta = _agy_identity_tokens(a_sub, a_email, a_key)
+    tb = _agy_identity_tokens(b_sub, b_email, b_key)
+    if not ta or not tb:
+        return False
+    a_subs = {v for k, v in ta if k == "sub"}
+    b_subs = {v for k, v in tb if k == "sub"}
+    if a_subs and b_subs:
+        return bool(a_subs & b_subs)
+    return bool(ta & tb)
+
+
+def _agy_extract_identity(agy_dict):
+    """Return (subject, email, account_key) from a telemetry or per-host antigravity-quota agy dict."""
+    if not isinstance(agy_dict, dict):
+        return None, None, None
+    raw_sub = agy_dict.get("account_subject")
+    raw_email = agy_dict.get("account_email")
+    raw_key = agy_dict.get("account_key")
+    sub = raw_sub.strip() if isinstance(raw_sub, str) and raw_sub.strip() else None
+    email = raw_email.strip().lower() if isinstance(raw_email, str) and raw_email.strip() else None
+    key = agy_account_key(sub, email) or (raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None)
+    return sub, email, key
+
+
+def _atomic_write_json(path, payload):
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".usage-gate-", suffix=".tmp", dir=parent)
     try:
-        with open(target, encoding="utf-8") as handle:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+            handle.flush()
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _read_agy_quota_file(path, now, source_label=None):
+    """Parse a host-telemetry.json or hosts/<host>/antigravity-quota.json file.
+
+    Returns (status, path, payload, meta):
+      - ("missing", path, None, {})
+      - ("corrupt", path, None, {})
+      - ("stale_or_invalid", path, None, {})
+      - ("signed_out", path, observed_at, meta)
+      - ("ok", path, pools_dict, meta)
+    """
+    if not path or not os.path.isfile(path):
+        return "missing", path, None, {}
+    try:
+        with open(path, encoding="utf-8") as handle:
             data = json.load(handle)
     except (OSError, ValueError, TypeError):
-        return None
+        return "corrupt", path, None, {}
     if not isinstance(data, dict) or data.get("schema") != 1:
-        return None
+        return "stale_or_invalid", path, None, {}
     observed_at = epoch(data.get("generated_at_epoch"))
     if observed_at is None:
         observed_at = epoch(data.get("generated_at"))
     if observed_at is None or not math.isfinite(observed_at) or not (-5 <= now - observed_at <= MAX_AGE):
-        return None
+        return "stale_or_invalid", path, None, {}
     agy = data.get("agy")
-    if not isinstance(agy, dict) or agy.get("signed_in") is False:
-        return None
+    if not isinstance(agy, dict):
+        return "stale_or_invalid", path, None, {}
+    sub, email, key = _agy_extract_identity(agy)
+    meta = {
+        "account_subject": sub,
+        "account_email": email,
+        "account_key": key,
+        "signed_in": agy.get("signed_in"),
+        "observed_at": observed_at,
+    }
+    if agy.get("signed_in") is False:
+        return "signed_out", path, observed_at, meta
     raw_pools = agy.get("pools")
+    if raw_pools is None:
+        raw_pools = {}
     if not isinstance(raw_pools, dict):
-        return None
+        return "stale_or_invalid", path, None, {}
     pools = {}
     for raw_key, entry in raw_pools.items():
         mapped = _agy_pool_key(raw_key)
@@ -1437,17 +1525,568 @@ def antigravity_telemetry_pools(path=None, now=None):
         reading = _agy_window_reading(entry, observed_at, now)
         if reading is None:
             continue
+        reading["source"] = source_label or path
         if mapped == "gemini":
             pools.setdefault("gemini-flash", dict(reading))
             pools.setdefault("gemini-pro", dict(reading))
         else:
             pools[mapped] = reading
-    return pools or None
+    return "ok", path, pools, meta
 
 
-def antigravity_reading(fetch=None, host=None, now=None):
+def _local_agy_telemetry(now=None, path=None):
+    """Return (pools_or_None, meta_dict) from local host-telemetry.json."""
+    now = time.time() if now is None else now
+    target = path or os.environ.get("HOST_TELEMETRY_FILE") or HOST_TELEMETRY_FILE
+    status, _path, payload, meta = _read_agy_quota_file(target, now, source_label="host-telemetry")
+    if status != "ok":
+        return None, meta
+    return (payload or None), meta
+
+
+def antigravity_telemetry_pools(path=None, now=None):
+    """Read fresh per-pool Antigravity quota from host-telemetry.json ahead of legacy GetUserStatus."""
+    pools, _meta = _local_agy_telemetry(now=now, path=path)
+    return pools
+
+
+def _active_agy_identity(now=None):
+    """Best-effort (subject, email, account_key) for the local active Antigravity account."""
+    now = time.time() if now is None else now
+    _pools, meta = _local_agy_telemetry(now=now)
+    if meta.get("account_key") or meta.get("account_subject") or meta.get("account_email"):
+        return meta.get("account_subject"), meta.get("account_email"), meta.get("account_key")
+    try:
+        result = _orca_list()
+        agy = (result or {}).get("antigravity") or {}
+        accounts = agy.get("accounts") or []
+        active_id = agy.get("activeAccountId") or agy.get("selectedAccountId")
+        for acct in accounts:
+            if isinstance(acct, dict) and active_id and acct.get("id") == active_id:
+                sub = acct.get("subject").strip() if isinstance(acct.get("subject"), str) and acct.get("subject").strip() else None
+                email = acct.get("email").strip().lower() if isinstance(acct.get("email"), str) and acct.get("email").strip() else None
+                return sub, email, agy_account_key(sub, email)
+        cur = agy.get("currentAccount") or {}
+        if isinstance(cur, dict):
+            sub = cur.get("subject").strip() if isinstance(cur.get("subject"), str) and cur.get("subject").strip() else None
+            email = cur.get("email").strip().lower() if isinstance(cur.get("email"), str) and cur.get("email").strip() else None
+            return sub, email, agy_account_key(sub, email)
+    except Exception:
+        pass
+    return None, None, None
+
+
+def _agy_switch_state_path():
+    return os.path.join(STATE, "antigravity-switch-state.json")
+
+
+def _load_agy_switch_state(now=None):
+    now = time.time() if now is None else now
+    try:
+        with open(_agy_switch_state_path(), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {"last_switch_at": None, "last_from": None, "last_to": None, "auth_broken": {}}
+    if not isinstance(data, dict):
+        return {"last_switch_at": None, "last_from": None, "last_to": None, "auth_broken": {}}
+    last_at = epoch(data.get("last_switch_at"))
+    raw_broken = data.get("auth_broken")
+    broken = {}
+    if isinstance(raw_broken, dict):
+        for k, entry in raw_broken.items():
+            if not isinstance(k, str) or not k.strip() or not isinstance(entry, dict):
+                continue
+            until = epoch(entry.get("until"))
+            if until is not None and math.isfinite(until) and until > now:
+                broken[k.strip()] = {
+                    "at": epoch(entry.get("at")) or now,
+                    "until": until,
+                    "reason": str(entry.get("reason") or "auth verification failed")[:120],
+                }
+    return {
+        "last_switch_at": last_at if last_at is not None and math.isfinite(last_at) else None,
+        "last_from": data.get("last_from") if isinstance(data.get("last_from"), str) else None,
+        "last_to": data.get("last_to") if isinstance(data.get("last_to"), str) else None,
+        "auth_broken": broken,
+    }
+
+
+def _save_agy_switch_state(state):
+    try:
+        _atomic_write_json(_agy_switch_state_path(), state)
+    except OSError:
+        pass
+
+
+def carry_antigravity_account_readings(account_pools, now=None, drop_keys=()):
+    """Per-account Antigravity last-good cache (STATE/antigravity-accounts.last-good.json).
+
+    Stores only numeric/timestamp pool quota readings keyed by account_key (never tokens).
+    A missing pool falls back to its saved reading only while under last_good_max_age_min old
+    and before resets_at. Never infers 0% used for unread or auth-broken accounts.
+    """
+    now = time.time() if now is None else now
+    path = os.path.join(STATE, "antigravity-accounts.last-good.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+    except (OSError, ValueError):
+        saved = {}
+    if not isinstance(saved, dict):
+        saved = {}
+    limit = load_config()["last_good_max_age_min"] * 60
+    drop_set = set(drop_keys or ())
+    kept = {}
+    out = {}
+    all_keys = set(account_pools) | (set(saved) - drop_set)
+    for key in all_keys:
+        if key in drop_set:
+            continue
+        fresh_pools = account_pools.get(key) or {}
+        old_pools = saved.get(key) if isinstance(saved.get(key), dict) else {}
+        acct_kept = {}
+        acct_out = {}
+        for pname in set(fresh_pools) | set(old_pools):
+            if pname not in AGY_POOLS:
+                continue
+            reading = fresh_pools.get(pname)
+            if isinstance(reading, dict) and fresh(reading, now):
+                compact = {
+                    "pct": float(reading["pct"]),
+                    "resets_at": epoch(reading.get("resets_at")),
+                    "observed_at": epoch(reading.get("observed_at")),
+                    "source": reading.get("source") or "antigravity-last-good",
+                }
+                if reading.get("window"):
+                    compact["window"] = reading["window"]
+                if reading.get("resets_at_iso"):
+                    compact["resets_at_iso"] = reading["resets_at_iso"]
+                if isinstance(reading.get("windows"), dict):
+                    compact["windows"] = reading["windows"]
+                acct_kept[pname] = compact
+                acct_out[pname] = dict(reading)
+                continue
+            old = old_pools.get(pname)
+            if not isinstance(old, dict):
+                continue
+            t = epoch(old.get("observed_at"))
+            pct = _percent_used(old.get("pct"))
+            resets = epoch(old.get("resets_at"))
+            if (t is not None and math.isfinite(t) and 0 <= now - t < limit
+                    and pct is not None and (resets is None or (math.isfinite(resets) and resets > now))):
+                carried = {**old, "pct": pct, "observed_at": t, "resets_at": resets}
+                acct_kept[pname] = carried
+                acct_out[pname] = carried
+        if acct_kept:
+            kept[key] = acct_kept
+        if key in account_pools:
+            out[key] = acct_out
+    if kept != saved:
+        try:
+            _atomic_write_json(path, kept)
+        except OSError:
+            pass
+    return out
+
+
+def _peer_agy_account_readings(now):
+    """Scan fresh STATE/hosts/*/antigravity-quota.json files that carry an account identity."""
+    hosts_dir = os.path.join(STATE, "hosts")
+    try:
+        names = sorted(os.listdir(hosts_dir))
+    except OSError:
+        return []
+    found = []
+    for name in names:
+        qpath = os.path.join(hosts_dir, name, "antigravity-quota.json")
+        status, _p, pools, meta = _read_agy_quota_file(qpath, now)
+        if status != "ok" or not pools:
+            continue
+        if not (meta.get("account_subject") or meta.get("account_email") or meta.get("account_key")):
+            continue
+        found.append((name, pools, meta))
+    return found
+
+
+def _merge_fresher_pool(dst, pname, candidate):
+    """Keep the freshest pool reading; tie-break conservatively by highest used percent."""
+    prev = dst.get(pname)
+    if prev is None:
+        dst[pname] = dict(candidate)
+        return
+    prev_key = (epoch(prev.get("observed_at")) or 0.0, float(prev.get("pct") or 0.0))
+    cand_key = (epoch(candidate.get("observed_at")) or 0.0, float(candidate.get("pct") or 0.0))
+    if cand_key > prev_key:
+        dst[pname] = dict(candidate)
+
+
+def _active_agy_pause(provider, model, now, pool=None, include_runtime=True,
+                      account_key=None, account_subject=None, account_email=None):
+    """Query active_pause for Antigravity with account identity; tolerates 3-arg test stubs."""
+    try:
+        return active_pause(
+            provider, model, now, pool=pool, include_runtime=include_runtime,
+            account_key=account_key, account_subject=account_subject, account_email=account_email,
+        )
+    except TypeError:
+        return active_pause(provider, model, now)
+
+
+def _agy_account_paused(pool, acct_entry, now, include_runtime=True):
+    """Active pause for a specific Antigravity account and pool, or None."""
+    if not pool or not isinstance(acct_entry, dict):
+        return None
+    return _active_agy_pause(
+        "antigravity", None, now, pool=pool, include_runtime=include_runtime,
+        account_key=acct_entry.get("account_key"),
+        account_subject=acct_entry.get("subject"),
+        account_email=acct_entry.get("email"),
+    )
+
+
+def orca_antigravity_accounts(now=None, pool=None):
+    """Managed Antigravity accounts from Orca aggregated with local host-telemetry, fresh peer
+    STATE/hosts/*/antigravity-quota.json readings, and STATE/antigravity-accounts.last-good.json.
+
+    Never infers 0% used from inactiveAntigravityReads status 'not-read'. Returns None when
+    Orca lists no managed Antigravity accounts or the call fails.
+    """
+    try:
+        now = time.time() if now is None else now
+        result = _orca_list()
+        agy_block = (result or {}).get("antigravity")
+        if not isinstance(agy_block, dict):
+            return None
+        raw_accounts = agy_block.get("accounts") or []
+        if not isinstance(raw_accounts, list) or not raw_accounts:
+            return None
+        active_id = agy_block.get("activeAccountId") or agy_block.get("selectedAccountId")
+        local_pools, local_meta = _local_agy_telemetry(now=now)
+        peer_readings = _peer_agy_account_readings(now)
+        switch_state = _load_agy_switch_state(now=now)
+        auth_broken = dict(switch_state["auth_broken"])
+        switch_state_changed = False
+
+        parsed_accounts = []
+        fresh_by_key = {}
+        local_has_identity = bool(
+            local_meta.get("account_subject") or local_meta.get("account_email") or local_meta.get("account_key")
+        )
+        for row in raw_accounts:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            aid = str(row["id"])
+            sub = row.get("subject").strip() if isinstance(row.get("subject"), str) and row.get("subject").strip() else None
+            email = row.get("email").strip().lower() if isinstance(row.get("email"), str) and row.get("email").strip() else None
+            key = agy_account_key(sub, email) or aid
+            merged = {}
+            # 1. Local host-telemetry.json (matched by identity, or attributed to active when untagged).
+            if local_pools:
+                if local_has_identity:
+                    if _agy_identities_match(
+                        a_sub=sub, a_email=email, a_key=key,
+                        b_sub=local_meta.get("account_subject"),
+                        b_email=local_meta.get("account_email"),
+                        b_key=local_meta.get("account_key"),
+                    ):
+                        for pname, reading in local_pools.items():
+                            _merge_fresher_pool(merged, pname, reading)
+                elif aid == active_id:
+                    for pname, reading in local_pools.items():
+                        _merge_fresher_pool(merged, pname, reading)
+            # 2. Fresh peer hosts/*/antigravity-quota.json matched by subject || normalized email.
+            for _host_name, p_pools, p_meta in peer_readings:
+                if _agy_identities_match(
+                    a_sub=sub, a_email=email, a_key=key,
+                    b_sub=p_meta.get("account_subject"),
+                    b_email=p_meta.get("account_email"),
+                    b_key=p_meta.get("account_key"),
+                ):
+                    for pname, reading in p_pools.items():
+                        _merge_fresher_pool(merged, pname, reading)
+            # Clear stale auth_broken marker if a newer fresh signed-in reading arrived.
+            if key in auth_broken and merged:
+                newest_obs = max((epoch(r.get("observed_at")) or 0.0) for r in merged.values())
+                if newest_obs > auth_broken[key]["at"]:
+                    del auth_broken[key]
+                    switch_state_changed = True
+            fresh_by_key[key] = merged
+            parsed_accounts.append({"id": aid, "subject": sub, "email": email, "account_key": key})
+        if not parsed_accounts:
+            return None
+        if switch_state_changed:
+            switch_state["auth_broken"] = auth_broken
+            _save_agy_switch_state(switch_state)
+
+        carried = carry_antigravity_account_readings(fresh_by_key, now=now, drop_keys=set(auth_broken))
+        entries = []
+        active_entry = None
+        active_key = None
+        unread = []
+        out_keys = set()
+        for acct in parsed_accounts:
+            key = acct["account_key"]
+            is_broken = key in auth_broken
+            pools = {} if is_broken else dict(carried.get(key) or {})
+            banners = read_banners(
+                now, account_key=key, subject=acct["subject"], email=acct["email"], include_untagged=False,
+            )
+            for bpool, resets in banners.items():
+                pools[bpool] = {"pct": 100.0, "resets_at": resets, "observed_at": now, "source": "banner"}
+            req_reading = pools.get(pool) if pool else None
+            is_paused = bool(_agy_account_paused(pool, acct, now)) if pool else False
+            is_unread = is_broken or (req_reading is None if pool else not bool(pools))
+            if is_unread:
+                unread.append(key)
+            if is_paused or (req_reading is not None and req_reading["pct"] >= 100.0):
+                out_keys.add(key)
+            entry = {
+                **acct,
+                "pools": pools,
+                "reading": req_reading,
+                "unread": is_unread,
+                "auth_broken": is_broken,
+                "paused": is_paused,
+                "banner_pools": sorted(banners),
+            }
+            entries.append(entry)
+            if acct["id"] == active_id:
+                active_entry = entry
+                active_key = key
+        return {
+            "active_id": active_id,
+            "active_key": active_key,
+            "active": active_entry,
+            "accounts": entries,
+            "others": [e for e in entries if e["id"] != active_id],
+            "unread": unread,
+            "auth_broken": auth_broken,
+            "out": out_keys,
+        }
+    except Exception:
+        return None
+
+
+def antigravity_combined(accounts, pool, ceiling, reserve, now):
+    """Combined Antigravity headroom across all saved accounts with real readings for `pool`.
+
+    Unread / not-read / auth-broken accounts are listed in `unread` and never treated as 0% used.
+    """
+    if not accounts or not pool:
+        return None
+    measured = []
+    unread = []
+    for entry in accounts.get("accounts") or []:
+        key = entry["account_key"]
+        if entry.get("auth_broken"):
+            unread.append(key)
+            continue
+        reading = (entry.get("pools") or {}).get(pool)
+        if not reading:
+            unread.append(key)
+            continue
+        measured.append((key, entry, reading))
+    if not measured:
+        return None
+    rooms = []
+    per_day = 0.0
+    exhausted_flags = []
+    future_resets = []
+    for key, entry, reading in measured:
+        paused = bool(_agy_account_paused(pool, entry, now))
+        pct = 100.0 if paused else float(reading["pct"])
+        room = 0.0 if paused else max(ceiling - pct, 0.0)
+        rooms.append(room)
+        rt = epoch(reading.get("resets_at"))
+        days = max((rt - now) / 86400, MIN_DAYS) if rt and rt > now else 7.0
+        per_day += room / days
+        exhausted_flags.append(paused or pct >= ceiling)
+        if rt is not None and math.isfinite(rt) and rt > now:
+            future_resets.append(rt)
+    out = {
+        "accounts": len(measured),
+        "headroom": round(max(sum(rooms) - reserve, 0.0), 1),
+        "pace": round(per_day, 1),
+        "unread": unread,
+    }
+    if len(measured) > 1:
+        out["all_accounts_exhausted"] = all(exhausted_flags)
+        if future_resets:
+            out["earliest_resets_at"] = min(future_resets)
+    return out
+
+
+def verify_antigravity_switch(expected_account, pool=None, now=None):
+    """Run host-telemetry.sh into a temp file to verify the newly selected Antigravity account
+    is signed in and returns fresh quota. Atomically replaces HOST_TELEMETRY_FILE only on success;
+    on failure deletes the temp file so the host's telemetry is never clobbered."""
+    target = os.environ.get("HOST_TELEMETRY_FILE") or HOST_TELEMETRY_FILE
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "host-telemetry.sh")
+    if not os.path.isfile(script):
+        return False, "host-telemetry.sh not found"
+    parent = os.path.dirname(os.path.abspath(target)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".host-telemetry-verify.", suffix=".json", dir=parent)
+    os.close(fd)
+    try:
+        proc = subprocess.run(
+            ["bash", script, "--out", tmp_path],
+            capture_output=True, text=True, timeout=25,
+        )
+        if proc.returncode != 0:
+            return False, f"host-telemetry.sh exited {proc.returncode}"
+        check_now = time.time() if now is None else now
+        status, _p, pools, meta = _read_agy_quota_file(tmp_path, check_now, source_label="host-telemetry")
+        if status != "ok" or meta.get("signed_in") is not True:
+            return False, f"post-switch telemetry status={status} signed_in={meta.get('signed_in')}"
+        if meta.get("account_subject") or meta.get("account_email") or meta.get("account_key"):
+            if not _agy_identities_match(
+                a_sub=expected_account.get("subject"),
+                a_email=expected_account.get("email"),
+                a_key=expected_account.get("account_key"),
+                b_sub=meta.get("account_subject"),
+                b_email=meta.get("account_email"),
+                b_key=meta.get("account_key"),
+            ):
+                return False, "post-switch active account mismatch"
+        if not pools:
+            return False, "post-switch telemetry returned no quota pools"
+        os.replace(tmp_path, target)
+        tmp_path = None
+        return True, pools
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"verification failed: {type(exc).__name__}"
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def maybe_switch_antigravity_account(pool, ceiling=None, now=None, reserve=0.0, active_paused=False):
+    """Safely switch to a healthier saved Antigravity account with anti-incident guardrails:
+      - No mid-turn clobber: never switches while any live Antigravity worker runs on this host
+        (or when worker state is unreadable).
+      - Anti-thrash hysteresis: enforces AGY_SWITCH_COOLDOWN_SEC and requires >=10pp headroom
+        advantage when the active account is only low-headroom (not hard-blocked).
+      - Never treats unread / not-read accounts as 0% used.
+      - Post-switch auth verification + automatic rollback to previous account on failure.
+    Returns switch dict on success, else None.
+    """
+    if os.environ.get("USAGE_GATE_NO_SWITCH") == "1" or not pool:
+        return None
+    now = time.time() if now is None else now
+    ceiling = ceiling_for("antigravity") if ceiling is None else float(ceiling)
+    floor = low_headroom_floor()
+
+    live = live_workers("antigravity")
+    if live is None or len(live) > 0:
+        if live:
+            print(f"usage-gate: skip antigravity switch while {len(live)} live worker(s) active", file=sys.stderr)
+        return None
+
+    switch_state = _load_agy_switch_state(now=now)
+    last_at = switch_state.get("last_switch_at")
+    if last_at is not None and 0 <= now - last_at < AGY_SWITCH_COOLDOWN_SEC:
+        return None
+
+    accounts = orca_antigravity_accounts(now=now, pool=pool)
+    if not accounts or len(accounts["accounts"]) < 2:
+        return None
+    active = accounts.get("active")
+    active_id = accounts.get("active_id")
+    active_key = accounts.get("active_key")
+    active_reading = (active.get("pools") or {}).get(pool) if active else None
+    active_pct = float(active_reading["pct"]) if active_reading else None
+    active_headroom = max(ceiling - active_pct - reserve, 0.0) if active_pct is not None else None
+    active_banner = bool(active and pool in (active.get("banner_pools") or ()))
+    active_pause_hit = bool(active_paused or (active and active.get("paused")))
+    active_blocked = active_banner or active_pause_hit or (active_pct is not None and active_pct + reserve >= ceiling)
+    active_low = (not active_blocked) and (active_headroom is not None and active_headroom < floor)
+    if not active_blocked and not active_low:
+        return None
+
+    qualifying = []
+    for cand in accounts["others"]:
+        if cand.get("auth_broken") or cand.get("paused"):
+            continue
+        if pool in (cand.get("banner_pools") or ()):
+            continue
+        cand_reading = (cand.get("pools") or {}).get(pool)
+        if not cand_reading:
+            continue
+        cand_pct = float(cand_reading["pct"])
+        if cand_pct + reserve >= ceiling:
+            continue
+        cand_headroom = max(ceiling - cand_pct - reserve, 0.0)
+        if not active_blocked:
+            if active_headroom is None or (cand_headroom - active_headroom) < AGY_SWITCH_ADVANTAGE_PCT:
+                continue
+        qualifying.append((cand_headroom, cand))
+    if not qualifying:
+        return None
+    qualifying.sort(key=lambda item: (-item[0], item[1]["id"]))
+
+    for cand_headroom, best in qualifying:
+        try:
+            done = subprocess.run(
+                [ORCA, "account", "select", "--agent", "antigravity", "--account", best["id"]],
+                capture_output=True, text=True, timeout=10,
+            )
+        except Exception:
+            continue
+        if done.returncode != 0:
+            continue
+        ok, verified = verify_antigravity_switch(best, pool=pool, now=now)
+        if ok:
+            carry_antigravity_account_readings({best["account_key"]: verified}, now=now)
+            switch_state["auth_broken"].pop(best["account_key"], None)
+            switch_state["last_switch_at"] = now
+            switch_state["last_from"] = active_key
+            switch_state["last_to"] = best["account_key"]
+            _save_agy_switch_state(switch_state)
+            print(
+                f"usage-gate: antigravity account {str(active_id or 'none')[:8]} switched to "
+                f"{best['id'][:8]} for {pool} (est headroom {cand_headroom:g}%)",
+                file=sys.stderr,
+            )
+            return {
+                "switched": True,
+                "account_id": best["id"],
+                "account_key": best["account_key"],
+                "subject": best.get("subject"),
+                "email": best.get("email"),
+                "pools": verified,
+            }
+        # Verification failed: roll back immediately and mark target auth-broken.
+        if active_id:
+            try:
+                subprocess.run(
+                    [ORCA, "account", "select", "--agent", "antigravity", "--account", active_id],
+                    capture_output=True, text=True, timeout=10,
+                )
+            except Exception:
+                pass
+        switch_state["auth_broken"][best["account_key"]] = {
+            "at": now,
+            "until": now + AGY_AUTH_BROKEN_COOLDOWN_SEC,
+            "reason": str(verified)[:120],
+        }
+        _save_agy_switch_state(switch_state)
+        carry_antigravity_account_readings({}, now=now, drop_keys={best["account_key"]})
+        print(
+            f"usage-gate: antigravity switch to {best['id'][:8]} failed ({verified}); "
+            f"rolled back to {str(active_id or 'none')[:8]}",
+            file=sys.stderr,
+        )
+    return None
+
+
+def antigravity_reading(fetch=None, host=None, now=None, account_key=_UNSET, subject=None, email=None):
     """One reading per model pool, preferring per-host quota JSON for remote hosts, then local
-    host-telemetry.json ahead of GetUserStatus. Banner-blocked pools are forced to exhausted until reset."""
+    host-telemetry.json ahead of GetUserStatus. Account-scoped banner-blocked pools are forced to
+    exhausted until reset."""
     now = time.time() if now is None else now
     remote = remote_host(host) if host else None
     if fetch is None and remote:
@@ -1456,10 +2095,19 @@ def antigravity_reading(fetch=None, host=None, now=None):
             return data or None
         if status == "signed_out":
             return None
-    pools = (antigravity_telemetry_pools(now=now) if fetch is None else None) or antigravity_pools(fetch) or {}
+    local_meta = {}
+    if fetch is None:
+        pools, local_meta = _local_agy_telemetry(now=now)
+        pools = pools or antigravity_pools(fetch) or {}
+    else:
+        pools = antigravity_pools(fetch) or {}
     if not remote:
         pools = dict(pools)
-        for pool, resets in read_banners(now).items():
+        if account_key is _UNSET:
+            subject = local_meta.get("account_subject")
+            email = local_meta.get("account_email")
+            account_key = local_meta.get("account_key")
+        for pool, resets in read_banners(now, account_key=account_key, subject=subject, email=email).items():
             pools[pool] = {"pct": 100.0, "resets_at": resets, "observed_at": now, "source": "banner"}
     return pools or None
 
@@ -1514,13 +2162,13 @@ def parse_quota_banner(text, now):
     return pool, now + days * 86400 + hours * 3600 + minutes * 60
 
 
-def record_quota_banner(text, now=None, path=None):
+def record_quota_banner(text, now=None, path=None, account_key=_UNSET):
     """Remember a banner so the pool stays blocked until its reset. Returns the pool or None."""
     now = time.time() if now is None else now
     parsed = parse_quota_banner(text, now)
     if not parsed:
         return None
-    return _block_pool(parsed[0], parsed[1], now, path)
+    return _block_pool(parsed[0], parsed[1], now, path, account_key=account_key)
 
 
 # agy output that means the pool is out of quota. A bare 429 is not one: any number in an error text matches it.
@@ -1529,7 +2177,7 @@ EXHAUSTED_RE = re.compile(r"credits balance is too low|\bRESOURCE_EXHAUSTED\b", 
 EXHAUSTED_COOLDOWN = 3600
 
 
-def record_quota_exhausted(model, text, now=None, path=None):
+def record_quota_exhausted(model, text, now=None, path=None, account_key=_UNSET):
     """Block each pool the text exhausts. Returns the model's pool when that pool was blocked, else None.
 
     A banner blocks the pool it names until the banner's reset. The exhaustion sentence blocks the
@@ -1549,9 +2197,9 @@ def record_quota_exhausted(model, text, now=None, path=None):
     if block_model and model_pool is None:
         raise ValueError(f"no quota pool for model {model}")
     if banner:
-        _block_pool(banner_pool, until, now, path)
+        _block_pool(banner_pool, until, now, path, account_key=account_key)
     if sentence and banner_pool != model_pool:
-        _block_pool(model_pool, now + EXHAUSTED_COOLDOWN, now, path)
+        _block_pool(model_pool, now + EXHAUSTED_COOLDOWN, now, path, account_key=account_key)
     if not block_model:
         print(banner_pool, file=sys.stderr)
         return None
@@ -1627,23 +2275,72 @@ def grok_blocked_until(now, path=None):
     return until if math.isfinite(until) and until > now else None
 
 
-def _block_pool(pool, until, now, path=None):
-    path = path or BANNER_FILE
-    banners = read_banners(now, path)
-    banners[pool] = until
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        json.dump(banners, f)
-    return pool
-
-
-def read_banners(now, path=None):
+def _read_banner_store(now, path=None):
+    """Return (untagged_pools, per_account_pools) with expired entries pruned."""
+    untagged = {}
+    per_account = {}
     try:
         with open(path or BANNER_FILE) as f:
             data = json.load(f)
-        return {pool: float(t) for pool, t in data.items() if pool in ("claude", "gemini-flash", "gemini-pro") and float(t) > now}
     except (OSError, ValueError, TypeError, AttributeError):
-        return {}
+        return untagged, per_account
+    if not isinstance(data, dict):
+        return untagged, per_account
+    for pool, t in data.items():
+        if pool in AGY_POOLS:
+            try:
+                val = float(t)
+                if math.isfinite(val) and val > now:
+                    untagged[pool] = val
+            except (TypeError, ValueError):
+                pass
+    raw_accts = data.get("accounts")
+    if isinstance(raw_accts, dict):
+        for raw_key, pools_map in raw_accts.items():
+            key = str(raw_key).strip() if isinstance(raw_key, str) else ""
+            if not key or not isinstance(pools_map, dict):
+                continue
+            live = {}
+            for pool, t in pools_map.items():
+                if pool in AGY_POOLS:
+                    try:
+                        val = float(t)
+                        if math.isfinite(val) and val > now:
+                            live[pool] = val
+                    except (TypeError, ValueError):
+                        pass
+            if live:
+                per_account[key] = live
+    return untagged, per_account
+
+
+def _block_pool(pool, until, now, path=None, account_key=_UNSET):
+    path = path or BANNER_FILE
+    if account_key is _UNSET:
+        _, _, account_key = _active_agy_identity(now=now)
+    untagged, per_account = _read_banner_store(now, path)
+    if isinstance(account_key, str) and account_key.strip():
+        per_account.setdefault(account_key.strip(), {})[pool] = until
+    else:
+        untagged[pool] = until
+    payload = dict(untagged)
+    if per_account:
+        payload["accounts"] = per_account
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(payload, f)
+    return pool
+
+
+def read_banners(now, path=None, account_key=None, subject=None, email=None, include_untagged=True):
+    untagged, per_account = _read_banner_store(now, path)
+    out = dict(untagged) if include_untagged else {}
+    if account_key or subject or email:
+        for stored_key, pools_map in per_account.items():
+            if _agy_identities_match(a_key=stored_key, b_sub=subject, b_email=email, b_key=account_key):
+                for pool, t in pools_map.items():
+                    out[pool] = max(out.get(pool, 0.0), t)
+    return out
 
 
 # Always the wrapper: it unsets the SSH variables so agy reads the keychain, not the empty file store.
@@ -2352,7 +3049,21 @@ def _claude_pause_model(target):
     return claude_model(raw)
 
 
-def _pause_matches(pause, provider, model, pool=None, org_uuid=None):
+def _pause_agy_identity(pause):
+    """Return (subject, email, account_key) tagged on an Antigravity pause entry, or (None, None, None)."""
+    if not isinstance(pause, dict):
+        return None, None, None
+    raw_sub = pause.get("account_subject")
+    raw_email = pause.get("account_email")
+    raw_key = pause.get("account_key")
+    sub = raw_sub.strip() if isinstance(raw_sub, str) and raw_sub.strip() else None
+    email = raw_email.strip().lower() if isinstance(raw_email, str) and raw_email.strip() else None
+    key = agy_account_key(sub, email) or (raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None)
+    return sub, email, key
+
+
+def _pause_matches(pause, provider, model, pool=None, org_uuid=None,
+                   account_key=None, account_subject=None, account_email=None):
     target = pause.get("provider")
     if not isinstance(target, str) or not target:
         return False
@@ -2360,6 +3071,16 @@ def _pause_matches(pause, provider, model, pool=None, org_uuid=None):
     if isinstance(pause_org, str) and pause_org.strip():
         if (provider == "claude" or provider.startswith("claude/")) and org_uuid is not None:
             if pause_org.strip() != str(org_uuid).strip():
+                return False
+    p_sub, p_email, p_key = _pause_agy_identity(pause)
+    if p_key:
+        if (provider == "antigravity" or provider.startswith("antigravity/")) and (
+            account_key is not None or account_subject is not None or account_email is not None
+        ):
+            if not _agy_identities_match(
+                a_sub=p_sub, a_email=p_email, a_key=p_key,
+                b_sub=account_subject, b_email=account_email, b_key=account_key,
+            ):
                 return False
     if target == provider:
         pause_pool = pause.get("pool")
@@ -2439,12 +3160,14 @@ def _pause_is_active(pause, now):
 
 
 def active_pause(provider, model, now, pool=None, include_runtime=True, include_local_claude_provider=True,
-                 org_uuid=None, include_untagged_local_claude=True):
+                 org_uuid=None, include_untagged_local_claude=True,
+                 account_key=None, account_subject=None, account_email=None):
     """The active pause (merged from config, untracked fleet pauses, and optional host-local runtime
     pauses) covering this provider/pool/model (or its model family when match_family is true), or None.
     Fleet-wide pauses (from ~/agent-state/usage-gate-pauses.json or entries with scope='fleet' in
     the runtime pause file) apply even when include_runtime=False.
-    When org_uuid is supplied for Claude, pauses carrying a different org_uuid do not match.
+    When org_uuid is supplied for Claude or account_key/subject/email for Antigravity, pauses tagged
+    for a different account do not match.
     When multiple pauses match, returns the one expiring latest. Corrupt fleet or runtime pause JSON
     fails closed."""
     all_pauses, corrupt = _collect_pauses(
@@ -2460,7 +3183,13 @@ def active_pause(provider, model, now, pool=None, include_runtime=True, include_
         until_ts = _pause_is_active(pause, now)
         if until_ts is None:
             continue
-        if _pause_matches(pause, provider, model, pool=pool, org_uuid=org_uuid) and until_ts > best_until:
+        if (
+            _pause_matches(
+                pause, provider, model, pool=pool, org_uuid=org_uuid,
+                account_key=account_key, account_subject=account_subject, account_email=account_email,
+            )
+            and until_ts > best_until
+        ):
             best = pause
             best_until = until_ts
     return best
@@ -2520,6 +3249,9 @@ def paused_result(provider, pause):
     pause_org = pause.get("org_uuid")
     if isinstance(pause_org, str) and pause_org.strip():
         res["org_uuid"] = pause_org.strip()
+    _, _, pause_agy_key = _pause_agy_identity(pause)
+    if pause_agy_key:
+        res["account_key"] = pause_agy_key
     if pause_model:
         res["model"] = pause_model
     if is_runtime:
@@ -2548,6 +3280,14 @@ def remote_agy_path(host):
     return os.path.join(host_dir, "antigravity-quota.json") if host_dir else None
 
 
+def _per_host_agy_status_with_meta(host, now):
+    """Inspect STATE/hosts/<host>/antigravity-quota.json returning (status, path, payload, meta)."""
+    path = remote_agy_path(host)
+    if path is None:
+        return "invalid_host", None, None, {}
+    return _read_agy_quota_file(path, now)
+
+
 def _per_host_agy_status(host, now):
     """Inspect STATE/hosts/<host>/antigravity-quota.json.
 
@@ -2559,48 +3299,8 @@ def _per_host_agy_status(host, now):
       - ("signed_out", path, observed_at)
       - ("ok", path, pools_dict)
     """
-    path = remote_agy_path(host)
-    if path is None:
-        return "invalid_host", None, None
-    if not os.path.isfile(path):
-        return "missing", path, None
-    try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError, TypeError):
-        return "corrupt", path, None
-    if not isinstance(data, dict) or data.get("schema") != 1:
-        return "stale_or_invalid", path, None
-    observed_at = epoch(data.get("generated_at_epoch"))
-    if observed_at is None:
-        observed_at = epoch(data.get("generated_at"))
-    if observed_at is None or not math.isfinite(observed_at) or not (-5 <= now - observed_at <= MAX_AGE):
-        return "stale_or_invalid", path, None
-    agy = data.get("agy")
-    if not isinstance(agy, dict):
-        return "stale_or_invalid", path, None
-    if agy.get("signed_in") is False:
-        return "signed_out", path, observed_at
-    raw_pools = agy.get("pools")
-    if raw_pools is None:
-        raw_pools = {}
-    if not isinstance(raw_pools, dict):
-        return "stale_or_invalid", path, None
-    pools = {}
-    for raw_key, entry in raw_pools.items():
-        mapped = _agy_pool_key(raw_key)
-        if mapped is None:
-            continue
-        reading = _agy_window_reading(entry, observed_at, now)
-        if reading is None:
-            continue
-        reading["source"] = path
-        if mapped == "gemini":
-            pools.setdefault("gemini-flash", dict(reading))
-            pools.setdefault("gemini-pro", dict(reading))
-        else:
-            pools[mapped] = reading
-    return "ok", path, pools
+    status, path, payload, _meta = _per_host_agy_status_with_meta(host, now)
+    return status, path, payload
 
 
 def save_remote_claude_reading(host, pct, resets_at, observed_at, org_uuid=None):
@@ -2838,14 +3538,68 @@ def remote_claude_result(remote, cap, ceiling, now, per_worker=None, auto=False,
     return {"provider": "claude", "verdict": verdict, **detail}
 
 
+def _attach_agy_combined(result, accounts, pool, ceiling, reserve, now, active_key=None, switched=False):
+    """Attach account_key and combined multi-account headroom metadata to an Antigravity result."""
+    if active_key:
+        result["account_key"] = active_key
+    if switched:
+        result["switched_account"] = True
+    combined = antigravity_combined(accounts, pool, ceiling, reserve, now) if accounts else None
+    if not combined:
+        return result
+    result["accounts"] = combined["accounts"]
+    result["combined_headroom"] = combined["headroom"]
+    result["unread"] = combined["unread"]
+    if "all_accounts_exhausted" in combined:
+        result["all_accounts_exhausted"] = combined["all_accounts_exhausted"]
+    if "earliest_resets_at" in combined:
+        result["earliest_resets_at"] = combined["earliest_resets_at"]
+    if result.get("verdict") == "allowed" and "headroom" in result:
+        result["account_headroom"] = result["headroom"]
+        result["headroom"] = combined["headroom"]
+        result["pace"] = combined["pace"]
+    return result
+
+
 def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=False, host=None, role=None, max_live=None):
     live_clock = now is None
     now = time.time() if live_clock else now
-    pause = active_pause(provider, model, now)
     if ceiling is None:
         ceiling = ceiling_for(provider, role)
     remote_agy_status = None
+    remote_agy_meta = {}
     remote_agy_host = remote_host(host) if provider == "antigravity" and host else None
+    agy_local_id = (None, None, None)
+    agy_accts = _UNSET
+    deferred_agy_pause = None
+    if provider == "antigravity" and READERS[provider] is antigravity_reading:
+        if remote_agy_host:
+            st, rpath, rdata, remote_agy_meta = _per_host_agy_status_with_meta(remote_agy_host, now)
+            remote_agy_status = (st, rpath, rdata)
+            if st in ("invalid_host", "signed_out", "ok"):
+                pause = _active_agy_pause(
+                    provider, model, now, include_runtime=False,
+                    account_key=remote_agy_meta.get("account_key"),
+                    account_subject=remote_agy_meta.get("account_subject"),
+                    account_email=remote_agy_meta.get("account_email"),
+                )
+            else:
+                agy_local_id = _active_agy_identity(now=now)
+                pause = _active_agy_pause(
+                    provider, model, now,
+                    account_key=agy_local_id[2], account_subject=agy_local_id[0], account_email=agy_local_id[1],
+                )
+        else:
+            agy_local_id = _active_agy_identity(now=now)
+            pause = _active_agy_pause(
+                provider, model, now,
+                account_key=agy_local_id[2], account_subject=agy_local_id[0], account_email=agy_local_id[1],
+            )
+            if pause and not pause.get("_corrupt") and _pause_agy_identity(pause)[2]:
+                deferred_agy_pause = pause
+                pause = None
+    else:
+        pause = active_pause(provider, model, now)
     claude_accts = _UNSET
     deferred_pause = None
     if pause:
@@ -2922,12 +3676,6 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
                         if other_free or other_reset:
                             deferred_pause = pause
                             pause = None
-        # Nor let a coordinator host-local runtime pause block a remote Antigravity host with its own fresh quota file.
-        elif (is_host_local and provider == "antigravity" and remote_agy_host
-              and READERS[provider] is antigravity_reading):
-            remote_agy_status = _per_host_agy_status(remote_agy_host, now)
-            if remote_agy_status[0] in ("invalid_host", "signed_out", "ok"):
-                pause = active_pause(provider, model, now, include_runtime=False)
         if pause:
             return paused_result(provider, pause)
     if provider == "grok":
@@ -2963,6 +3711,9 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
                 return _claude_pool_block_result(local_org, claude_cooldowns[local_org])
     if provider == "antigravity":
         remote = remote_agy_host
+        selected_pool = antigravity_pool(model or "gemini-3.8-flash")
+        switched = None
+        active_key = None
         if READERS[provider] is antigravity_reading:
             if remote:
                 status, path, data = remote_agy_status or _per_host_agy_status(remote, now)
@@ -2975,15 +3726,55 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
                             "reading_age_min": round((now - data) / 60, 1), "signed_out": True}
                 if status == "ok":
                     pools = data or {}
+                    active_key = remote_agy_meta.get("account_key")
                 else:
-                    pools = antigravity_reading(now=now) or {}
+                    pools = antigravity_reading(
+                        now=now, account_key=agy_local_id[2], subject=agy_local_id[0], email=agy_local_id[1],
+                    ) or {}
+                    active_key = agy_local_id[2]
             else:
-                pools = antigravity_reading(now=now) or {}
+                switched = maybe_switch_antigravity_account(
+                    selected_pool, ceiling=ceiling, now=now, reserve=0.0, active_paused=bool(deferred_agy_pause),
+                )
+                if deferred_agy_pause:
+                    if not switched:
+                        return paused_result(provider, deferred_agy_pause)
+                    post_pause = _active_agy_pause(
+                        provider, model, now,
+                        account_key=switched.get("account_key"),
+                        account_subject=switched.get("subject"),
+                        account_email=switched.get("email"),
+                    )
+                    if post_pause:
+                        return paused_result(provider, post_pause)
+                if switched:
+                    active_key = switched.get("account_key")
+                    pools = dict(switched.get("pools") or {})
+                    for bpool, resets in read_banners(
+                        now, account_key=active_key, subject=switched.get("subject"), email=switched.get("email"),
+                    ).items():
+                        pools[bpool] = {"pct": 100.0, "resets_at": resets, "observed_at": now, "source": "banner"}
+                else:
+                    active_key = agy_local_id[2]
+                    pools = antigravity_reading(
+                        now=now, account_key=agy_local_id[2], subject=agy_local_id[0], email=agy_local_id[1],
+                    ) or {}
+                agy_accts = orca_antigravity_accounts(now=now, pool=selected_pool)
+                if agy_accts and not active_key:
+                    active_key = agy_accts.get("active_key")
         else:
             pools = READERS[provider]() or {}
         now = time.time() if live_clock else now
         running, points = running_reserve(provider, per_worker, host=remote) if pools else (None, 0.0)
-        return antigravity_result(pools, ceiling, now, model=model, reserve=points, running=running, host=remote)
+        res = antigravity_result(pools, ceiling, now, model=model, reserve=points, running=running, host=remote)
+        if not remote and READERS[provider] is antigravity_reading:
+            return _attach_agy_combined(
+                res, None if agy_accts is _UNSET else agy_accts, selected_pool, ceiling, points, now,
+                active_key=active_key, switched=bool(switched),
+            )
+        if active_key:
+            res["account_key"] = active_key
+        return res
     today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
     midnight = local_midnight(now)
     path = f"{STATE}/{provider}.json"
@@ -3295,10 +4086,12 @@ def table(rows):
         if str(r["provider"]).startswith("antigravity/") and "pace" in r:
             lines.append(f"pace of {r['provider']}: {r['pace']:g} pts/day to the pool reset ({r['resets_local']})")
         if "accounts" in r:
-            lines.append(f"claude combined headroom: {r['headroom']:g} points across {r['accounts']} accounts, "
-                         f"{r['pace']:g} pts/day to the weekly resets")
+            label = "claude" if r["provider"] == "claude" else r["provider"]
+            reset_label = "weekly resets" if r["provider"] == "claude" else "pool resets"
+            lines.append(f"{label} combined headroom: {r['headroom']:g} points across {r['accounts']} accounts, "
+                         f"{r['pace']:g} pts/day to the {reset_label}")
             for account in r.get("unread") or []:
-                lines.append(f"claude account {str(account)[:8]}: not read yet")
+                lines.append(f"{label} account {str(account)[:8]}: not read yet")
     now = time.time()
     ordered = sorted(rows, key=lambda r: pace(r, now) if pace(r, now) is not None else -float("inf"),
                      reverse=True)
@@ -3971,8 +4764,13 @@ def main(argv=None):
                     help="override every provider's ceiling from usage-gate.config.json")
     ap.add_argument("--reserve", type=float, default=None,
                     help="flat weekly percent held back per running worker; default is the config weights")
+    ap.add_argument("--account-key", help="Antigravity account key (subject || email) for banner/exhausted scoping")
+    ap.add_argument("--no-switch", action="store_true",
+                    help="disable automatic Antigravity account switching for this invocation")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
+    if a.no_switch:
+        os.environ["USAGE_GATE_NO_SWITCH"] = "1"
     if a.cmd == "family":
         if not a.agent or not a.model:
             ap.error("family requires --agent and --model")
@@ -4026,7 +4824,8 @@ def main(argv=None):
             return 3
         return 4
     if a.cmd == "banner":
-        pool = record_quota_banner(sys.stdin.read())
+        acct_arg = a.account_key if a.account_key is not None else _UNSET
+        pool = record_quota_banner(sys.stdin.read(), account_key=acct_arg)
         print(pool or "no quota banner found")
         return 0 if pool else 1
     if a.cmd == "exhausted" and (a.agent == "grok" or (a.model or "").startswith("grok")):
@@ -4045,7 +4844,8 @@ def main(argv=None):
         if not a.model:
             ap.error("exhausted requires --model")
         try:
-            pool = record_quota_exhausted(a.model, sys.stdin.read())
+            acct_arg = a.account_key if a.account_key is not None else _UNSET
+            pool = record_quota_exhausted(a.model, sys.stdin.read(), account_key=acct_arg)
         except (OSError, ValueError) as exc:
             print(exc, file=sys.stderr)
             return 2
@@ -4091,9 +4891,11 @@ def main(argv=None):
             signed_out_path = None
             signed_out_at = None
             has_remote_agy = False
+            show_agy_meta = {}
+            show_agy_accts = None
             if READERS[name] is antigravity_reading:
                 if remote:
-                    status, path, data = _per_host_agy_status(remote, now)
+                    status, path, data, show_agy_meta = _per_host_agy_status_with_meta(remote, now)
                     if status == "invalid_host":
                         for pool in ("claude", "gemini-flash", "gemini-pro"):
                             out.append({"provider": f"{name}/{pool}", "host": remote, "verdict": "unknown",
@@ -4107,9 +4909,14 @@ def main(argv=None):
                         pools = data or {}
                         has_remote_agy = True
                     else:
-                        pools = antigravity_reading(now=now) or {}
+                        agy_sub, agy_email, agy_key = _active_agy_identity(now=now)
+                        show_agy_meta = {"account_subject": agy_sub, "account_email": agy_email, "account_key": agy_key}
+                        pools = antigravity_reading(now=now, account_key=agy_key, subject=agy_sub, email=agy_email) or {}
                 else:
-                    pools = antigravity_reading(now=now) or {}
+                    agy_sub, agy_email, agy_key = _active_agy_identity(now=now)
+                    show_agy_meta = {"account_subject": agy_sub, "account_email": agy_email, "account_key": agy_key}
+                    pools = antigravity_reading(now=now, account_key=agy_key, subject=agy_sub, email=agy_email) or {}
+                    show_agy_accts = orca_antigravity_accounts(now=now)
             else:
                 pools = READERS[name]() or {}
             running, points = running_reserve(name, a.reserve, host=remote) if pools else (None, 0.0)
@@ -4119,14 +4926,27 @@ def main(argv=None):
                                 "reason": f"agy signed out on {remote}", "source": signed_out_path,
                                 "reading_age_min": round((now - signed_out_at) / 60, 1), "signed_out": True})
                     continue
-                pause = active_pause(f"{name}/{pool}", None, now)
-                if pause and has_remote_agy and pause.get("_source") and not pause.get("_corrupt") and not _is_fleet_pause(pause):
-                    pause = active_pause(f"{name}/{pool}", None, now, include_runtime=False)
+                pause = _active_agy_pause(
+                    f"{name}/{pool}", None, now,
+                    include_runtime=not has_remote_agy,
+                    account_key=show_agy_meta.get("account_key"),
+                    account_subject=show_agy_meta.get("account_subject"),
+                    account_email=show_agy_meta.get("account_email"),
+                )
                 if pause:
                     out.append(paused_result(f"{name}/{pool}", pause))
                 else:
-                    out.append(antigravity_result(pools, a.ceiling or ceiling_for(name, a.role), now, pool=pool,
-                                                  reserve=points, running=running, host=remote))
+                    pool_ceiling = a.ceiling or ceiling_for(name, a.role)
+                    row = antigravity_result(pools, pool_ceiling, now, pool=pool,
+                                             reserve=points, running=running, host=remote)
+                    if not remote and show_agy_accts:
+                        row = _attach_agy_combined(
+                            row, show_agy_accts, pool, pool_ceiling, points, now,
+                            active_key=show_agy_meta.get("account_key") or show_agy_accts.get("active_key"),
+                        )
+                    elif show_agy_meta.get("account_key"):
+                        row["account_key"] = show_agy_meta["account_key"]
+                    out.append(row)
         else:
             row = run(name, a.cap, a.ceiling, per_worker=a.reserve, model=a.model, auto=a.auto, role=a.role,
                       **({"host": target_host} if name in ("grok", "claude", "antigravity") and target_host else {}))

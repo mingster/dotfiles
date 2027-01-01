@@ -2061,6 +2061,79 @@ said "com.dotfiles.fleet-health-medium: exit 2"
 said "com.dotfiles.fleet-health-deep: signal Terminated: 15"
 no_agent_mutate lafh_p2
 
+# --- Antigravity account identity preservation and missing saved account P2 warning (#3449).
+ug_state_3449="$tmp/ug-state-3449"
+rm -rf "$ug_state_3449"
+for host in agyid_full agyid_miss; do healthy "$host"; done
+python3 - "$FAKE_HOSTS" <<'PY'
+import hashlib, json, os, sys, time
+from datetime import datetime, timezone
+base = sys.argv[1]
+ts = int(time.time() - 60)
+iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+fut = datetime.fromtimestamp(ts + 3 * 86400, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+h1 = hashlib.sha256(b"planted.email@example.test").hexdigest()[:12]
+h2 = hashlib.sha256(b"acct-b@example.test").hexdigest()[:12]
+docs = {
+    "agyid_full": {
+        "schema": 1, "generated_at": iso, "generated_at_epoch": ts,
+        "agy": {
+            "installed": True, "signed_in": True,
+            "account_email": "planted.email@example.test",
+            "account_subject": "sub-full-1",
+            "account_key": "sub-full-1",
+            "saved_account_hashes": sorted([h1, h2]),
+            "pools": {"gemini-pro": {"weekly_remaining_pct": 85, "weekly_resets_at": fut}},
+            "usage_ok": True,
+        },
+        "claude": {"installed": True, "logged_in": True, "auth_method": "claude.ai", "expires_at": None},
+        "orca": {"alive": True, "version": "1.0.0", "checked_at": iso},
+    },
+    "agyid_miss": {
+        "schema": 1, "generated_at": iso, "generated_at_epoch": ts,
+        "agy": {
+            "installed": True, "signed_in": True,
+            "account_email": "acct-b@example.test",
+            "account_subject": None,
+            "account_key": "acct-b@example.test",
+            "saved_account_hashes": [h2],
+            "pools": {"gemini-pro": {"weekly_remaining_pct": 70, "weekly_resets_at": fut}},
+            "usage_ok": True,
+        },
+        "claude": {"installed": True, "logged_in": True, "auth_method": "claude.ai", "expires_at": None},
+        "orca": {"alive": True, "version": "1.0.0", "checked_at": iso},
+    },
+}
+for hname, payload in docs.items():
+    p = os.path.join(base, hname, ".local", "state", "agent-team", "host-telemetry.json")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    json.dump(payload, open(p, "w"))
+PY
+USAGE_GATE_STATE="$ug_state_3449" FLEET_HEALTH_HOSTS="agyid_full agyid_miss" run
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3449 missing saved agy account P2 should exit 0, got $rc"; }
+no_leak "3449 agy account identity"
+python3 - "$ug_state_3449" "$tmp/out/fleet-health-daily.json" <<'PY' || fail "3449 agy quota identity / missing account warning mismatch"
+import hashlib, json, os, sys
+ug_state, report_path = sys.argv[1:3]
+q_full = json.load(open(os.path.join(ug_state, "hosts", "agyid_full", "antigravity-quota.json")))
+assert q_full["agy"]["account_email"] == "planted.email@example.test", q_full
+assert q_full["agy"]["account_subject"] == "sub-full-1", q_full
+assert q_full["agy"]["account_key"] == "sub-full-1", q_full
+q_miss = json.load(open(os.path.join(ug_state, "hosts", "agyid_miss", "antigravity-quota.json")))
+assert q_miss["agy"]["account_email"] == "acct-b@example.test", q_miss
+assert q_miss["agy"]["account_subject"] is None, q_miss
+assert q_miss["agy"]["account_key"] == "acct-b@example.test", q_miss
+
+report = json.load(open(report_path))
+by_host = {h["host"]: {c["name"]: c for c in h["checks"]} for h in report["hosts"]}
+assert "agy_accounts" not in by_host["agyid_full"], by_host["agyid_full"]
+warn = by_host["agyid_miss"].get("agy_accounts")
+assert warn is not None and warn["level"] == "P2", by_host["agyid_miss"]
+h1 = hashlib.sha256(b"planted.email@example.test").hexdigest()[:12]
+assert h1 in warn["detail"], warn
+assert "planted.email@example.test" not in warn["detail"], warn
+PY
+
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
   [ "$rc" = 2 ] || fail "$1 exits $rc, expected 2"

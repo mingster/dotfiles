@@ -758,10 +758,17 @@ def claude_gate_verdict(environment: str | None) -> str | None:
     return claude_gate_status(environment)[0]
 
 
-def antigravity_gate_status(environment: str | None, model: str | None = None) -> tuple[str | None, float | None, bool]:
-    """(verdict, headroom, blind) from usage-gate check for an Antigravity host and model pool.
+def antigravity_gate_status(
+    environment: str | None,
+    model: str | None = None,
+    allow_switch: bool = False,
+) -> tuple[str | None, float | None, bool, str | None]:
+    """(verdict, account_headroom, blind, account_key) from usage-gate check for an Antigravity host.
 
-    Returns (None, None, False) with a warning when the gate binary fails unexpectedly.
+    Uses USAGE_GATE_NO_SWITCH=1 by default so placement probes prefer hosts already on a healthy
+    account without triggering premature local account switches. Prefers `account_headroom` (the
+    host's active account headroom) over combined multi-account headroom when ranking hosts.
+    Returns (None, None, False, None) with a warning when the gate binary fails unexpectedly.
     """
     cli = os.environ.get('USAGE_GATE_CLI') or str(Path(__file__).resolve().parent / 'usage-gate.py')
     cmd = [sys.executable, cli, 'check', '--provider', 'antigravity']
@@ -769,16 +776,22 @@ def antigravity_gate_status(environment: str | None, model: str | None = None) -
         cmd += ['--model', model]
     if environment:
         cmd += ['--host', environment]
+    env = dict(os.environ)
+    if not allow_switch:
+        env['USAGE_GATE_NO_SWITCH'] = '1'
+    else:
+        env.pop('USAGE_GATE_NO_SWITCH', None)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=GATE_CHECK_TIMEOUT, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=GATE_CHECK_TIMEOUT, check=False, env=env)
     except (subprocess.TimeoutExpired, OSError):
-        return 'unknown', None, False
+        return 'unknown', None, False, None
     verdict = {0: 'allowed', 3: 'blocked', 4: 'unknown'}.get(proc.returncode)
     if verdict is None:
         print('worker-placement: warning: antigravity usage gate check failed (exit %s); placing by load only' % proc.returncode, file=sys.stderr)
-        return None, None, False
+        return None, None, False, None
     headroom: float | None = None
     blind = False
+    account_key: str | None = None
     raw = proc.stdout.strip() if isinstance(getattr(proc, 'stdout', None), str) else ''
     if raw:
         try:
@@ -788,11 +801,16 @@ def antigravity_gate_status(environment: str | None, model: str | None = None) -
         if isinstance(payload, dict):
             if payload.get('verdict') in ('allowed', 'blocked', 'unknown'):
                 verdict = payload['verdict']
-            hr = payload.get('headroom')
+            hr = payload.get('account_headroom')
+            if hr is None:
+                hr = payload.get('headroom')
             if not isinstance(hr, bool) and isinstance(hr, (int, float)) and math.isfinite(float(hr)):
                 headroom = float(hr)
             blind = bool(payload.get('blind'))
-    return verdict, headroom, blind
+            raw_ak = payload.get('account_key')
+            if isinstance(raw_ak, str) and raw_ak.strip():
+                account_key = raw_ak.strip()
+    return verdict, headroom, blind, account_key
 
 
 def load_agy_signin():
@@ -1357,35 +1375,51 @@ def _pick_host(
                 return {'ok': False, 'reason': reason, 'refusals': refusals, 'claude_blocked': True}
     agent_family, _, agent_model_part = (agent or '').strip().partition('/')
     effective_model = model or (agent_model_part.strip() or None)
+    agy_choice_meta: dict[str, object] = {}
     if agent_family.lower() in ('antigravity', 'agy') and effective_model and len(candidates) > 1:
-        allowed_agy: list[tuple[tuple, float | None, bool]] = []
+        allowed_agy: list[tuple[tuple, float | None, bool, str | None]] = []
         gate_broken = False
         for candidate in sorted(candidates):
             name = candidate[4]
-            verdict, headroom_val, is_blind = antigravity_gate_status(
-                None if name == local_host else name, model=effective_model
+            verdict, headroom_val, is_blind, account_key = antigravity_gate_status(
+                None if name == local_host else name, model=effective_model, allow_switch=False,
             )
             if verdict is None:
                 gate_broken = True
                 break
             if verdict == 'allowed':
-                allowed_agy.append((candidate, headroom_val, is_blind))
+                allowed_agy.append((candidate, headroom_val, is_blind, account_key))
             else:
                 print('worker-placement: skip %s (antigravity usage gate: %s)' % (name, verdict), file=sys.stderr)
         if not gate_broken:
+            if not allowed_agy and local_host:
+                # No host is currently on a healthy account: safely allow an idle local host to switch.
+                local_cands = [c for c in candidates if c[4] == local_host and c[7] == 0]
+                if local_cands:
+                    verdict, headroom_val, is_blind, account_key = antigravity_gate_status(
+                        None, model=effective_model, allow_switch=True,
+                    )
+                    if verdict == 'allowed':
+                        allowed_agy.append((local_cands[0], headroom_val, is_blind, account_key))
             if allowed_agy:
                 if weight_heavy and any(item[0][9] >= BIG_HOST_CORES for item in allowed_agy):
                     allowed_agy = [item for item in allowed_agy if not item[0][0]]
-                best = min(
+                best_item = min(
                     allowed_agy,
                     key=lambda item: (
                         0 if item[1] is not None else 1,
                         -(item[1] if item[1] is not None else 0.0),
                         item[0],
                     ),
-                )[0]
-                candidates = [best]
+                )
+                candidates = [best_item[0]]
+                if best_item[3]:
+                    agy_choice_meta['account_key'] = best_item[3]
             else:
+                # Prefer idle hosts so switching on worker start never clobbers a busy host.
+                idle_cands = [c for c in candidates if c[7] == 0]
+                if idle_cands:
+                    candidates = idle_cands
                 print('worker-placement: no eligible host passes the antigravity usage gate; placing by load', file=sys.stderr)
     if weight_heavy and any(c[9] >= BIG_HOST_CORES for c in candidates):
         # #2671: a heavy job leaves small hosts to light work while a big host has room.
@@ -1407,6 +1441,8 @@ def _pick_host(
         }
         if claude_choice_meta:
             result.update(claude_choice_meta)
+        if agy_choice_meta:
+            result.update(agy_choice_meta)
         if repo_selector and not is_local:
             mapped = translate_repo(config, host, repo_selector, repo_path=repo_path)
             if mapped:

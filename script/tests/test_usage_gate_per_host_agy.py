@@ -44,7 +44,8 @@ def _write_json(path, payload):
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
-def _agy_doc(ts, reset_iso, signed_in=True, claude_wk=None, claude_5h=None, gemini_wk=None, gemini_5h=None):
+def _agy_doc(ts, reset_iso, signed_in=True, claude_wk=None, claude_5h=None, gemini_wk=None, gemini_5h=None,
+             account_email=None, account_subject=None, account_key=None):
     pools = {}
     if claude_wk is not None or claude_5h is not None:
         entry = {}
@@ -64,11 +65,16 @@ def _agy_doc(ts, reset_iso, signed_in=True, claude_wk=None, claude_5h=None, gemi
             entry["five_hour_remaining_pct"] = gemini_5h
             entry["five_hour_resets_at"] = reset_iso
         pools["gemini-pro"] = entry
+    agy = {"signed_in": signed_in, "pools": pools}
+    if account_email is not None or account_subject is not None or account_key is not None:
+        agy["account_email"] = account_email
+        agy["account_subject"] = account_subject
+        agy["account_key"] = account_key or account_subject or (account_email.lower() if account_email else None)
     return {
         "schema": 1,
         "generated_at": _iso(ts),
         "generated_at_epoch": int(ts),
-        "agy": {"signed_in": signed_in, "pools": pools},
+        "agy": agy,
     }
 
 
@@ -131,6 +137,7 @@ class PerHostAgyUsageGateTest(unittest.TestCase):
         with mock.patch.dict(os.environ, env), \
                 mock.patch.object(ug, "this_host", return_value="coord"), \
                 mock.patch.object(ug, "orca_claude_accounts", return_value=None), \
+                mock.patch.object(ug, "orca_antigravity_accounts", return_value=None), \
                 mock.patch.object(ug, "claude_switch", return_value=None), \
                 mock.patch.object(ug, "claude_combined", return_value=None), \
                 mock.patch.object(ug, "claude_refresh", return_value=None), \
@@ -406,6 +413,7 @@ class WorkerPlacementPerHostAgyTest(unittest.TestCase):
             "USAGE_GATE_RUNTIME_PAUSES": str(self.tmp / "no-runtime.json"),
             "USAGE_GATE_FLEET_PAUSES": str(self.tmp / "no-fleet-pauses.json"),
             "USAGE_GATE_CLI": str(gate_cli or (SCRIPT_DIR / "usage-gate.py")),
+            "USAGE_GATE_ORCA": "false",
             "AGY_UNAVAILABLE_STATE": str(self.agy_unavail),
             "WORKER_PLACEMENT_COUNT_WORKERS": "0",
             "WORKER_PLACEMENT_RECENT_FILE": str(self.tmp / "recent.json"),
@@ -767,6 +775,391 @@ class PrReviewRemoteAgyTest(unittest.TestCase):
             proc = subprocess.run(["bash", str(runner)], env=env, capture_output=True, text=True, timeout=30, check=False)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn(marker + expected_prefix, proc.stdout)
+
+
+class MultiAccountAgyUsageGateTest(unittest.TestCase):
+    """Multi-subscription Antigravity auto-switching, account-scoped pauses/banners, and guardrails (#3449)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ug-multi-agy-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.state = self.tmp / "usage-gate"
+        self.state.mkdir(parents=True)
+        self.local_tele = self.tmp / "host-telemetry.json"
+        self.banner = self.tmp / "antigravity-banner.json"
+        self.rt_pauses = self.tmp / "runtime-pauses.json"
+        self.fleet_pauses = self.tmp / "fleet-pauses.json"
+        raw_cfg = json.loads((SCRIPT_DIR / "usage-gate.config.json").read_text(encoding="utf-8"))
+        raw_cfg.pop("pauses", None)
+        self.cfg = self.tmp / "usage-gate.config.json"
+        _write_json(self.cfg, raw_cfg)
+        self.now = 1_800_000_000.0
+        self.fut_ts = self.now + 3 * 86400
+        self.fut_iso = _iso(self.fut_ts)
+
+        self._orig_state = ug.STATE
+        self._orig_cfg = ug.CONFIG
+        self._orig_tele = ug.HOST_TELEMETRY_FILE
+        self._orig_banner = ug.BANNER_FILE
+        self._orig_orca = ug.ORCA
+        ug.STATE = str(self.state)
+        ug.CONFIG = str(self.cfg)
+        ug.HOST_TELEMETRY_FILE = str(self.local_tele)
+        ug.BANNER_FILE = str(self.banner)
+        ug.ORCA = "orca"
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        ug.STATE = self._orig_state
+        ug.CONFIG = self._orig_cfg
+        ug.HOST_TELEMETRY_FILE = self._orig_tele
+        ug.BANNER_FILE = self._orig_banner
+        ug.ORCA = self._orig_orca
+
+    def _env(self):
+        return {
+            "USAGE_GATE_STATE": str(self.state),
+            "USAGE_GATE_CONFIG": str(self.cfg),
+            "HOST_TELEMETRY_FILE": str(self.local_tele),
+            "USAGE_GATE_BANNER_FILE": str(self.banner),
+            "USAGE_GATE_RUNTIME_PAUSES": str(self.rt_pauses),
+            "USAGE_GATE_FLEET_PAUSES": str(self.fleet_pauses),
+            "USAGE_GATE_NO_SWITCH": "0",
+        }
+
+    def _orca_agy_result(self, active_id="agy-a", accounts=None, inactive_reads=None):
+        if accounts is None:
+            accounts = [
+                {"id": "agy-a", "email": "acct-a@example.test", "subject": "sub-a"},
+                {"id": "agy-b", "email": "Acct-B@Example.Test", "subject": None},
+            ]
+        if inactive_reads is None:
+            inactive_reads = [{"accountId": a["id"], "status": "not-read"} for a in accounts if a["id"] != active_id]
+        return {
+            "antigravity": {
+                "accounts": accounts,
+                "activeAccountId": active_id,
+                "selectedAccountId": active_id,
+            },
+            "rateLimits": {
+                "inactiveAntigravityReads": inactive_reads,
+            },
+        }
+
+    def test_auto_switch_from_exhausted_account_a_to_healthy_peer_account_b(self):
+        # Local host is on exhausted Account A; peer hostb holds fresh quota for Account B (null subject -> email key).
+        _write_json(self.local_tele, _agy_doc(
+            self.now, self.fut_iso, gemini_wk=0, claude_wk=50,
+            account_email="acct-a@example.test", account_subject="sub-a",
+        ))
+        _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json", _agy_doc(
+            self.now, self.fut_iso, gemini_wk=70, claude_wk=80,
+            account_email="acct-b@example.test", account_subject=None,
+        ))
+        active = ["agy-a"]
+        select_calls = []
+
+        def fake_subproc(args, **kwargs):
+            if args[:3] == ["orca", "account", "list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": self._orca_agy_result(active_id=active[0])}))
+            if args[:5] == ["orca", "account", "select", "--agent", "antigravity"]:
+                target = args[6]
+                select_calls.append(target)
+                active[0] = target
+                return mock.Mock(returncode=0, stdout="")
+            if args[:1] == ["bash"] and args[1].endswith("host-telemetry.sh"):
+                out_path = args[args.index("--out") + 1]
+                _write_json(out_path, _agy_doc(
+                    self.now, self.fut_iso, gemini_wk=70, claude_wk=80,
+                    account_email="acct-b@example.test", account_subject=None,
+                ))
+                return mock.Mock(returncode=0, stdout="")
+            raise AssertionError(f"unexpected subprocess: {args}")
+
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_subproc), \
+                contextlib.redirect_stderr(io.StringIO()):
+            res = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high")
+
+        self.assertEqual(select_calls, ["agy-b"])
+        self.assertEqual(res["verdict"], "allowed")
+        self.assertTrue(res.get("switched_account"))
+        self.assertEqual(res["account_key"], "acct-b@example.test")
+        self.assertEqual(res["account_headroom"], 60.0)
+        self.assertEqual(res["combined_headroom"], 60.0)
+        self.assertEqual(res["accounts"], 2)
+        # Local host-telemetry.json was atomically updated to Account B.
+        saved_tele = json.loads(self.local_tele.read_text(encoding="utf-8"))
+        self.assertEqual(saved_tele["agy"]["account_email"], "acct-b@example.test")
+        self.assertTrue((self.state / "antigravity-accounts.last-good.json").is_file())
+
+    def test_account_scoped_pause_and_banner_block_only_account_a_and_allow_switch_to_b(self):
+        _write_json(self.local_tele, _agy_doc(
+            self.now, self.fut_iso, gemini_wk=50,
+            account_email="acct-a@example.test", account_subject="sub-a",
+        ))
+        _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json", _agy_doc(
+            self.now, self.fut_iso, gemini_wk=60,
+            account_email="acct-b@example.test", account_subject=None,
+        ))
+        _write_json(self.rt_pauses, {"pauses": [{
+            "provider": "antigravity/gemini-pro",
+            "until": self.now + 7200,
+            "account_key": "sub-a",
+            "reason": "Account A hit quota",
+        }]})
+
+        with mock.patch.dict(os.environ, self._env()):
+            self.assertIsNotNone(ug.active_pause("antigravity", "gemini-4-neon-high", self.now, account_key="sub-a"))
+            self.assertIsNone(ug.active_pause("antigravity", "gemini-4-neon-high", self.now, account_key="acct-b@example.test"))
+
+        # Account-scoped banner also blocks only Account A, not Account B.
+        with mock.patch.dict(os.environ, self._env()):
+            ug.record_quota_exhausted("gemini-4-neon-high", "RESOURCE_EXHAUSTED", now=self.now, account_key="sub-a")
+            self.assertIn("gemini-pro", ug.read_banners(self.now, account_key="sub-a"))
+            self.assertEqual(ug.read_banners(self.now, account_key="acct-b@example.test"), {})
+
+        active = ["agy-a"]
+        select_calls = []
+
+        def fake_subproc(args, **kwargs):
+            if args[:3] == ["orca", "account", "list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": self._orca_agy_result(active_id=active[0])}))
+            if args[:5] == ["orca", "account", "select", "--agent", "antigravity"]:
+                active[0] = args[6]
+                select_calls.append(args[6])
+                return mock.Mock(returncode=0, stdout="")
+            if args[:1] == ["bash"] and args[1].endswith("host-telemetry.sh"):
+                out_path = args[args.index("--out") + 1]
+                _write_json(out_path, _agy_doc(
+                    self.now, self.fut_iso, gemini_wk=60,
+                    account_email="acct-b@example.test", account_subject=None,
+                ))
+                return mock.Mock(returncode=0, stdout="")
+            raise AssertionError(f"unexpected subprocess: {args}")
+
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_subproc), \
+                contextlib.redirect_stderr(io.StringIO()):
+            res = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high")
+        self.assertEqual(select_calls, ["agy-b"])
+        self.assertEqual(res["verdict"], "allowed")
+        self.assertEqual(res["account_key"], "acct-b@example.test")
+
+    def test_combined_multi_account_headroom_reporting(self):
+        # Account A: 40% remaining (60% used -> 30% headroom at ceiling 90).
+        # Account B: 60% remaining (40% used -> 50% headroom at ceiling 90). Combined = 80%.
+        _write_json(self.local_tele, _agy_doc(
+            self.now, self.fut_iso, gemini_wk=40, claude_wk=30,
+            account_email="acct-a@example.test", account_subject="sub-a",
+        ))
+        _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json", _agy_doc(
+            self.now, self.fut_iso, gemini_wk=60, claude_wk=70,
+            account_email="acct-b@example.test", account_subject=None,
+        ))
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "_orca_list", return_value=self._orca_agy_result(active_id="agy-a")), \
+                mock.patch.object(ug, "live_workers", return_value=[]):
+            res = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high")
+            self.assertEqual(res["verdict"], "allowed")
+            self.assertEqual(res["accounts"], 2)
+            self.assertEqual(res["account_headroom"], 30.0)
+            self.assertEqual(res["combined_headroom"], 80.0)
+            self.assertEqual(res["headroom"], 80.0)
+            self.assertFalse(res["all_accounts_exhausted"])
+            rendered = ug.table([{**res, "provider": "antigravity/gemini-pro"}])
+            self.assertIn("antigravity/gemini-pro combined headroom: 80 points across 2 accounts", rendered)
+
+    def test_broken_target_account_rolls_back_and_marks_auth_broken(self):
+        orig_tele = _agy_doc(
+            self.now, self.fut_iso, gemini_wk=0,
+            account_email="acct-a@example.test", account_subject="sub-a",
+        )
+        _write_json(self.local_tele, orig_tele)
+        _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json", _agy_doc(
+            self.now, self.fut_iso, gemini_wk=80,
+            account_email="acct-b@example.test", account_subject=None,
+        ))
+        select_calls = []
+
+        def fake_subproc(args, **kwargs):
+            if args[:3] == ["orca", "account", "list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": self._orca_agy_result(active_id="agy-a")}))
+            if args[:5] == ["orca", "account", "select", "--agent", "antigravity"]:
+                select_calls.append(args[6])
+                return mock.Mock(returncode=0, stdout="")
+            if args[:1] == ["bash"] and args[1].endswith("host-telemetry.sh"):
+                # Expired token on target account -> telemetry reports signed_in=False.
+                out_path = args[args.index("--out") + 1]
+                _write_json(out_path, _agy_doc(
+                    self.now, self.fut_iso, signed_in=False,
+                    account_email="acct-b@example.test", account_subject=None,
+                ))
+                return mock.Mock(returncode=0, stdout="")
+            raise AssertionError(f"unexpected subprocess: {args}")
+
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_subproc), \
+                contextlib.redirect_stderr(io.StringIO()):
+            res = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high")
+            accts_after = ug.orca_antigravity_accounts(now=self.now + 10, pool="gemini-pro")
+
+        # Selected agy-b, failed verification, immediately rolled back to agy-a.
+        self.assertEqual(select_calls, ["agy-b", "agy-a"])
+        self.assertEqual(res["verdict"], "blocked")
+        # Original local host-telemetry.json was never clobbered with signed_in=False.
+        self.assertEqual(json.loads(self.local_tele.read_text(encoding="utf-8")), orig_tele)
+        # Broken account is recorded as auth_broken and treated as unread.
+        self.assertIn("acct-b@example.test", accts_after["auth_broken"])
+        self.assertIn("acct-b@example.test", accts_after["unread"])
+
+    def test_not_read_inactive_account_never_treated_as_zero_percent_used(self):
+        _write_json(self.local_tele, _agy_doc(
+            self.now, self.fut_iso, gemini_wk=0,
+            account_email="acct-a@example.test", account_subject="sub-a",
+        ))
+        select_calls = []
+
+        def fake_subproc(args, **kwargs):
+            if args[:3] == ["orca", "account", "list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": self._orca_agy_result(active_id="agy-a")}))
+            if args[:5] == ["orca", "account", "select", "--agent", "antigravity"]:
+                select_calls.append(args[6])
+                return mock.Mock(returncode=0, stdout="")
+            raise AssertionError(f"unexpected subprocess: {args}")
+
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_subproc):
+            accts = ug.orca_antigravity_accounts(now=self.now, pool="gemini-pro")
+            res = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high")
+
+        self.assertEqual(select_calls, [])
+        self.assertIn("acct-b@example.test", accts["unread"])
+        self.assertEqual(res["verdict"], "blocked")
+        self.assertEqual(res["accounts"], 1)
+        self.assertEqual(res["combined_headroom"], 0.0)
+        self.assertIn("acct-b@example.test", res["unread"])
+
+    def test_anti_thrash_hysteresis_and_switch_cooldown(self):
+        # Account A: 15% remaining (85% used -> 5% headroom at ceiling 90, below low_headroom_pct=10).
+        # Account B: 20% remaining (80% used -> 10% headroom -> only 5pp advantage < 10pp). Must NOT switch.
+        _write_json(self.local_tele, _agy_doc(
+            self.now, self.fut_iso, gemini_wk=15,
+            account_email="acct-a@example.test", account_subject="sub-a",
+        ))
+        _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json", _agy_doc(
+            self.now, self.fut_iso, gemini_wk=20,
+            account_email="acct-b@example.test", account_subject=None,
+        ))
+        select_calls = []
+
+        def fake_subproc(args, **kwargs):
+            if args[:3] == ["orca", "account", "list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": self._orca_agy_result(active_id="agy-a")}))
+            if args[:5] == ["orca", "account", "select", "--agent", "antigravity"]:
+                select_calls.append(args[6])
+                return mock.Mock(returncode=0, stdout="")
+            if args[:1] == ["bash"] and args[1].endswith("host-telemetry.sh"):
+                out_path = args[args.index("--out") + 1]
+                _write_json(out_path, _agy_doc(
+                    self.now, self.fut_iso, gemini_wk=35,
+                    account_email="acct-b@example.test", account_subject=None,
+                ))
+                return mock.Mock(returncode=0, stdout="")
+            raise AssertionError(f"unexpected subprocess: {args}")
+
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_subproc), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(ug.maybe_switch_antigravity_account("gemini-pro", ceiling=90.0, now=self.now))
+            self.assertEqual(select_calls, [])
+
+            # Now Account B has 35% remaining (25% headroom -> 20pp advantage >= 10pp): switches once.
+            _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json", _agy_doc(
+                self.now, self.fut_iso, gemini_wk=35,
+                account_email="acct-b@example.test", account_subject=None,
+            ))
+            switched = ug.maybe_switch_antigravity_account("gemini-pro", ceiling=90.0, now=self.now)
+            self.assertIsNotNone(switched)
+            self.assertEqual(select_calls, ["agy-b"])
+
+            # Within cooldown (60s later), even if another switch looks attractive, cooldown prevents thrashing.
+            self.assertIsNone(ug.maybe_switch_antigravity_account("gemini-pro", ceiling=90.0, now=self.now + 60))
+            self.assertEqual(select_calls, ["agy-b"])
+
+    def test_no_mid_turn_clobber_skips_switch_when_live_workers_active(self):
+        _write_json(self.local_tele, _agy_doc(
+            self.now, self.fut_iso, gemini_wk=0,
+            account_email="acct-a@example.test", account_subject="sub-a",
+        ))
+        _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json", _agy_doc(
+            self.now, self.fut_iso, gemini_wk=80,
+            account_email="acct-b@example.test", account_subject=None,
+        ))
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "live_workers", return_value=[{"agent": "antigravity", "dispatchId": "d1"}]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=AssertionError("must not switch while busy")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(ug.maybe_switch_antigravity_account("gemini-pro", ceiling=90.0, now=self.now))
+
+    def test_null_subject_falls_back_to_normalized_email_and_matches_peers(self):
+        self.assertEqual(ug.agy_account_key(None, "  Mixed.Case@Example.Test "), "mixed.case@example.test")
+        self.assertEqual(ug.agy_account_key("  ", "Upper@Example.Test"), "upper@example.test")
+        self.assertTrue(ug._agy_identities_match(
+            a_sub=None, a_email="Mixed.Case@Example.Test",
+            b_sub="sub-999", b_email="mixed.case@example.test",
+        ))
+        self.assertFalse(ug._agy_identities_match(
+            a_sub="sub-1", a_email="same@example.test",
+            b_sub="sub-2", b_email="same@example.test",
+        ))
+
+    def test_worker_placement_prefers_host_already_on_healthy_account(self):
+        load_sh = self.tmp / "load.sh"
+        load_sh.write_text(
+            "#!/usr/bin/env bash\n"
+            "echo 'coord cores=8 load=0.1 0.1 0.1 memfree=16'\n"
+            "echo 'hostb cores=8 load=1.0 1.0 1.0 memfree=16'\n",
+            encoding="utf-8",
+        )
+        load_sh.chmod(0o755)
+        cfg = {
+            "local_host": "coord",
+            "host_caps": {"coord": 4, "hostb": 4},
+            "host_load_ceilings": {"coord": 6, "hostb": 6},
+            "worker_placement": {"order": ["coord", "hostb"], "load_sensor": str(load_sh)},
+        }
+        # Local coord is on low-headroom Account A (5% account headroom), while hostb is already on healthy Account B (70%).
+        real_now = time.time()
+        real_fut = _iso(real_now + 3 * 86400)
+        _write_json(self.local_tele, _agy_doc(
+            real_now, real_fut, gemini_wk=15,
+            account_email="acct-a@example.test", account_subject="sub-a",
+        ))
+        _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json", _agy_doc(
+            real_now, real_fut, gemini_wk=80,
+            account_email="acct-b@example.test", account_subject=None,
+        ))
+        env = {
+            **self._env(),
+            "USAGE_GATE_CLI": str(SCRIPT_DIR / "usage-gate.py"),
+            "USAGE_GATE_ORCA": "false",
+            "AGY_UNAVAILABLE_STATE": str(self.tmp / "agy-unavailable.json"),
+            "WORKER_PLACEMENT_COUNT_WORKERS": "0",
+            "WORKER_PLACEMENT_RECENT_FILE": str(self.tmp / "recent.json"),
+        }
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(wp, "heavy_busy_hosts", return_value={}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            picked = wp.pick_host(cfg, None, agent="antigravity", model="gemini-4-neon-high")
+        self.assertTrue(picked["ok"], picked)
+        self.assertEqual(picked["host"], "hostb")
+        self.assertEqual(picked.get("account_key"), "acct-b@example.test")
 
 
 if __name__ == "__main__":

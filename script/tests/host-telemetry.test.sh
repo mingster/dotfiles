@@ -580,5 +580,69 @@ assert data["systemd"]["units"] == [] and data["systemd"]["ok"] is True, data["s
 PY
 check "linux non-DB host with no configured units marks postgres disabled and systemd empty" true
 
+# Orca Antigravity multi-account identity: non-null subject and null-subject normalized lowercase email fallback.
+cat >"$tmp/bin/orca-agy" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+  echo "1.4.323"
+  exit 0
+fi
+if [ "${1:-}" = "account" ] && [ "${2:-}" = "list" ]; then
+  active_id="${ORCA_AGY_ACTIVE:-agy-a}"
+  cat <<JSON
+{
+  "ok": true,
+  "result": {
+    "antigravity": {
+      "activeAccountId": "${active_id}",
+      "accounts": [
+        {"id": "agy-a", "email": "Acct-A@Example.Test", "subject": "sub-agy-1"},
+        {"id": "agy-b", "email": "Acct-B@Example.Test", "subject": null}
+      ]
+    }
+  }
+}
+JSON
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "$tmp/bin/orca-agy"
+
+agy_sub_out="$tmp/state-agy-sub/host-telemetry.json"
+ORCA_AGY_ACTIVE="agy-a" \
+  HOST_TELEMETRY_AGY="$tmp/bin/agy" \
+  HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca-agy" \
+  bash "$script" --out "$agy_sub_out"
+python3 - "$agy_sub_out" <<'PY'
+import hashlib, json, sys
+agy = json.load(open(sys.argv[1]))["agy"]
+assert agy["account_email"] == "acct-a@example.test", agy
+assert agy["account_subject"] == "sub-agy-1", agy
+assert agy["account_key"] == "sub-agy-1", agy
+want_hashes = sorted([
+    hashlib.sha256(b"acct-a@example.test").hexdigest()[:12],
+    hashlib.sha256(b"acct-b@example.test").hexdigest()[:12],
+])
+assert agy["saved_account_hashes"] == want_hashes, agy
+PY
+check "host-telemetry records Antigravity account_email, account_subject, and saved_account_hashes" true
+
+agy_null_out="$tmp/state-agy-null/host-telemetry.json"
+ORCA_AGY_ACTIVE="agy-b" \
+  HOST_TELEMETRY_AGY="$tmp/bin/agy" \
+  HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca-agy" \
+  bash "$script" --out "$agy_null_out"
+python3 - "$agy_null_out" <<'PY'
+import json, sys
+agy = json.load(open(sys.argv[1]))["agy"]
+assert agy["account_email"] == "acct-b@example.test", agy
+assert agy["account_subject"] is None, agy
+assert agy["account_key"] == "acct-b@example.test", agy
+PY
+check "host-telemetry tolerates null subject by normalizing lowercase email as account_key" true
+
 echo "PASS: host-telemetry ($pass passed, $fail failed)"
 [ "$fail" -eq 0 ]
