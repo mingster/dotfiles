@@ -1366,6 +1366,91 @@ class FastPrDrain3458Tests(unittest.TestCase):
         titles_3 = [cmd[cmd.index('--title') + 1] for cmd in starts_3[0] if '--title' in cmd]
         self.assertIn('#0|architect-pm', titles_3)
 
+    def test_detached_failing_refill_still_emits_starvation_alarm_with_and_without_pr_drain_hold(self):
+        # Cold-review blocker fix: in detached mode, when a failing refill settles (backlog_sweep_fail=)
+        # and immediately re-launches (backlog_sweep_launch=) in the same pass, the launch bit must NOT
+        # mask the failure; pass 3 (2nd consecutive failure settlement) must still raise URGENT fleet starved.
+        import stat as stat_mod
+        rs_spec = importlib.util.spec_from_file_location('record_start_3458_refill', SCRIPT_DIR / 'record-start.py')
+        rs_mod = importlib.util.module_from_spec(rs_spec)
+        rs_spec.loader.exec_module(rs_mod)
+
+        ready_issues = [_ready_issue(850 + n, files=['src/det_%d.py' % n]) for n in range(1, 6)]
+        four_waiting_prs = [tier_pr(960 + n, BIG_CODE) for n in range(1, 5)]
+        live_workers = [
+            {
+                'dispatchId': 'd_det_%d' % i,
+                'dispatchStatus': 'ready',
+                'terminalState': 'active',
+                '_task_title': '#%d|fullstack-dev' % (750 + i),
+                'projection': {'liveness': {'verdict': 'live'}, 'host': {'id': 'local'}},
+            }
+            for i in range(7)
+        ]
+
+        for label, prs, issues in (
+            ('with_pr_drain_hold', four_waiting_prs, ready_issues),
+            ('without_pr_drain_hold', [], []),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                rec_dir = root / 'records'
+                fail_stub = root / 'fail-refill.sh'
+                fail_stub.write_text('#!/usr/bin/env bash\necho "refill broke" >&2\nexit 1\n', encoding='utf-8')
+                fail_stub.chmod(fail_stub.stat().st_mode | stat_mod.S_IXUSR)
+
+                cfg = tier_config(str(root))
+                cfg['issue_scan']['startup'] = str(fail_stub)
+                cfg['issue_scan']['backlog_sweep_interval_seconds'] = 60
+                cfg['host_caps'] = {'local': 18}
+                cfg['work_order'] = {'min_active': 12, 'target_workers': 18, 'max_workers': 18}
+                state = {}
+                pass_notices = []
+                pass_bits = []
+
+                with patch.object(fw, 'run_gh', return_value=0), \
+                        patch.object(fw, 'lint_issue_body', return_value=('clean', [])), \
+                        patch.object(fw, 'brief_lint_missing', return_value=[]), \
+                        patch.object(fw, 'local_repo_selector', return_value='id:loc'), \
+                        patch.object(fw, 'admit', return_value={'admitted': True, 'occupied': 7, 'cap': 18}):
+                    for pass_idx in range(3):
+                        fw.begin_pass_counts()
+                        notices, bits = fw.issue_scan_pass(
+                            cfg, state, NOW + pass_idx * 300, live_workers,
+                            list_issues=lambda _r, rows=issues: list(rows),
+                            pr_fetch=lambda _r, pr_rows=prs: list(pr_rows),
+                            list_claimed=lambda _r: [],
+                            list_needs_triage=lambda _r: [{'number': 980}],
+                            list_backlog=lambda _r: 2,
+                            gate_check=lambda _c: True,
+                            admit_fn=lambda *_a: {'admitted': True, 'occupied': 7, 'cap': 18},
+                            pick_fn=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                            act=lambda _c: 0,
+                            records_dir=rec_dir,
+                            detached_starts=True,
+                        )
+                        pass_notices.append([str(n) for n in notices])
+                        pass_bits.append(bits)
+                        deadline = time.monotonic() + 8.0
+                        while time.monotonic() < deadline:
+                            recs = rs_mod.list_records(rec_dir)
+                            if recs and all(rs_mod.record_is_finished(r) for _p, r in recs):
+                                break
+                            time.sleep(0.03)
+
+                # Pass 1 only launches; Pass 2 settles 1st failure and re-launches; Pass 3 settles 2nd failure and alarms.
+                self.assertIn('backlog_sweep_launch=architect-pm', pass_bits[0], (label, pass_bits[0]))
+                self.assertFalse(any('URGENT fleet starved' in n for n in pass_notices[0]), (label, pass_notices[0]))
+                self.assertTrue(any(b.startswith('backlog_sweep_fail=') for b in pass_bits[1]), (label, pass_bits[1]))
+                self.assertIn('backlog_sweep_launch=architect-pm', pass_bits[1], (label, pass_bits[1]))
+                self.assertFalse(any('URGENT fleet starved' in n for n in pass_notices[1]), (label, pass_notices[1]))
+                self.assertTrue(any(b.startswith('backlog_sweep_fail=') for b in pass_bits[2]), (label, pass_bits[2]))
+                self.assertIn('backlog_sweep_launch=architect-pm', pass_bits[2], (label, pass_bits[2]))
+                self.assertTrue(
+                    any('URGENT fleet starved' in n and 'backlog_sweep_fail' in n for n in pass_notices[2]),
+                    (label, pass_notices[2], pass_bits[2]),
+                )
+
     def test_secops_ignores_test_and_locale_only_money_paths_but_gates_production_renames_and_required_issues(self):
         lib_out = subprocess.run(
             ['bash', '-c', '. "$1"; printf %s "$SECOPS_MONEY_IGNORE"', 'x', str(SCRIPT_DIR / 'lib' / 'money-paths.sh')],

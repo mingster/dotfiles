@@ -20552,7 +20552,10 @@ def _starvation_causes(log_bits, prefixes, deferred):
     return _deferred_reasons(bits + list(deferred)) or 'no start was tried'
 
 
-_REAL_REFILL_FAULT_BITS = ('backlog_sweep_fail=', 'backlog_sweep_gate', 'backlog_sweep_list_failed')
+_REAL_REFILL_FAULT_BITS = (
+    'backlog_sweep_fail=', 'backlog_sweep_gate', 'backlog_sweep_list_failed',
+    'backlog_sweep_brief_unreadable', 'backlog_sweep_kickoff_missing', 'backlog_sweep_pick_blocked',
+)
 
 
 def starvation_notice(config, state, workers, log_bits, deferred, floor, slots, host_loads=None):
@@ -20571,8 +20574,12 @@ def starvation_notice(config, state, workers, log_bits, deferred, floor, slots, 
     exhausted = state.get('issue_scan_backlog_sweep_exhausted') or {}
     refillable = any(_issue_scan_repo_root(config, repo) and repo not in exhausted
                      for repo in (config.get('issue_scan') or {}).get('repos') or ())
-    pm_working = any(bit.startswith(('backlog_sweep_start=', 'backlog_sweep_launch=', 'triage_start=')) for bit in log_bits) or any(
-        _is_live_backlog_refill_worker(w, state) for w in workers or ())
+    refill_failed = any(bit.startswith('backlog_sweep_fail=') for bit in log_bits)
+    pm_working = (
+        any(bit.startswith(('backlog_sweep_start=', 'triage_start=')) for bit in log_bits)
+        or (not refill_failed and any(bit.startswith('backlog_sweep_launch=') for bit in log_bits))
+        or any(_is_live_backlog_refill_worker(w, state) for w in workers or ())
+    )
     order = work_order_settings(config, host_loads=host_loads, workers=workers)
     full = order is not None and fleet_live_count(workers) >= order[1]
     if supply is not None and refillable and not pm_working and not full:
@@ -20581,7 +20588,7 @@ def starvation_notice(config, state, workers, log_bits, deferred, floor, slots, 
                 supply, backlog_floor(config), _starvation_causes(log_bits, ('backlog_sweep_',), ())))
     if faults:
         state['issue_scan_starved_passes'] = int(state.get('issue_scan_starved_passes') or 0) + 1
-    elif not pr_drain_held and not any(bit.startswith(_SCAN_BLIND_BITS) for bit in log_bits):
+    elif not any(bit.startswith(_SCAN_BLIND_BITS) for bit in log_bits):
         state.pop('issue_scan_starved_passes', None)
     if not faults or state['issue_scan_starved_passes'] < 2:
         return None
