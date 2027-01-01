@@ -733,5 +733,109 @@ class GatherRepoRoots(unittest.TestCase):
         self.assertEqual(calls, [('/scan/proj', 'vendor@example.com', '2026-12-01')])
 
 
+class BacklogFloorWorkersRepoRoots(unittest.TestCase):
+    """Regression tests for list/non-dict repo_roots in backlog_floor_workers() and repo_numbers() (#3517)."""
+
+    @staticmethod
+    def _live_worker(workspace, dispatch_id='ctx_1', task_id='t1'):
+        return {
+            'dispatchId': dispatch_id,
+            'taskId': task_id,
+            'state': 'ready',
+            'outcome': 'in_progress',
+            'liveness': 'live',
+            'terminalState': 'active',
+            'workspace': workspace,
+        }
+
+    def test_list_repo_roots_falls_back_to_issue_scan_dict(self):
+        fw = tick.fleet_watch()
+        snap = {
+            'config': {
+                'repo_roots': ['/local/github/dotfiles-repo-path', '/local/other'],
+                'issue_scan': {'repo_roots': {'o/proj': '/scan/custom-dir'}},
+            },
+            'repos': {'o/proj': {'issues': [], 'prs': []}},
+            'workers': [self._live_worker('/scan/custom-dir/worktree')],
+            'tasks': {'t1': {'title': '#40|fullstack-dev', 'spec': 'Role: fullstack-dev'}},
+        }
+        rows, ok = tick.backlog_floor_workers(snap, fw, ['o/proj'])
+        self.assertTrue(ok)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].get('_repo'), 'o/proj')
+
+    def test_non_dict_repo_roots_without_valid_fallback_degrades_safely(self):
+        fw = tick.fleet_watch()
+        cases = (
+            ('list_top_missing_scan', {'repo_roots': ['/local/github/dotfiles-repo-path']}),
+            ('list_top_scan_none', {'repo_roots': ['/local/github/dotfiles-repo-path'], 'issue_scan': None}),
+            ('list_top_scan_list', {'repo_roots': ['/local/github/dotfiles-repo-path'], 'issue_scan': {'repo_roots': ['/scan/proj']}}),
+            ('list_top_babysit_list', {'repo_roots': ['/local/github/dotfiles-repo-path'], 'babysit': {'repo_roots': ['/baby/proj']}}),
+            ('list_top_babysit_non_dict', {'repo_roots': ['/local/github/dotfiles-repo-path'], 'babysit': 'bad'}),
+            ('none_top_missing_scan', {'repo_roots': None}),
+            ('none_top_scan_non_dict', {'repo_roots': None, 'issue_scan': 'bad'}),
+            ('none_top_scan_list', {'repo_roots': None, 'issue_scan': {'repo_roots': ['/scan/proj']}}),
+            ('none_top_babysit_list', {'repo_roots': None, 'babysit': {'repo_roots': ['/baby/proj']}}),
+            ('int_top_non_dict_scan', {'repo_roots': 42, 'issue_scan': 'bad'}),
+            ('config_none', None),
+        )
+        for label, config in cases:
+            with self.subTest(label=label):
+                snap = {
+                    'config': config,
+                    'repos': {'o/proj': {'issues': [], 'prs': []}},
+                    'workers': [
+                        self._live_worker('/unmapped/checkout-a', dispatch_id='ctx_a', task_id='t1'),
+                        self._live_worker('/unmapped/checkout-b', dispatch_id='ctx_b', task_id='t2'),
+                    ],
+                    'tasks': {
+                        't1': {'title': '#40|fullstack-dev', 'spec': 'Role: fullstack-dev'},
+                        't2': {'title': '#41|fullstack-dev', 'spec': 'Refs o/proj#41\nRole: fullstack-dev'},
+                    },
+                }
+                rows, ok = tick.backlog_floor_workers(snap, fw, ['o/proj'])
+                self.assertTrue(ok)
+                self.assertEqual([r.get('_repo') for r in rows], [None, 'o/proj'])
+
+    def test_dict_top_level_repo_roots_preferred_and_blocks_merged(self):
+        fw = tick.fleet_watch()
+        snap = {
+            'config': {
+                'repo_roots': {'o/proj': '/top/proj'},
+                'issue_scan': {'repo_roots': {'o/proj': '/scan/proj', 'o/scan-only': '/scan/only'}},
+                'babysit': {'repo_roots': {'o/baby-only': '/baby/only'}},
+            },
+            'repos': {'o/proj': {'issues': [], 'prs': []}},
+            'workers': [
+                self._live_worker('/top/proj/wt', dispatch_id='ctx_1', task_id='t1'),
+                self._live_worker('/scan/proj/wt', dispatch_id='ctx_2', task_id='t2'),
+                self._live_worker('/scan/only/wt', dispatch_id='ctx_3', task_id='t3'),
+                self._live_worker('/baby/only/wt', dispatch_id='ctx_4', task_id='t4'),
+            ],
+            'tasks': {
+                f't{i}': {'title': f'#{i}|fullstack-dev', 'spec': 'Role: fullstack-dev'}
+                for i in range(1, 5)
+            },
+        }
+        rows, ok = tick.backlog_floor_workers(snap, fw, ['o/proj'])
+        self.assertTrue(ok)
+        self.assertEqual([r.get('_repo') for r in rows], ['o/proj', None, 'o/scan-only', 'o/baby-only'])
+
+    def test_repo_numbers_handles_list_repo_roots_and_fallback(self):
+        fw = tick.fleet_watch()
+        snap = {
+            'config': {
+                'repo_roots': ['/local/github/dotfiles-repo-path'],
+                'issue_scan': {'repo_roots': {'other-org/proj': '/scan/custom-checkout'}},
+            },
+            'workers': [self._live_worker('/scan/custom-checkout')],
+            'tasks': {'t1': {'title': '#77|fullstack-dev', 'spec': 'Refs #77'}},
+        }
+        self.assertEqual(tick.repo_numbers(snap, fw, 'other-org/proj'), {77})
+
+        snap_empty = dict(snap, config={'repo_roots': ['/local/github/dotfiles-repo-path']})
+        self.assertEqual(tick.repo_numbers(snap_empty, fw, 'other-org/proj'), set())
+
+
 if __name__ == '__main__':
     unittest.main()

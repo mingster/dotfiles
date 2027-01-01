@@ -157,6 +157,18 @@ def github_budget_remaining(state, now, rate_limit_fn=None):
 
 # ---- gather ---------------------------------------------------------------------------------------------------
 
+def config_repo_roots(config):
+    """Repo -> checkout path dict from config: top-level dict, else issue_scan.repo_roots dict, else {}."""
+    if not isinstance(config, dict):
+        return {}
+    roots = config.get('repo_roots')
+    if isinstance(roots, dict) and roots:
+        return dict(roots)
+    scan = config.get('issue_scan')
+    scan_roots = scan.get('repo_roots') if isinstance(scan, dict) else None
+    return dict(scan_roots) if isinstance(scan_roots, dict) else {}
+
+
 def gather(args, config, rate_limit_fn=None):
     """Every outside read in one place. Each key holds data, or an Unreadable for a source that failed."""
     snap = {'run': args.run, 'now': time.time(), 'config': config, 'repos': {}}
@@ -201,11 +213,7 @@ def gather(args, config, rate_limit_fn=None):
     snap['real_live'] = real_live_count()
     attempt('watch', lambda: worker_watch(args.run, repos))
     snap['mail'] = {}
-    roots = config.get('repo_roots')
-    if not isinstance(roots, dict) or not roots:
-        scan = config.get('issue_scan')
-        scan_roots = scan.get('repo_roots') if isinstance(scan, dict) else None
-        roots = scan_roots if isinstance(scan_roots, dict) else {}
+    roots = config_repo_roots(config)
     for repo, entry in snap['repos'].items():
         if isinstance(entry['issues'], Unreadable):
             continue
@@ -1101,9 +1109,15 @@ def backlog_floor_workers(snap, fw, repos):
     for repo in set(repos) | set(snap.get('repos') or ()):
         short = repo.split('/')[-1]
         by_name[short] = None if short in by_name else repo
-    merged_roots = dict((snap.get('config') or {}).get('repo_roots') or {})
-    for block_name in ('issue_scan', 'babysit'):
-        merged_roots.update(((snap.get('config') or {}).get(block_name) or {}).get('repo_roots') or {})
+    cfg = snap.get('config')
+    merged_roots = config_repo_roots(cfg)
+    if isinstance(cfg, dict):
+        for block_name in ('issue_scan', 'babysit'):
+            block = cfg.get(block_name)
+            block_roots = block.get('repo_roots') if isinstance(block, dict) else None
+            if isinstance(block_roots, dict):
+                for repo_key, root_path in block_roots.items():
+                    merged_roots.setdefault(repo_key, root_path)
     roots_cfg = {'babysit': {'repo_roots': merged_roots}}
     task_map = tasks or {}
     out = []
@@ -1208,7 +1222,7 @@ def check_queues(snap):
 def repo_numbers(snap, fw, repo):
     """Issue numbers live workers of this repo are on. A worker in another repo's checkout does not count."""
     name = repo.split('/')[-1]
-    roots = {'babysit': {'repo_roots': snap['config'].get('repo_roots') or {}}}
+    roots = {'babysit': {'repo_roots': config_repo_roots(snap.get('config'))}}
     nums = set()
     for w in snap['workers']:
         if '_unreadable_host' in w or not worker_live(w):
