@@ -108,7 +108,7 @@ class BacklogSweep(unittest.TestCase):
     def test_the_brief_refills_from_three_sources_up_to_the_target_behind_both_checks(self):  # #2943, #3037, #3337
         self.run_pass()
         text = self.brief()
-        for part in ('Ready supply is 0', 'under the floor of 12', 'The target is 24', 'at most 24 tickets',
+        for part in ('Ready supply is 0', '(floor 12)', 'The target is 24', 'at most 24 tickets',
                      '5 to 6 groups', 'share that one limit of 24'):
             self.assertIn(part, text)
         self.assertNotIn('{', text)

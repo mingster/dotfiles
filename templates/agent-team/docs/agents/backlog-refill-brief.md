@@ -1,12 +1,12 @@
-Role: architect-pm. Refill and backlog sweep: take stock of every open issue, fix its labels, fold unstarted small or copy only same-file issues, promote clear `needs-triage` issues, file the missing tickets of accepted specs, slice decision-free concrete items from `tracking` parents, and clear finished holds. No code.
+Role: architect-pm. Refill and backlog sweep: take stock of every open issue, fix its labels, fold unstarted small or copy only same-file issues, promote clear `needs-triage` issues, file the missing tickets of accepted specs, slice decision-free concrete items from `tracking` parents, file confirmed defects from passing Review notes, and clear finished holds. No code.
 
 Refs #0
 Setup: none
 Grill approved: owner 2026-12-30 (#3329, chat: 1:a 2:a 3:a 4:a 5:a)
 
-Ready supply is {supply}, under the floor of {floor}. The target is {target}, so make at most {room} tickets ready.
+Ready supply is {supply} (floor {floor}). The target is {target}, so make at most {room} tickets ready.
 
-Jobs 1a, 1b and 1c share that one limit of {room}. Do 1a first, then 1b, then 1c only when ready supply is still under {target}. Spread the tickets over 5 to 6 groups whose Allowed files do not overlap, so many builders can work at once. Keep at least {floor} `ready-for-agent` issues that can run side by side, and stop only when no work is left.
+Jobs 1a, 1b, 1c and 1d share that one limit of {room}. Do 1a first, then 1b, then 1c, then 1d only when ready supply is still under {target}. Spread the tickets over 5 to 6 groups whose Allowed files do not overlap, so many builders can work at once. Keep at least {floor} `ready-for-agent` issues that can run side by side, and stop only when no work is left.
 
 ## Authority
 You may move `blocked` issues, and `owner` issues with a recorded owner answer, through `bash ~/dotfiles/script/issue-label-gate.sh`, posting the reason in a comment on the issue. Never answer an owner question yourself, and never mark an intent Accepted, in any job.
@@ -53,10 +53,21 @@ For each open `tracking` parent in this repo, take unchecked items that name a c
 
 Items in a `tracking` parent that need an owner decision go into one `owner` child issue per parent (with lettered questions and recommended answers, listed in `worker_done` so `/grill-backlog` and `elon-tick` surface it), never one issue per item. Never answer an owner question yourself.
 
+## Job 1d: file confirmed defects from passing Review notes
+Run Job 1d only when ready supply is still under {target} after Job 1c.
+
+Read the notes of `Review: PASS` comments on PRs merged in the last 7 days in this repo (`gh pr list --state merged --limit 100 --json number,mergedAt,comments`). File an issue only for a defect confirmed in the code on the default branch.
+
+For each note, until the shared limit of {room} is reached:
+1. Check the code on the default branch, `git log origin/main`, and open and closed issues (`gh issue list --state all --search "<words>"`).
+2. Skip any note that an open or closed issue already covers, that main already fixes, or that is only a style opinion, and file nothing for it.
+3. Otherwise write the issue body to a file. Name the source PR and the confirmed file and line. It must pass `bash ~/dotfiles/script/brief-lint.sh --issue-body --labels ready-for-agent,<its other labels> <file>`.
+4. Create the issue with `needs-triage`, run `bash ~/dotfiles/script/check-issue-overlap.sh --repo <owner/repo> <issue>`, and when it exits 0 swap `needs-triage` for `ready-for-agent` through `bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo> --issue <issue> --add-label ready-for-agent --remove-label needs-triage --reason "filed from passing Review note"`. Otherwise leave `needs-triage` on and report the overlap. Each filed issue promoted to `ready-for-agent` counts against {room}.
+
 ## Job 2: clear holds and close finished parents
 Read every open issue in this repo labeled `blocked`, `deferred`, `tracking`, `owner` or `ready-for-human`. For each issue, read the body and the comments, then check the hold against the facts:
 1. `blocked`: every blocker the issue names is closed, what it waited for has arrived, or the block is wrong or outdated. Move it through `bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo> --issue <issue> --add-label <state> --remove-label blocked --reason "<reason>"` to `ready-for-agent` (only after `brief-lint.sh --issue-body` and `check-issue-overlap.sh` pass; each move to `ready-for-agent` counts against the {room} limit, so move to `needs-triage` once {room} is reached), `needs-triage`, or `owner` (when an owner answer is missing, also reporting it in `worker_done`), and post the reason in a comment.
-2. `owner` (or legacy `ready-for-human`): run `~/dotfiles/script/owner-decisions.sh <owner/repo> <issue>` (exit 0 prints the recorded decision; exit 2 means the check failed, say so). When a recorded owner answer covers it or an accepted document settles it, move it to `needs-triage` through `bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo> --issue <issue> --add-label needs-triage --remove-label owner,ready-for-human --reason "<reason>"` and post a comment linking the answer. If an owner answer is still missing on a legacy `ready-for-human` issue, migrate it to `owner` while removing `ready-for-human` (`bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo> --issue <issue> --add-label owner --remove-label ready-for-human --reason "<reason>"`). Never answer an owner question yourself.
+2. `owner` (or legacy `ready-for-human`): run `~/dotfiles/script/owner-decisions.sh <owner/repo> <issue>` (exit 0 prints the recorded decision; exit 2 means the check failed, say so). When a recorded owner answer covers it or an accepted document settles it, move it to `needs-triage` through `bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo> --issue <issue> --add-label needs-triage --remove-label owner,ready-for-human --reason "<reason>"` and post a comment linking the answer. If an owner answer is still missing on a legacy `ready-for-human` issue, migrate it to `owner` while removing `ready-for-human` (`bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo> --issue <issue> --add-label owner --remove-label ready-for-human --reason "<reason>"`). Never answer an owner question yourself. For remaining `owner` issues, split them into two lists in `worker_done`: list the `owner` issues the owner can answer now, each with its lettered question and recommended option, and list issues with a `Waiting on:` body line separately as waiting on an outside party.
 3. `deferred`: check whether the milestone or date it was parked for has passed, or whether it should move to `blocked` (with `Blocked until: YYYY-MM-DD`) or `needs-triage` through `bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo> --issue <issue> --add-label <state> --remove-label deferred --reason "<reason>"`, removing `deferred` and posting the reason in a comment.
 4. `tracking`: Close a `tracking` parent epic when every child is closed and its own Acceptance is met, with a comment that lists the children. Leave it open when a child or an Acceptance box is still open. If a `tracking` issue has no open child and is really one unit of work, move it to `needs-triage` through `bash ~/dotfiles/script/issue-label-gate.sh` with the reason in a comment.
 
@@ -68,9 +79,10 @@ Never answer an owner question and never mark an intent Accepted, in any job.
 - [ ] Each issue promoted from `needs-triage` has a concrete cause or a clear fix, needed no owner decision, and passed both checks before it got `ready-for-agent`.
 - [ ] Each ticket filed in Job 1b comes from an accepted spec (`intent.md` Accepted with `Status: Accepted`, or a folder dated `2026-12-31` or later with no `open:` question), had no issue before, and passed both checks before it got `ready-for-agent`. Older Proposed specs were not filed.
 - [ ] In Job 1c (run only when supply stayed under {target}), each concrete decision-free item from a `tracking` parent was checked against `git log origin/main`, the code and closed issues: finished items were ticked with the merge that did them (nothing filed), new children checked overlap and wrote their new number beside the parent item, and decision-gated items went into one `owner` child per parent.
-- [ ] Every open issue labeled `blocked`, `deferred`, `tracking`, `owner` or `ready-for-human` was checked: finished or outdated `blocked` holds, legacy `ready-for-human` issues, and answered `owner` holds moved through `script/issue-label-gate.sh` with the reason in a comment, finished `tracking` parents were closed, no owner question was answered by the PM, and no intent was marked Accepted.
-- [ ] `worker_done` lists each promoted issue with its file group, each filed issue with its spec or parent and file group, each hold moved with its evidence, and each remaining non-ready, non-in-progress open issue with its reason.
-- [ ] `Refill: nothing left` appears in `worker_done` only when no promotable `needs-triage` issue, unfiled accepted spec ticket or sliceable `tracking` item remains AND `worker_done` gives one reason per open issue that is not `ready-for-agent` or `status:進行中`.
+- [ ] In Job 1d (run only when supply stayed under {target} after Job 1c), notes of `Review: PASS` comments on PRs merged in the last 7 days were checked against the code on the default branch and open and closed issues: confirmed unfiled defects got an issue naming the PR and file and line (passing `brief-lint.sh --issue-body` and `check-issue-overlap.sh` and counting against {room}), while covered notes, fixes already on main, and style opinions were skipped with nothing filed.
+- [ ] Every open issue labeled `blocked`, `deferred`, `tracking`, `owner` or `ready-for-human` was checked: finished or outdated `blocked` holds, legacy `ready-for-human` issues, and answered `owner` holds moved through `script/issue-label-gate.sh` with the reason in a comment, finished `tracking` parents were closed, remaining `owner` issues were split in `worker_done` between questions the owner can answer now (with lettered question and recommended option) and `Waiting on:` issues waiting on an outside party, no owner question was answered by the PM, and no intent was marked Accepted.
+- [ ] `worker_done` lists each promoted issue with its file group, each filed issue with its spec, parent or source PR and file group, each hold moved with its evidence, the split `owner` lists, and each remaining non-ready, non-in-progress open issue with its reason.
+- [ ] `Refill: nothing left` appears in `worker_done` only when no promotable `needs-triage` issue, unfiled accepted spec ticket, sliceable `tracking` item or unfiled confirmed defect from passing `Review: PASS` notes (Job 1d) remains AND `worker_done` gives one reason per open issue that is not `ready-for-agent` or `status:進行中`.
 - [ ] No issue labeled `status:進行中` was changed, and no file in this repo was changed.
 
 ## Out of scope
@@ -84,4 +96,4 @@ None (issues only, no file edits)
 
 ## Finish
 Run `orca worktree set --worktree active --workspace-status completed` before worker_done.
-Send worker_done with the lines above. Include the exact line `Refill: nothing left` only when no work remains across Jobs 1a, 1b, 1c and 2 AND you give one reason per open issue that is not `ready-for-agent` or `status:進行中`.
+Send worker_done with the lines above. Include the exact line `Refill: nothing left` only when no work remains across Jobs 1a, 1b, 1c, 1d and 2 AND you give one reason per open issue that is not `ready-for-agent` or `status:進行中`.

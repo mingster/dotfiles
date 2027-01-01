@@ -1,4 +1,4 @@
-"""#3337, #3394: PM briefs, owner-only transitions, Jobs 1a/1b/1c/2, fold rule, and unreadable-brief failure path."""
+"""#3337, #3394, #3486: PM briefs, owner-only transitions, Jobs 1a/1b/1c/1d/2, fold rule, and unreadable-brief failure path."""
 import importlib.util
 import os
 import re
@@ -65,14 +65,28 @@ class BacklogRefillBrief(unittest.TestCase):
         self.assertIsNotNone(built)
         self.assertNotIn('{', built)
         self.assertNotIn('}', built)
-        self.assertIn('Ready supply is 4, under the floor of 12. The target is 20, so make at most 16 tickets ready.', built)
+        self.assertNotIn('under the floor', built)
+        self.assertIn('Ready supply is 4 (floor 12). The target is 20, so make at most 16 tickets ready.', built)
         self.assertIn('Keep at least 12 `ready-for-agent` issues', built)
+        # Opening line stays true when supply is at or above the floor (#3486).
+        for supply, expected_room in ((12, 8), (15, 5)):
+            with self.subTest(supply=supply):
+                at_or_above = fw.backlog_sweep_brief({'work_order': {'ready_floor': 12, 'min_active': 8}}, supply)
+                self.assertIsNotNone(at_or_above)
+                self.assertNotIn('{', at_or_above)
+                self.assertNotIn('}', at_or_above)
+                self.assertNotIn('under the floor', at_or_above)
+                self.assertIn(
+                    f'Ready supply is {supply} (floor 12). The target is 20, so make at most {expected_room} tickets ready.',
+                    at_or_above,
+                )
         # When work_order is null, floor falls back to _BACKLOG_SWEEP_QUEUE_MAX (3).
         fallback = fw.backlog_sweep_brief({'work_order': None}, 1)
-        self.assertIn('under the floor of 3.', fallback)
+        self.assertIn('Ready supply is 1 (floor 3).', fallback)
+        self.assertNotIn('under the floor', fallback)
         self.assertNotIn('{', fallback)
 
-    def test_built_brief_passes_brief_lint_and_has_jobs_1a_1b_1c_2_and_fold(self):
+    def test_built_brief_passes_brief_lint_and_has_jobs_1a_1b_1c_1d_2_and_fold(self):
         built = fw.backlog_sweep_brief({'work_order': {'ready_floor': 12}}, 3)
         self.assertIsNotNone(built)
         with tempfile.TemporaryDirectory() as tmp:
@@ -84,8 +98,9 @@ class BacklogRefillBrief(unittest.TestCase):
                     proc = subprocess.run(['bash', str(LINT), str(brief_path), *target],
                                           capture_output=True, text=True, env=env, check=False)
                     self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, '', ''))
-        for heading in ('## Job 1a:', '## Job 1b:', '## Job 1c:', '## Job 2:'):
+        for heading in ('## Job 1a:', '## Job 1b:', '## Job 1c:', '## Job 1d:', '## Job 2:'):
             self.assertIn(heading, built)
+        self.assertIn('Jobs 1a, 1b, 1c and 1d share that one limit of 21.', built)
         # Fold rule
         for snippet in ('unstarted `size:S` or copy only issues that share a file into one issue',
                         'Never fold a `P0`', 'never fold across repos'):
@@ -96,14 +111,35 @@ class BacklogRefillBrief(unittest.TestCase):
                         'Older Proposed specs', 'not filed'):
             self.assertIn(snippet, job1b)
         # Job 1c tracking parent slicing, main/closed check, ticking, owner child
-        job1c = built.split('## Job 1c:')[1].split('## Job 2:')[0]
+        job1c = built.split('## Job 1c:')[1].split('## Job 1d:')[0]
         for snippet in ('only when ready supply is still under 24', 'git log origin/main',
                         'closed issues', 'tick the item', 'file nothing',
                         'check-issue-overlap.sh', 'new child issue number beside the item',
                         'one `owner` child issue per parent'):
             self.assertIn(snippet, job1c)
-        # Refill: nothing left requires one reason per open non-ready, non-in-progress issue
+        # Job 1d passing Review notes defect harvesting and negative path (#3486)
+        job1d = built.split('## Job 1d:')[1].split('## Job 2:')[0]
+        for snippet in ('only when ready supply is still under 24 after Job 1c',
+                        '`Review: PASS` comments on PRs merged in the last 7 days in this repo',
+                        'defect confirmed in the code on the default branch',
+                        'source PR and the confirmed file and line',
+                        'brief-lint.sh --issue-body', 'check-issue-overlap.sh',
+                        'counts against 21',
+                        'open or closed issue already covers',
+                        'main already fixes',
+                        'style opinion', 'file nothing for it'):
+            self.assertIn(snippet, job1d)
+        # Job 2 owner question split between answerable now and Waiting on: outside party (#3486)
+        job2 = built.split('## Job 2:')[1].split('## Acceptance')[0]
+        for snippet in ('split them into two lists in `worker_done`',
+                        'the `owner` issues the owner can answer now',
+                        'lettered question and recommended option',
+                        '`Waiting on:` body line separately as waiting on an outside party'):
+            self.assertIn(snippet, job2)
+        # Refill: nothing left requires Job 1d to find nothing and one reason per open non-ready, non-in-progress issue
         self.assertIn('Refill: nothing left', built)
+        self.assertIn('Jobs 1a, 1b, 1c, 1d and 2', built)
+        self.assertIn('unfiled confirmed defect from passing `Review: PASS` notes (Job 1d)', built)
         self.assertIn('one reason per open issue that is not `ready-for-agent` or `status:進行中`', built)
 
     def test_no_hold_ban_remains_in_refill_or_triage_brief(self):
