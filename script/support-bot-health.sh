@@ -1685,7 +1685,7 @@ def attempt_auto_heal(faults, term_rows, la_states, heal_attempts):
     heals = []
     bootstrapped = set()
     kickstarted = set()
-    recreated_terminals = set()
+    recreated_terminals = {}  # terminal name -> create error, or "" when the create worked
     state_changed = False
 
     for f in faults:
@@ -1761,7 +1761,6 @@ def attempt_auto_heal(faults, term_rows, la_states, heal_attempts):
             parts = []
             ok = True
             if term_name and not already_present and term_name not in recreated_terminals:
-                recreated_terminals.add(term_name)
                 wt_arg, wt_err = expand_worktree(meta.get("worktree"), meta.get("cwd"))
                 if wt_err:
                     ok = False
@@ -1779,6 +1778,10 @@ def attempt_auto_heal(faults, term_rows, la_states, heal_attempts):
                     else:
                         ok = False
                         parts.append(f"orca terminal create exited {rc}")
+                recreated_terminals[term_name] = "" if ok else parts[-1]
+            elif recreated_terminals.get(term_name):
+                ok = False
+                parts.append(f"terminal {term_name} create failed earlier in this pass: {recreated_terminals[term_name]}")
             elif term_name in recreated_terminals:
                 parts.append(f"terminal {term_name} already recreated in this pass")
             elif already_present:

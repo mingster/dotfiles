@@ -1,0 +1,1 @@
+- Fix `script/support-bot-health.sh` to record a second fault on the same terminal as `failed`, with the create error, when the terminal create already failed in that pass. It used to say `already recreated in this pass` and could be recorded as `healed` (#3538).
