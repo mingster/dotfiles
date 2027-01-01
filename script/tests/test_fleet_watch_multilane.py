@@ -528,7 +528,7 @@ class HardwareDrivenConcurrency(unittest.TestCase):
         # With 5 ready issues, host-a gets exactly 1 and host-b gets the remaining 4.
         cfg = base_config(
             repos=[APP_A],
-            work_order={'min_active': 6, 'target_workers': 'auto', 'max_workers': 'auto'},
+            work_order={'min_active': 6, 'target_workers': 'auto', 'max_workers': 'auto', 'open_pr_ceiling': 0},
             host_caps={'local': 1, 'host-a': 10, 'host-b': 10},
             host_load_ceilings={'local': 4, 'host-a': 14, 'host-b': 14},
         )

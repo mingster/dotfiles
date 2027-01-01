@@ -316,7 +316,7 @@ class ShipCapParallelWavesAndFloorTests(unittest.TestCase):
              patch.object(fw, 'run_start_wave', side_effect=spy_wave):
             cfg = tier_config(root)
             cfg['host_caps'] = {'local': 10}
-            cfg['work_order'] = {'min_active': 12, 'target_workers': 18, 'max_workers': 18}
+            cfg['work_order'] = {'min_active': 12, 'target_workers': 18, 'max_workers': 18, 'open_pr_ceiling': 0}
             _n, bits = fw.issue_scan_pass(
                 cfg, {'issue_scan_backlog_sweep_at': NOW}, NOW, [],
                 list_issues=lambda _r: list(issues), pr_fetch=lambda _r: [], list_claimed=lambda _r: [],
@@ -1298,7 +1298,7 @@ class FastPrDrain3458Tests(unittest.TestCase):
             for i in range(7)
         ]
 
-        def run_three_passes(prs, start_rc=0, interval=60):
+        def run_three_passes(prs, start_rc=0, interval=60, open_pr_ceiling=None):
             state = {}
             all_starts = []
             all_notices = []
@@ -1312,6 +1312,8 @@ class FastPrDrain3458Tests(unittest.TestCase):
                 cfg = tier_config(root)
                 cfg['host_caps'] = {'local': 18}
                 cfg['work_order'] = {'min_active': 12, 'target_workers': 18, 'max_workers': 18}
+                if open_pr_ceiling is not None:
+                    cfg['work_order']['open_pr_ceiling'] = open_pr_ceiling
                 cfg['issue_scan']['backlog_sweep_interval_seconds'] = interval
                 for pass_idx in range(3):
                     fw.begin_pass_counts()
@@ -1360,7 +1362,7 @@ class FastPrDrain3458Tests(unittest.TestCase):
         self.assertTrue(any('URGENT fleet starved' in n for n in notices_f[1]), notices_f[1])
 
         # Case 4 (control): with only 3 waiting PRs, builders and refill run normally as on base.
-        starts_3, _notices_3, bits_3, _state_3 = run_three_passes(four_waiting_prs[:3], start_rc=0, interval=60)
+        starts_3, _notices_3, bits_3, _state_3 = run_three_passes(four_waiting_prs[:3], start_rc=0, interval=60, open_pr_ceiling=0)
         self.assertFalse(any(b.startswith('pr_drain_backpressure=') for b in bits_3[0]), bits_3[0])
         self.assertEqual(len([b for b in bits_3[0] if b.startswith('issue_start=')]), 5, bits_3[0])
         titles_3 = [cmd[cmd.index('--title') + 1] for cmd in starts_3[0] if '--title' in cmd]
