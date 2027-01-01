@@ -130,13 +130,16 @@ class PerHostAgyUsageGateTest(unittest.TestCase):
             "USAGE_GATE_PRESETS": str(self.presets),
             "USAGE_GATE_PROJECT_PRESETS": "",
             "USAGE_GATE_SSH": "",
+            "USAGE_GATE_ORCA": "false",
             "FLEET_PULL_CONFIG": str(self.fleet_pull),
             "USAGE_GATE_RUNTIME_PAUSES": str(runtime_pauses or (self.tmp / "no-runtime-pauses.json")),
             "USAGE_GATE_FLEET_PAUSES": str(self.tmp / "no-fleet-pauses.json"),
         }
         with mock.patch.dict(os.environ, env), \
+                mock.patch.object(ug, "ORCA", "false"), \
                 mock.patch.object(ug, "this_host", return_value="coord"), \
                 mock.patch.object(ug, "orca_claude_accounts", return_value=None), \
+                mock.patch.object(ug, "orca_antigravity_accounts", return_value=None), \
                 mock.patch.object(ug, "claude_switch", return_value=None), \
                 mock.patch.object(ug, "claude_combined", return_value=None), \
                 mock.patch.object(ug, "claude_refresh", return_value=None), \
@@ -412,6 +415,7 @@ class WorkerPlacementPerHostAgyTest(unittest.TestCase):
             "USAGE_GATE_RUNTIME_PAUSES": str(self.tmp / "no-runtime.json"),
             "USAGE_GATE_FLEET_PAUSES": str(self.tmp / "no-fleet-pauses.json"),
             "USAGE_GATE_CLI": str(gate_cli or (SCRIPT_DIR / "usage-gate.py")),
+            "USAGE_GATE_ORCA": "false",
             "AGY_UNAVAILABLE_STATE": str(self.agy_unavail),
             "WORKER_PLACEMENT_COUNT_WORKERS": "0",
             "WORKER_PLACEMENT_RECENT_FILE": str(self.tmp / "recent.json"),
@@ -636,6 +640,7 @@ class PrReviewRemoteAgyTest(unittest.TestCase):
             "USAGE_GATE_PRESETS": str(ROOT_DIR / ".orca" / "presets.json"),
             "USAGE_GATE_PROJECT_PRESETS": "",
             "USAGE_GATE_SSH": "",
+            "USAGE_GATE_ORCA": "false",
             "FLEET_PULL_CONFIG": str(self.fleet_pull),
             "AGY_UNAVAILABLE_STATE": str(self.tmp / "agy-unavailable.json"),
         }
