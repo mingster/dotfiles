@@ -2061,6 +2061,67 @@ said "com.dotfiles.fleet-health-medium: exit 2"
 said "com.dotfiles.fleet-health-deep: signal Terminated: 15"
 no_agent_mutate lafh_p2
 
+# --- Issue #3449: publish_agy_quota preserves account identity and warns P2 when a host is missing saved accounts.
+p3449_state="$tmp/p3449-ug-state"
+mkdir -p "$p3449_state"
+healthy agyid_a
+healthy agyid_b
+write_p3449_tel() { # <host> <email> <subject_json> <key> <saved_json>
+  local dir="$FAKE_HOSTS/$1/.local/state/agent-team"
+  mkdir -p "$dir"
+  python3 - "$dir/host-telemetry.json" "$p3225_now" "$p3225_iso" "$p3225_fut" "$2" "$3" "$4" "$5" <<'PY'
+import json, sys
+path, now_s, iso, fut, em, sub_json, key, saved_json = sys.argv[1:]
+json.dump({
+    "schema": 1,
+    "generated_at": iso,
+    "generated_at_epoch": int(float(now_s) - 30),
+    "agy": {
+        "installed": True,
+        "signed_in": True,
+        "account_email": em,
+        "account_subject": json.loads(sub_json),
+        "account_key": key,
+        "saved_account_keys": json.loads(saved_json),
+        "pools": {"gemini-pro": {"weekly_remaining_pct": 85, "weekly_resets_at": fut}},
+        "usage_ok": True,
+    },
+    "claude": {"installed": True, "logged_in": True, "auth_method": "claude.ai", "expires_at": None},
+    "orca": {"alive": True, "version": "1.0.0", "checked_at": iso},
+}, open(path, "w"))
+PY
+}
+write_p3449_tel agyid_a "acct-a@example.test" '"sub-acct-a"' "sub-acct-a" '["sub-acct-a","acct-b@example.test"]'
+write_p3449_tel agyid_b "acct-b@example.test" 'null' "acct-b@example.test" '["acct-b@example.test"]'
+
+USAGE_GATE_STATE="$p3449_state" USAGE_GATE_FLEET_PAUSES="" USAGE_GATE_RUNTIME_PAUSES="" \
+  FLEET_HEALTH_HOSTS="agyid_a agyid_b" FLEET_HEALTH_NOW="$p3225_now" run
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3449 agy identity check exited $rc (P2 must stay exit 0)"; }
+python3 - "$p3449_state" "$tmp/out/fleet-health-daily.json" <<'PY' || fail "3449 quota identity or missing-account P2 mismatch"
+import json, os, sys
+st, rep_path = sys.argv[1:3]
+qa = json.load(open(os.path.join(st, "hosts", "agyid_a", "antigravity-quota.json")))
+qb = json.load(open(os.path.join(st, "hosts", "agyid_b", "antigravity-quota.json")))
+assert qa["agy"]["account_email"] == "acct-a@example.test", qa
+assert qa["agy"]["account_subject"] == "sub-acct-a", qa
+assert qa["agy"]["account_key"] == "sub-acct-a", qa
+assert qb["agy"]["account_email"] == "acct-b@example.test", qb
+assert qb["agy"]["account_subject"] is None, qb
+assert qb["agy"]["account_key"] == "acct-b@example.test", qb
+
+rep = json.load(open(rep_path))
+alerts = [(a["level"], a["host"], a["check"]) for a in rep["alerts"]]
+assert ("P2", "agyid_b", "agy_accounts") in alerts, alerts
+assert not any(a[1] == "agyid_a" and a[2] == "agy_accounts" for a in alerts), alerts
+by_host = {h["host"]: h for h in rep["hosts"]}
+assert by_host["agyid_b"]["facts"]["agy_accounts"] == {"saved": 1, "fleet_total": 2, "missing": 1}
+assert by_host["agyid_a"]["facts"]["agy_accounts"] == {"saved": 2, "fleet_total": 2, "missing": 0}
+PY
+if grep -rqE "acct-a@example\.test|acct-b@example\.test" "$tmp/stdout" "$tmp/stderr" "$tmp/out"; then
+  fail "3449 raw Antigravity email leaked into fleet-health output or reports"
+fi
+if grep -Eq ' --? |–|—' "$tmp/out/fleet-health-daily.md"; then fail "3449 used dash as punctuation"; fi
+
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
   [ "$rc" = 2 ] || fail "$1 exits $rc, expected 2"

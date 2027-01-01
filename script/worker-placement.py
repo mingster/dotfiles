@@ -758,10 +758,17 @@ def claude_gate_verdict(environment: str | None) -> str | None:
     return claude_gate_status(environment)[0]
 
 
-def antigravity_gate_status(environment: str | None, model: str | None = None) -> tuple[str | None, float | None, bool]:
+def antigravity_gate_status(
+    environment: str | None,
+    model: str | None = None,
+    allow_switch: bool = False,
+) -> tuple[str | None, float | None, bool]:
     """(verdict, headroom, blind) from usage-gate check for an Antigravity host and model pool.
 
-    Returns (None, None, False) with a warning when the gate binary fails unexpectedly.
+    Defaults to --no-switch so worker-placement prefers hosts already on a healthy Antigravity
+    account before considering an account switch on an idle local host. Uses active_headroom when
+    present so a multi-account local host does not outrank a single-host peer with higher active
+    headroom. Returns (None, None, False) with a warning when the gate binary fails unexpectedly.
     """
     cli = os.environ.get('USAGE_GATE_CLI') or str(Path(__file__).resolve().parent / 'usage-gate.py')
     cmd = [sys.executable, cli, 'check', '--provider', 'antigravity']
@@ -769,6 +776,8 @@ def antigravity_gate_status(environment: str | None, model: str | None = None) -
         cmd += ['--model', model]
     if environment:
         cmd += ['--host', environment]
+    if not allow_switch:
+        cmd.append('--no-switch')
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=GATE_CHECK_TIMEOUT, check=False)
     except (subprocess.TimeoutExpired, OSError):
@@ -788,7 +797,7 @@ def antigravity_gate_status(environment: str | None, model: str | None = None) -
         if isinstance(payload, dict):
             if payload.get('verdict') in ('allowed', 'blocked', 'unknown'):
                 verdict = payload['verdict']
-            hr = payload.get('headroom')
+            hr = payload.get('active_headroom') if payload.get('active_headroom') is not None else payload.get('headroom')
             if not isinstance(hr, bool) and isinstance(hr, (int, float)) and math.isfinite(float(hr)):
                 headroom = float(hr)
             blind = bool(payload.get('blind'))
@@ -1359,11 +1368,14 @@ def _pick_host(
     effective_model = model or (agent_model_part.strip() or None)
     if agent_family.lower() in ('antigravity', 'agy') and effective_model and len(candidates) > 1:
         allowed_agy: list[tuple[tuple, float | None, bool]] = []
+        idle_local_cand = None
         gate_broken = False
         for candidate in sorted(candidates):
             name = candidate[4]
+            if name == local_host and candidate[7] == 0:
+                idle_local_cand = candidate
             verdict, headroom_val, is_blind = antigravity_gate_status(
-                None if name == local_host else name, model=effective_model
+                None if name == local_host else name, model=effective_model, allow_switch=False,
             )
             if verdict is None:
                 gate_broken = True
@@ -1372,6 +1384,12 @@ def _pick_host(
                 allowed_agy.append((candidate, headroom_val, is_blind))
             else:
                 print('worker-placement: skip %s (antigravity usage gate: %s)' % (name, verdict), file=sys.stderr)
+        if not gate_broken and not allowed_agy and idle_local_cand is not None:
+            verdict, headroom_val, is_blind = antigravity_gate_status(
+                None, model=effective_model, allow_switch=True,
+            )
+            if verdict == 'allowed':
+                allowed_agy.append((idle_local_cand, headroom_val, is_blind))
         if not gate_broken:
             if allowed_agy:
                 if weight_heavy and any(item[0][9] >= BIG_HOST_CORES for item in allowed_agy):
