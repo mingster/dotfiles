@@ -2,6 +2,7 @@
 dead-pid seat release + reconcile requeue, host cap enforcement, and freest-host placement."""
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -90,10 +91,29 @@ def wait_for(predicate, timeout=8.0, interval=0.03):
     return predicate()
 
 
+def _pid_and_pgid_gone(pid):
+    if rs.pid_is_alive(pid):
+        return False
+    try:
+        os.killpg(pid, 0)
+        return False
+    except OSError:
+        return True
+
+
 def kill_recorded_pids(records_dir):
+    wait_for(
+        lambda: all(r.get('pid') or rs.record_is_finished(r) for _p, r in rs.list_records(records_dir)),
+        timeout=5.0,
+    )
+    me = os.getpid()
+    killed = []
     for _p, rec in rs.list_records(records_dir):
         pid = rec.get('pid')
-        if isinstance(pid, int) and pid > 0:
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid == me:
+            continue
+        killed.append(pid)
+        if not rs.record_is_finished(rec):
             try:
                 os.killpg(pid, signal.SIGKILL)
             except OSError:
@@ -101,6 +121,35 @@ def kill_recorded_pids(records_dir):
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
+    for pid in killed:
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+    if killed:
+        def _kill_and_check():
+            all_gone = True
+            for pid in killed:
+                if _pid_and_pgid_gone(pid):
+                    continue
+                all_gone = False
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            return all_gone
+
+        wait_for(_kill_and_check, timeout=5.0)
+
+
+@contextlib.contextmanager
+def temp_records_workspace():
+    with tempfile.TemporaryDirectory() as tmp:
+        rec_dir = Path(tmp) / 'records'
+        try:
+            yield tmp, rec_dir
+        finally:
+            kill_recorded_pids(rec_dir)
 
 
 def scan_config(root, startup, host_caps=None, local_host=None, work_order=None):
@@ -143,11 +192,9 @@ class DetachedStartsTests(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def test_six_60s_stubbed_starts_launch_all_six_under_120s(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with temp_records_workspace() as (tmp, rec_dir):
             tmp_path = Path(tmp)
-            rec_dir = tmp_path / 'records'
             stub = write_stub_script(tmp, 'slow-startup.sh', 'sleep 60\n')
-            self.addCleanup(kill_recorded_pids, rec_dir)
 
             cfg = scan_config(tmp, stub, host_caps={'local': 6})
             issues = [make_issue(n) for n in range(1, 7)]
@@ -186,15 +233,13 @@ class DetachedStartsTests(unittest.TestCase):
             self.assertFalse(rs.pid_is_alive(pid), 'detached start pid %d should be killed before tempdir cleanup' % pid)
 
     def test_killed_pass_after_launch_does_not_double_start_on_next_pass(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with temp_records_workspace() as (tmp, rec_dir):
             tmp_path = Path(tmp)
-            rec_dir = tmp_path / 'records'
             count_file = tmp_path / 'launches.log'
             stub = write_stub_script(
                 tmp, 'slow-count.sh',
                 'echo 1 >> %s\nsleep 60\n' % json.dumps(str(count_file)),
             )
-            self.addCleanup(kill_recorded_pids, rec_dir)
 
             cfg = scan_config(tmp, stub, host_caps={'local': 4})
             issues = [make_issue(42)]
@@ -229,13 +274,13 @@ class DetachedStartsTests(unittest.TestCase):
             self.assertFalse([b for b in bits2 if b.startswith('issue_launch=')], bits2)
             self.assertEqual(len(count_file.read_text().splitlines()), 1)
             pids = [rec['pid'] for _p, rec in rs.list_records(rec_dir) if rec.get('pid')]
+            self.assertEqual(len(pids), 1)
         self.assertFalse(tmp_path.exists(), 'temp workspace should stay removed after teardown')
         for pid in pids:
             self.assertFalse(rs.pid_is_alive(pid), 'detached start pid %d should be killed before tempdir cleanup' % pid)
 
     def test_nonzero_exit_gives_same_labels_and_notice_one_pass_later(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            rec_dir = Path(tmp) / 'records'
+        with temp_records_workspace() as (tmp, rec_dir):
             stub = write_stub_script(
                 tmp, 'fail-startup.sh',
                 'echo "worker-startup: exploded badly" >&2\nexit 1\n',
@@ -293,8 +338,7 @@ class DetachedStartsTests(unittest.TestCase):
             self.assertTrue(any(k.startswith('issue|%s|17|' % REPO) for k in state.get('parked') or {}))
 
     def test_successful_issue_rework_and_refill_settle_on_next_pass(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            rec_dir = Path(tmp) / 'records'
+        with temp_records_workspace() as (tmp, rec_dir):
             stub = write_stub_script(
                 tmp, 'ok-startup.sh',
                 'echo \'{"dispatchId": "ctx_ok99", "terminalId": "term_ok99"}\'\n',
@@ -528,8 +572,7 @@ class DetachedStartsTests(unittest.TestCase):
 
     def test_unhandled_review_fail_pr_does_not_block_ready_issues_or_p0(self):
         """Blocker 1: start_fail_pm must not shadow the issue_scan_started dict."""
-        with tempfile.TemporaryDirectory() as tmp:
-            rec_dir = Path(tmp) / 'records'
+        with temp_records_workspace() as (tmp, rec_dir):
             stub = write_stub_script(
                 tmp, 'ok-startup.sh',
                 'echo \'{"dispatchId": "ctx_ok", "terminalId": "term_ok"}\'\n',
@@ -579,8 +622,7 @@ class DetachedStartsTests(unittest.TestCase):
 
     def test_detached_rework_branch_checked_out_on_host_a_retries_on_host_b(self):
         """Blocker 2 (rework): checked-out refusal on host-a excludes host-a and retries on host-b."""
-        with tempfile.TemporaryDirectory() as tmp:
-            rec_dir = Path(tmp) / 'records'
+        with temp_records_workspace() as (tmp, rec_dir):
             log_file = Path(tmp) / 'calls.log'
             stub = write_stub_script(
                 tmp, 'rework-startup.sh',
@@ -667,8 +709,7 @@ class DetachedStartsTests(unittest.TestCase):
 
     def test_detached_fix_round_branch_checked_out_on_local_retries_on_host_b(self):
         """Blocker 2 (fix-round): checked-out refusal on local excludes local and retries on host-b."""
-        with tempfile.TemporaryDirectory() as tmp:
-            rec_dir = Path(tmp) / 'records'
+        with temp_records_workspace() as (tmp, rec_dir):
             log_file = Path(tmp) / 'calls.log'
             stub = write_stub_script(
                 tmp, 'fix-startup.sh',
@@ -773,8 +814,7 @@ class DetachedStartsTests(unittest.TestCase):
 
     def test_pr_branch_exclusion_expires_prunes_on_head_or_close_and_does_not_block_other_issues(self):
         """Exclusion prunes on expiry/head change/PR close, and an unplaceable fix-round never blocks other issues."""
-        with tempfile.TemporaryDirectory() as tmp:
-            rec_dir = Path(tmp) / 'records'
+        with temp_records_workspace() as (tmp, rec_dir):
             stub = write_stub_script(
                 tmp, 'ok-startup.sh',
                 'echo \'{"dispatchId": "ctx_ok", "terminalId": "term_ok"}\'\n',
