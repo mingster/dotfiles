@@ -1,0 +1,1 @@
+* pr-review: when a local `claude` review that uses the token from `headless-oauth.env` fails without a verdict (weekly limit, rate limit, login error), log the reason with the token removed and retry once with the default Claude login, after the macOS Keychain check. A failed local `claude` review now always logs its reason (#3447).
