@@ -933,6 +933,75 @@ got = datetime.datetime.fromisoformat(p["until"].replace("Z", "+00:00")).timesta
 assert abs(got - float(sys.argv[2])) < 2, (p["until"], sys.argv[2])
 ' "$USAGE_GATE_RUNTIME_PAUSES" "$earlier_reset" || fail "multi-account pause did not use earliest_resets_at"
 
+# Issue #3449: automatic Antigravity runtime pauses carry account_key so pausing A never blocks B.
+rm -f "$tmp/state/state.json" "$USAGE_GATE_RUNTIME_PAUSES"
+cat > "$FAKE_STATE/usage-gate-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"allowed","weekly_used":10.0,"ceiling":99.0,"headroom":89.0},
+  {"provider":"antigravity/gemini-pro","verdict":"blocked","weekly_used":100.0,"ceiling":95.0,"resets_at":$future_reset,"resets_at_iso":"$future_iso","account_key":"sub-acct-a","accounts":1,"unread":["sub-acct-b"]}
+]
+EOF
+run_check --auto-heal --json
+[ -f "$USAGE_GATE_RUNTIME_PAUSES" ] || fail "3449 exhausted antigravity account did not write runtime pause"
+python3 - "$root/script/usage-gate.py" "$USAGE_GATE_RUNTIME_PAUSES" "$SUPPORT_BOT_HEALTH_NOW" <<'PY' || fail "3449 tagged antigravity pause failed usage-gate check"
+import importlib.util, json, os, sys
+from unittest import mock
+
+ug_path, rp_path, now_s = sys.argv[1:4]
+now_ts = float(now_s)
+doc = json.load(open(rp_path))
+assert len(doc["pauses"]) == 1, doc
+p = doc["pauses"][0]
+assert p["provider"] == "antigravity/gemini-pro", p
+assert p.get("account_key") == "sub-acct-a", p
+
+spec = importlib.util.spec_from_file_location("ug_3449_sbh", ug_path)
+ug = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ug)
+with mock.patch.dict(os.environ, {
+    "USAGE_GATE_RUNTIME_PAUSES": rp_path,
+    "USAGE_GATE_FLEET_PAUSES": "",
+}):
+    hit_a = ug.active_pause("antigravity/gemini-pro", None, now_ts, account_key="sub-acct-a")
+    hit_b = ug.active_pause("antigravity/gemini-pro", None, now_ts, account_key="sub-acct-b")
+assert hit_a is not None and hit_a.get("account_key") == "sub-acct-a", hit_a
+assert hit_b is None, f"sub-acct-a pause must never block sub-acct-b: {hit_b}"
+PY
+
+# Second account (null-subject email fallback) writes its own normalized account_key without erasing sub-acct-a
+# and without leaking raw email into stdout/stderr/alerts.
+rm -f "$tmp/state/state.json"
+cat > "$FAKE_STATE/usage-gate-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"allowed","weekly_used":10.0,"ceiling":99.0,"headroom":89.0},
+  {"provider":"antigravity/gemini-pro","verdict":"blocked","weekly_used":100.0,"ceiling":95.0,"resets_at":$future_reset,"resets_at_iso":"$future_iso","account_key":"Worker.Two@Example.Test","accounts":1}
+]
+EOF
+run_check --auto-heal --json
+python3 - "$USAGE_GATE_RUNTIME_PAUSES" <<'PY' || fail "3449 second account pause did not preserve first account pause"
+import json, sys
+pauses = json.load(open(sys.argv[1]))["pauses"]
+keys = sorted(p.get("account_key") for p in pauses)
+assert keys == ["sub-acct-a", "worker.two@example.test"], pauses
+PY
+if grep -iq "worker\.two@example\.test" "$tmp/stdout" "$tmp/stderr"; then
+  fail "3449 raw email account_key leaked into support-bot-health output"
+fi
+
+# Rollback failure reports explicit antigravity_rollback_failed (escalate, never auto-paused).
+rm -f "$tmp/state/state.json" "$USAGE_GATE_RUNTIME_PAUSES"
+cat > "$FAKE_STATE/usage-gate-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"allowed","weekly_used":10.0,"ceiling":99.0,"headroom":89.0},
+  {"provider":"antigravity/gemini-pro","verdict":"blocked","rollback_failed":true,"auth_broken":true,"reason":"antigravity rollback failed (rollback select exited 1); recover by running orca account select --agent antigravity --account acct-a and signing in"}
+]
+EOF
+run_check --auto-heal --json
+[ "$rc" = 1 ] || fail "3449 rollback_failed should exit 1"
+grep -Fq '"code": "antigravity_rollback_failed"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "3449 missing antigravity_rollback_failed code"; }
+grep -Fq '"heal_class": "escalate"' "$tmp/stdout" || fail "3449 rollback_failed must escalate"
+[ ! -e "$USAGE_GATE_RUNTIME_PAUSES" ] || fail "3449 rollback_failed must not write runtime pause"
+
 # Blind Antigravity pool prevents false P0 when Claude is exhausted.
 rm -f "$tmp/state/state.json" "$USAGE_GATE_RUNTIME_PAUSES"
 cat > "$FAKE_STATE/usage-gate-show.json" <<EOF
