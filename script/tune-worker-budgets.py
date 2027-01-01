@@ -2,37 +2,62 @@
 """One-way downward ratchet tool for fleet-watch worker stall and PR stage budgets (#3491).
 
 Reads historical timing samples from a JSON file or recent merged PRs via `gh pr list`
-(skipping drafts and parked PRs over 240 minutes), computes p50/p75/p90, enforces a minimum
-sample count (n >= 20), and proposes `max(floor, min(current, ceil(p75 * 1.15)))` without
-ever loosening a threshold. Use `--apply <config.json>` to update a fleet-watch config file
-atomically when one or more budgets tighten.
+(skipping drafts and parked PRs over 240 minutes), delegates PR size, builder dispatch start,
+and head receipt clocks to sibling `fleet-watch.py` and `worker-durations.py`, computes
+p50/p75/p90, enforces a minimum sample count (n >= 20), and proposes
+`max(floor, min(current, ceil(p75 * 1.15)))` without ever loosening a threshold.
+Use `--apply <config.json>` to update a fleet-watch config file atomically when one or more
+budgets tighten.
 """
 import argparse
 import copy
 import datetime
+import importlib.util
 import json
 import math
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
+
+HERE = Path(__file__).resolve().parent
+_SIBLINGS = {}
+
+
+def _load_sibling(name, filename):
+    mod = _SIBLINGS.get(name)
+    if mod is not None:
+        return mod
+    path = HERE / filename
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError('%s missing beside tune-worker-budgets.py' % filename)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _SIBLINGS[name] = mod
+    return mod
+
+
+def _fleet_watch():
+    return _load_sibling('fleet_watch_for_tune', 'fleet-watch.py')
+
+
+def _worker_durations():
+    return _load_sibling('worker_durations_for_tune', 'worker-durations.py')
+
+
+_FW = _fleet_watch()
 
 MIN_SAMPLES = 20
 HEADROOM = 1.15
 MAX_PR_MINUTES = 240.0
 
-DEFAULT_STALL_IDLE_MINUTES = 15
+DEFAULT_STALL_IDLE_MINUTES = _FW.STALL_IDLE_LIMIT_DEFAULT // 60
 STALL_IDLE_FLOOR_MINUTES = 10
 
-STALL_BUDGET_KEYS = ('nudge_minutes', 'urgent_minutes', 'runtime_minutes')
-DEFAULT_STALL_BUDGETS = {
-    'S': (6, 10, 18),
-    'M': (10, 15, 28),
-    'L': (15, 25, 45),
-    'verifier': (8, 12, 20),
-}
+STALL_BUDGET_KEYS = _FW.STALL_BUDGET_KEYS
+DEFAULT_STALL_BUDGETS = _FW.STALL_BUDGET_MINUTES
 STALL_BUDGET_FLOORS = {
     'nudge_minutes': 5,
     'urgent_minutes': 8,
@@ -40,11 +65,7 @@ STALL_BUDGET_FLOORS = {
 }
 
 STAGE_NAMES = ('Build', 'Review', 'Verify', 'Merge', 'Total')
-DEFAULT_STAGE_BUDGETS = {
-    'S': {'Build': 10, 'Review': 3, 'Verify': 6, 'Merge': 2, 'Total': 20},
-    'M': {'Build': 15, 'Review': 4, 'Verify': 8, 'Merge': 2, 'Total': 28},
-    'L': {'Build': 25, 'Review': 5, 'Verify': 10, 'Merge': 3, 'Total': 42},
-}
+DEFAULT_STAGE_BUDGETS = _FW.STAGE_BUDGET_MINUTES
 STAGE_BUDGET_FLOORS = {
     'Build': 8,
     'Review': 2,
@@ -53,13 +74,7 @@ STAGE_BUDGET_FLOORS = {
     'Total': 17,
 }
 
-_RECEIPT_RE = re.compile(r'^(Checks|Review|Verdict):\s+PASS\b', re.M)
-_CLOSING_REF_RE = re.compile(
-    r'(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#(\d+)\b'
-)
-_BUILDER_TITLE_RE = re.compile(r'^#(\d+)\|([^|\s]+)')
-_VERIFIER_ROLES = frozenset(('qa-sdet', 'secops-finops'))
-_GH_PR_FIELDS = 'number,body,createdAt,mergedAt,isDraft,labels,closingIssuesReferences,comments,statusCheckRollup'
+_GH_PR_FIELDS = 'number,body,headRefOid,createdAt,mergedAt,isDraft,comments,statusCheckRollup'
 
 
 def _is_valid_number(value):
@@ -85,10 +100,7 @@ def _iso_epoch(raw):
 
 def filter_valid_samples(samples):
     """Return sorted list of finite non-negative float samples."""
-    out = []
-    for item in samples or ():
-        if _is_valid_number(item) and item >= 0:
-            out.append(float(item))
+    out = [float(item) for item in (samples or ()) if _is_valid_number(item) and item >= 0]
     out.sort()
     return out
 
@@ -154,221 +166,120 @@ def ratchet_threshold(current, samples, floor, *, min_samples=MIN_SAMPLES, headr
     }
 
 
-def _label_names(raw_labels):
-    """Extract label name strings from REST/CLI list or GraphQL {nodes: [...]} shape, else None."""
-    if raw_labels is None:
-        return None
-    if isinstance(raw_labels, dict):
-        raw_labels = raw_labels.get('nodes')
-    if not isinstance(raw_labels, list):
-        return None
-    names = []
-    for lbl in raw_labels:
-        name = lbl.get('name') if isinstance(lbl, dict) else lbl
-        if isinstance(name, str) and name.strip():
-            names.append(name.strip())
-    return names
+def _cached_labels_of(labels_of=None):
+    reader = labels_of if labels_of is not None else _fleet_watch().issue_label_names_or_none
+    cache = {}
+
+    def lookup(repo_name, number):
+        key = (repo_name, int(number))
+        if key not in cache:
+            cache[key] = reader(repo_name, int(number))
+        return cache[key]
+
+    return lookup
 
 
-def pr_closing_issue_numbers(pr):
-    """Return sorted unique closing issue numbers from closingIssuesReferences and PR body."""
-    found = set()
-    for ref in pr.get('closingIssuesReferences') or ():
-        if isinstance(ref, dict):
-            num = ref.get('number')
-            if isinstance(num, int) and not isinstance(num, bool) and num > 0:
-                found.add(num)
-    for match in _CLOSING_REF_RE.findall(str(pr.get('body') or '')):
-        found.add(int(match))
-    return sorted(found)
-
-
-def _pr_size(pr, issue_labels=None):
-    """Resolve S/M/L matching fleet-watch pr_budget_size: closing issue labels decide (largest wins).
-
-    Returns '' when a closing issue's labels cannot be read so the caller skips sizing instead of
-    misclassifying S or L PRs into M.
-    """
+def _pr_size(pr, *, repo=None, labels_of=None):
+    """Resolve S/M/L from explicit JSON size or fleet-watch pr_budget_size, else '' to skip."""
     explicit = pr.get('size')
     if explicit in DEFAULT_STAGE_BUDGETS:
         return explicit
-
-    inline_by_num = {}
-    for ref in pr.get('closingIssuesReferences') or ():
-        if not isinstance(ref, dict):
-            continue
-        num = ref.get('number')
-        if isinstance(num, int) and not isinstance(num, bool) and num > 0 and 'labels' in ref:
-            parsed = _label_names(ref.get('labels'))
-            if parsed is not None:
-                inline_by_num[num] = parsed
-
-    issues = pr_closing_issue_numbers(pr)
-    if issues:
-        rank = {'S': 1, 'M': 2, 'L': 3}
-        best = ''
-        for num in issues:
-            names = inline_by_num.get(num)
-            if names is None and isinstance(issue_labels, dict):
-                names = issue_labels.get(num)
-                if names is None:
-                    names = issue_labels.get(str(num))
-            if names is None:
-                return ''
-            issue_size = next((s for s in ('L', 'M', 'S') if 'size:' + s in names), 'M')
-            if not best or rank[issue_size] > rank[best]:
-                best = issue_size
-        return best or 'M'
-
-    pr_names = _label_names(pr.get('labels')) or []
-    return next((s for s in ('L', 'M', 'S') if 'size:' + s in pr_names), 'M')
+    if not repo and labels_of is None:
+        return ''
+    return _fleet_watch().pr_budget_size(repo or '', pr, labels_of=labels_of)
 
 
-def read_durations_log(path):
-    """Read worker-durations.jsonl into {dispatch: {'started': epoch, 'title': str}}."""
-    rows = {}
-    try:
-        lines = Path(path).read_text(encoding='utf-8').splitlines()
-    except FileNotFoundError:
-        return rows
-    for line in lines:
-        try:
-            rec = json.loads(line)
-            dispatch, event, at = rec['dispatch'], rec['event'], float(rec['at'])
-        except (ValueError, KeyError, TypeError):
-            continue
-        if event != 'start':
-            continue
-        row = rows.setdefault(dispatch, {})
-        row.setdefault('started', at)
-        title = rec.get('title')
-        if isinstance(title, str) and title.strip():
-            row['title'] = title.strip()
-    return rows
-
-
-def builder_started_at(pr, started_rows=None):
-    """Earliest builder dispatch start epoch for a PR (explicit startedAt or worker-durations.jsonl)."""
-    explicit = _iso_epoch(pr.get('startedAt') or pr.get('builderStartedAt'))
-    if explicit is not None:
-        return explicit
-    if not started_rows:
-        return None
-    issues = {str(n) for n in pr_closing_issue_numbers(pr)}
-    if not issues:
-        return None
-    starts = []
-    for row in started_rows.values():
-        title = str(row.get('title') or '')
-        match = _BUILDER_TITLE_RE.match(title)
-        if not match:
-            continue
-        issue_str, role = match.group(1), match.group(2).lower()
-        if issue_str in issues and role not in _VERIFIER_ROLES and _is_valid_number(row.get('started')):
-            starts.append(float(row['started']))
-    return min(starts) if starts else None
-
-
-def _pr_receipt_epochs(pr):
-    """Return latest PASS timestamps for Checks, Review, and Verdict from PR comments/rollup."""
-    epochs = {}
+def _is_rework_round(pr, head):
+    """True when an earlier head already had a Checks: PASS, Review, or Verdict receipt."""
+    if not head:
+        return False
+    rs = _fleet_watch().rs
     for comment in pr.get('comments') or ():
         if not isinstance(comment, dict):
             continue
-        body = comment.get('body') or ''
-        ts = _iso_epoch(comment.get('createdAt'))
-        if ts is None:
+        match = rs.HEAD_RECEIPT_RE.match(rs.receipt_first_line(comment.get('body')))
+        if not match or match.group('head') == head:
             continue
-        match = _RECEIPT_RE.search(body)
-        if not match:
-            continue
-        kind = match.group(1)
-        if kind not in epochs or ts > epochs[kind]:
-            epochs[kind] = ts
-    if 'Checks' not in epochs:
-        completed = []
-        for check in pr.get('statusCheckRollup') or ():
-            if not isinstance(check, dict):
-                continue
-            if str(check.get('conclusion') or '').upper() != 'SUCCESS':
-                continue
-            ts = _iso_epoch(check.get('completedAt'))
-            if ts is not None:
-                completed.append(ts)
-        if completed:
-            epochs['Checks'] = max(completed)
-    return epochs
+        label, status = match.group('label'), match.group('status')
+        if label in ('Review', 'Verdict') or (label == 'Checks' and status == 'PASS'):
+            return True
+    return False
+
+
+def _extract_precomputed_timings(pr, max_pr_minutes):
+    total = pr.get('Total')
+    if _is_valid_number(total) and total > max_pr_minutes:
+        return None
+    timings = {}
+    for stage in STAGE_NAMES:
+        val = pr.get(stage)
+        if _is_valid_number(val) and 0 <= val <= max_pr_minutes:
+            timings[stage] = float(val)
+    return timings or None
 
 
 def _extract_single_pr_timings(pr, max_pr_minutes, started_rows=None):
-    """Extract (timings_dict, missing_dispatch_start) from one PR dict, or (None, False) if skipped.
-
-    Build and Total require a real builder dispatch start time (`startedAt` or `worker-durations.jsonl`
-    match) so PR coding time before PR creation is never dropped. Merge counts strictly from Verdict PASS
-    to merged, matching `stage_budget_pass` in `fleet-watch.py`.
-    """
+    """Extract (timings_dict, missing_start) from one PR dict using fleet-watch clocks."""
     if not isinstance(pr, dict) or pr.get('isDraft') is True:
         return None, False
-    timings = {}
     if any(stage in pr for stage in STAGE_NAMES):
-        total = pr.get('Total')
-        if _is_valid_number(total) and total > max_pr_minutes:
-            return None, False
-        for stage in STAGE_NAMES:
-            val = pr.get(stage)
-            if _is_valid_number(val) and 0 <= val <= max_pr_minutes:
-                timings[stage] = float(val)
-        return (timings, False) if timings else (None, False)
+        return _extract_precomputed_timings(pr, max_pr_minutes), False
 
     created = _iso_epoch(pr.get('createdAt'))
     merged = _iso_epoch(pr.get('mergedAt'))
     if created is None or merged is None or merged < created:
         return None, False
-    pr_open_min = (merged - created) / 60.0
-    if pr_open_min > max_pr_minutes:
+
+    fw = _fleet_watch()
+    start = fw.builder_started_at(pr, started_rows)
+    usable_start = start if (start is not None and start <= created) else None
+    missing_start = usable_start is None
+    span_origin = usable_start if usable_start is not None else created
+    span_min = (merged - span_origin) / 60.0
+    if span_min > max_pr_minutes:
         return None, False
 
-    dispatch_start = builder_started_at(pr, started_rows)
-    missing_dispatch = dispatch_start is None
-    if dispatch_start is not None:
-        if merged < dispatch_start:
-            return None, False
-        total_min = (merged - dispatch_start) / 60.0
-        if total_min > max_pr_minutes:
-            return None, False
-        timings['Total'] = total_min
+    head = pr.get('headRefOid') or ''
+    rework = _is_rework_round(pr, head)
+    checks_at = fw._checks_green_at(pr, head) if (head and fw.head_checks_status(pr) == 'SUCCESS') else None
+    review_at = fw._receipt_at(pr, 'Review', head) if head else None
+    verdict_at = fw._receipt_at(pr, 'Verdict', head) if head else None
 
-    epochs = _pr_receipt_epochs(pr)
-    checks_at = epochs.get('Checks')
-    review_at = epochs.get('Review')
-    verdict_at = epochs.get('Verdict')
-    if dispatch_start is not None and checks_at is not None and checks_at >= dispatch_start:
-        timings['Build'] = (checks_at - dispatch_start) / 60.0
-    if checks_at is not None and review_at is not None and review_at >= checks_at:
-        timings['Review'] = (review_at - checks_at) / 60.0
+    timings = {}
+    if usable_start is not None:
+        timings['Total'] = span_min
+    if not rework:
+        if usable_start is not None and checks_at is not None and checks_at >= usable_start:
+            timings['Build'] = (checks_at - usable_start) / 60.0
+        if checks_at is not None and review_at is not None and review_at >= checks_at:
+            timings['Review'] = (review_at - checks_at) / 60.0
     if review_at is not None and verdict_at is not None and verdict_at >= review_at:
         timings['Verify'] = (verdict_at - review_at) / 60.0
     if verdict_at is not None and merged >= verdict_at:
         timings['Merge'] = (merged - verdict_at) / 60.0
-    return (timings, missing_dispatch) if timings else (None, missing_dispatch)
+    return (timings, missing_start) if timings else (None, missing_start)
 
 
-def extract_pr_stage_samples(prs, *, max_pr_minutes=MAX_PR_MINUTES, started_rows=None, issue_labels=None):
+def extract_pr_stage_samples(prs, *, max_pr_minutes=MAX_PR_MINUTES, started_rows=None, repo=None, labels_of=None):
     """Collect per-size stage timing arrays (minutes) from PR records, skipping drafts/parked/unsized PRs."""
     stages = {size: {stage: [] for stage in STAGE_NAMES} for size in DEFAULT_STAGE_BUDGETS}
+    cached_labels = _cached_labels_of(labels_of) if (repo or labels_of is not None) else None
     used = 0
     skipped = 0
     skipped_unknown_size = 0
-    missing_dispatch = 0
+    no_usable_start = 0
     for pr in prs or ():
-        size = _pr_size(pr, issue_labels=issue_labels)
+        if not isinstance(pr, dict) or pr.get('isDraft') is True:
+            skipped += 1
+            continue
+        size = _pr_size(pr, repo=repo, labels_of=cached_labels)
         if not size:
             skipped += 1
             skipped_unknown_size += 1
             continue
-        timings, no_dispatch = _extract_single_pr_timings(pr, max_pr_minutes, started_rows=started_rows)
-        if no_dispatch:
-            missing_dispatch += 1
+        timings, missing_start = _extract_single_pr_timings(pr, max_pr_minutes, started_rows=started_rows)
+        if missing_start:
+            no_usable_start += 1
         if timings is None:
             skipped += 1
             continue
@@ -379,12 +290,25 @@ def extract_pr_stage_samples(prs, *, max_pr_minutes=MAX_PR_MINUTES, started_rows
         'prs_used': used,
         'prs_skipped': skipped,
         'prs_skipped_unknown_size': skipped_unknown_size,
-        'build_total_skipped_no_dispatch': missing_dispatch,
+        'prs_without_usable_start': no_usable_start,
     }
     return stages, meta
 
 
-def extract_samples(payload, *, max_pr_minutes=MAX_PR_MINUTES, started_rows=None, issue_labels=None):
+def _merge_nested_series(target, source, outer_keys, inner_keys):
+    if not isinstance(source, dict):
+        return
+    for outer in outer_keys:
+        row = source.get(outer)
+        if not isinstance(row, dict):
+            continue
+        for inner in inner_keys:
+            vals = row.get(inner)
+            if isinstance(vals, list):
+                target[outer][inner].extend(vals)
+
+
+def extract_samples(payload, *, max_pr_minutes=MAX_PR_MINUTES, started_rows=None, repo=None, labels_of=None):
     """Normalize JSON input (PR list or structured sample dict) into stage, stall, and idle series."""
     stage_samples = {size: {stage: [] for stage in STAGE_NAMES} for size in DEFAULT_STAGE_BUDGETS}
     stall_samples = {cls: {k: [] for k in STALL_BUDGET_KEYS} for cls in DEFAULT_STALL_BUDGETS}
@@ -393,50 +317,29 @@ def extract_samples(payload, *, max_pr_minutes=MAX_PR_MINUTES, started_rows=None
         'prs_used': 0,
         'prs_skipped': 0,
         'prs_skipped_unknown_size': 0,
-        'build_total_skipped_no_dispatch': 0,
+        'prs_without_usable_start': 0,
     }
 
     if isinstance(payload, list):
         pr_stages, pr_meta = extract_pr_stage_samples(
-            payload, max_pr_minutes=max_pr_minutes, started_rows=started_rows, issue_labels=issue_labels,
+            payload, max_pr_minutes=max_pr_minutes, started_rows=started_rows, repo=repo, labels_of=labels_of,
         )
         return {'stage_budgets': pr_stages, 'stall_budgets': stall_samples, 'stall_idle_minutes': idle_samples}, pr_meta
 
     if not isinstance(payload, dict):
         raise ValueError('input JSON must be an object or a list of PR records')
 
-    labels_map = issue_labels if issue_labels is not None else payload.get('issue_labels')
     if isinstance(payload.get('prs'), list):
         pr_stages, meta = extract_pr_stage_samples(
-            payload['prs'], max_pr_minutes=max_pr_minutes, started_rows=started_rows, issue_labels=labels_map,
+            payload['prs'], max_pr_minutes=max_pr_minutes, started_rows=started_rows, repo=repo, labels_of=labels_of,
         )
-        for size in DEFAULT_STAGE_BUDGETS:
-            for stage in STAGE_NAMES:
-                stage_samples[size][stage].extend(pr_stages[size][stage])
+        _merge_nested_series(stage_samples, pr_stages, DEFAULT_STAGE_BUDGETS, STAGE_NAMES)
 
-    raw_stages = payload.get('stage_budgets')
-    if isinstance(raw_stages, dict):
-        for size in DEFAULT_STAGE_BUDGETS:
-            row = raw_stages.get(size)
-            if not isinstance(row, dict):
-                continue
-            for stage in STAGE_NAMES:
-                vals = row.get(stage)
-                if isinstance(vals, list):
-                    stage_samples[size][stage].extend(vals)
-
+    _merge_nested_series(stage_samples, payload.get('stage_budgets'), DEFAULT_STAGE_BUDGETS, STAGE_NAMES)
     raw_stalls = payload.get('stall_budgets')
     if not isinstance(raw_stalls, dict) and isinstance(payload.get('worker_stall'), dict):
         raw_stalls = payload['worker_stall'].get('budgets')
-    if isinstance(raw_stalls, dict):
-        for cls in DEFAULT_STALL_BUDGETS:
-            row = raw_stalls.get(cls)
-            if not isinstance(row, dict):
-                continue
-            for key in STALL_BUDGET_KEYS:
-                vals = row.get(key)
-                if isinstance(vals, list):
-                    stall_samples[cls][key].extend(vals)
+    _merge_nested_series(stall_samples, raw_stalls, DEFAULT_STALL_BUDGETS, STALL_BUDGET_KEYS)
 
     if isinstance(payload.get('stall_idle_minutes'), list):
         idle_samples.extend(payload['stall_idle_minutes'])
@@ -458,26 +361,20 @@ def current_budgets_from_config(config):
     raw_stages = cfg.get('stage_budgets') if isinstance(cfg.get('stage_budgets'), dict) else {}
     for size, defaults in DEFAULT_STAGE_BUDGETS.items():
         row = raw_stages.get(size) if isinstance(raw_stages.get(size), dict) else {}
-        stage_current[size] = {}
-        for stage, default in defaults.items():
-            val = row.get(stage, default)
-            if _is_valid_number(val) and val > 0:
-                stage_current[size][stage] = int(min(default, val))
-            else:
-                stage_current[size][stage] = default
+        stage_current[size] = {
+            stage: int(min(default, row[stage])) if (_is_valid_number(row.get(stage)) and row[stage] > 0) else default
+            for stage, default in defaults.items()
+        }
 
     ws = cfg.get('worker_stall') if isinstance(cfg.get('worker_stall'), dict) else {}
     raw_stalls = ws.get('budgets') if isinstance(ws.get('budgets'), dict) else {}
     stall_current = {}
     for cls, default_tuple in DEFAULT_STALL_BUDGETS.items():
         row = raw_stalls.get(cls) if isinstance(raw_stalls.get(cls), dict) else {}
-        stall_current[cls] = {}
-        for key, default in zip(STALL_BUDGET_KEYS, default_tuple):
-            val = row.get(key, default)
-            if _is_valid_number(val) and val > 0:
-                stall_current[cls][key] = int(min(default, val))
-            else:
-                stall_current[cls][key] = default
+        stall_current[cls] = {
+            key: int(min(default, row[key])) if (_is_valid_number(row.get(key)) and row[key] > 0) else default
+            for key, default in zip(STALL_BUDGET_KEYS, default_tuple)
+        }
 
     raw_idle = ws.get('stall_idle_seconds')
     if _is_valid_number(raw_idle) and raw_idle == 0:
@@ -494,6 +391,37 @@ def current_budgets_from_config(config):
     }
 
 
+def _record_change(changes, section, group, key, cur, res):
+    if res['changed']:
+        changes.append({
+            'section': section,
+            'group': group,
+            'key': key,
+            'from': cur,
+            'to': res['proposed'],
+            'n': res['n'],
+            'p75': res['p75'],
+        })
+
+
+def _tune_idle(idle_cur, series, *, min_samples, headroom):
+    if idle_cur == 0:
+        valid = filter_valid_samples(series)
+        n = len(valid)
+        return {
+            'n': n,
+            'p50': round(percentile(valid, 50), 2) if n else None,
+            'p75': round(percentile(valid, 75), 2) if n else None,
+            'p90': round(percentile(valid, 90), 2) if n else None,
+            'current': 0,
+            'floor': STALL_IDLE_FLOOR_MINUTES,
+            'proposed': 0,
+            'changed': False,
+            'reason': 'disabled',
+        }
+    return ratchet_threshold(idle_cur, series, STALL_IDLE_FLOOR_MINUTES, min_samples=min_samples, headroom=headroom)
+
+
 def tune_budgets(samples, config=None, *, min_samples=MIN_SAMPLES, headroom=HEADROOM):
     """Run one-way downward ratchet across stage_budgets, stall_budgets, and stall_idle_minutes."""
     current = current_budgets_from_config(config)
@@ -505,20 +433,9 @@ def tune_budgets(samples, config=None, *, min_samples=MIN_SAMPLES, headroom=HEAD
         for stage in STAGE_NAMES:
             series = ((samples.get('stage_budgets') or {}).get(size) or {}).get(stage) or []
             cur = current['stage_budgets'][size][stage]
-            res = ratchet_threshold(
-                cur, series, STAGE_BUDGET_FLOORS[stage], min_samples=min_samples, headroom=headroom,
-            )
+            res = ratchet_threshold(cur, series, STAGE_BUDGET_FLOORS[stage], min_samples=min_samples, headroom=headroom)
             report['stage_budgets'][size][stage] = res
-            if res['changed']:
-                changes.append({
-                    'section': 'stage_budgets',
-                    'group': size,
-                    'key': stage,
-                    'from': cur,
-                    'to': res['proposed'],
-                    'n': res['n'],
-                    'p75': res['p75'],
-                })
+            _record_change(changes, 'stage_budgets', size, stage, cur, res)
 
     for cls in DEFAULT_STALL_BUDGETS:
         report['stall_budgets'][cls] = {}
@@ -530,52 +447,23 @@ def tune_budgets(samples, config=None, *, min_samples=MIN_SAMPLES, headroom=HEAD
             res = ratchet_threshold(cur, series, floor, min_samples=min_samples, headroom=headroom)
             report['stall_budgets'][cls][key] = res
             prev_proposed = res['proposed']
-            if res['changed']:
-                changes.append({
-                    'section': 'worker_stall.budgets',
-                    'group': cls,
-                    'key': key,
-                    'from': cur,
-                    'to': res['proposed'],
-                    'n': res['n'],
-                    'p75': res['p75'],
-                })
+            _record_change(changes, 'worker_stall.budgets', cls, key, cur, res)
 
     idle_cur = current['stall_idle_minutes']
-    idle_res = ratchet_threshold(
-        idle_cur,
-        samples.get('stall_idle_minutes') or [],
-        STALL_IDLE_FLOOR_MINUTES,
-        min_samples=min_samples,
-        headroom=headroom,
-    )
+    idle_res = _tune_idle(idle_cur, samples.get('stall_idle_minutes') or [], min_samples=min_samples, headroom=headroom)
     report['stall_idle_minutes'] = idle_res
-    if idle_res['changed']:
-        changes.append({
-            'section': 'worker_stall',
-            'group': 'stall_idle_seconds',
-            'key': 'stall_idle_minutes',
-            'from': idle_cur,
-            'to': idle_res['proposed'],
-            'n': idle_res['n'],
-            'p75': idle_res['p75'],
-        })
+    _record_change(changes, 'worker_stall', 'stall_idle_seconds', 'stall_idle_minutes', idle_cur, idle_res)
 
     return {'report': report, 'changes': changes}
 
 
 def load_json_file(path):
-    text = Path(path).read_text(encoding='utf-8')
-    return json.loads(text)
+    return json.loads(Path(path).read_text(encoding='utf-8'))
 
 
 def write_json_atomic(path, data):
-    """Write JSON atomically via temp file in same directory + fsync + os.replace.
-
-    Follows symlinks so updating a symlinked config writes to its target without replacing the link.
-    """
-    raw_target = Path(path)
-    target = raw_target.resolve() if raw_target.is_symlink() else raw_target
+    """Write JSON atomically via temp file in resolved target directory + fsync + os.replace."""
+    target = Path(path).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix='.' + target.name + '.', suffix='.tmp', dir=str(target.parent))
     try:
@@ -591,6 +479,13 @@ def write_json_atomic(path, data):
         except OSError:
             pass
         raise
+
+
+def _ensure_dict(parent, key):
+    val = parent.get(key)
+    if not isinstance(val, dict):
+        val = parent[key] = {}
+    return val
 
 
 def apply_budget_updates(config_path, result):
@@ -610,29 +505,12 @@ def apply_budget_updates(config_path, result):
     for change in changes:
         section = change['section']
         if section == 'stage_budgets':
-            bucket = updated.setdefault('stage_budgets', {})
-            if not isinstance(bucket, dict):
-                bucket = updated['stage_budgets'] = {}
-            group = bucket.setdefault(change['group'], {})
-            if not isinstance(group, dict):
-                group = bucket[change['group']] = {}
-            group[change['key']] = int(change['to'])
+            _ensure_dict(_ensure_dict(updated, 'stage_budgets'), change['group'])[change['key']] = int(change['to'])
         elif section == 'worker_stall.budgets':
-            ws = updated.setdefault('worker_stall', {})
-            if not isinstance(ws, dict):
-                ws = updated['worker_stall'] = {}
-            budgets = ws.setdefault('budgets', {})
-            if not isinstance(budgets, dict):
-                budgets = ws['budgets'] = {}
-            group = budgets.setdefault(change['group'], {})
-            if not isinstance(group, dict):
-                group = budgets[change['group']] = {}
-            group[change['key']] = int(change['to'])
+            ws = _ensure_dict(updated, 'worker_stall')
+            _ensure_dict(_ensure_dict(ws, 'budgets'), change['group'])[change['key']] = int(change['to'])
         elif section == 'worker_stall' and change['group'] == 'stall_idle_seconds':
-            ws = updated.setdefault('worker_stall', {})
-            if not isinstance(ws, dict):
-                ws = updated['worker_stall'] = {}
-            ws['stall_idle_seconds'] = int(change['to']) * 60
+            _ensure_dict(updated, 'worker_stall')['stall_idle_seconds'] = int(change['to']) * 60
 
     write_json_atomic(target, updated)
     return True
@@ -651,46 +529,14 @@ def fetch_merged_prs(repo, limit=100, run=None):
     try:
         proc = runner(cmd, capture_output=True, text=True, timeout=60, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError('gh pr list failed: %s' % exc) from exc
+        raise RuntimeError('gh pr list failed: %s' % ' '.join(str(exc).split())) from exc
     if proc.returncode != 0:
-        msg = (proc.stderr or proc.stdout or 'gh pr list failed').strip()
+        msg = ' '.join((proc.stderr or proc.stdout or 'gh pr list failed').split())
         raise RuntimeError('gh pr list failed (%d): %s' % (proc.returncode, msg))
     data = json.loads(proc.stdout or '[]')
     if not isinstance(data, list):
         raise RuntimeError('gh pr list returned non-list JSON')
     return data
-
-
-def fetch_issue_labels(repo, issue_numbers, run=None):
-    """Batch-fetch closing issue label names via GraphQL. Missing or unreadable issues are omitted."""
-    numbers = sorted({int(n) for n in issue_numbers if isinstance(n, int) and n > 0})
-    if not numbers or '/' not in str(repo):
-        return {}
-    owner, name = str(repo).split('/', 1)
-    runner = run or subprocess.run
-    labels = {}
-    batch_size = 50
-    for start in range(0, len(numbers), batch_size):
-        chunk = numbers[start:start + batch_size]
-        fields = ' '.join('i%d: issue(number: %d) { labels(first: 20) { nodes { name } } }' % (n, n) for n in chunk)
-        query = 'query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { %s } }' % fields
-        cmd = ['gh', 'api', 'graphql', '-f', 'query=' + query, '-f', 'owner=' + owner, '-f', 'name=' + name]
-        try:
-            proc = runner(cmd, capture_output=True, text=True, timeout=60, check=False)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise RuntimeError('gh api graphql failed: %s' % exc) from exc
-        if proc.returncode != 0:
-            msg = (proc.stderr or proc.stdout or 'gh api graphql failed').strip()
-            raise RuntimeError('gh api graphql failed (%d): %s' % (proc.returncode, msg))
-        doc = json.loads(proc.stdout or '{}')
-        repo_node = ((doc.get('data') or {}).get('repository') or {}) if isinstance(doc, dict) else {}
-        for num in chunk:
-            node = repo_node.get('i%d' % num)
-            if isinstance(node, dict):
-                parsed = _label_names(node.get('labels'))
-                if parsed is not None:
-                    labels[num] = parsed
-    return labels
 
 
 def format_summary(result, meta, *, applied=False, apply_path=None):
@@ -700,13 +546,11 @@ def format_summary(result, meta, *, applied=False, apply_path=None):
         detail = 'PR samples: %d used, %d skipped (drafts, >240 min, or unreadable closing issue size)' % (
             meta['prs_used'], meta['prs_skipped'])
         if meta.get('prs_skipped_unknown_size'):
-            detail += '; %d skipped for unknown closing issue size' % meta['prs_skipped_unknown_size']
+            detail += '; %d skipped for unknown size' % meta['prs_skipped_unknown_size']
         lines.append(detail)
-    if meta.get('build_total_skipped_no_dispatch'):
         lines.append(
-            'Note: Build and Total skipped for %d PR(s) with no builder dispatch start '
-            '(pass --durations-log <worker-durations.jsonl> to tune Build and Total).'
-            % meta['build_total_skipped_no_dispatch']
+            'Build and Total count from builder dispatch (%d PR(s) had no usable start).'
+            % meta.get('prs_without_usable_start', 0)
         )
     changes = result.get('changes') or []
     if not changes:
@@ -729,7 +573,11 @@ def build_parser():
     source.add_argument('--input', help='Path to JSON timing samples or merged PR list ("-" for stdin).')
     source.add_argument('--repo', help='GitHub owner/name to read recent merged PRs via gh pr list.')
     parser.add_argument('--limit', type=int, default=100, help='Max merged PRs to fetch with --repo (default 100).')
-    parser.add_argument('--durations-log', help='Path to worker-durations.jsonl for Build/Total dispatch starts.')
+    parser.add_argument(
+        '--starts-log',
+        default=None,
+        help='Path to worker-durations.jsonl for Build/Total dispatch starts (default: worker-durations.py log_path()).',
+    )
     parser.add_argument('--config', help='Existing fleet-watch config JSON to read current budgets from (dry run).')
     parser.add_argument('--apply', help='Fleet-watch config JSON to read and atomically update downward.')
     parser.add_argument('--min-samples', type=int, default=MIN_SAMPLES, help='Minimum sample count (default 20).')
@@ -738,6 +586,23 @@ def build_parser():
                         help='Skip PRs with total duration above this many minutes (default 240).')
     parser.add_argument('--json', action='store_true', dest='as_json', help='Print full JSON report.')
     return parser
+
+
+def _load_payload_and_samples(args):
+    starts_path = args.starts_log if args.starts_log is not None else _worker_durations().log_path()
+    started_rows = _worker_durations().read(starts_path)
+    if args.input is not None:
+        payload = json.loads(sys.stdin.read()) if args.input == '-' else load_json_file(args.input)
+        repo = None
+    else:
+        payload = fetch_merged_prs(args.repo, limit=args.limit)
+        repo = args.repo
+    return extract_samples(
+        payload,
+        max_pr_minutes=args.max_pr_minutes,
+        started_rows=started_rows,
+        repo=repo,
+    )
 
 
 def main(argv=None):
@@ -749,34 +614,10 @@ def main(argv=None):
         print('tune-worker-budgets: --headroom must be positive', file=sys.stderr)
         return 2
 
-    started_rows = None
-    if args.durations_log:
-        try:
-            started_rows = read_durations_log(args.durations_log)
-        except OSError as exc:
-            print('tune-worker-budgets: failed to read durations log %s: %s' % (args.durations_log, exc), file=sys.stderr)
-            return 1
-
-    issue_labels = None
     try:
-        if args.input is not None:
-            if args.input == '-':
-                payload = json.loads(sys.stdin.read())
-            else:
-                payload = load_json_file(args.input)
-        else:
-            payload = fetch_merged_prs(args.repo, limit=args.limit)
-            needed = set()
-            for pr in payload:
-                if isinstance(pr, dict) and not pr.get('size'):
-                    needed.update(pr_closing_issue_numbers(pr))
-            if needed:
-                issue_labels = fetch_issue_labels(args.repo, needed)
-        samples, meta = extract_samples(
-            payload, max_pr_minutes=args.max_pr_minutes, started_rows=started_rows, issue_labels=issue_labels,
-        )
+        samples, meta = _load_payload_and_samples(args)
     except (OSError, ValueError, RuntimeError) as exc:
-        print('tune-worker-budgets: %s' % exc, file=sys.stderr)
+        print('tune-worker-budgets: %s' % ' '.join(str(exc).split()), file=sys.stderr)
         return 1
 
     config_path = args.apply or args.config
@@ -800,13 +641,12 @@ def main(argv=None):
             return 1
 
     if args.as_json:
-        out = {
+        print(json.dumps({
             'meta': meta,
             'applied': applied,
             'changes': result['changes'],
             'report': result['report'],
-        }
-        print(json.dumps(out, indent=2))
+        }, indent=2))
     else:
         print(format_summary(result, meta, applied=applied, apply_path=args.apply))
     return 0

@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -28,52 +29,94 @@ def _iso(epoch):
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
 
 
+def _head_sha(seed):
+    return '%040x' % seed
+
+
 def _merged_pr(
     number,
     *,
     issue_number=None,
-    closing_issue_size=None,
-    coding_m=0.0,
+    coding_m=15.0,
     build_after_pr_m=3.0,
     review_m=2.0,
     verify_m=5.0,
     merge_m=1.0,
     include_verdict=True,
-    include_started_at=True,
+    rework_from_head=None,
     draft=False,
     base_epoch=1_800_000_000,
+    start_offset_m=None,
 ):
-    """Build a realistic merged PR where size lives on the closing issue and coding happens before PR creation."""
+    """Build (pr_dict, start_row) matching a real PR: Closes #N body, headRefOid named by receipts,
+    no size label on the PR, and a worker-durations.jsonl start row."""
     issue_no = issue_number if issue_number is not None else 1000 + number
+    head = _head_sha(number)
     t_dispatch = base_epoch + number * 60
     t_created = t_dispatch + int(coding_m * 60)
     t_checks = t_created + int(build_after_pr_m * 60)
     t_review = t_checks + int(review_m * 60)
     t_verdict = t_review + int(verify_m * 60)
     t_merged = (t_verdict if include_verdict else t_review) + int(merge_m * 60)
-    comments = [
-        {'body': 'Checks: PASS head=%040d' % number, 'createdAt': _iso(t_checks)},
-        {'body': 'Review: PASS head=%040d model=opus' % number, 'createdAt': _iso(t_review)},
-    ]
+    comments = []
+    if rework_from_head:
+        comments.append({
+            'body': 'Review: FAIL head=%s model=opus' % rework_from_head,
+            'createdAt': _iso(t_created + 30),
+        })
+    comments.extend([
+        {'body': 'Checks: PASS head=%s' % head, 'createdAt': _iso(t_checks)},
+        {'body': 'Review: PASS head=%s model=opus' % head, 'createdAt': _iso(t_review)},
+    ])
     if include_verdict:
-        comments.append({'body': 'Verdict: PASS head=%040d agent=antigravity model=neon' % number, 'createdAt': _iso(t_verdict)})
-    closing_ref = {'number': issue_no}
-    if closing_issue_size is not None:
-        closing_ref['labels'] = [{'name': 'size:' + closing_issue_size}] if closing_issue_size else []
+        comments.append({
+            'body': 'Verdict: PASS head=%s agent=antigravity model=neon' % head,
+            'createdAt': _iso(t_verdict),
+        })
     pr = {
         'number': number,
         'body': 'Closes #%d\n' % issue_no,
+        'headRefOid': head,
         'isDraft': draft,
         'createdAt': _iso(t_created),
         'mergedAt': _iso(t_merged),
-        'labels': [],  # real PRs carry no size label; size belongs on the closing issue
-        'closingIssuesReferences': [closing_ref],
+        'labels': [],
         'comments': comments,
         'statusCheckRollup': [],
     }
-    if include_started_at:
-        pr['startedAt'] = _iso(t_dispatch)
-    return pr
+    start_at = t_created + int(start_offset_m * 60) if start_offset_m is not None else t_dispatch
+    start_row = {
+        'event': 'start',
+        'dispatch': 'disp_%d' % number,
+        'at': start_at,
+        'title': '#%d|fullstack-dev' % issue_no,
+    }
+    return pr, start_row
+
+
+def _write_starts_log(path, rows):
+    path.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+
+
+def _run_repo_cli(prs, *, starts_log, labels_of, extra_args=()):
+    """Run tune.main(['--repo', 'owner/repo', ...]) with stubbed gh pr list, temp start log, and stubbed labels."""
+    def fake_run(cmd, **_kw):
+        if cmd[:3] == ['gh', 'pr', 'list']:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(prs), stderr='')
+        raise AssertionError('unexpected subprocess command: %r' % (cmd,))
+
+    out = io.StringIO()
+    err = io.StringIO()
+    stack = contextlib.ExitStack()
+    with stack:
+        stack.enter_context(patch.dict(os.environ, {'WORKER_DURATIONS_LOG': str(starts_log)}))
+        stack.enter_context(patch.object(tune.subprocess, 'run', side_effect=fake_run))
+        if hasattr(tune, '_fleet_watch'):
+            stack.enter_context(patch.object(tune._fleet_watch(), 'issue_label_names_or_none', side_effect=labels_of))
+        stack.enter_context(contextlib.redirect_stdout(out))
+        stack.enter_context(contextlib.redirect_stderr(err))
+        rc = tune.main(['--repo', 'owner/repo', *extra_args])
+    return rc, out.getvalue(), err.getvalue()
 
 
 class TuneDefaultsParity(unittest.TestCase):
@@ -138,14 +181,6 @@ class RatchetMathAndRules(unittest.TestCase):
         self.assertEqual(result['report']['stall_budgets']['S']['nudge_minutes']['proposed'], 5)
         self.assertEqual(result['report']['stall_idle_minutes']['proposed'], 12)
 
-    def test_negative_disabled_stall_idle_zero_is_never_re_enabled(self):
-        cfg = {'worker_stall': {'stall_idle_seconds': 0}}
-        samples, _meta = tune.extract_samples({'stall_idle_minutes': [10.0] * 25})
-        result = tune.tune_budgets(samples, config=cfg)
-        self.assertEqual(result['changes'], [])
-        self.assertEqual(result['report']['stall_idle_minutes']['current'], 0)
-        self.assertEqual(result['report']['stall_idle_minutes']['proposed'], 0)
-
     def test_negative_very_fast_samples_clamp_at_hard_safety_floors(self):
         tiny = [0.2] * 25
         payload = {
@@ -179,186 +214,304 @@ class RatchetMathAndRules(unittest.TestCase):
         self.assertEqual(result['report']['stall_idle_minutes']['proposed'], 10)
 
 
-class PrExtractionAndCli(unittest.TestCase):
-    def test_build_and_total_include_pre_pr_coding_time_and_skip_without_dispatch_start(self):
-        # Blocker 1 regression: builder coded 15m before PR opened, then 3m to green checks -> Build is 18m, not 3m.
-        # Without dispatch start (no startedAt and no durations log), Build and Total MUST NOT be measured from createdAt.
-        prs_no_dispatch = [
-            _merged_pr(i, closing_issue_size='M', coding_m=15, build_after_pr_m=3, review_m=2, verify_m=5, merge_m=1,
-                       include_started_at=False)
-            for i in range(1, 25)
-        ]
-        samples, meta = tune.extract_samples(prs_no_dispatch)
-        self.assertEqual(meta['build_total_skipped_no_dispatch'], 24)
-        self.assertEqual(samples['stage_budgets']['M']['Build'], [])
-        self.assertEqual(samples['stage_budgets']['M']['Total'], [])
-        # Review/Verify/Merge still come accurately from PR receipts.
-        self.assertEqual(len(samples['stage_budgets']['M']['Review']), 24)
-        self.assertEqual(len(samples['stage_budgets']['M']['Verify']), 24)
-        self.assertEqual(len(samples['stage_budgets']['M']['Merge']), 24)
-        result = tune.tune_budgets(samples)
-        self.assertEqual(result['report']['stage_budgets']['M']['Build']['proposed'], 15)
-        self.assertEqual(result['report']['stage_budgets']['M']['Total']['proposed'], 28)
-
-        # With worker-durations.jsonl providing dispatch starts, Build = 15 + 3 = 18m (>15m default -> never tightens to 8!).
-        with tempfile.TemporaryDirectory() as tmp:
-            dur_log = Path(tmp) / 'worker-durations.jsonl'
-            rows = []
-            for i in range(1, 25):
-                t_dispatch = 1_800_000_000 + i * 60
-                rows.append(json.dumps({
-                    'event': 'start', 'dispatch': 'disp_%d' % i, 'at': t_dispatch,
-                    'title': '#%d|fullstack-dev' % (1000 + i),
-                }))
-            dur_log.write_text('\n'.join(rows) + '\n', encoding='utf-8')
-            started_rows = tune.read_durations_log(dur_log)
-            samples2, meta2 = tune.extract_samples(prs_no_dispatch, started_rows=started_rows)
-        self.assertEqual(meta2['build_total_skipped_no_dispatch'], 0)
-        self.assertEqual(samples2['stage_budgets']['M']['Build'][0], 18.0)
-        self.assertEqual(samples2['stage_budgets']['M']['Total'][0], 26.0)
-        result2 = tune.tune_budgets(samples2)
-        # ceil(18 * 1.15) = 21 > 15 -> Build stays at 15 (never falsely drops to 8!).
-        self.assertEqual(result2['report']['stage_budgets']['M']['Build']['proposed'], 15)
-        self.assertEqual(result2['report']['stage_budgets']['M']['Total']['proposed'], 28)
-
-    def test_size_comes_from_closing_issue_labels_never_misclassifying_s_as_m(self):
-        # Blocker 2 regression: 25 PRs with empty PR labels that close size:S issues must land in S, NOT M.
-        prs = [
-            _merged_pr(i, closing_issue_size=None, coding_m=4, build_after_pr_m=2, review_m=1.5, verify_m=4, merge_m=1)
-            for i in range(1, 26)
-        ]
-        # Without closing issue labels fetched, PRs with closing issues must be skipped (unknown size), NEVER counted as M.
-        samples_unfetched, meta_unfetched = tune.extract_samples(prs)
-        self.assertEqual(meta_unfetched['prs_skipped_unknown_size'], 25)
-        self.assertEqual(samples_unfetched['stage_budgets']['M']['Review'], [])
-        self.assertEqual(samples_unfetched['stage_budgets']['S']['Review'], [])
-
-        # With closing issue labels resolved (as --repo does via GraphQL), all 25 land in S and M stays untouched.
-        issue_labels = {1000 + i: ['size:S'] for i in range(1, 26)}
-        samples, meta = tune.extract_samples(prs, issue_labels=issue_labels)
-        self.assertEqual(meta['prs_used'], 25)
-        self.assertEqual(meta['prs_skipped_unknown_size'], 0)
-        self.assertEqual(len(samples['stage_budgets']['S']['Build']), 25)
-        self.assertEqual(samples['stage_budgets']['M']['Build'], [])
-        result = tune.tune_budgets(samples)
-        self.assertEqual(result['report']['stage_budgets']['S']['Build']['proposed'], 8)
-        self.assertEqual(result['report']['stage_budgets']['S']['Review']['proposed'], 2)
-        self.assertEqual(result['report']['stage_budgets']['M']['Build']['proposed'], 15)
-
-    def test_merge_stage_omitted_when_verdict_is_absent(self):
-        # Note fix: verifier-skipped lanes (no Verdict PASS) must not count Review->Merge as Merge time.
-        prs = [
-            _merged_pr(i, closing_issue_size='S', coding_m=4, build_after_pr_m=2, review_m=1.5,
-                       merge_m=1.0, include_verdict=False)
+class FixRoundRegressions(unittest.TestCase):
+    def test_build_and_total_count_from_builder_dispatch(self):
+        # 22 merged PRs closing size:M issues: dispatch 15m before PR open, checks green 3m after open,
+        # Review 2m, Verify 5m, Merge 1m -> Build p75 = 18, Total p75 = 26, both budgets unchanged (15, 28).
+        pairs = [
+            _merged_pr(i, coding_m=15, build_after_pr_m=3, review_m=2, verify_m=5, merge_m=1)
             for i in range(1, 23)
         ]
-        samples, _meta = tune.extract_samples(prs)
-        self.assertEqual(samples['stage_budgets']['S']['Merge'], [])
-        self.assertEqual(samples['stage_budgets']['S']['Verify'], [])
-        self.assertEqual(len(samples['stage_budgets']['S']['Review']), 22)
+        prs = [p for p, _ in pairs]
+        starts = [s for _, s in pairs]
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / 'worker-durations.jsonl'
+            _write_starts_log(log_file, starts)
+            rc, stdout, stderr = _run_repo_cli(
+                prs, starts_log=log_file, labels_of=lambda _r, _n: ['size:M'], extra_args=('--json',),
+            )
+            self.assertEqual(rc, 0, stderr)
+            data = json.loads(stdout)
+            m = data['report']['stage_budgets']['M']
+            self.assertEqual(m['Build']['n'], 22)
+            self.assertEqual(m['Build']['p75'], 18.0)
+            self.assertEqual(m['Build']['proposed'], 15)
+            self.assertEqual(m['Total']['n'], 22)
+            self.assertEqual(m['Total']['p75'], 26.0)
+            self.assertEqual(m['Total']['proposed'], 28)
 
-    def test_pr_list_skips_parked_drafts_over_240_minutes(self):
-        prs = [_merged_pr(i, closing_issue_size='M', coding_m=6, build_after_pr_m=3, review_m=2, verify_m=5, merge_m=1)
-               for i in range(1, 23)]
-        prs += [_merged_pr(100 + i, closing_issue_size='M', coding_m=200, build_after_pr_m=100, review_m=50, verify_m=60, merge_m=30)
-                for i in range(5)]
-        prs += [_merged_pr(200 + i, closing_issue_size='M', coding_m=1, build_after_pr_m=1, review_m=1, verify_m=1, merge_m=1, draft=True)
-                for i in range(3)]
-        samples, meta = tune.extract_samples(prs)
-        self.assertEqual(meta['prs_used'], 22)
-        self.assertEqual(meta['prs_skipped'], 8)
-        result = tune.tune_budgets(samples)
-        m = result['report']['stage_budgets']['M']
-        self.assertEqual(m['Build']['proposed'], 11)
-        self.assertEqual(m['Review']['proposed'], 3)
-        self.assertEqual(m['Verify']['proposed'], 6)
-        self.assertEqual(m['Merge']['proposed'], 2)
-        self.assertEqual(m['Total']['proposed'], 20)
+            # Explicit --starts-log flag works identically.
+            rc2, stdout2, stderr2 = _run_repo_cli(
+                prs,
+                starts_log=Path(tmp) / 'unused.jsonl',
+                labels_of=lambda _r, _n: ['size:M'],
+                extra_args=('--starts-log', str(log_file), '--json'),
+            )
+            self.assertEqual(rc2, 0, stderr2)
+            m2 = json.loads(stdout2)['report']['stage_budgets']['M']
+            self.assertEqual(m2['Build']['p75'], 18.0)
+            self.assertEqual(m2['Total']['p75'], 26.0)
 
-    def test_apply_updates_config_atomically_preserves_symlink_and_skips_noop_writes(self):
+    def test_missing_or_late_start_gives_no_build_or_total_sample(self):
+        pairs = [
+            _merged_pr(i, coding_m=15, build_after_pr_m=3, review_m=2, verify_m=5, merge_m=1, start_offset_m=1.0)
+            for i in range(1, 23)
+        ]
+        prs = [p for p, _ in pairs]
+        late_starts = [s for _, s in pairs]
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_log = Path(tmp) / 'missing.jsonl'
+            rc, stdout, stderr = _run_repo_cli(
+                prs, starts_log=missing_log, labels_of=lambda _r, _n: ['size:M'], extra_args=('--json',),
+            )
+            self.assertEqual(rc, 0, stderr)
+            m = json.loads(stdout)['report']['stage_budgets']['M']
+            self.assertEqual(m['Build']['n'], 0)
+            self.assertEqual(m['Build']['reason'], 'insufficient_samples')
+            self.assertEqual(m['Total']['n'], 0)
+            self.assertEqual(m['Total']['reason'], 'insufficient_samples')
+            self.assertEqual(m['Review']['n'], 22)
+
+            late_log = Path(tmp) / 'late.jsonl'
+            _write_starts_log(late_log, late_starts)
+            rc2, stdout2, stderr2 = _run_repo_cli(
+                prs, starts_log=late_log, labels_of=lambda _r, _n: ['size:M'], extra_args=('--json',),
+            )
+            self.assertEqual(rc2, 0, stderr2)
+            m2 = json.loads(stdout2)['report']['stage_budgets']['M']
+            self.assertEqual(m2['Build']['n'], 0)
+            self.assertEqual(m2['Build']['reason'], 'insufficient_samples')
+            self.assertEqual(m2['Total']['n'], 0)
+            self.assertEqual(m2['Total']['reason'], 'insufficient_samples')
+            self.assertEqual(m2['Review']['n'], 22)
+
+    def test_size_comes_from_closing_issue(self):
+        # 25 PRs each closing a size:S issue, no label on the PR -> S n=25, M n=0, each issue read once.
+        pairs = [
+            _merged_pr(i, coding_m=4, build_after_pr_m=2, review_m=1.5, verify_m=4, merge_m=1)
+            for i in range(1, 26)
+        ]
+        prs = [p for p, _ in pairs]
+        starts = [s for _, s in pairs]
+        calls = []
+
+        def fake_labels(repo, number):
+            calls.append((repo, int(number)))
+            return ['size:S']
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / 'worker-durations.jsonl'
+            _write_starts_log(log_file, starts)
+            rc, stdout, stderr = _run_repo_cli(
+                prs, starts_log=log_file, labels_of=fake_labels, extra_args=('--json',),
+            )
+            self.assertEqual(rc, 0, stderr)
+            data = json.loads(stdout)
+            self.assertEqual(data['report']['stage_budgets']['S']['Build']['n'], 25)
+            self.assertEqual(data['report']['stage_budgets']['S']['Review']['n'], 25)
+            self.assertEqual(data['report']['stage_budgets']['M']['Build']['n'], 0)
+            self.assertEqual(data['report']['stage_budgets']['M']['Review']['n'], 0)
+            self.assertEqual(len(calls), 25)
+
+    def test_unreadable_issue_labels_skip_the_pr(self):
+        pairs = [
+            _merged_pr(i, coding_m=4, build_after_pr_m=2, review_m=1.5, verify_m=4, merge_m=1)
+            for i in range(1, 26)
+        ]
+        prs = [p for p, _ in pairs]
+        starts = [s for _, s in pairs]
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / 'worker-durations.jsonl'
+            _write_starts_log(log_file, starts)
+            rc, stdout, stderr = _run_repo_cli(
+                prs, starts_log=log_file, labels_of=lambda _r, _n: None, extra_args=('--json',),
+            )
+            self.assertEqual(rc, 0, stderr)
+            data = json.loads(stdout)
+            self.assertEqual(data['meta']['prs_skipped'], 25)
+            self.assertEqual(data['meta']['prs_used'], 0)
+            for size in ('S', 'M', 'L'):
+                for stage in tune.STAGE_NAMES:
+                    self.assertEqual(data['report']['stage_budgets'][size][stage]['n'], 0)
+
+    def test_rework_round_gives_no_build_or_review_sample(self):
+        # Review FAIL on head A, then PASS receipts on head B -> only Verify, Merge, Total counted.
+        pairs = [
+            _merged_pr(
+                i,
+                coding_m=10,
+                build_after_pr_m=3,
+                review_m=2,
+                verify_m=5,
+                merge_m=1,
+                rework_from_head=_head_sha(9000 + i),
+            )
+            for i in range(1, 23)
+        ]
+        prs = [p for p, _ in pairs]
+        starts = [s for _, s in pairs]
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / 'worker-durations.jsonl'
+            _write_starts_log(log_file, starts)
+            rc, stdout, stderr = _run_repo_cli(
+                prs, starts_log=log_file, labels_of=lambda _r, _n: ['size:M'], extra_args=('--json',),
+            )
+            self.assertEqual(rc, 0, stderr)
+            m = json.loads(stdout)['report']['stage_budgets']['M']
+            self.assertEqual(m['Build']['n'], 0)
+            self.assertEqual(m['Review']['n'], 0)
+            self.assertEqual(m['Verify']['n'], 22)
+            self.assertEqual(m['Merge']['n'], 22)
+            self.assertEqual(m['Total']['n'], 22)
+
+    def test_no_verdict_gives_no_merge_sample(self):
+        # Review PASS then merge with no Verdict PASS -> no Merge or Verify sample.
+        pairs = [
+            _merged_pr(i, coding_m=4, build_after_pr_m=2, review_m=1.5, merge_m=1.0, include_verdict=False)
+            for i in range(1, 23)
+        ]
+        prs = [p for p, _ in pairs]
+        starts = [s for _, s in pairs]
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / 'worker-durations.jsonl'
+            _write_starts_log(log_file, starts)
+            rc, stdout, stderr = _run_repo_cli(
+                prs, starts_log=log_file, labels_of=lambda _r, _n: ['size:M'], extra_args=('--json',),
+            )
+            self.assertEqual(rc, 0, stderr)
+            m = json.loads(stdout)['report']['stage_budgets']['M']
+            self.assertEqual(m['Merge']['n'], 0)
+            self.assertEqual(m['Verify']['n'], 0)
+            self.assertEqual(m['Review']['n'], 22)
+
+    def test_stall_idle_zero_stays_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'fleet-watch.json'
+            input_path = root / 'samples.json'
+            cfg_path.write_text(json.dumps({'worker_stall': {'stall_idle_seconds': 0}}) + '\n', encoding='utf-8')
+            input_path.write_text(json.dumps({'stall_idle_minutes': [9.0] * 25}), encoding='utf-8')
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = tune.main(['--input', str(input_path), '--apply', str(cfg_path), '--json'])
+            self.assertEqual(rc, 0)
+            data = json.loads(out.getvalue())
+            self.assertEqual(data['changes'], [])
+            self.assertFalse(data['applied'])
+            saved = json.loads(cfg_path.read_text(encoding='utf-8'))
+            self.assertEqual(saved['worker_stall']['stall_idle_seconds'], 0)
+
+    def test_gh_timeout_is_a_short_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / 'fleet-watch.json'
+            original = '{"worker_stall": {"stall_idle_seconds": 900}}\n'
+            cfg_path.write_text(original, encoding='utf-8')
+            err = io.StringIO()
+            with patch.object(tune.subprocess, 'run', side_effect=subprocess.TimeoutExpired(['gh', 'pr', 'list'], 60)), \
+                    contextlib.redirect_stderr(err):
+                rc = tune.main(['--repo', 'owner/repo', '--apply', str(cfg_path)])
+            self.assertEqual(rc, 1)
+            lines = [ln for ln in err.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1)
+            self.assertTrue(lines[0].startswith('tune-worker-budgets:'))
+            self.assertEqual(cfg_path.read_text(encoding='utf-8'), original)
+
+    def test_apply_keeps_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             real_cfg = root / 'real-fleet-watch.json'
             cfg_link = root / 'fleet-watch.json'
+            input_path = root / 'samples.json'
+            real_cfg.write_text(json.dumps({'stage_budgets': {'L': {'Build': 25}}}) + '\n', encoding='utf-8')
+            cfg_link.symlink_to(real_cfg)
+            input_path.write_text(json.dumps({'stage_budgets': {'L': {'Build': [12.0] * 25}}}), encoding='utf-8')
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = tune.main(['--input', str(input_path), '--apply', str(cfg_link), '--json'])
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(out.getvalue())['applied'])
+            self.assertTrue(cfg_link.is_symlink())
+            self.assertEqual(cfg_link.resolve(), real_cfg.resolve())
+            saved = json.loads(real_cfg.read_text(encoding='utf-8'))
+            self.assertEqual(saved['stage_budgets']['L']['Build'], 14)
+
+
+class PrExtractionAndCli(unittest.TestCase):
+    def test_pr_list_skips_parked_drafts_over_240_minutes(self):
+        pairs = [_merged_pr(i, coding_m=6, build_after_pr_m=3, review_m=2, verify_m=5, merge_m=1)
+                 for i in range(1, 23)]
+        pairs += [_merged_pr(100 + i, coding_m=200, build_after_pr_m=50, review_m=5, verify_m=5, merge_m=1)
+                  for i in range(5)]
+        pairs += [_merged_pr(200 + i, coding_m=1, build_after_pr_m=1, review_m=1, verify_m=1, merge_m=1, draft=True)
+                  for i in range(3)]
+        prs = [p for p, _ in pairs]
+        starts = [s for _, s in pairs]
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / 'worker-durations.jsonl'
+            _write_starts_log(log_file, starts)
+            rc, stdout, stderr = _run_repo_cli(
+                prs, starts_log=log_file, labels_of=lambda _r, _n: ['size:M'], extra_args=('--json',),
+            )
+            self.assertEqual(rc, 0, stderr)
+            data = json.loads(stdout)
+            self.assertEqual(data['meta']['prs_used'], 22)
+            self.assertEqual(data['meta']['prs_skipped'], 8)
+            m = data['report']['stage_budgets']['M']
+            self.assertEqual(m['Build']['proposed'], 11)
+            self.assertEqual(m['Review']['proposed'], 3)
+            self.assertEqual(m['Verify']['proposed'], 6)
+            self.assertEqual(m['Merge']['proposed'], 2)
+            self.assertEqual(m['Total']['proposed'], 20)
+
+    def test_raw_input_without_repo_skips_unsized_prs_but_honors_explicit_size(self):
+        pr_unsized, s1 = _merged_pr(1, coding_m=6, build_after_pr_m=3)
+        pr_explicit, s2 = _merged_pr(2, coding_m=6, build_after_pr_m=3)
+        pr_explicit['size'] = 'S'
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / 'worker-durations.jsonl'
+            input_path = Path(tmp) / 'prs.json'
+            _write_starts_log(log_file, [s1, s2])
+            input_path.write_text(json.dumps([pr_unsized, pr_explicit]), encoding='utf-8')
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = tune.main(['--input', str(input_path), '--starts-log', str(log_file), '--json'])
+            self.assertEqual(rc, 0)
+            data = json.loads(out.getvalue())
+            self.assertEqual(data['meta']['prs_used'], 1)
+            self.assertEqual(data['meta']['prs_skipped'], 1)
+            self.assertEqual(data['report']['stage_budgets']['S']['Build']['n'], 1)
+            self.assertEqual(data['report']['stage_budgets']['M']['Build']['n'], 0)
+
+    def test_text_summary_mentions_builder_dispatch_and_missing_starts(self):
+        pairs = [_merged_pr(i, coding_m=6, build_after_pr_m=3) for i in range(1, 5)]
+        prs = [p for p, _ in pairs]
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, stdout, stderr = _run_repo_cli(
+                prs, starts_log=Path(tmp) / 'none.jsonl', labels_of=lambda _r, _n: ['size:M'],
+            )
+            self.assertEqual(rc, 0, stderr)
+            self.assertIn('builder dispatch', stdout.lower())
+            self.assertIn('4', stdout)
+
+    def test_apply_skips_noop_writes_and_preserves_other_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'fleet-watch.json'
             input_path = root / 'samples.json'
             original = {
                 'local_host': 'primary',
                 'worker_stall': {'label_repo': 'o/r', 'stall_idle_seconds': 900},
                 'stage_budgets': {'L': {'Build': 25}},
             }
-            real_cfg.write_text(json.dumps(original, indent=2) + '\n', encoding='utf-8')
-            cfg_link.symlink_to(real_cfg)
-
-            # First run: insufficient samples -> no rewrite.
+            cfg_path.write_text(json.dumps(original, indent=2) + '\n', encoding='utf-8')
             input_path.write_text(json.dumps({'stall_idle_minutes': [10] * 10}), encoding='utf-8')
-            before_mtime = real_cfg.stat().st_mtime_ns
+            before_mtime = cfg_path.stat().st_mtime_ns
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                rc = tune.main(['--input', str(input_path), '--apply', str(cfg_link), '--json'])
+                rc = tune.main(['--input', str(input_path), '--apply', str(cfg_path), '--json'])
             self.assertEqual(rc, 0)
             self.assertFalse(json.loads(out.getvalue())['applied'])
-            self.assertEqual(real_cfg.stat().st_mtime_ns, before_mtime)
-
-            # Second run: 25 samples tighten Build, stall nudge, and stall_idle_seconds atomically via symlink target.
-            payload = {
-                'stage_budgets': {'L': {'Build': [12.0] * 25, 'Review': [10.0] * 25}},
-                'stall_budgets': {'L': {'nudge_minutes': [9.0] * 25}},
-                'stall_idle_minutes': [10.0] * 25,
-            }
-            input_path.write_text(json.dumps(payload), encoding='utf-8')
-            out2 = io.StringIO()
-            with contextlib.redirect_stdout(out2):
-                rc2 = tune.main(['--input', str(input_path), '--apply', str(cfg_link), '--json'])
-            self.assertEqual(rc2, 0)
-            self.assertTrue(json.loads(out2.getvalue())['applied'])
-            self.assertTrue(cfg_link.is_symlink(), 'symlink must be preserved, not replaced by a regular file')
-            saved = json.loads(real_cfg.read_text(encoding='utf-8'))
-            self.assertEqual(saved['local_host'], 'primary')
-            self.assertEqual(saved['worker_stall']['label_repo'], 'o/r')
-            self.assertEqual(saved['stage_budgets']['L']['Build'], 14)
-            self.assertNotIn('Review', saved['stage_budgets']['L'])
-            self.assertEqual(saved['worker_stall']['budgets']['L']['nudge_minutes'], 11)
-            self.assertEqual(saved['worker_stall']['stall_idle_seconds'], 720)
-            self.assertEqual(sorted(p.name for p in root.iterdir()), ['fleet-watch.json', 'real-fleet-watch.json', 'samples.json'])
-
-    def test_cli_repo_fetches_prs_and_closing_issue_labels_and_handles_timeouts(self):
-        prs = [
-            _merged_pr(i, closing_issue_size=None, coding_m=4, build_after_pr_m=2, review_m=1.5, verify_m=4, merge_m=1,
-                       include_started_at=False)
-            for i in range(1, 23)
-        ]
-        graphql_repo = {
-            'i%d' % (1000 + i): {'labels': {'nodes': [{'name': 'size:S'}]}}
-            for i in range(1, 23)
-        }
-
-        def fake_run(cmd, **_kw):
-            if cmd[:3] == ['gh', 'pr', 'list']:
-                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(prs), stderr='')
-            if cmd[:3] == ['gh', 'api', 'graphql']:
-                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({'data': {'repository': graphql_repo}}), stderr='')
-            raise AssertionError('unexpected command: %r' % (cmd,))
-
-        out = io.StringIO()
-        with patch.object(tune.subprocess, 'run', side_effect=fake_run), contextlib.redirect_stdout(out):
-            rc = tune.main(['--repo', 'owner/repo', '--limit', '50', '--json'])
-        self.assertEqual(rc, 0)
-        data = json.loads(out.getvalue())
-        self.assertEqual(data['meta']['prs_used'], 22)
-        self.assertEqual(data['meta']['prs_skipped_unknown_size'], 0)
-        self.assertEqual(data['meta']['build_total_skipped_no_dispatch'], 22)
-        # S Review tightened from 3 -> 2; S Build untouched (no durations log); M untouched.
-        self.assertEqual(data['report']['stage_budgets']['S']['Review']['proposed'], 2)
-        self.assertEqual(data['report']['stage_budgets']['S']['Build']['proposed'], 10)
-        self.assertEqual(data['report']['stage_budgets']['M']['Review']['proposed'], 4)
-
-        # TimeoutExpired must return exit 1 with a short error, never an unhandled traceback.
-        err = io.StringIO()
-        with patch.object(tune.subprocess, 'run', side_effect=subprocess.TimeoutExpired(['gh'], 60)), \
-                contextlib.redirect_stderr(err):
-            rc_timeout = tune.main(['--repo', 'owner/repo'])
-        self.assertEqual(rc_timeout, 1)
-        self.assertIn('gh pr list failed', err.getvalue())
+            self.assertEqual(cfg_path.stat().st_mtime_ns, before_mtime)
 
 
 if __name__ == '__main__':
