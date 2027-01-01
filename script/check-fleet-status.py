@@ -36,14 +36,19 @@ HELP = (USAGE + "\nChecks every fleet host: each worker Orca reports as live and
         "really active (a live agent with a recent screen change or a running tool). Exits 1 on any "
         "mismatch or unreachable host.")
 RUNNING_TOOL = re.compile(r"esc to interrupt|Running…|Running\.\.\.|ctrl\+c to interrupt", re.IGNORECASE)
-LOAD = re.compile(r"\bload=(?P<l>[0-9.]+)")
-CORES = re.compile(r"\bcores=(?P<c>[0-9]+)")
-MEMFREE = re.compile(r"\bmemfree=(?P<m>[0-9.]+)")
-MEMTOTAL = re.compile(r"\bmemtotal=(?P<t>[0-9.]+)")
-SWAPUSED = re.compile(r"\bswapused=(?P<s>[0-9.]+)")
-MEMPCT = re.compile(r"\bmempct=(?P<p>[0-9.]+)%?")
-MIN_MEMPCT = 50.0
-MAX_SWAP_GB = 8.0
+LOAD = re.compile(r"\bload=(?P<l>[0-9]+(?:\.[0-9]+)?)(?=\s|$)")
+CORES = re.compile(r"\bcores=(?P<c>[0-9]+)(?=\s|$)")
+MEMFREE = re.compile(r"\bmemfree=(?P<m>[0-9]+(?:\.[0-9]+)?)(?=\s|$)")
+MEMTOTAL = re.compile(r"\bmemtotal=(?P<t>[0-9]+(?:\.[0-9]+)?)(?=\s|$)")
+SWAPUSED = re.compile(r"\bswapused=(?P<s>[0-9]+(?:\.[0-9]+)?)(?=\s|$)")
+MEMPCT = re.compile(r"\bmempct=(?P<p>[0-9]+(?:\.[0-9]+)?)%?(?=\s|$)")
+MEM_FREE_PCT_MIN = 25.0
+MEM_PRESSURE_PCT_MAX = 35.0
+MEM_PRESSURE_SWAP_GB = 6.0
+MEM_PRESSURE_FREE_GB = 4.0
+SWAP_USED_GB_HARD_MAX = 12.0
+SWAP_USED_GB_MAX = 8.0
+SWAP_ACTIVE_MEMPCT_MAX = 50.0
 
 
 class SensorRow(tuple):
@@ -59,15 +64,32 @@ class SensorRow(tuple):
 
 def _opt_float(pattern, line, group):
     match = pattern.search(line)
-    return float(match[group]) if match else None
+    if not match:
+        return None
+    try:
+        return float(match[group])
+    except ValueError:
+        return None
 
 
-def memory_flags(mempct, swapused):
-    """Flag low free memory percent or high swap usage for operator visibility."""
+def memory_flags(mempct, swapused, memfree=None):
+    """Flag low free memory or high swap using fleet-health check_memory limits."""
     flags = []
-    if mempct is not None and mempct < MIN_MEMPCT:
+    if mempct is not None and (
+        mempct < MEM_FREE_PCT_MIN
+        or (
+            mempct < MEM_PRESSURE_PCT_MAX
+            and (
+                (swapused is not None and swapused >= MEM_PRESSURE_SWAP_GB)
+                or (memfree is not None and memfree < MEM_PRESSURE_FREE_GB)
+            )
+        )
+    ):
         flags.append("LOW_MEM")
-    if swapused is not None and swapused >= MAX_SWAP_GB:
+    if swapused is not None and (
+        swapused >= SWAP_USED_GB_HARD_MAX
+        or (swapused >= SWAP_USED_GB_MAX and mempct is not None and mempct < SWAP_ACTIVE_MEMPCT_MAX)
+    ):
         flags.append("HIGH_SWAP")
     return flags
 
@@ -180,7 +202,7 @@ def check_host(label, env, sensor, now_ms, window_ms, local=False):
             host["mempct"] = getattr(row, "mempct", None)
             if host["mempct"] is not None:
                 host["free_pct"] = host["mempct"]
-            host["mem_flags"] = memory_flags(host["mempct"], host["swapused"])
+            host["mem_flags"] = memory_flags(host["mempct"], host["swapused"], host["memfree"])
     if local and host["memfree"] is None and host["free_pct"] is None:
         host["free_pct"] = local_free_percent()
     listed = orca("orchestration", "worker-list", "--limit", "100", *env)
@@ -228,7 +250,7 @@ def format_memory(h):
         parts.append(f"swap={swapused:.1f}GB")
     if not parts:
         return "n/a"
-    flags = h.get("mem_flags") if "mem_flags" in h else memory_flags(mempct, swapused)
+    flags = h.get("mem_flags") if "mem_flags" in h else memory_flags(mempct, swapused, memfree)
     text = " ".join(parts)
     if flags:
         text += f" [{','.join(flags)}]"

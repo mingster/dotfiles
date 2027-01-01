@@ -403,6 +403,7 @@ class CheckFleetStatusMemoryTests(unittest.TestCase):
         sensor = (
             'host-na cores=8 load=0.5 0.4 0.3 memfree=na memtotal=bad swapused=unknown mempct=na\n'
             'host-empty cores=8 load=0.6 0.5 0.4 memfree= memtotal=N/A swapused=- mempct=err%\n'
+            'host-dots cores=8 load=0.7 0.6 0.5 memfree=1.2.3 memtotal=1.2.3 swapused=1.2.3 mempct=1.2.3%\n'
             'host-bare cores=4 load=0.2 0.2 0.2\n'
             'host-dead unreachable\n'
         )
@@ -416,6 +417,7 @@ class CheckFleetStatusMemoryTests(unittest.TestCase):
         for host, expected in (
             ('host-na', (8, 0.5, None)),
             ('host-empty', (8, 0.6, None)),
+            ('host-dots', (8, 0.7, None)),
             ('host-bare', (4, 0.2, None)),
         ):
             row = rows[host]
@@ -426,10 +428,11 @@ class CheckFleetStatusMemoryTests(unittest.TestCase):
         self.assertIsNone(rows['host-dead'])
 
         local = cfs.socket.gethostname().split('.')[0]
-        malformed = f'{local} cores=8 load=0.5 0.4 0.3 memfree=na memtotal=bad swapused=- mempct=err%\n'
+        malformed = f'{local} cores=8 load=0.5 0.4 0.3 memfree=1.2.3 memtotal=bad swapused=1.2.3 mempct=1.2.3%\n'
         _, code, out = self._run_status(malformed, '--json')
         self.assertEqual(code, 0, out)
         status = json.loads(out)[0]
+        self.assertIsNone(status['memfree'])
         self.assertIsNone(status['memtotal'])
         self.assertIsNone(status['swapused'])
         self.assertIsNone(status['mempct'])
@@ -495,11 +498,11 @@ class CheckFleetStatusMemoryTests(unittest.TestCase):
     def test_renders_full_memory_telemetry_and_flags(self):
         host = self.cfs.socket.gethostname().split('.')[0]
         sensor = (
-            f'{host} cores=10 load=2.10 2.0 1.8 bun=1.2 memfree=10.2 memtotal=32.0 swapused=22.1 mempct=46\n'
+            f'{host} cores=10 load=2.10 2.0 1.8 bun=1.2 memfree=10.2 memtotal=32.0 swapused=22.1 mempct=22\n'
         )
         _, code, out = self._run_status(sensor)
         self.assertEqual(code, 0, out)
-        self.assertIn('mem=10.2/32.0GB free (46%) swap=22.1GB [LOW_MEM,HIGH_SWAP]', out)
+        self.assertIn('mem=10.2/32.0GB free (22%) swap=22.1GB [LOW_MEM,HIGH_SWAP]', out)
 
         _, code_json, out_json = self._run_status(sensor, '--json')
         self.assertEqual(code_json, 0)
@@ -507,27 +510,68 @@ class CheckFleetStatusMemoryTests(unittest.TestCase):
         self.assertEqual(row['memfree'], 10.2)
         self.assertEqual(row['memtotal'], 32.0)
         self.assertEqual(row['swapused'], 22.1)
-        self.assertEqual(row['mempct'], 46.0)
+        self.assertEqual(row['mempct'], 22.0)
         self.assertEqual(row['mem_flags'], ['LOW_MEM', 'HIGH_SWAP'])
+
+        # 46% free with 22.1 GB swap flags HIGH_SWAP only (no LOW_MEM under calibrated limits).
+        swap_only = (
+            f'{host} cores=10 load=2.10 2.0 1.8 bun=1.2 memfree=10.2 memtotal=32.0 swapused=22.1 mempct=46\n'
+        )
+        _, code_so, out_so = self._run_status(swap_only)
+        self.assertEqual(code_so, 0, out_so)
+        self.assertIn('mem=10.2/32.0GB free (46%) swap=22.1GB [HIGH_SWAP]', out_so)
 
     def test_healthy_host_has_no_pressure_flags(self):
         host = self.cfs.socket.gethostname().split('.')[0]
-        sensor = f'{host} cores=8 load=1.00 1.0 1.0 bun=1.2 memfree=8.0 memtotal=15.0 swapused=0.5 mempct=65\n'
-        _, code, out = self._run_status(sensor)
-        self.assertEqual(code, 0, out)
-        self.assertIn('mem=8.0/15.0GB free (65%) swap=0.5GB', out)
-        self.assertNotIn('LOW_MEM', out)
-        self.assertNotIn('HIGH_SWAP', out)
+        for sensor, expected in (
+            (
+                f'{host} cores=8 load=1.00 1.0 1.0 bun=1.2 memfree=8.0 memtotal=15.0 swapused=0.5 mempct=65\n',
+                'mem=8.0/15.0GB free (65%) swap=0.5GB',
+            ),
+            (
+                f'{host} cores=10 load=2.00 2.0 1.8 bun=1.2 memfree=6.8 memtotal=24.0 swapused=3.0 mempct=42\n',
+                'mem=6.8/24.0GB free (42%) swap=3.0GB',
+            ),
+            (
+                f'{host} cores=10 load=1.00 1.0 1.0 bun=1.2 memfree=21.1 memtotal=24.0 swapused=8.5 mempct=85\n',
+                'mem=21.1/24.0GB free (85%) swap=8.5GB',
+            ),
+        ):
+            _, code, out = self._run_status(sensor)
+            self.assertEqual(code, 0, out)
+            self.assertIn(expected, out)
+            self.assertNotIn('LOW_MEM', out)
+            self.assertNotIn('HIGH_SWAP', out)
 
     def test_single_flag_low_mem_or_high_swap(self):
         host = self.cfs.socket.gethostname().split('.')[0]
-        low_mem = f'{host} cores=8 load=1.0 1.0 1.0 memfree=12.0 memtotal=32.0 swapused=1.0 mempct=49\n'
+        low_mem = f'{host} cores=8 load=1.0 1.0 1.0 memfree=12.0 memtotal=32.0 swapused=1.0 mempct=22\n'
         _, _, out_low = self._run_status(low_mem)
         self.assertIn('[LOW_MEM]', out_low)
 
-        high_swap = f'{host} cores=8 load=1.0 1.0 1.0 memfree=20.0 memtotal=64.0 swapused=8.0 mempct=62\n'
-        _, _, out_swap = self._run_status(high_swap)
-        self.assertIn('[HIGH_SWAP]', out_swap)
+        combo_swap = f'{host} cores=8 load=1.0 1.0 1.0 memfree=12.0 memtotal=32.0 swapused=6.0 mempct=32\n'
+        _, _, out_combo_swap = self._run_status(combo_swap)
+        self.assertIn('[LOW_MEM]', out_combo_swap)
+
+        combo_free = f'{host} cores=8 load=1.0 1.0 1.0 memfree=3.5 memtotal=32.0 swapused=1.0 mempct=32\n'
+        _, _, out_combo_free = self._run_status(combo_free)
+        self.assertIn('[LOW_MEM]', out_combo_free)
+
+        # 49% free with 1 GB swap and 62% free with 8 GB swap are healthy (no flags).
+        for ok_line in (
+            f'{host} cores=8 load=1.0 1.0 1.0 memfree=12.0 memtotal=32.0 swapused=1.0 mempct=49\n',
+            f'{host} cores=8 load=1.0 1.0 1.0 memfree=20.0 memtotal=64.0 swapused=8.0 mempct=62\n',
+        ):
+            _, _, out_ok = self._run_status(ok_line)
+            self.assertNotIn('[', out_ok)
+
+        hard_swap = f'{host} cores=8 load=1.0 1.0 1.0 memfree=20.0 memtotal=64.0 swapused=12.0 mempct=62\n'
+        _, _, out_hard_swap = self._run_status(hard_swap)
+        self.assertIn('[HIGH_SWAP]', out_hard_swap)
+
+        active_swap = f'{host} cores=8 load=1.0 1.0 1.0 memfree=12.0 memtotal=32.0 swapused=8.0 mempct=46\n'
+        _, _, out_active_swap = self._run_status(active_swap)
+        self.assertIn('[HIGH_SWAP]', out_active_swap)
 
     def test_legacy_sensor_line_stays_backward_compatible(self):
         host = self.cfs.socket.gethostname().split('.')[0]

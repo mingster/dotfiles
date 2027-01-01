@@ -1,0 +1,1 @@
+- Fleet status and host telemetry: match the calibrated health check memory limits so busy healthy Macs and lazy macOS swap are not flagged, and treat malformed dotted readings as missing instead of crashing.

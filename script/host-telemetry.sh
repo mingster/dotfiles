@@ -815,7 +815,7 @@ def collect_systemd():
 
 
 def _parse_swap_to_gb(text):
-    m = re.search(r"\bused\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?)", text or "", re.I)
+    m = re.search(r"\bused\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?)(?=\s|$)", text or "", re.I)
     if not m:
         return None
     val = float(m.group(1))
@@ -941,6 +941,28 @@ def _count_dead_heavy_gate_slots():
     return dead
 
 
+def _memory_alerts(mempct, swapused_gb, memfree_gb, fseventsd_mb, host_name):
+    alerts = []
+    if mempct is not None and mempct < 25:
+        alerts.append(f"low_mempct: {mempct}% free (< 25%)")
+    elif mempct is not None and mempct < 35:
+        pressure_parts = []
+        if swapused_gb is not None and swapused_gb >= 6:
+            pressure_parts.append(f"swap {swapused_gb} GB >= 6 GB")
+        if memfree_gb is not None and memfree_gb < 4:
+            pressure_parts.append(f"memfree {memfree_gb} GB < 4 GB")
+        if pressure_parts:
+            alerts.append(f"low_mempct: {mempct}% free (< 35% with {', '.join(pressure_parts)})")
+    if swapused_gb is not None:
+        if swapused_gb >= 12:
+            alerts.append(f"high_swap: {swapused_gb} GB used (>= 12 GB)")
+        elif swapused_gb >= 8 and mempct is not None and mempct < 50:
+            alerts.append(f"high_swap: {swapused_gb} GB used (>= 8 GB with {mempct}% free < 50%)")
+    if fseventsd_mb > 4096:
+        alerts.append(f"fseventsd_leak: {fseventsd_mb} MB (> 4096 MB); run: ssh -t {host_name} 'sudo killall fseventsd'")
+    return alerts
+
+
 def collect_memory():
     memfree_gb = None
     memtotal_gb = None
@@ -1004,13 +1026,7 @@ def collect_memory():
     dead_slots = _count_dead_heavy_gate_slots()
 
     host_name = (os.environ.get("HOST_TELEMETRY_HOSTNAME") or socket.gethostname().split(".")[0] or "localhost").strip()
-    alerts = []
-    if mempct is not None and mempct < 50:
-        alerts.append(f"low_mempct: {mempct}% free (< 50%)")
-    if swapused_gb is not None and swapused_gb >= 8:
-        alerts.append(f"high_swap: {swapused_gb} GB used (>= 8 GB)")
-    if fseventsd_mb > 4096:
-        alerts.append(f"fseventsd_leak: {fseventsd_mb} MB (> 4096 MB); run: ssh -t {host_name} 'sudo killall fseventsd'")
+    alerts = _memory_alerts(mempct, swapused_gb, memfree_gb, fseventsd_mb, host_name)
 
     return {
         "memfree_gb": memfree_gb,
