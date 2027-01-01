@@ -1,0 +1,1 @@
+* pr-review: remove the `model=none` shortcut on docs-only PRs so the first run performs a cold review using the light reviewer tier while continuing to treat legacy `model=none` receipts as not cold reviews (#3464).

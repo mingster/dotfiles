@@ -412,7 +412,7 @@ run_pr_review
 grep -q -- '--role reviewer_light' "$tmp/gate-log" || fail "2c: tier 0 test-only PR must pick reviewer_light, got: $(cat "$tmp/gate-log")"
 ok "2c: tier 0 test-only PR picks reviewer_light"
 
-# 2d. docs-only SKILL.md (cold review required) -> reviewer_light.
+# 2d. docs-only SKILL.md -> reviewer_light.
 reset_fake
 printf 'skills/demo/SKILL.md\n' > "$tmp/files"
 printf '[{"filename":"skills/demo/SKILL.md","additions":10,"deletions":2}]\n' > "$tmp/files-json"
@@ -420,6 +420,32 @@ printf 'diff --git a/skills/demo/SKILL.md b/skills/demo/SKILL.md\n--- a/skills/d
 run_pr_review
 grep -q -- '--role reviewer_light' "$tmp/gate-log" || fail "2d: docs-only SKILL.md PR must pick reviewer_light, got: $(cat "$tmp/gate-log")"
 ok "2d: docs-only SKILL.md PR picks reviewer_light"
+
+# 2d2. ordinary docs/ + changelog.d/ PR (>150 lines so pr_tier != 0) runs a cold review on first pass with reviewer_light (#3464).
+reset_fake
+printf 'docs/guide.md\nchangelog.d/docs-note.md\n' > "$tmp/files"
+printf '[{"filename":"docs/guide.md","additions":140,"deletions":25},{"filename":"changelog.d/docs-note.md","additions":2,"deletions":0}]\n' > "$tmp/files-json"
+printf 'diff --git a/docs/guide.md b/docs/guide.md\n--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -1 +1,2 @@\n+guide\n' > "$tmp/diff-patch"
+run_pr_review
+grep -q -- '--role reviewer_light' "$tmp/gate-log" || fail "2d2: docs-only PR must pick reviewer_light, got: $(cat "$tmp/gate-log")"
+grep -qE "^Review: PASS head=$sha model=" "$tmp/posted" || fail "2d2: docs-only PR must post a real cold review, got: $(cat "$tmp/posted" 2>/dev/null)"
+! grep -q 'model=none' "$tmp/posted" || fail "2d2: docs-only PR must never post model=none"
+ok "2d2: ordinary docs-only PR picks reviewer_light on first run"
+
+# 2d3. docs-only PR with size:M, size:L, review-strong, or a protected path does NOT pick reviewer_light (#3464).
+for lbl in '[{"name":"size:M"}]' '[{"name":"size:L"}]' '[{"name":"review-strong"}]'; do
+  reset_fake
+  printf 'docs/guide.md\nchangelog.d/docs-note.md\n' > "$tmp/files"
+  printf '[{"filename":"docs/guide.md","additions":10,"deletions":2},{"filename":"changelog.d/docs-note.md","additions":2,"deletions":0}]\n' > "$tmp/files-json"
+  FAKE_LABELS_JSON="$lbl" run_pr_review
+  grep -q -- '--role reviewer_light' "$tmp/gate-log" && fail "2d3: docs-only PR with $lbl must not pick reviewer_light"
+done
+reset_fake
+printf 'docs/auth/guide.md\n' > "$tmp/files"
+printf '[{"filename":"docs/auth/guide.md","additions":10,"deletions":2}]\n' > "$tmp/files-json"
+run_pr_review
+grep -q -- '--role reviewer_strong' "$tmp/gate-log" || fail "2d3: docs-only PR with protected path must pick reviewer_strong, got: $(cat "$tmp/gate-log")"
+ok "2d3: docs-only PR with size:M/L/review-strong or protected path leaves reviewer_light"
 
 # 2e. size:S with >=100 changed lines -> NOT reviewer_light (uses reviewer).
 reset_fake
