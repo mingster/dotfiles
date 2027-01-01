@@ -391,11 +391,36 @@ ws968_run "$tmp/orca-norefs.log" run_norefs "$norefs_spec"
 [ "$ec_968" = 0 ] && ok || bad "a brief with no Refs should start from the title ($ec_968) $(cat "$tmp/run-968.err")"
 grep -q '^Refs #1$' "$tmp/orca-norefs.log" && ok || bad "worker spec should carry Refs #1 from the title"
 grep -q 'Refs' "$norefs_spec" && bad "the original brief file should be untouched by the Refs injection" || ok
-for form in 'Refs: #7' 'Closes #7' 'Refs a/b#7'; do
+for form in 'Refs: #1' 'Refs a/b#1' 'Refs #1, other/repo#999'; do
   sed "s|^Refs #968\$|$form|" "$nofin_spec" >"$tmp/refsform.txt"
   ws968_run "$tmp/orca-refsform.log" run_refsform "$tmp/refsform.txt"
-  [ "$ec_968" = 0 ] && ! grep -q '^Refs #1$' "$tmp/orca-refsform.log" && ok || bad "'$form' is a Refs line, so none is injected ($ec_968) $(cat "$tmp/run-968.err")"
+  [ "$ec_968" = 0 ] && ! grep -q '^Refs #1$' "$tmp/orca-refsform.log" && ok || bad "'$form' already names the started issue first, so none is injected ($ec_968) $(cat "$tmp/run-968.err")"
 done
+# 3430: guard-bash.py reads a builder's live Allowed files from the first Refs line, so the started issue goes first.
+first_refs_of() { grep -m1 -E '^Refs:?[[:blank:]]' "$1" || true; }
+for form in 'Refs other/repo#999' 'Refs #10' 'Refs: #7' 'Closes #7'; do
+  sed "s|^Refs #968\$|$form|" "$nofin_spec" >"$tmp/refsform.txt"
+  ws968_run "$tmp/orca-refsform.log" run_refsform "$tmp/refsform.txt"
+  [ "$ec_968" = 0 ] && [ "$(first_refs_of "$tmp/orca-refsform.log")" = 'Refs #1' ] && ok \
+    || bad "'$form' names another issue, so Refs #1 goes first ($ec_968, got '$(first_refs_of "$tmp/orca-refsform.log")') $(cat "$tmp/run-968.err")"
+  grep -qxF "$form" "$tmp/orca-refsform.log" && grep -q '^Role: fullstack-dev\.$' "$tmp/orca-refsform.log" && ok \
+    || bad "'$form' and the rest of the brief stay in the copy"
+  grep -qxF "$form" "$tmp/refsform.txt" && ! grep -q '^Refs #1$' "$tmp/refsform.txt" && ok || bad "the original brief file is untouched for '$form'"
+done
+# A title with no issue number forges no Refs line, and a verifier title holds a PR number, so its issue line stays first.
+printf 'Refs other/repo#999\nRole: fullstack-dev.\n' >"$tmp/refs-other.txt"
+printf 'Refs #7\nType: verify\n' >"$tmp/refs-verify.txt"
+refs_copy() { # <spec> <title> -> the brief text with_refs_line gives
+  (
+    # shellcheck disable=SC1090
+    . "$script"
+    cat "$(with_refs_line "$1" "$2")"
+  )
+}
+[ "$(refs_copy "$tmp/refs-other.txt" 'fullstack-dev')" = "$(cat "$tmp/refs-other.txt")" ] && ok || bad "a title with no issue number must not add a Refs line"
+[ "$(refs_copy "$tmp/refs-other.txt" '#x1|fullstack-dev')" = "$(cat "$tmp/refs-other.txt")" ] && ok || bad "a title that is not '#<number>|' must not add a Refs line"
+[ "$(refs_copy "$tmp/refs-other.txt" '#1|fullstack-dev' | head -n 1)" = 'Refs #1' ] && ok || bad "the function puts Refs #1 first for an issue title"
+[ "$(refs_copy "$tmp/refs-verify.txt" '#55|qa-sdet')" = "$(cat "$tmp/refs-verify.txt")" ] && ok || bad "a verifier brief that names its issue keeps that line first"
 
 # 968: a brief with its own Finish is not given a second one, and a builder with its own Finish still gets the exact Builder line
 ownfin_builder="$tmp/ownfin-builder.txt"
@@ -547,18 +572,18 @@ set -e
   && ok || bad "a copilot start never reaches worker-start ($(cat "$tmp/orca-copilot-fresh.log"))"
 
 # Dispatch log scoping: owner/repo from the Refs line, and no blank row when no issue number parses
-dispatch_run() { # <spec_file> [repo selector]
+dispatch_run() { # <spec_file> [repo selector] [issue in the title]
   set +e
   env -u BASH_ENV \
     PATH="$run_path" ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/orca-dispatch.log" \
     FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
     WORKER_STARTUP_STATE="$launch_state" \
-    bash --noprofile --norc "$script" --run run_x --spec "$1" --title "#1|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \
+    bash --noprofile --norc "$script" --run run_x --spec "$1" --title "#${3:-1}|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \
     --from term_coord --name n1 --repo "${2:-path:$clean}" >/dev/null 2>&1
   set -e
 }
 sed 's#^Refs \#1#Refs mingster/dotfiles\#816#' "$spec_file" >"$tmp/spec-repo.txt"
-dispatch_run "$tmp/spec-repo.txt"
+dispatch_run "$tmp/spec-repo.txt" "" 816
 grep -qE '^816'$'\t''[0-9T:Z-]+'$'\t''mingster/dotfiles'$'\t''fullstack-dev$' "$TEAM_AUDIT_DISPATCHES" \
   && ok || bad "Refs owner/repo#N records owner/repo in the dispatch log ($(cat "$TEAM_AUDIT_DISPATCHES" 2>&1))"
 # 1411: a placed start binds its recent-start claim to the dispatch it created, before the readiness wait:
@@ -570,7 +595,7 @@ exec "$orca_stub" "\$@"
 EOS
 chmod +x "$tmp/orca-bind-order"
 rm -f "$tmp/bind-recent.json" "$tmp/bind-at-show.json"
-WORKER_PLACEMENT_RECENT_FILE="$tmp/bind-recent.json" orca_stub="$tmp/orca-bind-order" dispatch_run "$tmp/spec-repo.txt"
+WORKER_PLACEMENT_RECENT_FILE="$tmp/bind-recent.json" orca_stub="$tmp/orca-bind-order" dispatch_run "$tmp/spec-repo.txt" "" 816
 [ "$(jq -r '.starts[-1].dispatch // empty' "$tmp/bind-recent.json" 2>/dev/null)" = ctx_9495d9c62de4 ] \
   && ok || bad "placed start binds its claim to the new dispatch ($(cat "$tmp/bind-recent.json" 2>&1))"
 [ "$(jq -r '.starts[-1].dispatch // empty' "$tmp/bind-at-show.json" 2>/dev/null)" = ctx_9495d9c62de4 ] \
@@ -580,32 +605,33 @@ make_repo "$tmp/gh-repo" "$tmp/gh-repo.git"
 git -C "$tmp/gh-repo" remote set-url origin git@github.com:acme/widgets.git
 git -C "$tmp/gh-repo" config url."$tmp/gh-repo.git".insteadOf git@github.com:acme/widgets.git
 sed 's#^Refs \#1#Refs \#817#' "$spec_file" >"$tmp/spec-short.txt"
-dispatch_run "$tmp/spec-short.txt" id:repo_gh
+dispatch_run "$tmp/spec-short.txt" id:repo_gh 817
 grep -qE '^817'$'\t''[0-9T:Z-]+'$'\t''acme/widgets'$'\t''fullstack-dev$' "$TEAM_AUDIT_DISPATCHES" \
   && ok || bad "short Refs #N with --repo id:<id> resolves owner/repo ($(cat "$TEAM_AUDIT_DISPATCHES" 2>&1))"
 sed 's#^Refs \#1#Refs \#818#' "$spec_file" >"$tmp/spec-short2.txt"
-dispatch_run "$tmp/spec-short2.txt" "$tmp/gh-repo"
+dispatch_run "$tmp/spec-short2.txt" "$tmp/gh-repo" 818
 grep -qE '^818'$'\t''[0-9T:Z-]+'$'\t''acme/widgets'$'\t''fullstack-dev$' "$TEAM_AUDIT_DISPATCHES" \
   && ok || bad "short Refs #N with a bare directory --repo resolves owner/repo ($(cat "$TEAM_AUDIT_DISPATCHES" 2>&1))"
 # An existing zero byte log still gets the header
 : >"$TEAM_AUDIT_DISPATCHES"
-dispatch_run "$tmp/spec-repo.txt"
+dispatch_run "$tmp/spec-repo.txt" "" 816
 [ "$(head -1 "$TEAM_AUDIT_DISPATCHES")" = $'issue\tdispatched_at\trepo\trole' ] \
   && ok || bad "zero byte dispatch log gets the header ($(cat "$TEAM_AUDIT_DISPATCHES" 2>&1))"
 # 1839: an older 3 column log keeps its header and rows; a new start appends a 4 column row after them.
 printf 'issue\tdispatched_at\trepo\n815\t2026-11-01T00:00:00Z\tmingster/dotfiles\n' >"$TEAM_AUDIT_DISPATCHES"
-dispatch_run "$tmp/spec-repo.txt"
+dispatch_run "$tmp/spec-repo.txt" "" 816
 [ "$(head -2 "$TEAM_AUDIT_DISPATCHES")" = $'issue\tdispatched_at\trepo\n815\t2026-11-01T00:00:00Z\tmingster/dotfiles' ] \
   && grep -qE '^816'$'\t''[0-9T:Z-]+'$'\t''mingster/dotfiles'$'\t''fullstack-dev$' "$TEAM_AUDIT_DISPATCHES" \
   && ok || bad "1839: a 3 column log keeps its rows and gets a 4 column row ($(cat "$TEAM_AUDIT_DISPATCHES" 2>&1))"
 : >"$TEAM_AUDIT_DISPATCHES"
-dispatch_run "$tmp/spec-repo.txt"
+dispatch_run "$tmp/spec-repo.txt" "" 816
 rows_before=$(wc -l <"$TEAM_AUDIT_DISPATCHES")
-# brief-lint accepts a multi-slash ref the dispatch parser does not read: no issue number, so no row
+# brief-lint accepts a multi-slash ref the dispatch parser does not read: the row names the started issue from the title (#3430)
 sed 's#^Refs \#1#Refs a/b/c\#5#' "$spec_file" >"$tmp/spec-noref.txt"
 dispatch_run "$tmp/spec-noref.txt"
-[ "$(wc -l <"$TEAM_AUDIT_DISPATCHES")" = "$rows_before" ] && ! grep -qE '^'$'\t' "$TEAM_AUDIT_DISPATCHES" \
-  && ok || bad "brief without a parsable Refs ...#N appends no row ($(cat "$TEAM_AUDIT_DISPATCHES" 2>&1))"
+[ "$(($(wc -l <"$TEAM_AUDIT_DISPATCHES")))" = "$((rows_before + 1))" ] && ! grep -qE '^'$'\t' "$TEAM_AUDIT_DISPATCHES" \
+  && [ "$(tail -n 1 "$TEAM_AUDIT_DISPATCHES" | cut -f1)" = 1 ] \
+  && ok || bad "a brief whose Refs ...#N does not parse records the started issue, never a blank row ($(cat "$TEAM_AUDIT_DISPATCHES" 2>&1))"
 grep -Fq "path:$wt_proof" "$tmp/orca.log" && ok || bad "worktree path with space passed to orchestration ($wt_proof)"
 grep -q 'orchestration worker-start' "$tmp/orca.log" && ok || bad "orca log has worker-start"
 grep -Fq "worktree set --worktree path:$wt_proof --workspace-status in-progress" "$tmp/orca.log" && ok || bad "new worktree set in-progress on the board ($(cat "$tmp/orca.log"))"

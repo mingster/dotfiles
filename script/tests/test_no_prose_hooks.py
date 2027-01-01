@@ -1065,6 +1065,167 @@ esac''',
         self.assertGuardAllowed("Edit", {"file_path": os.path.join(self.repo, "src/any.ts"), "old_string": "a", "new_string": "b"}, transcript=unscoped_t)
 
 
+class TestGuardBashLiveAllowedFiles(HookTestBase):
+    """#3430: a miss on the brief's list reads the live issue, and a builder may not edit that issue."""
+
+    def setUp(self):
+        super().setUp()
+        self.gh_log = os.path.join(self.tmp, "gh.log")
+
+    def stub_gh(self, body=None, answer=None, tail=""):
+        out = os.path.join(self.tmp, "gh-out")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(answer if answer is not None else json.dumps({"body": body, "url": "https://github.com/o/r/issues/77"}))
+        self.write_fake_bin("gh", f"echo \"$*\" >> '{self.gh_log}'\ncat '{out}'\n{tail}")
+
+    def gh_calls(self):
+        if not os.path.exists(self.gh_log):
+            return []
+        with open(self.gh_log, encoding="utf-8") as fh:
+            return fh.read().splitlines()
+
+    def builder(self, allowed="- src/allowed.ts\n", refs="Refs o/r#77\n"):
+        return self.worker_transcript("fullstack-dev", extra_brief=f"{refs}## Allowed files\n{allowed}\n## Verify\nrun it\n")
+
+    def edit(self, rel):
+        return {"file_path": os.path.join(self.repo, rel), "old_string": "a", "new_string": "b"}
+
+    def assertScope(self, allowed_list, allowed=(), refused=()):
+        t = self.builder(allowed=allowed_list, refs="")
+        for rel in allowed:
+            with self.subTest(list=allowed_list, allowed=rel):
+                self.assertGuardAllowed("Edit", self.edit(rel), transcript=t)
+        for rel in refused:
+            with self.subTest(list=allowed_list, refused=rel):
+                self.assertGuardDenied("Edit", self.edit(rel), transcript=t, needle="Allowed files")
+
+    def test_brief_path_is_allowed_without_a_gh_call(self):
+        self.stub_gh(body="## Allowed files\n- src/widened.ts\n")
+        self.assertGuardAllowed("Edit", self.edit("src/allowed.ts"), transcript=self.builder())
+        self.assertGuardAllowed("Bash", {"command": "echo x > src/allowed.ts"}, transcript=self.builder())
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_live_issue_path_is_allowed_for_edit_and_bash(self):
+        self.stub_gh(body="## Problem\r\nsrc/problem.ts\r\n\r\n## Allowed files\r\n\r\n- `src/widened.ts`\r\n"
+                          "- src/{c,d}.ts\r\n\r\n## Verify\r\nsrc/verify.ts\r\n")
+        t = self.builder()
+        self.assertGuardAllowed("Edit", self.edit("src/widened.ts"), transcript=t)
+        self.assertEqual(len(self.gh_calls()), 1)
+        self.assertGuardAllowed("Bash", {"command": "echo x > src/widened.ts"}, transcript=t)
+        self.assertGuardAllowed("Edit", self.edit("src/d.ts"), transcript=t)
+        for rel in ("src/problem.ts", "src/verify.ts"):
+            with self.subTest(refused=rel):
+                self.assertGuardDenied("Edit", self.edit(rel), transcript=t, needle="o/r#77 does not list it")
+
+    def test_one_command_reads_the_live_issue_once(self):
+        self.stub_gh(body="## Allowed files\n- src/c.ts\n- src/d.ts\n")
+        self.assertGuardAllowed("Bash", {"command": "echo x > src/c.ts; echo x > src/d.ts"}, transcript=self.builder())
+        self.assertEqual(len(self.gh_calls()), 1)
+
+    def test_refs_line_forms_name_the_issue(self):
+        self.stub_gh(body="## Allowed files\n- src/widened.ts\n")
+        for refs, want in (
+            ("Refs #77\n", "issue view 77 --json"),
+            ("Refs: o/r#77\n", "issue view 77 -R o/r --json"),
+            ("Refs o/r#77, o/r#78\nRefs o/r#79\n", "issue view 77 -R o/r --json"),
+            ("Refs dotfiles#77\n", "issue view 77 -R me/dotfiles --json"),
+        ):
+            with self.subTest(refs=refs):
+                self.assertGuardAllowed("Edit", self.edit("src/widened.ts"), transcript=self.builder(refs=refs),
+                                        extra_env={"DOTFILES_REPO": "me/dotfiles"})
+                self.assertIn(want, self.gh_calls()[-1])
+
+    def test_live_issue_miss_or_no_answer_is_refused(self):
+        good = {"body": "## Allowed files\n- src/widened.ts\n"}
+        for name, stub, needle in (
+            ("omits the path", {"body": "## Allowed files\n- src/else.ts\n"}, "does not list it"),
+            ("star bullets", {"body": "## Allowed files\n* src/else.ts\n"}, "does not list it"),
+            ("no section", {"body": "src/widened.ts"}, "does not list it"),
+            ("exit 1", {**good, "tail": "exit 1"}, "could not be read"),
+            ("timeout", {**good, "tail": "exec sleep 30"}, "could not be read"),
+            ("invalid JSON", {"answer": "not json"}, "could not be read"),
+            ("not an object", {"answer": "[]"}, "could not be read"),
+            ("null body", {"answer": '{"body": null}'}, "could not be read"),
+            ("a pull request", {"answer": json.dumps({**good, "url": "https://github.com/o/r/pull/77"})}, "could not be read"),
+        ):
+            with self.subTest(case=name):
+                self.stub_gh(**stub)
+                self.assertGuardDenied("Edit", self.edit("src/widened.ts"), transcript=self.builder(), needle=needle)
+        self.stub_gh(**good, tail="exit 1")
+        self.assertGuardDenied("Bash", {"command": "echo x > src/widened.ts"}, transcript=self.builder(), needle="could not be read")
+
+    def test_brief_with_no_issue_is_refused_without_a_gh_call(self):
+        self.stub_gh(body="## Allowed files\n- src/widened.ts\n")
+        self.assertGuardDenied("Edit", self.edit("src/widened.ts"), transcript=self.builder(refs=""), needle="names no issue")
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_owner_path_in_the_live_issue_only_still_needs_the_owner(self):
+        self.stub_gh(body="## Allowed files\n- docs/intent/a/intent.md\n")
+        t = self.builder()
+        self.assertGuardDenied("Edit", self.edit("docs/intent/a/intent.md"), transcript=t, needle="needs the owner")
+        self.assertGuardDenied("Bash", {"command": "echo x > docs/intent/a/intent.md"}, transcript=t, needle="needs the owner")
+
+    def test_builder_may_not_edit_an_issue(self):
+        t = self.builder()
+        for cmd in (
+            "gh issue edit 77 --body x",
+            "gh issue edit 77 --body-file b.md",
+            "gh issue edit 77 --add-label bug",
+            "gh -R o/r issue edit 77 --body-file b.md",
+            "gh issue -R o/r edit 77 -F b.md",
+            "cd . && gh issue edit 77 --body x",
+            "bash -c 'gh issue edit 77 --body x'",
+            "gh api -X PATCH repos/o/r/issues/77 -f body=x",
+            "gh api --method PATCH /repos/o/r/issues/77 --input b.json",
+            "gh api --method=patch repos/o/r/issues/77 -f body=x",
+            "gh api repos/o/r/issues/77 -XPATCH -F body=@b.md",
+            "gh api repos/{owner}/{repo}/issues/77 -X PATCH -f body=x",
+            "gh api https://api.github.com/repos/o/r/issues/77 -X PATCH -f body=x",
+            'gh api "repos/$REPO/issues/$N" -X PATCH -f body=x',
+            "gh api repos/o/r/issues/77 -f body=x",
+            "gh api -X GET repos/o/r/issues/77 -X PATCH -f body=x",
+            "gh api graphql -f query='mutation { updateIssue(input: {id: \"I_1\", body: \"x\"}) { issue { id } } }'",
+        ):
+            with self.subTest(deny_cmd=cmd):
+                self.assertGuardDenied("Bash", {"command": cmd}, transcript=t, needle="refused for a builder")
+        for cmd in (
+            "gh issue view 77",
+            "gh issue comment 77 --body 'gh issue edit 77'",
+            "gh api repos/o/r/issues/77",
+            "gh api repos/{owner}/{repo}/issues/77 --jq .body",
+            "gh api -X GET repos/o/r/issues/77 -f per_page=1",
+            "gh api repos/o/r/issues/77/comments -f body=x",
+            "gh api -X PATCH repos/o/r/issues/comments/5 -f body=x",
+            "gh api -X PATCH repos/o/r/pulls/5 -f body=x",
+            "gh pr edit 5 --body-file b.md",
+        ):
+            with self.subTest(allow_cmd=cmd):
+                self.assertGuardAllowed("Bash", {"command": cmd}, transcript=t)
+
+    def test_architect_pm_may_still_edit_an_issue(self):
+        t = self.worker_transcript("architect-pm")
+        for cmd in ("gh issue edit 77 --body-file b.md", "gh api -X PATCH repos/o/r/issues/77 -f body=x"):
+            with self.subTest(cmd=cmd):
+                self.assertGuardAllowed("Bash", {"command": cmd}, transcript=t)
+
+    def test_route_segments_and_braces_match_as_written(self):
+        base = "web/src/app/storeAdmin/(dashboard)/[storeId]/(routes)"
+        self.assertScope(f"- {base}/waitlist/components/\n",
+                         allowed=[f"{base}/waitlist/components/a.tsx", f"{base}/waitlist/components/sub/b.tsx"],
+                         refused=[f"{base}/waitlist/page.tsx", f"{base}/orders/components/a.tsx"])
+        self.assertScope("- web/src/app/[storeId]/*.tsx\n",
+                         allowed=["web/src/app/[storeId]/page.tsx"],
+                         refused=["web/src/app/s/page.tsx", "web/src/app/[storeId]/page.css"])
+        self.assertScope("- `web/src/{a,b}.ts`\n", allowed=["web/src/a.ts", "web/src/b.ts"], refused=["web/src/c.ts"])
+        self.assertScope("- web/src/app/(dashboard)\n",
+                         allowed=["web/src/app/(dashboard)/page.tsx"], refused=["web/src/app/(routes)/page.tsx"])
+
+    def test_list_punctuation_around_paths(self):
+        self.assertScope("* src/a.ts, src/{b,c}.ts,src/d.ts.\n- src/app/(shop).\n- new test (src/e.ts)\n- old one (see src/f.ts).\n",
+                         allowed=["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts", "src/app/(shop)/page.tsx", "src/f.ts"],
+                         refused=["src/other.ts"])
+
+
 class TestWorkerBudgetR20(HookTestBase):
     def setUp(self):
         super().setUp()

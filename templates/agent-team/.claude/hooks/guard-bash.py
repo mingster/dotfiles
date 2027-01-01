@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import datetime
 import fnmatch
+import functools
 import glob
 import json
 import os
@@ -537,6 +538,9 @@ def join_continuations(command):
     return "".join(out)
 
 
+GH_PLACEHOLDER = re.compile(r"\{(?:owner|repo|branch)\}")  # `gh api` fills these in; they are not shell groups
+
+
 def segments(command):
     """Split a command line on control operators, keeping quoted text intact. A keyword that starts a command
     (do, then, else, elif, !, time [-p]) is a break too, so a command after it is judged as its own segment (#1810)."""
@@ -564,6 +568,10 @@ def segments(command):
         elif c == "\\" and i + 1 < len(command):
             buf.append(c + command[i + 1])
             i += 1
+        elif c == "{" and GH_PLACEHOLDER.match(command, i):
+            end = command.index("}", i)
+            buf.append(command[i:end + 1])
+            i = end
         elif c in ";|&\n" or (c in "({" and not "".join(buf).strip()):
             out.append("".join(buf))
             buf = []
@@ -1520,8 +1528,16 @@ def is_builder_stamp(role):
     return role in ("builder", "fullstack-dev") or role.startswith("fullstack-dev-")
 
 
+def _strip_list_punctuation(token):
+    """Drop a closing `)` only when the token does not open it, so `web/src/app/(dashboard)` stays whole."""
+    while token and (token[-1] in ".;:" or (token[-1] == ")" and token.count(")") > token.count("("))):
+        token = token[:-1]
+    return token
+
+
 def brief_allowed_files(text):
-    """The paths the brief's `Allowed files:` line or `## Allowed files` section names. CRLF is stripped."""
+    """The paths the `Allowed files:` line or `## Allowed files` section of a brief or issue body names.
+    CRLF is stripped, the list bullet is not a path, and `{a,b}` is expanded before the split on commas."""
     allowed, sec = set(), ""
     for line in (text or "").splitlines():
         line = line.rstrip("\r")
@@ -1540,11 +1556,12 @@ def brief_allowed_files(text):
                 if sec != "heading":
                     sec = ""
             elif sec:
-                body = line
-        for tok in re.split(r"[\s,`\"']+", body):
-            tok = re.sub(r"^(?:\./)+", "", tok).rstrip(".;:)")
-            if tok:
-                allowed.add(tok)
+                body = re.sub(r"^\s*[-*+]\s+", "", line)
+        for word in re.split(r"[\s`\"']+", body):
+            for tok in ",".join(_expand_braces(word)).split(","):
+                tok = _strip_list_punctuation(re.sub(r"^(?:\./)+", "", tok))
+                if tok:
+                    allowed.add(tok)
     return allowed
 
 
@@ -1589,8 +1606,8 @@ def _path_matches_allowed_entry(rel, entry):
         return False
     if rel == entry:
         return True
-    if any(ch in entry for ch in "*?["):
-        return fnmatch.fnmatchcase(rel, entry)
+    if any(ch in entry for ch in "*?"):
+        return fnmatch.fnmatchcase(rel, entry.replace("[", "[[]"))  # `[storeId]` is a folder name, not a glob set
     prefix = entry.rstrip("/")
     return bool(prefix) and (rel == prefix or rel.startswith(prefix + "/"))
 
@@ -1616,8 +1633,35 @@ def check_builder_owner_path(tool, full):
              "Take it out of the change, or ask the coordinator to widen the brief.")
 
 
+BRIEF_REFS = re.compile(r"(?m)^Refs:?[ \t]+([\w.-]+/[\w.-]+|dotfiles)?#(\d+)")
+
+
+@functools.lru_cache(maxsize=None)  # each tool call is a new process, so nothing outlives one command
+def live_allowed_files(brief, root):
+    """(issue, paths) from the live body of the issue on the brief's first `Refs` line (#3430).
+    The issue is "" when the brief names none. The paths are None when `gh` gives no readable issue body."""
+    named = BRIEF_REFS.search(brief)
+    if not named:
+        return "", None
+    repo, number = named.groups()
+    if repo == "dotfiles":
+        repo = dotfiles_repo(named.group(0))
+        if not repo:
+            return f"dotfiles#{number}", None
+    issue = f"{repo or ''}#{number}"
+    raw = gate_run(["gh", "issue", "view", number, *(["-R", repo] if repo else []), "--json", "body,url"], root, timeout=5)
+    try:
+        shown = json.loads(raw or "")
+        # `gh issue view` also shows a pull request, whose body its builder may edit.
+        if "/pull/" in str(shown.get("url")) or not isinstance(shown["body"], str):
+            return issue, None
+        return issue, brief_allowed_files(shown["body"])
+    except Exception:
+        return issue, None
+
+
 def check_builder_allowed_files(tool, full):
-    """R9: refuse builder edits outside brief Allowed files when brief scope is known."""
+    """R9: refuse builder edits outside brief Allowed files when brief scope is known. A miss reads the live issue."""
     text = first_brief(HOOK_INPUT.get("transcript_path") if isinstance(HOOK_INPUT, dict) else "")
     role = stamped_worker_role(text)
     if not role and text:
@@ -1639,9 +1683,19 @@ def check_builder_allowed_files(tool, full):
         return
     if any(_path_matches_allowed_entry(rel, a) for a in allowed):
         return
+    check_builder_owner_path(tool, full)  # a Bash write gets here unchecked, and the live issue cannot allow an owner path
+    issue, live = live_allowed_files(text, root)
+    if any(_path_matches_allowed_entry(rel, a) for a in live or ()):
+        return
+    if not issue:
+        cause = "the brief names no issue on a `Refs` line to check for a wider list"
+    elif live is None:
+        cause = f"the live issue {issue} could not be read"
+    else:
+        cause = f"the live issue {issue} does not list it"
     sample = ", ".join(sorted(allowed)[:8])
     deny(
-        f"{tool} on `{rel}` is outside this brief's Allowed files ({sample}). "
+        f"{tool} on `{rel}` is outside this brief's Allowed files ({sample}), and {cause}. "
         "Stay inside Allowed files, or ask the coordinator with "
         "`orca orchestration ask --from <handle> --question 'May I widen Allowed files to include <path>?'`."
     )
@@ -3251,9 +3305,9 @@ MONEY_ZH = re.compile(
 REMOTE_FLAGS = ("--on", "--environment", "--pairing-code")
 
 
-def gate_run(cmd, cwd):
+def gate_run(cmd, cwd, timeout=10):
     try:
-        out = subprocess.run(cmd, cwd=cwd or GATE_CWD, capture_output=True, text=True, timeout=10)
+        out = subprocess.run(cmd, cwd=cwd or GATE_CWD, capture_output=True, text=True, timeout=timeout)
     except Exception:
         return None
     return out.stdout if out.returncode == 0 else None
@@ -4322,6 +4376,27 @@ def _gh_flag_values(args, names):
     return vals
 
 
+GH_API_ISSUE = re.compile(r"(?:https?://[^/\s]+/(?:api/v3/)?|/)?repos(?:itories)?/[^=\s]+?/issues/[^/?#\s]+/?(?:[?#]\S*)?")
+GH_API_METHOD = re.compile(r"--method(?:=(.+))?|-i?X=?(.*)")
+
+
+def _gh_api_edits_issue(args):
+    """True for a `gh api` write to one issue: its REST endpoint, or the GraphQL `updateIssue` mutation."""
+    if args[:1] != ["api"]:
+        return False
+    if "graphql" in args:
+        return any(re.search(r"\bupdateIssue\b", a) for a in args)
+    if not any(GH_API_ISSUE.fullmatch(a) for a in args):
+        return False
+    # `gh api` uses the last method it is given. With none, it sends a POST when it has fields.
+    method = "POST" if any(a.startswith(("-f", "-F", "--field", "--raw-field", "--input")) for a in args) else "GET"
+    for i, a in enumerate(args):
+        flag = GH_API_METHOD.fullmatch(a)
+        if flag:
+            method = flag.group(1) or flag.group(2) or "".join(args[i + 1:i + 2])
+    return method.upper() not in ("GET", "HEAD")
+
+
 def check_no_prose_bash(segment, base, args, cwd=None):
     """R2, R4, R5, R6, R7, R8 bash-side rules (runs before secrets/risky only where non-conflicting)."""
     role = effective_session_role()
@@ -4469,6 +4544,12 @@ def check_no_prose_bash(segment, base, args, cwd=None):
     # R8: gh issue close as completed without merged PR; gh issue edit --remove-label status:進行中 with live worker
     if base == "gh":
         issue_sub, issue_rest = _gh_issue_subcommand(args)
+        if is_builder_stamp(role) and (issue_sub == "edit" or _gh_api_edits_issue(args)):
+            deny(
+                "Editing a GitHub issue is refused for a builder: the live issue's `## Allowed files` sets your scope (#3430). "
+                "Ask the coordinator with `orca orchestration ask --from <handle> --question '<the change you need>'`, "
+                "or add a comment with `gh issue comment`."
+            )
         if issue_sub == "close":
             reasons = [r.strip().lower() for r in _gh_flag_values(issue_rest, ("--reason", "-r"))]
             non_completed = any(r in ("not planned", "not_planned", "duplicate") for r in reasons)
