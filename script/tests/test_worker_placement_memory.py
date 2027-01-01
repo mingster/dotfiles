@@ -320,12 +320,92 @@ class WorkerPlacementMemoryTests(unittest.TestCase):
 class CheckFleetStatusMemoryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.cfs = _load('cfs_memory_test', 'check-fleet-status.py')
+
+    def test_sensor_row_construction_unpacking_and_attributes(self):
+        full = self.cfs.SensorRow(10, 2.1, 10.2, memtotal=32.0, swapused=22.1, mempct=46.0)
+        self.assertIsInstance(full, tuple)
+        self.assertEqual(full, (10, 2.1, 10.2))
+        cores, load, memfree = full
+        self.assertEqual((cores, load, memfree), (10, 2.1, 10.2))
+        self.assertEqual(full.memtotal, 32.0)
+        self.assertEqual(full.swapused, 22.1)
+        self.assertEqual(full.mempct, 46.0)
+
+        minimal = self.cfs.SensorRow(4, 0.5)
+        self.assertEqual(minimal, (4, 0.5, None))
+        self.assertIsNone(minimal.memtotal)
+        self.assertIsNone(minimal.swapused)
+        self.assertIsNone(minimal.mempct)
+
+    def test_sensor_rows_handles_invalid_and_missing_optional_memory_fields(self):
+        cfs = self.cfs
+        sensor = (
+            'host-na cores=8 load=0.5 0.4 0.3 memfree=na memtotal=bad swapused=unknown mempct=na\n'
+            'host-empty cores=8 load=0.6 0.5 0.4 memfree= memtotal=N/A swapused=- mempct=err%\n'
+            'host-bare cores=4 load=0.2 0.2 0.2\n'
+            'host-dead unreachable\n'
+        )
+        old_run = cfs.run
+        cfs.run = lambda cmd, timeout=15: sensor
         try:
-            cls.cfs = _load('cfs_memory_test', 'check-fleet-status.py')
-        except TypeError as exc:
-            if '__slots__' in str(exc):
-                raise unittest.SkipTest(f'check-fleet-status.py out of scope on this Python: {exc}') from exc
-            raise
+            with mock.patch.dict(os.environ, {'FLEET_LOAD_SCRIPT': __file__}):
+                rows = cfs.sensor_rows()
+        finally:
+            cfs.run = old_run
+        for host, expected in (
+            ('host-na', (8, 0.5, None)),
+            ('host-empty', (8, 0.6, None)),
+            ('host-bare', (4, 0.2, None)),
+        ):
+            row = rows[host]
+            self.assertEqual(row, expected)
+            self.assertIsNone(row.memtotal)
+            self.assertIsNone(row.swapused)
+            self.assertIsNone(row.mempct)
+        self.assertIsNone(rows['host-dead'])
+
+        local = cfs.socket.gethostname().split('.')[0]
+        malformed = f'{local} cores=8 load=0.5 0.4 0.3 memfree=na memtotal=bad swapused=- mempct=err%\n'
+        _, code, out = self._run_status(malformed, '--json')
+        self.assertEqual(code, 0, out)
+        status = json.loads(out)[0]
+        self.assertIsNone(status['memtotal'])
+        self.assertIsNone(status['swapused'])
+        self.assertIsNone(status['mempct'])
+        self.assertEqual(status['mem_flags'], [])
+
+    def test_system_python3_help_and_sensor_row_compat(self):
+        system_python = Path('/usr/bin/python3')
+        if not (system_python.is_file() and os.access(system_python, os.X_OK)):
+            self.skipTest('/usr/bin/python3 not available')
+        script = SCRIPT_DIR / 'check-fleet-status.py'
+        help_proc = subprocess.run(
+            [str(system_python), str(script), '--help'],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
+        self.assertNotIn('TypeError', help_proc.stderr)
+
+        probe = (
+            'import importlib.util, pathlib; '
+            'spec = importlib.util.spec_from_file_location("cfs39", pathlib.Path(%r)); '
+            'mod = importlib.util.module_from_spec(spec); '
+            'spec.loader.exec_module(mod); '
+            'r = mod.SensorRow(8, 1.5, 12.0, memtotal=32.0, swapused=1.0, mempct=65.0); '
+            'a, b, c = r; '
+            'assert (a, b, c) == (8, 1.5, 12.0); '
+            'assert (r.memtotal, r.swapused, r.mempct) == (32.0, 1.0, 65.0)'
+        ) % str(script)
+        probe_proc = subprocess.run(
+            [str(system_python), '-c', probe],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(probe_proc.returncode, 0, probe_proc.stderr)
 
     def _run_status(self, sensor_output: str, *argv: str):
         cfs = self.cfs
