@@ -28,6 +28,14 @@
 #   HOST_TELEMETRY_SYSTEMCTL             systemctl binary override (for tests)
 #   HOST_TELEMETRY_SYSTEMD_UNITS         space/comma-separated systemd user units to check (Linux)
 #   HOST_TELEMETRY_SYSTEMD_SYSTEM_UNITS  space/comma-separated systemd system units to check (Linux)
+#   HOST_TELEMETRY_MEMORY_PRESSURE       memory_pressure binary override (for tests)
+#   HOST_TELEMETRY_SYSCTL                sysctl binary override (for tests)
+#   HOST_TELEMETRY_VM_STAT               vm_stat binary override (for tests)
+#   HOST_TELEMETRY_MEMINFO               /proc/meminfo path override (for tests)
+#   HOST_TELEMETRY_PS                    ps binary override (for tests)
+#   HOST_TELEMETRY_XCRUN                 xcrun binary override (for tests)
+#   HOST_TELEMETRY_HEAVY_GATE_DIR        heavy-gate state directory override (for tests)
+#   HOST_TELEMETRY_HOSTNAME              hostname override for fseventsd alert hint (for tests)
 #   DOTFILES_DIR                         dotfiles root for printed scheduler templates (default ~/dotfiles)
 set -euo pipefail
 
@@ -172,6 +180,7 @@ import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -805,6 +814,221 @@ def collect_systemd():
     }
 
 
+def _parse_swap_to_gb(text):
+    m = re.search(r"\bused\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?)", text or "", re.I)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = (m.group(2) or "M").upper()
+    scale = {"K": 1 / (1024 * 1024), "M": 1 / 1024, "G": 1.0, "T": 1024.0, "P": 1024.0 * 1024.0}
+    return round(val * scale.get(unit, 1 / 1024), 1)
+
+
+def _inspect_memory_processes(ps_bin):
+    fseventsd_kb = 0
+    jvm_daemons = 0
+    gradle_wrapper_active = False
+    xcode_build_active = False
+    if not ps_bin:
+        return fseventsd_kb // 1024, jvm_daemons, gradle_wrapper_active, xcode_build_active
+    rc, out, _ = run_cmd([ps_bin, "-awwxo", "pid=,rss=,args="], unset_ssh=False)
+    if rc != 0:
+        return 0, 0, False, False
+    self_pid = os.getpid()
+    inspectors = {"grep", "egrep", "fgrep", "rg", "awk", "sed", "vim", "less", "cat"}
+    non_jvm_wrappers = inspectors | {"sh", "bash", "zsh", "python", "python3"}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        if pid == self_pid:
+            continue
+        rss_kb = int(parts[1]) if parts[1].isdigit() else 0
+        args = parts[2].strip()
+        if not args:
+            continue
+        exe = args.split()[0]
+        exe_base = os.path.basename(exe)
+        if exe_base in inspectors:
+            continue
+        if exe_base == "fseventsd":
+            fseventsd_kb += rss_kb
+        if re.search(r"(?:^|[\s/.])GradleWrapperMain(?:\s|$)", args):
+            gradle_wrapper_active = True
+        if exe_base not in non_jvm_wrappers and re.search(
+            r"(?:^|[\s/.])(?:GradleDaemon|KotlinCompileDaemon)(?:\s|$)", args
+        ):
+            jvm_daemons += 1
+        if (
+            exe_base in {"xcodebuild", "xctest", "build-and-test.sh"}
+            or re.search(r"(?:^|[\s/])build-and-test\.sh(?:\s|$)", args)
+            or re.search(r"(?:^|[\s/])xcodebuild(?:\s|$)", args)
+            or re.search(r"(?:^|[\s/])simctl\s+(?:boot|install|launch|spawn|io|erase)\b", args)
+        ):
+            xcode_build_active = True
+    idle_jvm = 0 if gradle_wrapper_active else jvm_daemons
+    return fseventsd_kb // 1024, idle_jvm, gradle_wrapper_active, xcode_build_active
+
+
+def _count_booted_simulators():
+    if OS_NAME != "Darwin":
+        return 0
+    xcrun_bin = resolve_bin("HOST_TELEMETRY_XCRUN", "xcrun")
+    if not xcrun_bin:
+        return 0
+    rc, out, _ = run_cmd([xcrun_bin, "simctl", "list", "devices", "booted", "-j"], unset_ssh=False)
+    if rc != 0 or not out.strip():
+        return 0
+    try:
+        data = json.loads(out)
+        devices = data.get("devices") if isinstance(data, dict) else {}
+        if not isinstance(devices, dict):
+            return 0
+        count = 0
+        for group in devices.values():
+            if not isinstance(group, list):
+                continue
+            for dev in group:
+                if isinstance(dev, dict) and str(dev.get("state") or "").lower() == "booted":
+                    count += 1
+        return count
+    except ValueError:
+        return 0
+
+
+def _pid_alive(pid):
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
+
+
+def _count_dead_heavy_gate_slots():
+    root = (
+        os.environ.get("HOST_TELEMETRY_HEAVY_GATE_DIR")
+        or os.environ.get("HEAVY_GATE_STATE_DIR")
+        or os.path.join(os.path.expanduser("~"), ".cache", "heavy-gate")
+    )
+    if not os.path.isdir(root):
+        return 0
+    dead = 0
+    try:
+        for entry in os.scandir(root):
+            if not entry.name.startswith("slot-") or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+            pid_file = os.path.join(entry.path, "pid")
+            if not os.path.isfile(pid_file):
+                continue
+            try:
+                raw = open(pid_file, encoding="utf-8").read(32).strip()
+            except OSError:
+                continue
+            if not raw.isdigit():
+                continue
+            pid = int(raw)
+            if pid > 0 and not _pid_alive(pid):
+                dead += 1
+    except OSError:
+        return 0
+    return dead
+
+
+def collect_memory():
+    memfree_gb = None
+    memtotal_gb = None
+    mempct = None
+    swapused_gb = None
+    if OS_NAME == "Darwin":
+        sysctl_bin = resolve_bin("HOST_TELEMETRY_SYSCTL", "sysctl")
+        if sysctl_bin:
+            rc, out, _ = run_cmd([sysctl_bin, "-n", "hw.memsize"], unset_ssh=False)
+            if rc == 0 and out.strip().isdigit():
+                memtotal_gb = round(int(out.strip()) / (1024 ** 3), 1)
+            rc, out, _ = run_cmd([sysctl_bin, "vm.swapusage"], unset_ssh=False)
+            if rc == 0:
+                swapused_gb = _parse_swap_to_gb(out)
+        vm_bin = resolve_bin("HOST_TELEMETRY_VM_STAT", "vm_stat")
+        if vm_bin:
+            rc, out, _ = run_cmd([vm_bin], unset_ssh=False)
+            if rc == 0:
+                ps_match = re.search(r"page size of (\d+) bytes", out)
+                if ps_match:
+                    page_size = int(ps_match.group(1))
+                    pages = 0
+                    for label in ("Pages free", "Pages inactive", "Pages speculative"):
+                        m = re.search(r"^" + label + r":\s+(\d+)", out, re.M)
+                        if m:
+                            pages += int(m.group(1))
+                    memfree_gb = round((pages * page_size) / (1024 ** 3), 1)
+        mp_bin = resolve_bin("HOST_TELEMETRY_MEMORY_PRESSURE", "memory_pressure")
+        if mp_bin:
+            rc, out, _ = run_cmd([mp_bin, "-Q"], unset_ssh=False)
+            if rc == 0:
+                m = re.search(r"free percentage:\s*([0-9]+(?:\.[0-9]+)?)%", out, re.I)
+                if m:
+                    val = float(m.group(1))
+                    mempct = int(val) if val.is_integer() else round(val, 1)
+    else:
+        meminfo_path = os.environ.get("HOST_TELEMETRY_MEMINFO") or "/proc/meminfo"
+        try:
+            with open(meminfo_path, encoding="utf-8") as handle:
+                kv = {
+                    m.group(1): int(m.group(2))
+                    for m in re.finditer(r"^([A-Za-z_]+):\s+(\d+)", handle.read(), re.M)
+                }
+            if kv.get("MemTotal", 0) > 0:
+                total_kb = kv["MemTotal"]
+                memtotal_gb = round(total_kb / 1048576, 1)
+                if "MemAvailable" in kv:
+                    avail_kb = kv["MemAvailable"]
+                    memfree_gb = round(avail_kb / 1048576, 1)
+                    pct_val = round((avail_kb * 100.0) / total_kb, 1)
+                    mempct = int(pct_val) if pct_val.is_integer() else pct_val
+            if "SwapTotal" in kv and "SwapFree" in kv:
+                swapused_gb = round(max(0, kv["SwapTotal"] - kv["SwapFree"]) / 1048576, 1)
+        except OSError:
+            pass
+
+    ps_bin = resolve_bin("HOST_TELEMETRY_PS", "ps")
+    fseventsd_mb, idle_jvm, gradle_active, xcode_active = _inspect_memory_processes(ps_bin)
+    booted_sims = _count_booted_simulators()
+    idle_sims = 0 if xcode_active else booted_sims
+    dead_slots = _count_dead_heavy_gate_slots()
+
+    host_name = (os.environ.get("HOST_TELEMETRY_HOSTNAME") or socket.gethostname().split(".")[0] or "localhost").strip()
+    alerts = []
+    if mempct is not None and mempct < 50:
+        alerts.append(f"low_mempct: {mempct}% free (< 50%)")
+    if swapused_gb is not None and swapused_gb >= 8:
+        alerts.append(f"high_swap: {swapused_gb} GB used (>= 8 GB)")
+    if fseventsd_mb > 4096:
+        alerts.append(f"fseventsd_leak: {fseventsd_mb} MB (> 4096 MB); run: ssh -t {host_name} 'sudo killall fseventsd'")
+
+    return {
+        "memfree_gb": memfree_gb,
+        "memtotal_gb": memtotal_gb,
+        "mempct": mempct,
+        "swapused_gb": swapused_gb,
+        "fseventsd_mb": fseventsd_mb,
+        "idle_jvm_daemons": idle_jvm,
+        "gradle_wrapper_active": gradle_active,
+        "booted_simulators": booted_sims,
+        "idle_simulators": idle_sims,
+        "xcode_build_active": xcode_active,
+        "dead_heavy_gate_slots": dead_slots,
+        "status": "fail" if alerts else "ok",
+        "alerts": alerts,
+    }
+
+
 def write_atomic(path, payload):
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
@@ -832,6 +1056,7 @@ def main():
         "agy": collect_agy(),
         "claude": collect_claude(),
         "orca": collect_orca(),
+        "memory": collect_memory(),
     }
     if OS_NAME == "Linux":
         payload["postgres"] = collect_postgres()
