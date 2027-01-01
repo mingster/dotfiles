@@ -32,10 +32,14 @@ SECRET_NAME = re.compile(
     r"|(?i:INIT(?:IAL(?:I[SZ]ATION)?)?[_.]*VEC)"
 )
 # An IV may be joined to any other letters (MERCHANTIV, AESIVHEX), so every "iv" counts as one unless a vowel of
-# the same word follows it, as in LIVE, DRIVER or IVORY. ORDINARY_IV lists the words that rule gets wrong.
+# the same word follows it, as in LIVE, DRIVER or IVORY. Before a vowel it still counts when it starts the word
+# (IVOUTPUT), follows a crypto word (AESIVUTF8) or precedes a technical word (MERCHANTIVUTF8).
+# ORDINARY_IV lists the words these rules get wrong.
 IV_NAME = re.compile(
-    r"[Ii]v(?![aeiouy])|IV(?![AEIOUY](?![a-z]))|(?i:IV(?=ENC|ASCII))"
-    r"|(?i:(?:(?<![A-Z])|HASH|AES|CIPHER|CRYPTO|ENC(?:RYPT)?|CBC|GCM|CTR)IV)(?![A-Za-z])"
+    r"[Ii]v(?![aeiouy])|IV(?![AEIOUY](?![a-z]))"
+    r"|(?i:(?<![A-Z])IV(?!Y|ORY|AN(?:TI)?(?![A-Z])))"
+    r"|(?i:(?:HASH|AES|DES|CIPHER|CRYPTO|ENC(?:RYPT)?|CBC|GCM|CTR)IV)"
+    r"|(?i:IV(?=ENC|ASCII|UTF|INPUT|INIT(?!Y)|OUT|OFFSET|ARRAY|UR[IL]|OLD|ALT))"
 )
 ORDINARY_IV_WORDS = ("DIV", "SUBDIV", "INDIV", "UNIV", "EQUIV", "XIV", "KYIV", "AVIV", "IVR", "IVF", "IVFFLAT", "IVFPQ",
                      "APIV[0-9]", "OPENAPIV[0-9]", "CLIV[0-9]", "UIV[0-9]", "GUIV[0-9]")
