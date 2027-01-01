@@ -1287,13 +1287,14 @@ class AntigravityMultiAccountTest(unittest.TestCase):
                 self.assertIn("FAILED", err_buf.getvalue())
 
                 # >24h later (30h and 7d) with NO telemetry (would otherwise be blind allowed):
-                # non-expiring rollback_failed MUST still immediately block with exit 3.
+                # non-expiring rollback_failed MUST still immediately block with exit 3 while acct-b remains active.
                 self.local_tele.unlink()
                 for offset in (30 * 3600, 7 * 86400):
                     later = self.now + offset
                     with self._env(), \
                             mock.patch.object(ug, "this_host", return_value="coord"), \
                             mock.patch.object(ug, "antigravity_fetch", return_value=None), \
+                            mock.patch.object(ug.subprocess, "run", side_effect=fake_run), \
                             mock.patch.object(ug.time, "time", return_value=later), \
                             contextlib.redirect_stdout(io.StringIO()) as out_buf, \
                             contextlib.redirect_stderr(io.StringIO()):
@@ -1301,8 +1302,75 @@ class AntigravityMultiAccountTest(unittest.TestCase):
                         rc_cli = ug.main(["check", "--provider", "antigravity", "--model", "gemini-4-neon-high"])
                     self.assertEqual(res_later["verdict"], "blocked")
                     self.assertTrue(res_later.get("rollback_failed"))
+                    self.assertIn("orca account select --agent antigravity --account acct-a", res_later["reason"])
+                    self.assertIn("antigravity-switch-state.json", res_later["reason"])
                     self.assertEqual(rc_cli, 3)
                     self.assertTrue(json.loads(out_buf.getvalue()).get("rollback_failed"))
+
+                # Recovery: once Orca confirms expected acct-a is active and signed in, the lock clears.
+                active[0] = "acct-a"
+                rec_now = self.now + 8 * 86400
+                rec_fut = _iso(rec_now + 3 * 86400)
+                _write_json(self.local_tele, _agy_doc(
+                    rec_now, rec_fut, gemini_wk=75,
+                    account_email="acct-a@example.test", account_subject="sub-a",
+                ))
+                with self._env(), \
+                        mock.patch.object(ug, "this_host", return_value="coord"), \
+                        mock.patch.object(ug, "live_workers", return_value=[]), \
+                        mock.patch.object(ug.subprocess, "run", side_effect=fake_run), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    res_rec = ug.run("antigravity", None, 90.0, now=rec_now, model="gemini-4-neon-high")
+                self.assertEqual(res_rec["verdict"], "allowed")
+                self.assertFalse(res_rec.get("rollback_failed", False))
+                sw_after = json.loads((self.state / "antigravity-switch-state.json").read_text(encoding="utf-8"))
+                self.assertIsNone(sw_after.get("rollback_failed"))
+
+    def test_rollback_command_error_succeeds_when_orca_confirms_previous_account_active(self):
+        for rb_exc in ("exit_1", "timeout"):
+            with self.subTest(rb_exc=rb_exc):
+                for fname in ("antigravity-switch-state.json", "antigravity-accounts.last-good.json"):
+                    p = self.state / fname
+                    if p.exists():
+                        p.unlink()
+                _write_json(self.local_tele, _agy_doc(
+                    self.now, self.fut_iso, gemini_wk=0,
+                    account_email="acct-a@example.test", account_subject="sub-a",
+                ))
+                _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json", _agy_doc(
+                    self.now, self.fut_iso, gemini_wk=80,
+                    account_email="acct-b@example.test", account_subject="sub-b",
+                ))
+                active = ["acct-a"]
+
+                def fake_run(args, **kwargs):
+                    if args[:4] == ["orca", "account", "list", "--json"]:
+                        return mock.Mock(returncode=0, stdout=json.dumps({"result": self._orca_agy(active[0])}))
+                    if args[:5] == ["orca", "account", "select", "--agent", "antigravity"]:
+                        target = args[-1]
+                        active[0] = target  # Orca applied the rollback even though CLI errored/timed out
+                        if target == "acct-a":
+                            if rb_exc == "timeout":
+                                raise subprocess.TimeoutExpired(args, 10)
+                            return mock.Mock(returncode=1, stdout="", stderr="rpc timeout")
+                        return mock.Mock(returncode=0, stdout="", stderr="")
+                    if args[1:] == ["login", "--status"]:
+                        return mock.Mock(returncode=1, stdout="Not signed in.", stderr="")
+                    raise AssertionError(f"unexpected call: {args}")
+
+                err_buf = io.StringIO()
+                with self._env(), \
+                        mock.patch.object(ug, "this_host", return_value="coord"), \
+                        mock.patch.object(ug, "live_workers", return_value=[]), \
+                        mock.patch.object(ug.subprocess, "run", side_effect=fake_run), \
+                        contextlib.redirect_stderr(err_buf):
+                    res = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high")
+                self.assertEqual(active[0], "acct-a")
+                self.assertEqual(res["verdict"], "blocked")
+                self.assertFalse(res.get("rollback_failed", False))
+                self.assertIn("rolled back to acct-a", err_buf.getvalue())
+                sw = json.loads((self.state / "antigravity-switch-state.json").read_text(encoding="utf-8"))
+                self.assertIsNone(sw.get("rollback_failed"))
 
     def test_timed_out_first_select_checks_active_account_and_rolls_back_or_blocks(self):
         # Subcase A: first select times out after Orca switched to expired acct-b -> verifies active,

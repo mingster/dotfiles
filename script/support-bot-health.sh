@@ -1326,8 +1326,11 @@ def check_ai_quota(cfg, current_epoch):
                 detail = f"{provider}: quota exhausted with no known reset time ({used_txt})"
                 results.append(make_result("ai_quota", provider, "P1", "quota_exhausted_no_reset", detail, "escalate"))
         elif verdict == "blocked":
+            if r.get("rollback_failed"):
+                detail = f"{provider}: {raw_reason}" if raw_reason else f"{provider}: antigravity rollback failed"
+                results.append(make_result("ai_quota", provider, "P1", "antigravity_rollback_failed", detail, "escalate"))
             # Blocked by worker ceiling or live running-worker reserve (or without raw pct proof): never auto-pause.
-            if used is not None:
+            elif used is not None:
                 rem = max(coord_ceil - used, 0.0)
                 if rem < low_pct:
                     detail = f"{provider}: low headroom ({rem:g}% left below {coord_ceil:g}% ceiling, threshold {low_pct:g}%), {used_txt}"

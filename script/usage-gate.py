@@ -605,8 +605,11 @@ def _load_agy_switch_state(now=None):
 def _save_agy_switch_state(state):
     try:
         _write_json_atomic(_agy_switch_state_path(), state, prefix=".agy-switch-")
-    except OSError:
-        pass
+        return True
+    except OSError as exc:
+        print(f"usage-gate: warning: cannot write {_agy_switch_state_path()}: {exc.strerror or type(exc).__name__}",
+              file=sys.stderr)
+        return False
 
 
 def _mark_agy_account_broken(account_key, reason, now):
@@ -634,6 +637,13 @@ def _record_agy_rollback_failed(expected_id, expected_key, actual_id, reason, no
     _save_agy_switch_state(state)
 
 
+def _clear_agy_rollback_failed(now):
+    state = _load_agy_switch_state(now)
+    if state.get("rollback_failed") is not None:
+        state["rollback_failed"] = None
+        _save_agy_switch_state(state)
+
+
 def _record_agy_switch(prev_key, new_key, now):
     state = _load_agy_switch_state(now)
     state["last_switch_at"] = now
@@ -647,15 +657,55 @@ def _record_agy_switch(prev_key, new_key, now):
 def _agy_rollback_blocked_result(rb, pool=None):
     provider = "antigravity" + ("/" + pool if pool else "")
     reason = rb.get("reason") or "rollback verification failed"
+    raw_id = str(rb.get("expected_account_id") or "").strip()
+    safe_id = raw_id if re.fullmatch(r"[A-Za-z0-9._-]{1,64}", raw_id) else "<account-id>"
+    state_path = _agy_switch_state_path()
     return {
         "provider": provider,
         "verdict": "blocked",
-        "reason": f"antigravity rollback failed ({reason}); manual recovery required",
-        "source": _agy_switch_state_path(),
+        "reason": (
+            f"antigravity rollback failed ({reason}); recover by running "
+            f"orca account select --agent antigravity --account {safe_id} and signing in "
+            f"(or remove {state_path})"
+        ),
+        "source": state_path,
         "reading_age_min": None,
         "rollback_failed": True,
         "auth_broken": True,
     }
+
+
+def _maybe_recover_agy_rollback_failed(rb, now):
+    """Clear rollback_failed once Orca confirms expected_account_id is active and agy is signed in."""
+    expected_id = (rb or {}).get("expected_account_id")
+    if not expected_id:
+        return False
+    ok_confirm, cur_id = _confirm_active_agy_account_id()
+    if not ok_confirm or cur_id != expected_id:
+        return False
+    expected_key = rb.get("expected_account_key")
+    tele_path = os.environ.get("HOST_TELEMETRY_FILE") or HOST_TELEMETRY_FILE
+    tele_status, tele_pools, tele_id, _obs = _read_agy_telemetry_file(tele_path, now)
+    if tele_status == "ok" and tele_pools:
+        tele_key = (tele_id or {}).get("account_key")
+        if not expected_key or not tele_key or _agy_keys_match(expected_key, tele_key):
+            _clear_agy_rollback_failed(now)
+            return True
+    env = {k: v for k, v in os.environ.items() if k not in ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT")}
+    try:
+        login = subprocess.run([AGY_WRAPPER, "login", "--status"], capture_output=True, text=True, timeout=15, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    combined = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", (login.stdout or "") + "\n" + (login.stderr or ""))
+    lower = combined.lower()
+    if login.returncode != 0 or ("signed in" not in lower and "logged in" not in lower) or "not signed in" in lower:
+        return False
+    if isinstance(expected_key, str) and "@" in expected_key:
+        match = _AGY_EMAIL_RE.search(combined)
+        if match and match.group(0).strip().rstrip(".,;:!?").lower() != expected_key.lower():
+            return False
+    _clear_agy_rollback_failed(now)
+    return True
 
 
 def _agy_serialize_reading(reading):
@@ -1118,15 +1168,14 @@ def _rollback_agy_account(prev_id, prev_key, failed_cand, failure_reason, now):
     except (OSError, subprocess.SubprocessError) as exc:
         rb_err = f"rollback select failed ({type(exc).__name__})"
     ok_confirm, cur_id = _confirm_active_agy_account_id()
-    if rb_err is None and ok_confirm and cur_id == prev_id:
+    if ok_confirm and cur_id == prev_id:
+        suffix = f" (verified active despite {rb_err})" if rb_err else ""
         print(f"usage-gate: antigravity switch to {failed_cand['id'][:8]} failed ({failure_reason}), "
-              f"rolled back to {prev_id[:8]}", file=sys.stderr)
+              f"rolled back to {prev_id[:8]}{suffix}", file=sys.stderr)
         return True, None
     if rb_err is None:
         rb_err = (f"active account remained {str(cur_id)[:8]} instead of {prev_id[:8]}"
                   if ok_confirm else "cannot verify active account after rollback")
-    elif ok_confirm and cur_id == prev_id:
-        rb_err = f"{rb_err} (active account check saw {prev_id[:8]}, rollback command still errored)"
     _record_agy_rollback_failed(prev_id, prev_key, cur_id, rb_err, now)
     print(f"usage-gate: antigravity rollback to {prev_id[:8]} FAILED ({rb_err}); blocking antigravity",
           file=sys.stderr)
@@ -1204,7 +1253,9 @@ def maybe_switch_antigravity_account(pool, ceiling=None, now=None, host=None, ac
     now = time.time() if now is None else now
     sw_state = _load_agy_switch_state(now)
     if sw_state.get("rollback_failed"):
-        return {"rollback_failed": True, "reason": sw_state["rollback_failed"].get("reason")}
+        if not _maybe_recover_agy_rollback_failed(sw_state["rollback_failed"], now):
+            return {"rollback_failed": True, **sw_state["rollback_failed"]}
+        sw_state = _load_agy_switch_state(now)
     if ceiling is None:
         ceiling = ceiling_for("antigravity")
     pool = pool or "gemini-flash"
@@ -1262,7 +1313,8 @@ def maybe_switch_antigravity_account(pool, ceiling=None, now=None, host=None, ac
         if outcome == "switched":
             return payload
         if outcome == "rollback_failed":
-            return {"rollback_failed": True, "reason": payload}
+            rb_state = _load_agy_switch_state(now).get("rollback_failed") or {}
+            return {"rollback_failed": True, **rb_state, "reason": payload}
     return None
 
 
@@ -3782,7 +3834,7 @@ def _run_antigravity(ceiling, now, live_clock, per_worker=None, model=None, host
     remote = remote_host(host) if host else None
     if not remote:
         rb = _load_agy_switch_state(now).get("rollback_failed")
-        if rb:
+        if rb and not _maybe_recover_agy_rollback_failed(rb, now):
             return _agy_rollback_blocked_result(rb)
     selected_pool = antigravity_pool(model or "gemini-3.8-flash")
     agy_accts = None
@@ -5129,7 +5181,7 @@ def main(argv=None):
             remote = remote_host(target_host) if target_host else None
             if not remote:
                 rb = _load_agy_switch_state(now).get("rollback_failed")
-                if rb:
+                if rb and not _maybe_recover_agy_rollback_failed(rb, now):
                     for pool in ("claude", "gemini-flash", "gemini-pro"):
                         out.append(_agy_rollback_blocked_result(rb, pool=pool))
                     continue

@@ -2122,6 +2122,45 @@ if grep -rqE "acct-a@example\.test|acct-b@example\.test" "$tmp/stdout" "$tmp/std
 fi
 if grep -Eq ' --? |–|—' "$tmp/out/fleet-health-daily.md"; then fail "3449 used dash as punctuation"; fi
 
+# Account-scoped Antigravity pause marks paused_handled ONLY for matching account_key, never for another account.
+p3449_acct_pause="$tmp/p3449-acct-pause.json"
+printf '{"schema":1,"pauses":[{"provider":"antigravity/claude","account_key":"sub-acct-a","until":"%s","reason":"acct-a claude pool exhausted"}]}\n' "$p3225_fut" > "$p3449_acct_pause"
+healthy agypause_acct_a
+healthy agypause_acct_b
+for h_spec in "agypause_acct_a:sub-acct-a" "agypause_acct_b:sub-acct-b"; do
+  h_name=${h_spec%%:*}
+  h_sub=${h_spec#*:}
+  mkdir -p "$FAKE_HOSTS/$h_name/.local/state/agent-team"
+  python3 - "$FAKE_HOSTS/$h_name/.local/state/agent-team/host-telemetry.json" "$p3225_now" "$p3225_iso" "$p3225_fut" "$h_sub" <<'PY'
+import json, sys
+path, now_s, iso, fut, sub = sys.argv[1:]
+json.dump({
+    "schema": 1,
+    "generated_at": iso,
+    "generated_at_epoch": int(float(now_s) - 30),
+    "agy": {
+        "installed": True,
+        "signed_in": True,
+        "account_subject": sub,
+        "account_key": sub,
+        "pools": {
+            "gemini": {"weekly_remaining_pct": 80, "weekly_resets_at": fut},
+            "claude": {"weekly_remaining_pct": 0, "weekly_resets_at": fut},
+        },
+        "usage_ok": True,
+    },
+    "claude": {"installed": True, "logged_in": True, "auth_method": "claude.ai", "expires_at": None},
+    "orca": {"alive": True, "version": "1.0.0", "checked_at": iso},
+}, open(path, "w"))
+PY
+done
+USAGE_GATE_FLEET_PAUSES="$p3449_acct_pause" USAGE_GATE_RUNTIME_PAUSES="" \
+  FLEET_HEALTH_HOSTS="agypause_acct_a agypause_acct_b" FLEET_HEALTH_NOW="$p3225_now" run --check
+[ "$rc" = 1 ] || fail "3449 mismatched account pause should still alert P1 on agypause_acct_b (got $rc)"
+alerts | grep -Fxq "P1 agypause_acct_b agy_auth" || { alerts >&2; fail "3449 agypause_acct_b must raise P1 agy_auth"; }
+if alerts | grep -Fq "agypause_acct_a agy_auth"; then fail "3449 matching account pause should suppress agypause_acct_a P1"; fi
+said "paused_handled: claude wk"
+
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
   [ "$rc" = 2 ] || fail "$1 exits $rc, expected 2"

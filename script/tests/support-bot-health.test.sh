@@ -988,6 +988,20 @@ if grep -iq "worker\.two@example\.test" "$tmp/stdout" "$tmp/stderr"; then
   fail "3449 raw email account_key leaked into support-bot-health output"
 fi
 
+# Rollback failure reports explicit antigravity_rollback_failed (escalate, never auto-paused).
+rm -f "$tmp/state/state.json" "$USAGE_GATE_RUNTIME_PAUSES"
+cat > "$FAKE_STATE/usage-gate-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"allowed","weekly_used":10.0,"ceiling":99.0,"headroom":89.0},
+  {"provider":"antigravity/gemini-pro","verdict":"blocked","rollback_failed":true,"auth_broken":true,"reason":"antigravity rollback failed (rollback select exited 1); recover by running orca account select --agent antigravity --account acct-a and signing in"}
+]
+EOF
+run_check --auto-heal --json
+[ "$rc" = 1 ] || fail "3449 rollback_failed should exit 1"
+grep -Fq '"code": "antigravity_rollback_failed"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "3449 missing antigravity_rollback_failed code"; }
+grep -Fq '"heal_class": "escalate"' "$tmp/stdout" || fail "3449 rollback_failed must escalate"
+[ ! -e "$USAGE_GATE_RUNTIME_PAUSES" ] || fail "3449 rollback_failed must not write runtime pause"
+
 # Blind Antigravity pool prevents false P0 when Claude is exhausted.
 rm -f "$tmp/state/state.json" "$USAGE_GATE_RUNTIME_PAUSES"
 cat > "$FAKE_STATE/usage-gate-show.json" <<EOF
