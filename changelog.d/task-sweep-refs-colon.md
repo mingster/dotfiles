@@ -1,0 +1,1 @@
+`script/task-sweep.sh` now parses `Refs:` lines (with or without a colon), short repo names (`REPO#N`), and later repo-qualified `Refs` lines that disambiguate a leading bare `#N`, and keeps tasks whose `Refs` line cannot be read instead of falling back to the `#N|` title (#3532).
