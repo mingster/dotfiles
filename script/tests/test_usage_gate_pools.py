@@ -588,6 +588,93 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
         saved = json.loads((self.state / "antigravity-accounts.last-good.json").read_text(encoding="utf-8"))
         self.assertEqual(saved[self.AGY_2_SUB]["gemini-pro"]["pct"], 15.0)
 
+    def _probe_remote(self, started_at, observed_at):
+        reply = {
+            "host": "miniu",
+            "probed": [{
+                "account_key": self.AGY_2_SUB,
+                "status": "ok",
+                "pools": {"gemini-pro": {"pct": 15.0, "resets_at": self.fut, "observed_at": observed_at}},
+            }],
+            "skipped": None,
+            "restored": True,
+        }
+        proc = mock.Mock(returncode=0, stdout=json.dumps(reply), stderr="")
+        with mock.patch.object(self.ug, "this_host", return_value="bluedevil"), \
+                mock.patch.object(self.ug.subprocess, "run", return_value=proc):
+            return self.ug.probe_stale_antigravity_accounts(now=started_at, host="miniu", live_clock=True)
+
+    def test_remote_probe_keeps_a_reading_stamped_after_a_slow_start(self):
+        res = self._probe_remote(started_at=time.time() - 20, observed_at=time.time())
+        self.assertEqual(res["probed"][0]["status"], "ok")
+        saved = json.loads((self.state / "antigravity-accounts.last-good.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved[self.AGY_2_SUB]["gemini-pro"]["pct"], 15.0)
+
+    def test_remote_probe_never_reports_ok_for_a_reading_it_drops(self):
+        res = self._probe_remote(started_at=time.time(), observed_at=time.time() + 600)
+        self.assertEqual(res["probed"][0]["status"], "unread")
+        self.assertFalse((self.state / "antigravity-accounts.last-good.json").exists())
+
+    def _probe_local(self, original_status="ok", restore_works=True, live_workers=None):
+        active = ["acct-1"]
+        selected = []
+
+        def fake_orca_list(timeout=5):
+            if active[0] == "acct-1":
+                rl = None if original_status == "ok" else _orca_agy_rl(status=original_status)
+                return self._orca_two_agy(active_id="acct-1", rl_active=rl)
+            return self._orca_two_agy(active_id="acct-2", rl_active=_orca_agy_rl(
+                status="ok", gemini_used=35.0, claude_used=60.0, updated_ms=int(self.now * 1000),
+                reset_ms=int(self.fut * 1000), account_id="acct-2", email="beta.owner@example.test"))
+
+        def fake_run(args, **kwargs):
+            self.assertEqual(args[:5], ["orca", "account", "select", "--agent", "antigravity"])
+            selected.append(args[-1])
+            if args[-1] == "acct-1" and not restore_works:
+                return mock.Mock(returncode=1, stdout="", stderr="")
+            active[0] = args[-1]
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        workers = live_workers or mock.Mock(return_value=[])
+        with mock.patch.object(self.ug, "_orca_list", side_effect=fake_orca_list), \
+                mock.patch.object(self.ug, "live_workers", workers), \
+                mock.patch.object(self.ug, "AGY_ROLLBACK_VERIFY_TIMEOUT_SEC", 0), \
+                mock.patch.object(self.ug.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(self.ug, "this_host", return_value="miniu"):
+            res = self.ug.probe_stale_antigravity_accounts(now=self.now, live_clock=False)
+            return res, selected, self.ug._load_agy_switch_state(self.now)
+
+    def test_probe_does_not_block_a_host_whose_original_account_was_already_unhealthy(self):
+        for status in ("error", "not-read"):
+            with self.subTest(status=status):
+                shutil.rmtree(self.state)
+                self.state.mkdir()
+                res, selected, switch_state = self._probe_local(original_status=status)
+                self.assertEqual(selected, ["acct-2", "acct-1"])
+                self.assertTrue(res["restored"])
+                self.assertIsNone(switch_state["rollback_failed"])
+                self.assertIsNone(switch_state["pending_switch"])
+
+    def test_probe_blocks_the_host_when_the_original_account_is_not_selected_again(self):
+        res, _selected, switch_state = self._probe_local(restore_works=False)
+        self.assertFalse(res["restored"])
+        self.assertEqual(switch_state["rollback_failed"]["expected_account_id"], "acct-1")
+
+    def test_probe_rereads_workers_after_taking_the_lock(self):
+        started = [{"agent": "antigravity", "model": "gemini-4-neon-high"}]
+        reads = [[], started]
+        cache = self.ug.ACTIVE_WORKERS
+
+        def cached_workers(provider, host=None):
+            if not cache:
+                cache.append(reads.pop(0))
+            return cache[0]
+
+        self.addCleanup(cache.clear)
+        res, selected, _state = self._probe_local(live_workers=mock.Mock(side_effect=cached_workers))
+        self.assertEqual(selected, [])
+        self.assertEqual(res["skipped"], "active antigravity workers running")
+
     def test_replaced_reader_never_reads_live_host_telemetry(self):
         _write_json(self.local_tele, {
             "schema": 1,
@@ -724,6 +811,22 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
         )
         self.assertIn(proc2.returncode, (0, 1), proc2.stdout + "\n" + proc2.stderr)
         self.assertFalse(probe_log.exists(), "probe-agy should not run when all saved accounts are fresh")
+
+        # A host left on the wrong account is reported, and no other host is probed.
+        (self.state / "antigravity-accounts.last-good.json").unlink()
+        ug_stub.write_text(
+            ug_stub.read_text(encoding="utf-8")
+            .replace('"restored":true', '"restored":false').replace("  exit 0\n", "  exit 1\n")
+            .replace('"status":"ok"', '"status":"unread"'),
+            encoding="utf-8",
+        )
+        proc3 = subprocess.run(
+            ["bash", str(FLEET_HEALTH_PATH), "--tier", "fast", "--out-dir", str(out_dir)],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        self.assertEqual(probe_log.read_text(encoding="utf-8").splitlines(),
+                         ["probe-agy --max-age-min 60 --json --host miniu"])
+        self.assertIn("agy_probe", proc3.stdout + proc3.stderr)
 
 
 if __name__ == "__main__":

@@ -3075,13 +3075,16 @@ def _restore_agy_after_probe(active_id, active_key, active_aliases, now, live_cl
                 carry_antigravity_account_readings({acct_info["account_key"]: pools}, now=done_now)
             _update_agy_host_telemetry(acct_info, pools, done_now)
         return True, None
-    _ok_id, cur_id = _confirm_active_agy_account_id()
+    confirmed, cur_id = _confirm_active_agy_account_id()
+    # An account that was already unhealthy before the probe is still restored once it is selected again.
+    if confirmed and cur_id == active_id and _clear_agy_rollback_failed(done_now):
+        return True, None
     reason = rb_err or err or "cannot verify restored active account"
     _record_agy_rollback_failed(active_id, active_key, cur_id, reason, done_now)
     return False, reason
 
 
-def _probe_remote_antigravity_accounts(remote, max_age_min, now):
+def _probe_remote_antigravity_accounts(remote, max_age_min, now, live_clock=True):
     """Run non-disruptive `probe-agy` on a remote idle host over SSH and merge fresh pools locally."""
     if _host_state_dir(remote) is None:
         return {"host": remote, "probed": [], "skipped": f"invalid host name: {remote}", "restored": True}
@@ -3105,6 +3108,8 @@ def _probe_remote_antigravity_accounts(remote, max_age_min, now):
         return {"host": remote, "probed": [], "skipped": f"invalid JSON from {remote}", "restored": True}
     if not isinstance(payload, dict):
         return {"host": remote, "probed": [], "skipped": f"invalid reply from {remote}", "restored": True}
+    if live_clock:
+        now = time.time()  # the remote host stamps its readings after the SSH call starts
     to_save = {}
     for item in payload.get("probed") or []:
         if not isinstance(item, dict) or item.get("status") != "ok":
@@ -3123,6 +3128,8 @@ def _probe_remote_antigravity_accounts(remote, max_age_min, now):
                     cleaned[pname] = {**_agy_serialize_reading(r), "source": f"probe:{remote}"}
         if cleaned:
             to_save[akey.strip()] = cleaned
+        else:
+            item.update(status="unread", reason="no usable reading in the reply")
     if to_save:
         carry_antigravity_account_readings(to_save, now=now)
     return payload
@@ -3137,7 +3144,7 @@ def probe_stale_antigravity_accounts(now=None, max_age_min=60.0, host=None, live
     now = time.time() if now is None else now
     remote = remote_host(host) if host else None
     if remote:
-        return _probe_remote_antigravity_accounts(remote, max_age_min, now)
+        return _probe_remote_antigravity_accounts(remote, max_age_min, now, live_clock=live_clock)
     accts = orca_antigravity_accounts(now=now)
     if not accts or not accts.get("active_in_saved") or len(accts.get("accounts") or []) < 2:
         return {"host": this_host(), "probed": [], "skipped": "fewer than 2 saved accounts", "restored": True}
@@ -3162,6 +3169,7 @@ def probe_stale_antigravity_accounts(now=None, max_age_min=60.0, host=None, live
         sw_state = _load_agy_switch_state(now)
         if sw_state.get("rollback_failed") or sw_state.get("pending_switch"):
             return {"host": this_host(), "probed": [], "skipped": "switch recovery pending", "restored": True}
+        ACTIVE_WORKERS.clear()  # the list read before the lock may miss a worker that started since
         live_again = live_workers("antigravity")
         if live_again is None or len(live_again) > 0:
             return {"host": this_host(), "probed": [], "skipped": "active antigravity workers running", "restored": True}

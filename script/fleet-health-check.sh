@@ -3680,11 +3680,20 @@ def probe_stale_secondary_agy_accounts(hosts, max_age_min=60):
         if not is_local(h):
             args += ["--host", h]
         out, rc = run_helper(gate, args, 25)
-        if rc != 0 or not out:
-            continue
         try:
-            reply = json.loads(out)
+            reply = json.loads(out or "")
         except ValueError:
+            continue
+        if isinstance(reply, dict) and reply.get("restored") is False:
+            # Stop here: a shared account error would block the next host too.
+            row = next(r for r in hosts if r["host"] == h)
+            row["checks"].append({
+                "name": "agy_probe", "level": "P2",
+                "detail": "the original Antigravity account was not restored after a quota probe; "
+                          "Antigravity starts are blocked until it is selected again",
+            })
+            break
+        if rc != 0:
             continue
         for item in (reply.get("probed") if isinstance(reply, dict) else None) or []:
             if isinstance(item, dict) and item.get("status") == "ok" and isinstance(item.get("account_key"), str):
