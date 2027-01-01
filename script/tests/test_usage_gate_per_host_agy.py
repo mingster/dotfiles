@@ -827,6 +827,13 @@ class MultiAccountAgyUsageGateTest(unittest.TestCase):
             "USAGE_GATE_NO_SWITCH": "0",
         }
 
+    def _usage_tsv(self, gemini_wk=70, claude_wk=80, reset_iso=None):
+        r = reset_iso or self.fut_iso
+        return (
+            f"Gemini Models\tWeekly Limit Remaining\t{gemini_wk}%\t{r}\n"
+            f"Claude and GPT models\tWeekly Limit Remaining\t{claude_wk}%\t{r}\n"
+        )
+
     def _orca_agy_result(self, active_id="agy-a", accounts=None, inactive_reads=None):
         if accounts is None:
             accounts = [
@@ -867,16 +874,14 @@ class MultiAccountAgyUsageGateTest(unittest.TestCase):
                 select_calls.append(target)
                 active[0] = target
                 return mock.Mock(returncode=0, stdout="")
-            if args[:1] == ["bash"] and args[1].endswith("host-telemetry.sh"):
-                out_path = args[args.index("--out") + 1]
-                _write_json(out_path, _agy_doc(
-                    self.now, self.fut_iso, gemini_wk=70, claude_wk=80,
-                    account_email="acct-b@example.test", account_subject=None,
-                ))
-                return mock.Mock(returncode=0, stdout="")
+            if args[1:] == ["login", "--status"]:
+                return mock.Mock(returncode=0, stdout="Signed in as acct-b@example.test (Google OAuth).\n", stderr="")
+            if args[1:] == ["usage"]:
+                return mock.Mock(returncode=0, stdout=self._usage_tsv(gemini_wk=70, claude_wk=80), stderr="")
             raise AssertionError(f"unexpected subprocess: {args}")
 
         with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "_agy_cli_bin", return_value="/fake/agy"), \
                 mock.patch.object(ug, "live_workers", return_value=[]), \
                 mock.patch.object(ug.subprocess, "run", side_effect=fake_subproc), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -930,16 +935,14 @@ class MultiAccountAgyUsageGateTest(unittest.TestCase):
                 active[0] = args[6]
                 select_calls.append(args[6])
                 return mock.Mock(returncode=0, stdout="")
-            if args[:1] == ["bash"] and args[1].endswith("host-telemetry.sh"):
-                out_path = args[args.index("--out") + 1]
-                _write_json(out_path, _agy_doc(
-                    self.now, self.fut_iso, gemini_wk=60,
-                    account_email="acct-b@example.test", account_subject=None,
-                ))
-                return mock.Mock(returncode=0, stdout="")
+            if args[1:] == ["login", "--status"]:
+                return mock.Mock(returncode=0, stdout="Signed in as acct-b@example.test (Google OAuth).\n", stderr="")
+            if args[1:] == ["usage"]:
+                return mock.Mock(returncode=0, stdout=self._usage_tsv(gemini_wk=60, claude_wk=70), stderr="")
             raise AssertionError(f"unexpected subprocess: {args}")
 
         with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "_agy_cli_bin", return_value="/fake/agy"), \
                 mock.patch.object(ug, "live_workers", return_value=[]), \
                 mock.patch.object(ug.subprocess, "run", side_effect=fake_subproc), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -990,17 +993,13 @@ class MultiAccountAgyUsageGateTest(unittest.TestCase):
             if args[:5] == ["orca", "account", "select", "--agent", "antigravity"]:
                 select_calls.append(args[6])
                 return mock.Mock(returncode=0, stdout="")
-            if args[:1] == ["bash"] and args[1].endswith("host-telemetry.sh"):
-                # Expired token on target account -> telemetry reports signed_in=False.
-                out_path = args[args.index("--out") + 1]
-                _write_json(out_path, _agy_doc(
-                    self.now, self.fut_iso, signed_in=False,
-                    account_email="acct-b@example.test", account_subject=None,
-                ))
-                return mock.Mock(returncode=0, stdout="")
+            if args[1:] == ["login", "--status"]:
+                # Expired token on target account -> agy login --status reports not signed in.
+                return mock.Mock(returncode=1, stdout="Not signed in.\n", stderr="")
             raise AssertionError(f"unexpected subprocess: {args}")
 
         with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "_agy_cli_bin", return_value="/fake/agy"), \
                 mock.patch.object(ug, "live_workers", return_value=[]), \
                 mock.patch.object(ug.subprocess, "run", side_effect=fake_subproc), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -1057,22 +1056,23 @@ class MultiAccountAgyUsageGateTest(unittest.TestCase):
         ))
         select_calls = []
 
+        active = ["agy-a"]
+
         def fake_subproc(args, **kwargs):
             if args[:3] == ["orca", "account", "list"]:
-                return mock.Mock(returncode=0, stdout=json.dumps({"result": self._orca_agy_result(active_id="agy-a")}))
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": self._orca_agy_result(active_id=active[0])}))
             if args[:5] == ["orca", "account", "select", "--agent", "antigravity"]:
+                active[0] = args[6]
                 select_calls.append(args[6])
                 return mock.Mock(returncode=0, stdout="")
-            if args[:1] == ["bash"] and args[1].endswith("host-telemetry.sh"):
-                out_path = args[args.index("--out") + 1]
-                _write_json(out_path, _agy_doc(
-                    self.now, self.fut_iso, gemini_wk=35,
-                    account_email="acct-b@example.test", account_subject=None,
-                ))
-                return mock.Mock(returncode=0, stdout="")
+            if args[1:] == ["login", "--status"]:
+                return mock.Mock(returncode=0, stdout="Signed in as acct-b@example.test.\n", stderr="")
+            if args[1:] == ["usage"]:
+                return mock.Mock(returncode=0, stdout=self._usage_tsv(gemini_wk=35, claude_wk=50), stderr="")
             raise AssertionError(f"unexpected subprocess: {args}")
 
         with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "_agy_cli_bin", return_value="/fake/agy"), \
                 mock.patch.object(ug, "live_workers", return_value=[]), \
                 mock.patch.object(ug.subprocess, "run", side_effect=fake_subproc), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -1160,6 +1160,196 @@ class MultiAccountAgyUsageGateTest(unittest.TestCase):
         self.assertTrue(picked["ok"], picked)
         self.assertEqual(picked["host"], "hostb")
         self.assertEqual(picked.get("account_key"), "acct-b@example.test")
+
+    def test_failed_rollback_logs_failure_and_persists_state_without_lying(self):
+        _write_json(self.local_tele, _agy_doc(
+            self.now, self.fut_iso, gemini_wk=0,
+            account_email="acct-a@example.test", account_subject="sub-a",
+        ))
+        _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json", _agy_doc(
+            self.now, self.fut_iso, gemini_wk=80,
+            account_email="acct-b@example.test", account_subject=None,
+        ))
+
+        def fake_subproc(args, **kwargs):
+            if args[:3] == ["orca", "account", "list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": self._orca_agy_result(active_id="agy-a")}))
+            if args[:5] == ["orca", "account", "select", "--agent", "antigravity"]:
+                if args[6] == "agy-b":
+                    return mock.Mock(returncode=0, stdout="")
+                # Rollback to agy-a fails!
+                return mock.Mock(returncode=1, stdout="", stderr="orca busy")
+            if args[1:] == ["login", "--status"]:
+                return mock.Mock(returncode=1, stdout="Not signed in.\n", stderr="")
+            raise AssertionError(f"unexpected subprocess: {args}")
+
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "_agy_cli_bin", return_value="/fake/agy"), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_subproc), \
+                contextlib.redirect_stderr(err):
+            res = ug.maybe_switch_antigravity_account("gemini-pro", ceiling=90.0, now=self.now)
+
+        self.assertIsNone(res)
+        self.assertIn("FAILED", err.getvalue())
+        self.assertNotIn("rolled back to", err.getvalue())
+        st = ug._load_agy_switch_state(now=self.now)
+        self.assertIsNotNone(st["rollback_failed"])
+        self.assertIsNotNone(st["pending_switch"])
+        self.assertIn("acct-b@example.test", st["auth_broken"])
+
+    def test_select_timeout_triggers_rollback_and_marks_target_broken(self):
+        _write_json(self.local_tele, _agy_doc(
+            self.now, self.fut_iso, gemini_wk=0,
+            account_email="acct-a@example.test", account_subject="sub-a",
+        ))
+        _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json", _agy_doc(
+            self.now, self.fut_iso, gemini_wk=80,
+            account_email="acct-b@example.test", account_subject=None,
+        ))
+        select_calls = []
+
+        def fake_subproc(args, **kwargs):
+            if args[:3] == ["orca", "account", "list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": self._orca_agy_result(active_id="agy-a")}))
+            if args[:5] == ["orca", "account", "select", "--agent", "antigravity"]:
+                select_calls.append(args[6])
+                if args[6] == "agy-b":
+                    raise subprocess.TimeoutExpired(args, timeout=4)
+                return mock.Mock(returncode=0, stdout="")
+            raise AssertionError(f"unexpected subprocess: {args}")
+
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_subproc), \
+                contextlib.redirect_stderr(io.StringIO()):
+            res = ug.maybe_switch_antigravity_account("gemini-pro", ceiling=90.0, now=self.now)
+
+        self.assertIsNone(res)
+        self.assertEqual(select_calls, ["agy-b", "agy-a"])
+        st = ug._load_agy_switch_state(now=self.now)
+        self.assertIn("acct-b@example.test", st["auth_broken"])
+        self.assertIsNone(st["pending_switch"])
+
+    def test_newer_peer_quota_never_clears_local_auth_broken_mark(self):
+        # Local switch to Account B failed at self.now; peer hostb later publishes a fresh reading at self.now + 120.
+        st = ug._load_agy_switch_state(now=self.now)
+        st["auth_broken"]["acct-b@example.test"] = {
+            "at": self.now,
+            "until": self.now + 1800,
+            "reason": "local token expired",
+        }
+        ug._save_agy_switch_state(st)
+        later = self.now + 120
+        _write_json(self.local_tele, _agy_doc(
+            later, self.fut_iso, gemini_wk=0,
+            account_email="acct-a@example.test", account_subject="sub-a",
+        ))
+        _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json", _agy_doc(
+            later, self.fut_iso, gemini_wk=80,
+            account_email="acct-b@example.test", account_subject=None,
+        ))
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "_orca_list", return_value=self._orca_agy_result(active_id="agy-a")):
+            accts = ug.orca_antigravity_accounts(now=later, pool="gemini-pro")
+        self.assertIn("acct-b@example.test", accts["auth_broken"])
+        self.assertIn("acct-b@example.test", accts["unread"])
+
+        # Only a newer LOCAL host-telemetry.json signed-in reading for Account B clears its local auth_broken mark.
+        _write_json(self.local_tele, _agy_doc(
+            later + 60, self.fut_iso, gemini_wk=80,
+            account_email="acct-b@example.test", account_subject=None,
+        ))
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "_orca_list", return_value=self._orca_agy_result(active_id="agy-b")):
+            accts_recovered = ug.orca_antigravity_accounts(now=later + 60, pool="gemini-pro")
+        self.assertNotIn("acct-b@example.test", accts_recovered["auth_broken"])
+
+    def test_interrupted_pending_switch_recovers_and_rolls_back_on_next_call(self):
+        st = ug._load_agy_switch_state(now=self.now)
+        st["pending_switch"] = {
+            "from_id": "agy-a", "from_key": "sub-a",
+            "to_id": "agy-b", "to_key": "acct-b@example.test",
+            "started_at": self.now - 30,
+        }
+        ug._save_agy_switch_state(st)
+        _write_json(self.local_tele, _agy_doc(
+            self.now, self.fut_iso, gemini_wk=0,
+            account_email="acct-a@example.test", account_subject="sub-a",
+        ))
+        active = ["agy-b"]  # Simulates parent kill after select switched to agy-b.
+        select_calls = []
+
+        def fake_subproc(args, **kwargs):
+            if args[:3] == ["orca", "account", "list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": self._orca_agy_result(active_id=active[0])}))
+            if args[:5] == ["orca", "account", "select", "--agent", "antigravity"]:
+                select_calls.append(args[6])
+                active[0] = args[6]
+                return mock.Mock(returncode=0, stdout="")
+            raise AssertionError(f"unexpected subprocess: {args}")
+
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_subproc), \
+                contextlib.redirect_stderr(io.StringIO()):
+            ug.maybe_switch_antigravity_account("gemini-pro", ceiling=90.0, now=self.now)
+
+        self.assertEqual(select_calls, ["agy-a"])
+        recovered_st = ug._load_agy_switch_state(now=self.now)
+        self.assertIsNone(recovered_st["pending_switch"])
+        self.assertIn("acct-b@example.test", recovered_st["auth_broken"])
+
+    def test_moving_clock_during_slow_orca_calls_does_not_reject_healthy_switch(self):
+        # Simulate live clock advancing +8s (>5s MAX_AGE future skew) between start and verify completion.
+        t_start = 1_800_000_000.0
+        fut_iso = _iso(t_start + 3 * 86400)
+        _write_json(self.local_tele, _agy_doc(
+            t_start, fut_iso, gemini_wk=0,
+            account_email="acct-a@example.test", account_subject="sub-a",
+        ))
+        _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json", _agy_doc(
+            t_start, fut_iso, gemini_wk=70,
+            account_email="acct-b@example.test", account_subject=None,
+        ))
+        clock = [t_start]
+        active = ["agy-a"]
+
+        def fake_time():
+            return clock[0]
+
+        def fake_subproc(args, **kwargs):
+            if args[:3] == ["orca", "account", "list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": self._orca_agy_result(active_id=active[0])}))
+            if args[:5] == ["orca", "account", "select", "--agent", "antigravity"]:
+                active[0] = args[6]
+                clock[0] += 8.0  # 8 seconds elapse during Orca select!
+                return mock.Mock(returncode=0, stdout="")
+            if args[1:] == ["login", "--status"]:
+                return mock.Mock(returncode=0, stdout="Signed in as acct-b@example.test.\n", stderr="")
+            if args[1:] == ["usage"]:
+                return mock.Mock(returncode=0, stdout=self._usage_tsv(gemini_wk=70, claude_wk=80, reset_iso=fut_iso), stderr="")
+            raise AssertionError(f"unexpected subprocess: {args}")
+
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug.time, "time", side_effect=fake_time), \
+                mock.patch.object(ug, "_agy_cli_bin", return_value="/fake/agy"), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_subproc), \
+                contextlib.redirect_stderr(io.StringIO()):
+            res = ug.run("antigravity", None, 90.0, now=None, model="gemini-4-neon-high")
+
+        self.assertEqual(res["verdict"], "allowed")
+        self.assertTrue(res.get("switched_account"))
+        self.assertEqual(res["account_key"], "acct-b@example.test")
+        # Worst-case total budget stays strictly under 25s usage-gate-hook timeout.
+        worst_case = (
+            ug.AGY_SELECT_TIMEOUT_SEC * 2
+            + ug.AGY_VERIFY_CMD_TIMEOUT_SEC * 2
+            + ug.AGY_ORCA_VERIFY_TIMEOUT_SEC
+        )
+        self.assertLessEqual(worst_case, 22)
 
 
 if __name__ == "__main__":
