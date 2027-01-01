@@ -235,6 +235,33 @@ class Report(unittest.TestCase):
             out = fw.heavy_job_report({'local_host': 'host-a'}, 1, [], None, lister=lambda _r, _h: None)
         self.assertEqual(out['unread'], ['host-a'])
 
+    def test_zero_cap_remote_host_and_ssh_alias_are_skipped_and_not_unread(self):
+        probed = []
+
+        def fake_lister(_rpc, env):
+            probed.append(env)
+            return [] if not env else None
+
+        cfg = {'local_host': 'host-a', 'host_caps': {'host-a': 4, 'dbbox': 0, 'worker-b': 4}}
+        env_names = {'env-id-db': 'DBBox_SSH', 'env-id-w': 'worker-b'}
+        with patch.object(fw, 'sweep_hosts', return_value=['', 'dbbox', 'dbbox_ssh', 'env-id-db', 'worker-b']):
+            out = fw.heavy_job_report(cfg, 1, [], None, lister=fake_lister, env_names=env_names)
+        self.assertEqual(probed, ['', 'worker-b'])
+        self.assertEqual(out['unread'], ['worker-b'])
+
+    def test_positive_or_unlisted_remote_worker_host_stays_fail_closed_in_unread(self):
+        probed = []
+
+        def fake_lister(_rpc, env):
+            probed.append(env)
+            return [] if not env else None
+
+        cfg = {'local_host': 'host-a', 'host_caps': {'host-a': 4, 'worker-b': 2, 'tunnel-neg': -1}}
+        with patch.object(fw, 'sweep_hosts', return_value=['', 'worker-b', 'unlisted-c', 'tunnel-neg']):
+            out = fw.heavy_job_report(cfg, 1, [], None, lister=fake_lister, env_names={})
+        self.assertEqual(probed, ['', 'worker-b', 'unlisted-c'])
+        self.assertEqual(out['unread'], ['worker-b', 'unlisted-c'])
+
 
 class HeadChecksRunning(unittest.TestCase):
     """#3038: a live run is a _checks-run-<pid>-<rand> directory; a held _checks*.lock is an older runner."""
