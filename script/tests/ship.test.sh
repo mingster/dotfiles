@@ -1031,7 +1031,7 @@ bullet_fence_case() { # <pr> <note count> <name> <verdict body>; one answer shor
   gh pr comment "$n" --repo example/repo \
     --body "Verdict: PASS+NOTES head=$h verifier=ctx_verifier author=ctx_author agent=claude model=opus"$'\n\n'"$4" >/dev/null
   for ((i = 1; i < want; i++)); do answers+="verified safe: answer $i"$'\n'; done
-  gh pr comment "$n" --repo example/repo --body "$answers" >/dev/null
+  [ -z "$answers" ] || gh pr comment "$n" --repo example/repo --body "$answers" >/dev/null
   : > "$MF_GH_LOG"
   run_ship --repo example/repo --pr "$n"
   if [ "$SHIP_RC" -ne 0 ] && grep -Fq "PASS+NOTES has $want note(s), only $((want - 1)) addressed" <<<"$SHIP_OUT" && ! grep -q "pr merge" "$MF_GH_LOG"; then
