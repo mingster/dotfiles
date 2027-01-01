@@ -2061,6 +2061,71 @@ said "com.dotfiles.fleet-health-medium: exit 2"
 said "com.dotfiles.fleet-health-deep: signal Terminated: 15"
 no_agent_mutate lafh_p2
 
+# --- Issue #3449: preserve Antigravity account identity in antigravity-quota.json and warn P2 on missing saved account.
+ug_state_3449="$tmp/ug-state-3449"
+rm -rf "$ug_state_3449"
+for h in agyacct_full agyacct_miss; do healthy "$h"; done
+python3 - "$FAKE_HOSTS/agyacct_full/.local/state/agent-team/host-telemetry.json" \
+          "$FAKE_HOSTS/agyacct_miss/.local/state/agent-team/host-telemetry.json" <<'PY'
+import json, os, sys, time
+from datetime import datetime, timezone
+ts = int(time.time() - 30)
+iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+fut = datetime.fromtimestamp(ts + 3 * 86400, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+base = {
+    "schema": 1,
+    "generated_at": iso,
+    "generated_at_epoch": ts,
+    "claude": {"installed": True, "logged_in": True, "auth_method": "claude.ai", "expires_at": None},
+    "orca": {"alive": True, "version": "1.0.0", "checked_at": iso},
+}
+os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)
+os.makedirs(os.path.dirname(sys.argv[2]), exist_ok=True)
+json.dump({
+    **base,
+    "agy": {
+        "installed": True,
+        "signed_in": True,
+        "account_email": "alpha@example.test",
+        "account_subject": "sub-alpha-3449",
+        "account_key": "sub-alpha-3449",
+        "saved_account_hashes": ["111111111111", "222222222222"],
+        "pools": {"gemini-pro": {"weekly_remaining_pct": 85, "weekly_resets_at": fut}},
+        "usage_ok": True,
+    },
+}, open(sys.argv[1], "w"))
+json.dump({
+    **base,
+    "agy": {
+        "installed": True,
+        "signed_in": True,
+        "account_email": "beta@example.test",
+        "account_subject": None,
+        "account_key": "beta@example.test",
+        "saved_account_hashes": ["111111111111"],
+        "pools": {"gemini-pro": {"weekly_remaining_pct": 70, "weekly_resets_at": fut}},
+        "usage_ok": True,
+    },
+}, open(sys.argv[2], "w"))
+PY
+USAGE_GATE_STATE="$ug_state_3449" FLEET_HEALTH_HOSTS="agyacct_full agyacct_miss" run
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3449 agy_accounts P2 warning should exit 0, got $rc"; }
+alerts | grep -Fxq "P2 agyacct_miss agy_accounts" || { alerts >&2; fail "3449 missing saved agy account did not raise P2"; }
+! alerts | grep -Fq "agyacct_full agy_accounts" || { alerts >&2; fail "3449 host with all saved agy accounts raised alert"; }
+! grep -rqE "alpha@example\.test|beta@example\.test" "$tmp/stdout" "$tmp/stderr" "$tmp/out" || fail "3449 raw agy email leaked into reports"
+python3 - "$ug_state_3449/hosts/agyacct_full/antigravity-quota.json" \
+          "$ug_state_3449/hosts/agyacct_miss/antigravity-quota.json" <<'PY' || fail "3449 antigravity-quota.json identity fields mismatch"
+import json, sys
+full = json.load(open(sys.argv[1]))["agy"]
+miss = json.load(open(sys.argv[2]))["agy"]
+assert full["account_email"] == "alpha@example.test", full
+assert full["account_subject"] == "sub-alpha-3449", full
+assert full["account_key"] == "sub-alpha-3449", full
+assert miss["account_email"] == "beta@example.test", miss
+assert miss["account_subject"] is None, miss
+assert miss["account_key"] == "beta@example.test", miss
+PY
+
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
   [ "$rc" = 2 ] || fail "$1 exits $rc, expected 2"

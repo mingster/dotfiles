@@ -769,8 +769,13 @@ def antigravity_gate_status(environment: str | None, model: str | None = None) -
         cmd += ['--model', model]
     if environment:
         cmd += ['--host', environment]
+    # Probe each host's currently active account without triggering a local account switch during placement,
+    # so hosts already on a healthy Antigravity account are preferred ahead of switching an idle host.
+    probe_env = {**os.environ, 'USAGE_GATE_NO_SWITCH': '1'}
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=GATE_CHECK_TIMEOUT, check=False)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=GATE_CHECK_TIMEOUT, check=False, env=probe_env,
+        )
     except (subprocess.TimeoutExpired, OSError):
         return 'unknown', None, False
     verdict = {0: 'allowed', 3: 'blocked', 4: 'unknown'}.get(proc.returncode)
@@ -1386,7 +1391,16 @@ def _pick_host(
                 )[0]
                 candidates = [best]
             else:
-                print('worker-placement: no eligible host passes the antigravity usage gate; placing by load', file=sys.stderr)
+                idle_candidates = [c for c in candidates if c[7] == 0]
+                if idle_candidates:
+                    print(
+                        'worker-placement: no eligible host is already on a healthy antigravity account; '
+                        'preferring idle host for safe account switch',
+                        file=sys.stderr,
+                    )
+                    candidates = idle_candidates
+                else:
+                    print('worker-placement: no eligible host passes the antigravity usage gate; placing by load', file=sys.stderr)
     if weight_heavy and any(c[9] >= BIG_HOST_CORES for c in candidates):
         # #2671: a heavy job leaves small hosts to light work while a big host has room.
         candidates = [c for c in candidates if not c[0]]

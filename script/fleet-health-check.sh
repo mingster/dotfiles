@@ -865,6 +865,9 @@ from datetime import datetime
 MAX_AGE = 15 * 60
 FUTURE_SKEW = 60
 SAFE_METHOD_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+SAFE_SUBJECT_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
+SAFE_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}$")
+SAFE_HASH_RE = re.compile(r"^[0-9a-f]{8,64}$")
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
 
 def parse_epoch(raw):
@@ -910,6 +913,24 @@ try:
     if isinstance(expires, str) and ISO_RE.match(expires.strip()):
         print(f"telemetry_claude_expires {expires.strip()}")
     print(f"telemetry_agy {tri(agy.get('signed_in'))}")
+    raw_email = agy.get("account_email")
+    if isinstance(raw_email, str):
+        em = raw_email.strip().lower()
+        if em and SAFE_EMAIL_RE.match(em) and "." in em.split("@", 1)[1]:
+            print(f"telemetry_agy_account_email {em}")
+    raw_sub = agy.get("account_subject")
+    if isinstance(raw_sub, str):
+        sub = raw_sub.strip()
+        if sub and SAFE_SUBJECT_RE.match(sub):
+            print(f"telemetry_agy_account_subject {sub}")
+    saved_hashes = agy.get("saved_account_hashes")
+    if isinstance(saved_hashes, list):
+        print("telemetry_agy_accounts_reported 1")
+        for item in saved_hashes:
+            if isinstance(item, str):
+                tok = item.strip().lower()
+                if SAFE_HASH_RE.match(tok):
+                    print(f"telemetry_agy_saved_account {tok}")
     pools = agy.get("pools") if isinstance(agy.get("pools"), dict) else {}
     for pname, entry in sorted(pools.items()):
         if not isinstance(entry, dict):
@@ -1533,6 +1554,11 @@ def publish_agy_quota(host, got):
         return False
     t_agy = (got.get("telemetry_agy") or ["unknown"])[0]
     signed_in = True if t_agy == "in" else False if t_agy == "out" else None
+    raw_email = (got.get("telemetry_agy_account_email") or [""])[0].strip().lower()
+    account_email = raw_email if raw_email and "@" in raw_email else None
+    raw_sub = (got.get("telemetry_agy_account_subject") or [""])[0].strip()
+    account_subject = raw_sub or None
+    account_key = account_subject or account_email
     pools = {}
     for raw in got.get("agy_pool", []):
         pieces = raw.split("|", 3)
@@ -1561,12 +1587,17 @@ def publish_agy_quota(host, got):
     iso = datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
     if len(iso) >= 5 and iso[-5] in ("+", "-") and ":" not in iso[-5:]:
         iso = f"{iso[:-2]}:{iso[-2:]}"
+    agy_payload = {"signed_in": signed_in, "pools": pools}
+    if account_email is not None or account_subject is not None:
+        agy_payload["account_email"] = account_email
+        agy_payload["account_subject"] = account_subject
+        agy_payload["account_key"] = account_key
     payload = {
         "schema": 1,
         "host": host,
         "generated_at": iso,
         "generated_at_epoch": ts,
-        "agy": {"signed_in": signed_in, "pools": pools},
+        "agy": agy_payload,
     }
     try:
         os.makedirs(dest_dir, exist_ok=True)
@@ -2506,6 +2537,8 @@ def check_all(host):
         rows.append(("ssh", "P0", f"unreachable: {problem}"))
     elif TIER == "fast":
         publish_agy_quota(host, got)
+        if got.get("telemetry_agy_accounts_reported") == ["1"] or got.get("telemetry_agy_saved_account"):
+            facts["agy_saved_accounts"] = sorted(set(got.get("telemetry_agy_saved_account", [])))
         AGY_SYNC[host] = ((got.get("telemetry_status") or ["missing"])[0], (got.get("telemetry_agy") or ["unknown"])[0])
         rows.append(("ssh", "ok", "reachable"))
         rows += [r for r in check_resources(got, facts, host) if r[0] == "disk"]
@@ -2524,6 +2557,8 @@ def check_all(host):
         rows.append(("repo_hygiene", *check_repo_hygiene(got, facts)))
     else:
         publish_agy_quota(host, got)
+        if got.get("telemetry_agy_accounts_reported") == ["1"] or got.get("telemetry_agy_saved_account"):
+            facts["agy_saved_accounts"] = sorted(set(got.get("telemetry_agy_saved_account", [])))
         rows.append(("ssh", "ok", "reachable"))
         rows += check_resources(got, facts, host)
         rows.append(("wrap_up", *check_wrap_up(got, facts)))
@@ -3203,6 +3238,35 @@ RECOVERABLE = {}  # host: what recoverable() found in its last check
 AGY_SYNC = {}  # host: (telemetry_status, telemetry_agy) from Tier 1 fast checks
 REPORT_BASE = "fleet-health-daily" if TIER == "deep" else f"fleet-health-{TIER}"
 
+def check_fleet_agy_accounts(hosts):
+    """Emit a low-noise P2 warning when a host is missing a saved Antigravity account present on other hosts."""
+    reporting = [
+        h for h in hosts
+        if h.get("reachable") and isinstance(h.get("facts"), dict) and "agy_saved_accounts" in h["facts"]
+    ]
+    if len(reporting) < 2:
+        return
+    fleet_union = set().union(*(h["facts"]["agy_saved_accounts"] for h in reporting))
+    if len(fleet_union) < 2:
+        return
+    for h in reporting:
+        have = set(h["facts"]["agy_saved_accounts"])
+        missing = sorted(fleet_union - have)
+        if missing:
+            noun = "account" if len(missing) == 1 else "accounts"
+            detail = (
+                f"missing {len(missing)} saved Antigravity {noun} present on other fleet hosts "
+                f"({', '.join(missing)}; sign in via Orca Settings)"
+            )
+            h["checks"].append({"name": "agy_accounts", "level": "P2", "detail": clean(detail)})
+        else:
+            h["checks"].append({
+                "name": "agy_accounts",
+                "level": "ok",
+                "detail": f"all {len(fleet_union)} fleet Antigravity accounts saved",
+            })
+
+
 with ThreadPoolExecutor(max_workers=len(HOSTS)) as pool:
     hosts = list(pool.map(check_all, HOSTS))
     if TIER == "fast":
@@ -3226,6 +3290,8 @@ with ThreadPoolExecutor(max_workers=len(HOSTS)) as pool:
             hosts = [again.get(h["host"], h) for h in hosts]
             confirm(heals, again)
         escalate_dirty_main_after_repair(hosts, heals)
+
+check_fleet_agy_accounts(hosts)
 
 cur_ts = now_epoch()
 cur_iso = ha.now_iso(cur_ts)
