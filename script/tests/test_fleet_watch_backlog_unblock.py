@@ -254,6 +254,54 @@ class UxSalesUnblockTrigger(unittest.TestCase):
         self.assertNotIn('#304', ux1[0])
         self.assertNotIn((REPO, 304), fetched_for)
 
+    def test_unread_comments_from_failed_fetch_or_limit_are_left_out_of_unblock_notice(self):
+        ready_rows = [make_ready(1)]
+
+        # 1) Failed comment read (fetch_comments returns None) leaves role:ux issue out of unblock-ux-sales.
+        state_fail = {'issue_scan_backlog_sweep_at': NOW}
+        open_fail = [
+            make_open(310, ('needs-triage', 'role:ux', 'P1'), '## Problem\nModal whose UI-MOCKUP: PASS is in comments.'),
+            make_open(311, ('needs-triage', 'role:ux', 'P1'), '## Problem\nDrawer really waiting on mockup.'),
+        ]
+
+        def flaky_fetch(_repo, number):
+            if number == 310:
+                return None
+            return []
+
+        n_fail, _b_fail = run_scan(ready_rows, open_fail, state_fail, now=NOW, fetch_comments=flaky_fetch)
+        ux_fail = notices_with_prefix(n_fail, 'unblock-ux-sales:')
+        self.assertEqual(len(ux_fail), 1, n_fail)
+        self.assertIn('#311', ux_fail[0])
+        self.assertNotIn('#310', ux_fail[0])
+
+        # Only unreadable row -> no unblock-ux-sales notice emitted at all.
+        state_only_fail = {'issue_scan_backlog_sweep_at': NOW}
+        n_only, _b_only = run_scan(
+            ready_rows, [open_fail[0]], state_only_fail, now=NOW, fetch_comments=lambda _r, _n: None,
+        )
+        self.assertEqual(notices_with_prefix(n_only, 'unblock-ux-sales:'), [], n_only)
+
+        # 2) Rows past UX_SALES_COMMENT_FETCH_LIMIT have unread comments and are left out of unblock-ux-sales.
+        limit = fw.UX_SALES_COMMENT_FETCH_LIMIT
+        state_cap = {'issue_scan_backlog_sweep_at': NOW}
+        open_many = [
+            make_open(400 + i, ('needs-triage', 'P1'), '## Problem\nPlain triage #%d.' % i)
+            for i in range(limit)
+        ] + [
+            make_open(500, ('needs-triage', 'role:ux', 'P2'), '## Problem\nCard past fetch limit with PASS in comments.'),
+        ]
+        fetched = []
+
+        def capped_fetch(_repo, number):
+            fetched.append(number)
+            return [{'body': 'UI-MOCKUP: PASS'}] if number == 500 else []
+
+        n_cap, _b_cap = run_scan(ready_rows, open_many, state_cap, now=NOW, fetch_comments=capped_fetch)
+        self.assertEqual(len(fetched), limit)
+        self.assertNotIn(500, fetched)
+        self.assertEqual(notices_with_prefix(n_cap, 'unblock-ux-sales:'), [], n_cap)
+
 
 class NegativePaths(unittest.TestCase):
     def setUp(self):

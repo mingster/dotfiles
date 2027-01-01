@@ -350,6 +350,57 @@ class TransientOverlapAutoUnpark(unittest.TestCase):
             self.assertEqual(len(starts), 1)
             self.assertIn('issue_start=5', bits)
 
+    def test_overlap_check_could_not_run_retries_without_parking_while_true_overlap_holds(self):
+        err_msg = 'worker-startup: refused: overlap check for acme/app#1 could not run (exit 2); fix the check, or pass --allow-overlap REASON'
+        self.assertTrue(fw.transient_overlap_refusal(err_msg))
+        self.assertTrue(fw.start_gate_refusal(err_msg))
+
+        # park_failure does not park it, and park_is_active auto-unparks an older parked entry.
+        st_park = {}
+        key = fw.park_id('issue', REPO, 1, '2026-12-20T00:00:00Z')
+        self.assertFalse(fw.park_failure(st_park, key, err_msg, {'config_mtime': 10}))
+        self.assertFalse(st_park.get('parked'))
+        st_park = {'parked': {key: {'reason': err_msg, 'config_mtime': 10}}}
+        self.assertFalse(fw.park_is_active(st_park, key, {'config_mtime': 10}))
+        self.assertNotIn(key, st_park['parked'])
+
+        # Issue start refusal from overlap-check error is deferred without parking or overlap_hold, and retries next pass.
+        updated = '2026-12-20T00:00:00Z'
+        with tempfile.TemporaryDirectory() as root:
+            state = {'issue_scan_backlog_sweep_at': 1}
+            edits = []
+            starts1, _s1, _n1, bits1, state = run_scan(
+                root, issues=[issue_row(1, updated)],
+                start_result=fw.BabysitStartResult(1, err_msg), state=state, act_log=edits,
+            )
+            self.assertEqual(len(starts1), 1)
+            self.assertFalse(state.get('parked'), state)
+            self.assertFalse(state.get('issue_scan_overlap'), state)
+            self.assertEqual(edits, [])
+            self.assertTrue(any(b.startswith('issue_start_deferred=1:') for b in bits1), bits1)
+
+            starts2, _s2, _n2, bits2, state = run_scan(
+                root, issues=[issue_row(1, updated)], start_result=0, state=state,
+            )
+            self.assertEqual(len(starts2), 1)
+            self.assertIn('issue_start=1', bits2)
+
+        # True overlap refusal still records issue_scan_overlap hold and does not retry while unchanged.
+        true_overlap = fw.BabysitStartResult(1, 'worker-startup: refused: acme/app#2 overlaps other work in flight')
+        with tempfile.TemporaryDirectory() as root:
+            state = {'issue_scan_backlog_sweep_at': 1}
+            starts1, _s1, _n1, _b1, state = run_scan(
+                root, issues=[issue_row(2, updated)], start_result=true_overlap, state=state,
+            )
+            self.assertEqual(len(starts1), 1)
+            self.assertFalse(state.get('parked'), state)
+            self.assertIn('2', state.get('issue_scan_overlap', {}).get(REPO, {}))
+
+            starts2, _s2, _n2, _b2, state = run_scan(
+                root, issues=[issue_row(2, updated)], start_result=0, state=state,
+            )
+            self.assertEqual(starts2, [])
+
 
 class ClaimedIssueDedup(unittest.TestCase):
     def setUp(self):

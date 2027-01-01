@@ -3648,10 +3648,14 @@ def start_delivered_refusal(reason):
     return 'delivered by merged PR %s' % ' '.join(re.findall(r'#\d+', match.group(1)))
 
 
+_OVERLAP_CHECK_ERROR_RE = re.compile(r'overlap check for .+ could not run\b')
+
+
 def transient_overlap_refusal(reason):
-    """True when a start refusal is transient overlap or live-worker contention (#2742)."""
+    """True when a start refusal is transient overlap, overlap-check error, or live-worker contention (#2742, #3533)."""
     text = str(reason or '').lower()
-    return 'overlaps other work in flight' in text or 'already has live' in text
+    return ('overlaps other work in flight' in text or 'already has live' in text
+            or bool(_OVERLAP_CHECK_ERROR_RE.search(text)))
 
 
 def start_gate_refusal(reason):
@@ -9212,6 +9216,7 @@ def backlog_unblock_notices(
         triage_rows.sort(key=lambda r: (_issue_priority_rank(r), int(r['number'])))
         ux_sales_rows = []
         comment_fetches = 0
+        comments_incomplete = False
         for row in triage_rows:
             if isinstance(row.get('comments'), list):
                 comments = row['comments']
@@ -9220,13 +9225,19 @@ def backlog_unblock_notices(
                 _b_pass, b_ux_ok, b_sales_ok, _b_ux_sig, _b_sales_sig = _scan_ux_sales_texts([str(row.get('body') or '')])
                 if 'role:ux' not in labels and b_ux_ok and b_sales_ok:
                     comments = []
-                elif (fetch_comments is not None and comment_fetches < UX_SALES_COMMENT_FETCH_LIMIT
+                elif fetch_comments is None:
+                    comments = []
+                elif (comment_fetches < UX_SALES_COMMENT_FETCH_LIMIT
                       and not deadline_hit(log_bits, 'issue_scan_deadline')):
                     comment_fetches += 1
                     fetched = fetch_comments(repo, int(row['number']))
-                    comments = fetched if isinstance(fetched, list) else []
+                    if not isinstance(fetched, list):
+                        comments_incomplete = True
+                        continue
+                    comments = fetched
                 else:
-                    comments = []
+                    comments_incomplete = True
+                    continue
             if issue_waiting_on_ux_or_sales(row, comments):
                 ux_sales_rows.append(row)
         ux_sales_rows.sort(key=lambda r: (_issue_priority_rank(r), int(r['number'])))
@@ -9244,7 +9255,7 @@ def backlog_unblock_notices(
                 notices.append(Relisted(line, 'unblock_ux_sales|%s' % repo))
                 if log_bits is not None:
                     log_bits.append('unblock_ux_sales=%s:%d' % (repo, len(ux_sales_rows)))
-        else:
+        elif not comments_incomplete:
             _clear_reminded_repo(state, 'ux_sales_unblock_reminded', repo)
     return notices
 
@@ -11811,6 +11822,8 @@ def overlap_hold(state, repo, row, pr_rows):
     entry = book.get(str(row['number']))
     if not entry:
         return False
+    if pr_rows is None:
+        return True
     if entry.get('fp') != overlap_fingerprint(row, pr_rows) or entry.get('passes', 0) >= OVERLAP_HOLD_PASSES:
         book.pop(str(row['number']), None)
         return False
@@ -21459,8 +21472,9 @@ def free_slots_line(config, workers, log_bits, host_loads=None):
     A host that admits nothing has no free slot, and a scan that could start nothing prints no line."""
     loads = pass_host_loads(host_loads)
     order = work_order_settings(config, host_loads=loads, workers=workers)
-    if order is None or any(bit.startswith(('issue_scan_off', 'issue_scan_inventory_failed', 'issue_scan_gate='))
-                            for bit in log_bits):
+    if order is None or any(bit.startswith((
+        'issue_scan_off', 'issue_scan_inventory_failed', 'issue_scan_gate=', 'issue_scan_wip_all_full',
+    )) for bit in log_bits):
         return None
     free = {}
     for host in config.get('host_caps') or {}:
@@ -23514,7 +23528,7 @@ def _issue_scan_pass(
             for issue_row in rows
         )
     if pr_fetch is None:
-        pr_fetch = fetch_prs
+        pr_fetch = fetch_open_prs
     pr_repos = scan.get('pr_repos') or repos
     needs_elon = (config.get('worker_stall') or {}).get('needs_elon_label', 'needs-elon')
     needs_redesign = (config.get('worker_stall') or {}).get('needs_redesign_label', 'needs-redesign')
@@ -24379,6 +24393,9 @@ def _issue_scan_pass(
         if listed[repo] is None:
             log_bits.append('issue_scan_pr_list_failed=%s' % repo)
             supply_read_failed_repos.append('%s (prs)' % repo)
+    for repo in pr_repos:
+        if repo in listed and listed[repo] is None and 'issue_scan_pr_list_failed=%s' % repo not in log_bits:
+            log_bits.append('issue_scan_pr_list_failed=%s' % repo)
     supply_by_repo = ready_supply_by_repo(
         ready_rows,
         lambda repo, row: any(issue_open_blockers(row, repo, issue_state, blocker_states)),
@@ -24523,6 +24540,52 @@ def _issue_scan_pass(
             open_rows_by_repo=open_rows_by_repo, log_bits=log_bits, persist_state=persist_state,
         ))
 
+    wip_cap = open_pr_inflight_cap(config)
+    open_pr_counts_by_repo = {}
+    if wip_cap is not None:
+        for wip_repo in repos:
+            if wip_repo in listed:
+                open_pr_counts_by_repo[wip_repo] = count_open_non_draft_prs(
+                    wip_repo, listed[wip_repo], config, merged_prs=merged_this_pass, owner_check=owner_check,
+                )
+
+    def _repo_wip_full(target_repo, waiting_items=()):
+        if wip_cap is None:
+            return False, 0
+        open_cnt = open_pr_counts_by_repo.get(target_repo)
+        if open_cnt is None:
+            return False, 0
+        extra_nums = set()
+        for s_row in started_in_pass.get(target_repo, ()):
+            s_num = s_row.get('number') if isinstance(s_row, dict) else None
+            s_route = issue_scan_route(s_row) if isinstance(s_row, dict) else None
+            if (
+                s_num is not None
+                and (s_route is None or is_builder_scan_role(s_route[0]))
+                and (target_repo, s_num) not in fix_round_prs
+            ):
+                extra_nums.add(int(s_num))
+        for w_item in waiting_items:
+            if w_item.kind != 'issue' or w_item.repo != target_repo or w_item.fix_pr is not None:
+                continue
+            w_route = issue_scan_route(w_item.row)
+            if w_route is None or is_builder_scan_role(w_route[0]):
+                extra_nums.add(int(w_item.row['number']))
+        active_cnt = count_active_repo_builders(
+            target_repo,
+            workers,
+            config=config,
+            single_repo=len(repos) == 1,
+            in_flight_issues=in_flight_issues,
+            extra_issue_numbers=extra_nums,
+        )
+        total_wip = open_cnt + active_cnt
+        return total_wip >= wip_cap, total_wip
+
+    def _note_all_repos_wip_full():
+        if wip_cap is not None and repos and all(_repo_wip_full(r)[0] for r in repos):
+            log_bits.append('issue_scan_wip_all_full')
+
     if refused and not remote_hosts:
         if supply_degraded and 'backlog_sweep_list_failed' not in log_bits:
             log_bits.append('backlog_sweep_list_failed')
@@ -24608,6 +24671,7 @@ def _issue_scan_pass(
     if not candidates and remote_hosts:
         if not try_refill():
             log_bits.append('issue_scan_none')
+        _note_all_repos_wip_full()
         return notices, log_bits
     if not candidates:
         triage_bits, triage_used = ([], 0) if list_failed else issue_scan_try_triage(
@@ -24625,6 +24689,7 @@ def _issue_scan_pass(
         extra_starts += triage_used
         if not try_refill(triage_started=triage_used > 0):
             log_bits.append('issue_scan_none')
+        _note_all_repos_wip_full()
         return notices, log_bits
 
     if pr_drain_bp_reason:
@@ -24651,6 +24716,7 @@ def _issue_scan_pass(
             if (backlog_floor(config) is not None
                     and not any(bit.startswith(('issue_scan_gate=', 'backlog_sweep_gate')) for bit in log_bits)):
                 try_refill()
+            _note_all_repos_wip_full()
             return notices, log_bits
 
     unblock_sources = {}
@@ -25067,47 +25133,6 @@ def _issue_scan_pass(
             batch = retry_batch
 
     queue = list(candidates)
-    wip_cap = open_pr_inflight_cap(config)
-    open_pr_counts_by_repo = {}
-    if wip_cap is not None:
-        for wip_repo in repos:
-            if wip_repo in listed:
-                open_pr_counts_by_repo[wip_repo] = count_open_non_draft_prs(
-                    wip_repo, listed[wip_repo], config, merged_prs=merged_this_pass, owner_check=owner_check,
-                )
-
-    def _repo_wip_full(target_repo):
-        if wip_cap is None:
-            return False, 0
-        open_cnt = open_pr_counts_by_repo.get(target_repo)
-        if open_cnt is None:
-            return False, 0
-        extra_nums = set()
-        for s_row in started_in_pass.get(target_repo, ()):
-            s_num = s_row.get('number') if isinstance(s_row, dict) else None
-            s_route = issue_scan_route(s_row) if isinstance(s_row, dict) else None
-            if (
-                s_num is not None
-                and (s_route is None or is_builder_scan_role(s_route[0]))
-                and (target_repo, s_num) not in fix_round_prs
-            ):
-                extra_nums.add(int(s_num))
-        for w_item in waiting:
-            if w_item.kind != 'issue' or w_item.repo != target_repo or w_item.fix_pr is not None:
-                continue
-            w_route = issue_scan_route(w_item.row)
-            if w_route is None or is_builder_scan_role(w_route[0]):
-                extra_nums.add(int(w_item.row['number']))
-        active_cnt = count_active_repo_builders(
-            target_repo,
-            workers,
-            config=config,
-            single_repo=len(repos) == 1,
-            in_flight_issues=in_flight_issues,
-            extra_issue_numbers=extra_nums,
-        )
-        total_wip = open_cnt + active_cnt
-        return total_wip >= wip_cap, total_wip
 
     stop_all = False
     while queue and not stop_all:
@@ -25190,7 +25215,7 @@ def _issue_scan_pass(
             cand_route = issue_scan_route(row)
             cand_is_builder = cand_route is None or is_builder_scan_role(cand_route[0])
             if cand_is_builder and fix_pr is None and not cand_wip_exempt:
-                wip_full, wip_total = _repo_wip_full(repo)
+                wip_full, wip_total = _repo_wip_full(repo, waiting)
                 if wip_full:
                     log_bits.append('issue_start_wip_cap=%d' % row['number'])
                     note_issue_skip(state, now, repo, row['number'], 'inflight_wip_cap:%d/%d' % (wip_total, wip_cap))
@@ -25416,6 +25441,7 @@ def _issue_scan_pass(
         queue = next_queue
     if not refill_started_in_wave and not any(bit.startswith(('issue_scan_gate=', 'backlog_sweep_gate')) for bit in log_bits):
         try_refill()
+    _note_all_repos_wip_full()
     return notices, log_bits
 
 
@@ -28722,7 +28748,6 @@ def _main():
     pass_loads = read_fleet_host_loads(config, read_sensor=True) if (auto_target or auto_max) else None
     set_pass_host_loads(pass_loads)
     pass_prs = {}
-    pass_open_prs = {}
 
     def fetch_once(repo):
         if gh_read_only:
@@ -28730,13 +28755,6 @@ def _main():
         if repo not in pass_prs:
             pass_prs[repo] = fetch_prs(repo)
         return pass_prs[repo]
-
-    def fetch_open_once(repo):
-        if gh_read_only:
-            return None
-        if repo not in pass_open_prs:
-            pass_open_prs[repo] = fetch_open_prs(repo)
-        return pass_open_prs[repo]
 
     def closed_from_pass(repo):
         rows = fetch_once(repo)
@@ -28971,11 +28989,12 @@ def _main():
         merged_pairs = set(ship_meta.get('merged_prs') or ())
         if merged_pairs:
             for m_repo in {r for r, _n in merged_pairs}:
-                if isinstance(pass_prs.get(m_repo), list):
-                    pass_prs[m_repo] = [
-                        p for p in pass_prs[m_repo]
-                        if not (isinstance(p, dict) and (m_repo, p.get('number')) in merged_pairs)
-                    ]
+                for pr_cache in (pass_prs, open_prs_cache):
+                    if isinstance(pr_cache.get(m_repo), list):
+                        pr_cache[m_repo] = [
+                            p for p in pr_cache[m_repo]
+                            if not (isinstance(p, dict) and (m_repo, p.get('number')) in merged_pairs)
+                        ]
 
         cfg_babysit_detached = (config.get('babysit') or {}).get('detached_starts')
         babysit_detached = True if cfg_babysit_detached is None else bool(cfg_babysit_detached)
@@ -28995,7 +29014,7 @@ def _main():
 
         scan_extra, scan_log = run_phase('issue_scan', lambda: issue_scan_pass(
             config, state, now, workers,
-            pr_fetch=fetch_once,
+            pr_fetch=fetch_open_once,
             inventory_ok=inventory_ok,
             persist_state=persist_scan_state,
             workflow_watch_prior=workflow_watch_prior,

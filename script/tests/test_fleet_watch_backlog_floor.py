@@ -37,9 +37,11 @@ def ready(count, first=1):
     return [issue(n) for n in range(first, first + count)]
 
 
-def scan(issues, order=None, workers=(), occupied=None, issue_state=None, gate=True, caps=None, admitted=True, **scan_keys):
+def scan(issues, order=None, workers=(), occupied=None, issue_state=None, gate=True, caps=None, admitted=True,
+         prs=None, owner_check=None, **scan_keys):
     """One issue scan pass. `issues` is the ready list of REPO, or {repo: list or None (unreadable)}."""
     lists = issues if isinstance(issues, dict) else {REPO: issues}
+    pr_lists = prs if isinstance(prs, dict) else {repo: (list(prs) if prs is not None else []) for repo in lists}
     config = scan_config('/work/app')
     config['work_order'] = {} if order is None else order
     config['host_caps'] = caps or {'local': 4}
@@ -52,10 +54,11 @@ def scan(issues, order=None, workers=(), occupied=None, issue_state=None, gate=T
         fw.begin_pass_counts()
         return fw.issue_scan_pass(
             config, {'issue_scan_backlog_sweep_at': NOW}, NOW, list(workers),
-            pr_fetch=lambda _r: [], list_issues=lambda r: lists[r],
+            pr_fetch=lambda r: pr_lists.get(r, []), list_issues=lambda r: lists[r],
             issue_state=issue_state or (lambda _r, _n: 'CLOSED'), gate_check=lambda _c: gate,
             start_worker=lambda _c: 0, act=lambda _c: 0, repo_id_lookup=lambda _h, _r: 'repo-id',
             pick_fn=triage.pick, list_backlog=lambda _r: 0,
+            owner_check=owner_check or (lambda _pr, **_kw: None),
         )
 
 
@@ -629,6 +632,57 @@ class FreeSlots(unittest.TestCase):
         self.assertEqual(self.slots([], gate=False), [])
         self.assertEqual(self.slots([], enabled=False), [])
         self.assertEqual(self.slots([], order=False), [])
+
+    def test_no_line_when_every_watched_repo_is_at_inflight_cap(self):
+        def builder_for(repo, number):
+            w = triage.TriageWorker.live(None, 1, title='#%d|fullstack-dev' % number)[0]
+            w['_repo'] = repo
+            return w
+
+        def open_pr(number):
+            return {
+                'number': number, 'state': 'OPEN', 'isDraft': False, 'headRefOid': '1' * 40,
+                'headRefName': 'dev/%d' % number, 'body': '', 'files': [], 'comments': [],
+                'statusCheckRollup': [{'name': 'ci', 'status': 'IN_PROGRESS', 'conclusion': ''}],
+            }
+
+        # Single repo: 4 open PRs + 2 live builders = 6 == open_pr_inflight_cap (ceiling 4 + headroom 2).
+        workers_single = [builder_for(REPO, 101), builder_for(REPO, 102)]
+        prs_single = [open_pr(n) for n in range(1, 5)]
+        self.assertEqual(
+            self.slots(ready(2), workers=workers_single, prs={REPO: prs_single}, caps={'local': 10}),
+            [],
+        )
+        # Same when ready queue is empty (early return path in _issue_scan_pass).
+        self.assertEqual(
+            self.slots([], workers=workers_single, prs={REPO: prs_single}, caps={'local': 10}),
+            [],
+        )
+        # When open_pr_ceiling=0 disables the cap, free slots is still emitted.
+        self.assertEqual(
+            len(self.slots([], order={'open_pr_ceiling': 0}, workers=workers_single, prs={REPO: prs_single}, caps={'local': 10})),
+            1,
+        )
+
+        # Multi-repo: REPO is at cap (6/6), OTHER still has room (2/6) -> line IS sent.
+        workers_two = [builder_for(REPO, 200 + i) for i in range(6)] + [builder_for(OTHER, 300 + i) for i in range(2)]
+        both_repos = {REPO: ready(1), OTHER: []}
+        self.assertEqual(
+            len(self.slots(both_repos, workers=workers_two, prs={REPO: [], OTHER: []}, caps={'local': 12})),
+            1,
+        )
+        # Multi-repo: both REPO and OTHER at cap (6/6 each) -> no line is sent.
+        workers_both_full = [builder_for(REPO, 200 + i) for i in range(6)] + [builder_for(OTHER, 300 + i) for i in range(6)]
+        self.assertEqual(
+            self.slots(both_repos, workers=workers_both_full, prs={REPO: [], OTHER: []}, caps={'local': 16}),
+            [],
+        )
+        # Multi-repo: OTHER at 5/6 starts 1 builder this pass, reaching 6/6 -> both repos now full -> no line.
+        workers_one_left = [builder_for(REPO, 200 + i) for i in range(6)] + [builder_for(OTHER, 300 + i) for i in range(5)]
+        self.assertEqual(
+            self.slots({REPO: [], OTHER: ready(1, first=50)}, workers=workers_one_left, prs={REPO: [], OTHER: []}, caps={'local': 16}),
+            [],
+        )
 
 
 if __name__ == '__main__':
