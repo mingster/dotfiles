@@ -734,10 +734,12 @@ review_run_invoke() {
     fi
     return 0
   }
+  # What claude prints when its login or quota is the problem. A limit that names one model is not in here.
+  local _pr_review_login_re='hit your ((weekly|session|usage|5-hour) )?limit|(weekly|usage|session|rate|5-hour)[ _-]limit|quota|credit balance|authenticat|unauthorized|oauth|not logged in|/login|keychain|user interaction is not allowed|\b(401|429)\b'
   # One short line that says why a claude call failed: the first line about a limit or a login, else the first line.
   _pr_review_claude_reason() {
     local line
-    line=$(grep -m1 -iE 'limit|quota|log ?in|auth|credit|keychain' <<<"$1" || grep -m1 '[^[:space:]]' <<<"$1" || echo "no output")
+    line=$(grep -m1 -iE "$_pr_review_login_re" <<<"$1" || grep -m1 '[^[:space:]]' <<<"$1" || echo "no output")
     line=$(sed -E 's/sk-ant-[A-Za-z0-9_-]+/[redacted]/g' <<<"$line")
     printf '%s' "${line:0:200}"
   }
@@ -785,7 +787,7 @@ review_run_invoke() {
   fi
   case "$REVIEW_RUN_AGENT" in
     claude)
-      local _pr_review_oauth_tok="" _has_tok=0 _tok_from_file=0 _local_os cout cerrf cstatus cerr_text has_verdict auth_failed reason
+      local _pr_review_oauth_tok="" _has_tok=0 _tok_from_file=0 _local_os cout="" cerrf cstatus=0 cerr_text="" has_verdict auth_failed=0 reason="" started token_failed other_status=0
       if [ -n "${CLAUDE_HEADLESS_OAUTH_ENV:-}" ]; then
         if _pr_review_load_oauth_token "$CLAUDE_HEADLESS_OAUTH_ENV"; then
           _has_tok=1 _tok_from_file=1
@@ -799,10 +801,11 @@ review_run_invoke() {
       _local_os=${PR_REVIEW_LOCAL_OS:-$(uname -s)}
       while :; do
         if [ "$_has_tok" -eq 0 ] && [ "$_local_os" = "Darwin" ]; then
-          _pr_review_claude_preflight || return $?
+          _pr_review_claude_preflight || { cout="" cerr_text="" reason="" auth_failed=1; break; }
         fi
         cstatus=0 has_verdict=0 auth_failed=0 reason=""
         cerrf=$(mktemp)
+        started=$(date +%s)
         if [ "$_has_tok" -eq 1 ]; then
           cout=$(cd "$REVIEW_RUN_WORKDIR" && CLAUDE_CODE_OAUTH_TOKEN="$_pr_review_oauth_tok" claude -p "$REVIEW_RUN_PROMPT" "${args[@]}" \
             --allowedTools "Read,Grep,Glob" --disallowedTools "Bash,Edit,Write,WebFetch,WebSearch" </dev/null 2>"$cerrf") || cstatus=$?
@@ -825,14 +828,27 @@ review_run_invoke() {
         reason=$(_pr_review_claude_reason "$cout"$'\n'"$cerr_text")
         [ "$_tok_from_file" -eq 1 ] || break
         # #3447: the account behind headless-oauth.env can be out of quota while the default login has room. Retry once
-        # without any token. The only caller runs this function in a subshell, so the unset stays here.
+        # without any token after a login or quota error, or after any failure within a minute. The only caller runs this
+        # function in a subshell, so the unset stays here.
+        token_failed=0
+        ! grep -qiE "$_pr_review_login_re" <<<"$cout"$'\n'"$cerr_text" || token_failed=1
+        [ "$token_failed" -eq 1 ] || [ $(($(date +%s) - started)) -lt 60 ] || break
         echo "pr-review: local claude with headless-oauth.env failed (exit $cstatus): $reason; retrying once with the default login" >&2
+        if [ "$token_failed" -eq 0 ]; then
+          other_status=$cstatus
+          case "$other_status" in 75 | 76) other_status=1 ;; esac
+        fi
         unset CLAUDE_CODE_OAUTH_TOKEN
         _has_tok=0 _tok_from_file=0
       done
       [ -z "$cout" ] || printf '%s\n' "$cout"
       [ -z "$cerr_text" ] || printf '%s\n' "$cerr_text" >&2
       [ -z "$reason" ] || echo "pr-review: local claude failed (exit $cstatus): $reason" >&2
+      # 76 stops every local claude pick of this run. The token still works when its call failed for another reason.
+      if [ "$auth_failed" -eq 1 ] && [ "$other_status" -ne 0 ]; then
+        echo "pr-review: no default login to retry with; keeping the first failure (exit $other_status)" >&2
+        return "$other_status"
+      fi
       if [ "$auth_failed" -eq 1 ]; then
         echo "pr-review: local claude failed auth (Not logged in or macOS Keychain unavailable); falling back to next healthy host" >&2
         return 76

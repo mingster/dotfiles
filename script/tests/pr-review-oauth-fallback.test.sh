@@ -45,6 +45,12 @@ cat > "$tmp/bin/git" <<'F'
 if [ "$1" = patch-id ]; then cat >/dev/null; echo "bbbb 0000"; exit 0; fi
 exec /usr/bin/git "$@"
 F
+# The script reads the time with `date +%s`; a fake claude can move that clock ahead.
+cat > "$tmp/bin/date" <<'F'
+#!/usr/bin/env bash
+[ "$*" = +%s ] || exec /bin/date "$@"
+echo $(($(/bin/date +%s) + $(cat "$FAKE/clock" 2>/dev/null || echo 0)))
+F
 # With a token: FAKE_TOKEN_MODE. Without one (the default login): FAKE_DEFAULT_MODE. Each call logs the token it saw.
 cat > "$tmp/bin/claude" <<'F'
 #!/usr/bin/env bash
@@ -59,6 +65,7 @@ if [ "${1:-} ${2:-}" = "auth status" ]; then
   exit 0
 fi
 echo "$seen" >> "$FAKE/claude-calls"
+echo "$*" | sed -nE 's/.*--model ([a-z]+).*/\1/p' >> "$FAKE/claude-models"
 mode=${FAKE_DEFAULT_MODE:-pass}
 [ "$seen" = none ] || mode=${FAKE_TOKEN_MODE:-pass}
 case "$mode" in
@@ -66,11 +73,18 @@ case "$mode" in
   limit) echo "You've hit your weekly limit for $seen"; echo "debug: token=$seen" >&2; exit 1 ;;
   login) echo "Not logged in · Please run /login"; exit 0 ;;
   crash) echo "stream closed for $seen" >&2; exit 1 ;;
+  late) echo 100 > "$FAKE/clock"; echo "stream closed" >&2; exit 1 ;;
+  refuse-sonnet) case "$*" in *"--model sonnet"*) echo "refused: sonnet" >&2; exit 1 ;; *) printf 'Review: PASS\nLooks good.\n' ;; esac ;;
   verdict) printf 'Review: FAIL\nClass: mechanical\nA real finding about a weekly limit.\n'; exit 1 ;;
 esac
 F
 cat > "$tmp/gate" <<'F'
 #!/usr/bin/env bash
+case "$*" in
+  *"--avoid-provider claude"* | *--host*) ;;
+  *"--failed claude:sonnet"*)
+    [ -z "${FAKE_SECOND_PICK:-}" ] || { echo '{"selected":{"provider":"claude","model":"opus","verdict":"allowed","headroom":80.0,"cli_args":["--model","opus"]}}'; exit 0; } ;;
+esac
 case "$*" in *"--failed claude:sonnet"* | *"--avoid-provider claude"* | *--host*) echo '{"selected":null}'; exit 3 ;; esac
 echo '{"selected":{"provider":"claude","model":"sonnet","verdict":"allowed","headroom":80.0,"cli_args":["--model","sonnet"]}}'
 F
@@ -83,7 +97,7 @@ cp -p "$tmp/oauth.env" "$tmp/home/.claude/headless-oauth.env"
 
 run() { # [VAR=value...]; sets rc
   rc=0
-  rm -f "$tmp/posted" "$tmp/claude-calls" "$tmp/auth-calls"
+  rm -f "$tmp/posted" "$tmp/claude-calls" "$tmp/claude-models" "$tmp/auth-calls" "$tmp/clock"
   env -u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_HEADLESS_OAUTH_ENV \
     HOME="$tmp/home" FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp/bin:$PATH" GITHUB_REPOSITORY=fake/o \
     REVIEW_USAGE_GATE="$tmp/gate" AUTHOR_FAMILY=gemini REVIEW_PROMPT_FILE="$tmp/prompt.txt" \
@@ -127,6 +141,9 @@ run CLAUDE_HEADLESS_OAUTH_ENV="$tmp/oauth.env" FAKE_TOKEN_MODE=verdict
 run CLAUDE_CODE_OAUTH_TOKEN="$ambient" FAKE_TOKEN_MODE=limit
 [ "$rc" -ne 0 ] && [ "$(calls claude-calls)" = "$ambient " ] || fail "a token from the environment must not be retried"
 
+run CLAUDE_HEADLESS_OAUTH_ENV="$tmp/oauth.env" FAKE_TOKEN_MODE=late PR_REVIEW_WALL_TIMEOUT_SEC=300
+[ "$rc" -ne 0 ] && [ "$(calls claude-calls)" = "$tok " ] || fail "an unknown failure after a long run must not be retried"
+
 # 4. Both logins fail: a clean failure that names the default login's reason, and nothing posted.
 run CLAUDE_HEADLESS_OAUTH_ENV="$tmp/oauth.env" FAKE_TOKEN_MODE=limit FAKE_DEFAULT_MODE=limit
 [ "$rc" -ne 0 ] && [ ! -e "$tmp/posted" ] || fail "two failed logins must fail without a review"
@@ -141,5 +158,13 @@ for auth in locked hang; do
   [ "$(calls claude-calls)" = "$tok " ] || fail "Keychain $auth must not start the default login"
   grep -q "failed auth/Keychain check" "$tmp/err" || fail "Keychain $auth must take the exit 76 path"
   [ $((SECONDS - start)) -lt 45 ] || fail "Keychain $auth took $((SECONDS - start))s"
+done
+
+# 6. The token works but the model refuses, and there is no default login: the next local model still runs with the token.
+for how in FAKE_AUTH=locked FAKE_DEFAULT_MODE=login; do
+  run CLAUDE_HEADLESS_OAUTH_ENV="$tmp/oauth.env" FAKE_TOKEN_MODE=refuse-sonnet FAKE_SECOND_PICK=1 "$how"
+  [ "$rc" -eq 0 ] && grep -qE "^Review: PASS head=$sha model=opus" "$tmp/posted" \
+    || fail "a refusal with a working token must leave local claude usable ($how)"
+  [ "$(tail -n 1 "$tmp/claude-calls") $(tail -n 1 "$tmp/claude-models")" = "$tok opus" ] || fail "opus must run with the token ($how)"
 done
 echo "pr-review-oauth-fallback tests passed"
