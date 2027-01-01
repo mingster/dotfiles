@@ -1236,6 +1236,148 @@ class AntigravityMultiAccountTest(unittest.TestCase):
         calls_local = gate_log.read_text(encoding="utf-8").splitlines()
         self.assertTrue(any("--no-switch" not in line and "--host" not in line for line in calls_local), calls_local)
 
+    def test_failed_rollback_persists_non_expiring_block_and_never_falls_through(self):
+        for rb_mode in ("rollback_exit_1", "rollback_timeout", "rollback_silent_noop"):
+            with self.subTest(rb_mode=rb_mode):
+                for fname in ("antigravity-switch-state.json", "antigravity-accounts.last-good.json"):
+                    p = self.state / fname
+                    if p.exists():
+                        p.unlink()
+                _write_json(self.local_tele, _agy_doc(
+                    self.now, self.fut_iso, gemini_wk=0,
+                    account_email="acct-a@example.test", account_subject="sub-a",
+                ))
+                _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json", _agy_doc(
+                    self.now, self.fut_iso, gemini_wk=80,
+                    account_email="acct-b@example.test", account_subject="sub-b",
+                ))
+                active = ["acct-a"]
+                selects = []
+
+                def fake_run(args, **kwargs):
+                    if args[:4] == ["orca", "account", "list", "--json"]:
+                        return mock.Mock(returncode=0, stdout=json.dumps({"result": self._orca_agy(active[0])}))
+                    if args[:5] == ["orca", "account", "select", "--agent", "antigravity"]:
+                        target = args[-1]
+                        selects.append(target)
+                        if target == "acct-b":
+                            active[0] = "acct-b"
+                            return mock.Mock(returncode=0, stdout="", stderr="")
+                        # Rollback attempt to acct-a fails in different ways, leaving active on acct-b.
+                        if rb_mode == "rollback_exit_1":
+                            return mock.Mock(returncode=1, stdout="", stderr="orca daemon error")
+                        if rb_mode == "rollback_timeout":
+                            raise subprocess.TimeoutExpired(args, 10)
+                        return mock.Mock(returncode=0, stdout="", stderr="")  # silent no-op: active stays acct-b
+                    if args[1:] == ["login", "--status"]:
+                        return mock.Mock(returncode=1, stdout="Not signed in.", stderr="")
+                    raise AssertionError(f"unexpected call: {args}")
+
+                err_buf = io.StringIO()
+                with self._env(), \
+                        mock.patch.object(ug, "this_host", return_value="coord"), \
+                        mock.patch.object(ug, "live_workers", return_value=[]), \
+                        mock.patch.object(ug.subprocess, "run", side_effect=fake_run), \
+                        contextlib.redirect_stderr(err_buf):
+                    res = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high")
+                self.assertEqual(selects, ["acct-b", "acct-a"])
+                self.assertEqual(res["verdict"], "blocked")
+                self.assertTrue(res.get("rollback_failed"))
+                self.assertNotIn("rolled back", err_buf.getvalue().lower())
+                self.assertIn("FAILED", err_buf.getvalue())
+
+                # >24h later (30h and 7d) with NO telemetry (would otherwise be blind allowed):
+                # non-expiring rollback_failed MUST still immediately block with exit 3.
+                self.local_tele.unlink()
+                for offset in (30 * 3600, 7 * 86400):
+                    later = self.now + offset
+                    with self._env(), \
+                            mock.patch.object(ug, "this_host", return_value="coord"), \
+                            mock.patch.object(ug, "antigravity_fetch", return_value=None), \
+                            mock.patch.object(ug.time, "time", return_value=later), \
+                            contextlib.redirect_stdout(io.StringIO()) as out_buf, \
+                            contextlib.redirect_stderr(io.StringIO()):
+                        res_later = ug.run("antigravity", None, 90.0, now=later, model="gemini-4-neon-high")
+                        rc_cli = ug.main(["check", "--provider", "antigravity", "--model", "gemini-4-neon-high"])
+                    self.assertEqual(res_later["verdict"], "blocked")
+                    self.assertTrue(res_later.get("rollback_failed"))
+                    self.assertEqual(rc_cli, 3)
+                    self.assertTrue(json.loads(out_buf.getvalue()).get("rollback_failed"))
+
+    def test_timed_out_first_select_checks_active_account_and_rolls_back_or_blocks(self):
+        # Subcase A: first select times out after Orca switched to expired acct-b -> verifies active,
+        # fails auth check, rolls back to acct-a, verifies acct-a is active.
+        _write_json(self.local_tele, _agy_doc(
+            self.now, self.fut_iso, gemini_wk=0,
+            account_email="acct-a@example.test", account_subject="sub-a",
+        ))
+        _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json", _agy_doc(
+            self.now, self.fut_iso, gemini_wk=80,
+            account_email="acct-b@example.test", account_subject="sub-b",
+        ))
+        active = ["acct-a"]
+        selects = []
+
+        def fake_run_recover(args, **kwargs):
+            if args[:4] == ["orca", "account", "list", "--json"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": self._orca_agy(active[0])}))
+            if args[:5] == ["orca", "account", "select", "--agent", "antigravity"]:
+                target = args[-1]
+                selects.append(target)
+                if target == "acct-b":
+                    active[0] = "acct-b"  # Orca applied switch before timing out
+                    raise subprocess.TimeoutExpired(args, 10)
+                active[0] = "acct-a"
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            if args[1:] == ["login", "--status"]:
+                return mock.Mock(returncode=1, stdout="Not signed in.", stderr="")
+            raise AssertionError(f"unexpected call: {args}")
+
+        err_a = io.StringIO()
+        with self._env(), \
+                mock.patch.object(ug, "this_host", return_value="coord"), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_run_recover), \
+                contextlib.redirect_stderr(err_a):
+            res_a = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high")
+        self.assertEqual(selects, ["acct-b", "acct-a"])
+        self.assertEqual(active[0], "acct-a")
+        self.assertEqual(res_a["verdict"], "blocked")
+        self.assertFalse(res_a.get("rollback_failed", False))
+        self.assertIn("rolled back to acct-a", err_a.getvalue())
+
+        # Subcase B: first select times out AND post-select active check cannot reach Orca AND rollback fails ->
+        # persists non-expiring rollback_failed and blocks (exit 3) without logging 'rolled back'.
+        for fname in ("antigravity-switch-state.json", "antigravity-accounts.last-good.json"):
+            p = self.state / fname
+            if p.exists():
+                p.unlink()
+        list_calls = [0]
+        selects_b = []
+
+        def fake_run_unrecoverable(args, **kwargs):
+            if args[:4] == ["orca", "account", "list", "--json"]:
+                list_calls[0] += 1
+                if list_calls[0] == 1:
+                    return mock.Mock(returncode=0, stdout=json.dumps({"result": self._orca_agy("acct-a")}))
+                raise subprocess.TimeoutExpired(args, 5)
+            if args[:5] == ["orca", "account", "select", "--agent", "antigravity"]:
+                selects_b.append(args[-1])
+                raise subprocess.TimeoutExpired(args, 10)
+            raise AssertionError(f"unexpected call: {args}")
+
+        err_b = io.StringIO()
+        with self._env(), \
+                mock.patch.object(ug, "this_host", return_value="coord"), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_run_unrecoverable), \
+                contextlib.redirect_stderr(err_b):
+            res_b = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high")
+        self.assertEqual(selects_b, ["acct-b", "acct-a"])
+        self.assertEqual(res_b["verdict"], "blocked")
+        self.assertTrue(res_b.get("rollback_failed"))
+        self.assertNotIn("rolled back", err_b.getvalue().lower())
+
 
 if __name__ == "__main__":
     unittest.main()

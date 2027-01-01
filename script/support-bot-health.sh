@@ -1119,27 +1119,44 @@ def prune_expired_runtime_pauses(path, current_epoch):
         return removed
 
 
-def upsert_runtime_pause(path, provider, until_iso, reason, current_epoch):
+def upsert_runtime_pause(path, provider, until_iso, reason, current_epoch, account_key=None):
     """Atomically write or update a runtime pause entry under flock after validating until_iso."""
     parsed_until = parse_epoch(until_iso)
     if parsed_until is None or not math.isfinite(parsed_until) or parsed_until <= current_epoch:
         return False, "invalid or expired reset timestamp; refusing to write pause"
+    norm_key = None
+    if isinstance(account_key, str) and account_key.strip():
+        tok = account_key.strip()
+        norm_key = tok.lower() if "@" in tok else tok
     with _runtime_pause_lock(path):
         pauses, ok = load_runtime_pause_doc(path)
         if not ok:
             return False, "runtime pause file is corrupt or unreadable; refusing to overwrite"
-        kept = [
-            p for p in pauses
-            if isinstance(p, dict)
-            and not pause_is_expired(p, current_epoch)
-            and p.get("provider") != provider
-        ]
-        kept.append({
+        kept = []
+        for p in pauses:
+            if not isinstance(p, dict) or pause_is_expired(p, current_epoch):
+                continue
+            if p.get("provider") != provider:
+                kept.append(p)
+                continue
+            if norm_key is not None:
+                raw_existing = p.get("account_key")
+                existing_key = (
+                    (raw_existing.strip().lower() if "@" in raw_existing else raw_existing.strip())
+                    if isinstance(raw_existing, str) and raw_existing.strip()
+                    else None
+                )
+                if existing_key is not None and existing_key != norm_key:
+                    kept.append(p)
+        entry = {
             "provider": provider,
             "until": until_iso,
             "reason": reason,
             "created_at": now_iso(),
-        })
+        }
+        if norm_key is not None:
+            entry["account_key"] = norm_key
+        kept.append(entry)
         save_runtime_pauses(path, kept)
     return True, f"paused {provider} until {until_iso}"
 
@@ -1299,6 +1316,11 @@ def check_ai_quota(cfg, current_epoch):
                     "runtime_pauses_path": pauses_path,
                     "reason": f"auto-paused by support-bot-health: quota exhausted ({used_txt})",
                 }
+                if provider == "antigravity" or provider.startswith("antigravity/"):
+                    raw_acct_key = r.get("account_key")
+                    if (isinstance(raw_acct_key, str) and raw_acct_key.strip()
+                            and not (multi_acct and r.get("all_accounts_exhausted") is True)):
+                        meta["account_key"] = raw_acct_key.strip()
                 results.append(make_result("ai_quota", provider, "P1", "quota_exhausted", detail, "auto_pause_provider", meta))
             else:
                 detail = f"{provider}: quota exhausted with no known reset time ({used_txt})"
@@ -1800,7 +1822,10 @@ def attempt_auto_heal(faults, term_rows, la_states, heal_attempts):
                 }
             else:
                 try:
-                    ok, msg = upsert_runtime_pause(pauses_path, provider, until_iso, reason, now_epoch())
+                    ok, msg = upsert_runtime_pause(
+                        pauses_path, provider, until_iso, reason, now_epoch(),
+                        account_key=meta.get("account_key"),
+                    )
                 except OSError as exc:
                     ok, msg = False, f"cannot write runtime pause file: {exc.strerror}"
                 entry = {

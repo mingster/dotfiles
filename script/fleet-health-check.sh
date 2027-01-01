@@ -1877,7 +1877,7 @@ def runtime_pauses_path():
     return os.path.join(xdg, "agent-team", "usage-gate-runtime-pauses.json")
 
 
-def read_active_agy_pauses_file(path, now_ts, include_local):
+def read_active_agy_pauses_file(path, now_ts, include_local, account_keys=None):
     """Return (active_antigravity_targets, ok). Missing file -> (set(), True); corrupt -> (set(), False)."""
     if not path or not os.path.isfile(path):
         return set(), True
@@ -1904,6 +1904,11 @@ def read_active_agy_pauses_file(path, now_ts, include_local):
             continue
         if not pause_entry_active(entry, now_ts):
             continue
+        raw_akey = entry.get("account_key") or entry.get("account_subject") or entry.get("account_email")
+        if isinstance(raw_akey, str) and raw_akey.strip() and account_keys:
+            norm_akey = raw_akey.strip().lower() if "@" in raw_akey else raw_akey.strip()
+            if norm_akey not in account_keys:
+                continue
         provider = str(entry.get("provider") or "").strip().lower()
         if provider == "antigravity":
             pool = entry.get("pool")
@@ -1931,11 +1936,16 @@ def paused_agy_pools(got, host=None):
             if t == "antigravity" or t.startswith("antigravity/"):
                 paused.add(t)
     now_ts = now_epoch()
-    fleet_set, fleet_ok = read_active_agy_pauses_file(fleet_pauses_path(), now_ts, include_local=True)
+    host_akeys = set()
+    for kname in ("telemetry_agy_account_subject", "telemetry_agy_account_email", "telemetry_agy_account_key"):
+        val = (got.get(kname) or [""])[0].strip()
+        if val:
+            host_akeys.add(val.lower() if "@" in val else val)
+    fleet_set, fleet_ok = read_active_agy_pauses_file(fleet_pauses_path(), now_ts, include_local=True, account_keys=host_akeys or None)
     if not fleet_ok:
         return set()
     local_host = bool(host) and is_local(host)
-    rt_set, rt_ok = read_active_agy_pauses_file(runtime_pauses_path(), now_ts, include_local=local_host)
+    rt_set, rt_ok = read_active_agy_pauses_file(runtime_pauses_path(), now_ts, include_local=local_host, account_keys=host_akeys or None)
     if not rt_ok and local_host:
         return set()
     paused |= fleet_set | rt_set

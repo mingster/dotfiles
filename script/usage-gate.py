@@ -555,7 +555,10 @@ def _agy_switch_state_path():
 
 def _load_agy_switch_state(now=None):
     now = time.time() if now is None else now
-    empty = {"last_switch_at": None, "last_switch_from": None, "last_switch_to": None, "broken_accounts": {}}
+    empty = {
+        "last_switch_at": None, "last_switch_from": None, "last_switch_to": None,
+        "broken_accounts": {}, "rollback_failed": None,
+    }
     try:
         with open(_agy_switch_state_path(), encoding="utf-8") as handle:
             data = json.load(handle)
@@ -579,11 +582,23 @@ def _load_agy_switch_state(now=None):
                     "reason": _safe_cooldown_reason(entry.get("reason"), fallback="auth verification failed"),
                     "recorded_at": epoch(entry.get("recorded_at")) or now,
                 }
+    raw_rb = data.get("rollback_failed")
+    rollback_failed = None
+    if isinstance(raw_rb, dict) and isinstance(raw_rb.get("expected_account_id"), str) and raw_rb["expected_account_id"].strip():
+        # Non-expiring safety latch: stays set across arbitrary time (>24h+) until explicitly cleared.
+        rollback_failed = {
+            "expected_account_id": raw_rb["expected_account_id"].strip(),
+            "expected_account_key": raw_rb.get("expected_account_key") if isinstance(raw_rb.get("expected_account_key"), str) else None,
+            "actual_account_id": raw_rb.get("actual_account_id") if isinstance(raw_rb.get("actual_account_id"), str) else None,
+            "reason": _safe_cooldown_reason(raw_rb.get("reason"), fallback="rollback verification failed"),
+            "recorded_at": epoch(raw_rb.get("recorded_at")) or now,
+        }
     return {
         "last_switch_at": last_at,
         "last_switch_from": data.get("last_switch_from") if isinstance(data.get("last_switch_from"), str) else None,
         "last_switch_to": data.get("last_switch_to") if isinstance(data.get("last_switch_to"), str) else None,
         "broken_accounts": broken,
+        "rollback_failed": rollback_failed,
     }
 
 
@@ -607,13 +622,40 @@ def _mark_agy_account_broken(account_key, reason, now):
     carry_antigravity_account_readings({}, now=now, drop_keys=(account_key,))
 
 
+def _record_agy_rollback_failed(expected_id, expected_key, actual_id, reason, now):
+    state = _load_agy_switch_state(now)
+    state["rollback_failed"] = {
+        "expected_account_id": str(expected_id),
+        "expected_account_key": expected_key if isinstance(expected_key, str) else None,
+        "actual_account_id": actual_id if isinstance(actual_id, str) else None,
+        "reason": _safe_cooldown_reason(reason, fallback="rollback verification failed"),
+        "recorded_at": now,
+    }
+    _save_agy_switch_state(state)
+
+
 def _record_agy_switch(prev_key, new_key, now):
     state = _load_agy_switch_state(now)
     state["last_switch_at"] = now
     state["last_switch_from"] = prev_key
     state["last_switch_to"] = new_key
     state["broken_accounts"].pop(new_key, None)
+    state["rollback_failed"] = None
     _save_agy_switch_state(state)
+
+
+def _agy_rollback_blocked_result(rb, pool=None):
+    provider = "antigravity" + ("/" + pool if pool else "")
+    reason = rb.get("reason") or "rollback verification failed"
+    return {
+        "provider": provider,
+        "verdict": "blocked",
+        "reason": f"antigravity rollback failed ({reason}); manual recovery required",
+        "source": _agy_switch_state_path(),
+        "reading_age_min": None,
+        "rollback_failed": True,
+        "auth_broken": True,
+    }
 
 
 def _agy_serialize_reading(reading):
@@ -1029,27 +1071,140 @@ def _rank_agy_switch_candidates(accts, pool, ceiling, active_headroom, active_ur
         c_headroom = max(ceiling - c_used, 0.0)
         if not active_urgent and (c_headroom - (active_headroom or 0.0)) < min_adv:
             continue
-        if in_cooldown and last_from == c_key and c_headroom < min_adv:
+        if in_cooldown and last_from == c_key:
             continue
         ranked.append((c_headroom, epoch(c_reading.get("observed_at")) or 0.0, cand))
     ranked.sort(key=lambda item: (-item[0], -item[1]))
     return ranked
 
 
+def _confirm_active_agy_account_id():
+    """Query `orca account list --json` to verify which Antigravity account id is currently active."""
+    try:
+        result = _orca_list()
+        agy = (result or {}).get("antigravity")
+        if not isinstance(agy, dict):
+            return False, None
+        saved = _parse_saved_agy_accounts(agy.get("accounts") or [])
+        current = agy.get("currentAccount") if isinstance(agy.get("currentAccount"), dict) else {}
+        active_id = agy.get("activeAccountId") or agy.get("selectedAccountId")
+        matched = _match_agy_saved_account(
+            saved, account_id=active_id, subject=current.get("subject"), email=current.get("email"),
+        )
+        if matched:
+            return True, matched["id"]
+        if isinstance(active_id, str) and active_id.strip():
+            return True, active_id.strip()
+        return False, None
+    except Exception:
+        return False, None
+
+
+def _rollback_agy_account(prev_id, prev_key, failed_cand, failure_reason, now):
+    """Roll back to prev_id and verify via `orca account list --json` that prev_id is active.
+
+    Never logs 'rolled back' unless verified. Persists non-expiring rollback_failed when rollback
+    select or post-rollback verification fails. Returns (verified_bool, fail_reason_or_None).
+    """
+    _mark_agy_account_broken(failed_cand["account_key"], failure_reason or "verification failed", now)
+    rb_err = None
+    try:
+        rb = subprocess.run(
+            [ORCA, "account", "select", "--agent", "antigravity", "--account", prev_id],
+            capture_output=True, text=True, timeout=10,
+        )
+        if rb.returncode != 0:
+            rb_err = f"rollback select exited {rb.returncode}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        rb_err = f"rollback select failed ({type(exc).__name__})"
+    ok_confirm, cur_id = _confirm_active_agy_account_id()
+    if rb_err is None and ok_confirm and cur_id == prev_id:
+        print(f"usage-gate: antigravity switch to {failed_cand['id'][:8]} failed ({failure_reason}), "
+              f"rolled back to {prev_id[:8]}", file=sys.stderr)
+        return True, None
+    if rb_err is None:
+        rb_err = (f"active account remained {str(cur_id)[:8]} instead of {prev_id[:8]}"
+                  if ok_confirm else "cannot verify active account after rollback")
+    elif ok_confirm and cur_id == prev_id:
+        rb_err = f"{rb_err} (active account check saw {prev_id[:8]}, rollback command still errored)"
+    _record_agy_rollback_failed(prev_id, prev_key, cur_id, rb_err, now)
+    print(f"usage-gate: antigravity rollback to {prev_id[:8]} FAILED ({rb_err}); blocking antigravity",
+          file=sys.stderr)
+    return False, rb_err
+
+
+def _attempt_agy_candidate_switch(active_id, active_key, cand, pool, reason, now):
+    """Run select + verify + verified-rollback for one candidate.
+    Returns ('switched', result_dict) | ('rollback_failed', err_str) | ('continue', None)."""
+    select_err = None
+    try:
+        done = subprocess.run(
+            [ORCA, "account", "select", "--agent", "antigravity", "--account", cand["id"]],
+            capture_output=True, text=True, timeout=10,
+        )
+        if done.returncode != 0:
+            select_err = f"account select exited {done.returncode}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        select_err = f"account select failed ({type(exc).__name__})"
+
+    if select_err is not None:
+        ok_confirm, cur_id = _confirm_active_agy_account_id()
+        if ok_confirm and cur_id == active_id:
+            print(f"usage-gate: antigravity select {cand['id'][:8]} failed ({select_err}); "
+                  f"confirmed still on {active_id[:8]}", file=sys.stderr)
+            return "continue", None
+        if ok_confirm and cur_id == cand["id"]:
+            ok, verified_pools, err = _verify_antigravity_switch(cand, pool, now)
+            if ok:
+                _record_agy_switch(active_key, cand["account_key"], now)
+                carry_antigravity_account_readings({cand["account_key"]: verified_pools}, now=now)
+                print(f"usage-gate: antigravity account {active_id[:8]} ({reason}), "
+                      f"switched to {cand['id'][:8]} (verified after {select_err})", file=sys.stderr)
+                return "switched", {
+                    "account_id": cand["id"], "account_key": cand["account_key"],
+                    "email": cand.get("email"), "subject": cand.get("subject"),
+                    "pools": verified_pools, "switched_from": active_key,
+                }
+            rb_ok, rb_err = _rollback_agy_account(active_id, active_key, cand, err or select_err, now)
+            return ("continue", None) if rb_ok else ("rollback_failed", rb_err)
+        rb_ok, rb_err = _rollback_agy_account(active_id, active_key, cand, select_err, now)
+        return ("continue", None) if rb_ok else ("rollback_failed", rb_err)
+
+    ok, verified_pools, err = _verify_antigravity_switch(cand, pool, now)
+    if ok:
+        _record_agy_switch(active_key, cand["account_key"], now)
+        carry_antigravity_account_readings({cand["account_key"]: verified_pools}, now=now)
+        new_pct = (verified_pools.get(pool) or {}).get("pct")
+        pct_note = f" ({pool} at {new_pct:g}%)" if new_pct is not None else ""
+        print(f"usage-gate: antigravity account {active_id[:8]} ({reason}), "
+              f"switched to {cand['id'][:8]}{pct_note}", file=sys.stderr)
+        return "switched", {
+            "account_id": cand["id"], "account_key": cand["account_key"],
+            "email": cand.get("email"), "subject": cand.get("subject"),
+            "pools": verified_pools, "switched_from": active_key,
+        }
+    rb_ok, rb_err = _rollback_agy_account(active_id, active_key, cand, err or "auth check failed", now)
+    return ("continue", None) if rb_ok else ("rollback_failed", rb_err)
+
+
 def maybe_switch_antigravity_account(pool, ceiling=None, now=None, host=None, accounts=None):
     """Switch the local host's active Orca Antigravity account when warranted and safe.
 
     Guardrails:
-    1. Never switches for remote --host queries or when a live Antigravity worker is active on this host.
+    1. Never switches for remote --host queries, when rollback_failed is active, or when a live
+       Antigravity worker is active on this host.
     2. Only switches when active pool is blocked/paused/exhausted/broken, OR below low_headroom_pct while
        another measured healthy account has >=10pp more headroom (anti-thrash hysteresis + cooldown).
     3. Never treats 'not-read' / unread accounts as 0% used.
-    4. Verifies sign-in and fresh quota after selecting the target account; rolls back to the previous
-       account and marks the failed account auth-broken on any verification failure.
+    4. Verifies active account after failed/timed-out select and after rollback; persists non-expiring
+       rollback_failed and blocks antigravity if rollback cannot be verified.
     """
     if remote_host(host):
         return None
     now = time.time() if now is None else now
+    sw_state = _load_agy_switch_state(now)
+    if sw_state.get("rollback_failed"):
+        return {"rollback_failed": True, "reason": sw_state["rollback_failed"].get("reason")}
     if ceiling is None:
         ceiling = ceiling_for("antigravity")
     pool = pool or "gemini-flash"
@@ -1087,7 +1242,6 @@ def maybe_switch_antigravity_account(pool, ceiling=None, now=None, host=None, ac
     cfg = load_config()
     min_adv = float(cfg.get("antigravity_switch_min_advantage_pct", AGY_SWITCH_MIN_ADVANTAGE_PCT))
     cooldown = float(cfg.get("antigravity_switch_cooldown_sec", AGY_SWITCH_COOLDOWN_SEC))
-    sw_state = _load_agy_switch_state(now)
     in_cooldown = sw_state["last_switch_at"] is not None and 0 <= now - sw_state["last_switch_at"] < cooldown
     if in_cooldown and not active_urgent:
         return None
@@ -1104,38 +1258,11 @@ def maybe_switch_antigravity_account(pool, ceiling=None, now=None, host=None, ac
         else f"{pool} at {active_used:g}%" if active_used is not None else "auth broken"
     )
     for _cand_hr, _cand_obs, cand in ranked:
-        try:
-            done = subprocess.run(
-                [ORCA, "account", "select", "--agent", "antigravity", "--account", cand["id"]],
-                capture_output=True, text=True, timeout=10,
-            )
-        except Exception:
-            continue
-        if done.returncode != 0:
-            continue
-        ok, verified_pools, err = _verify_antigravity_switch(cand, pool, now)
-        if ok:
-            _record_agy_switch(active_key, cand["account_key"], now)
-            carry_antigravity_account_readings({cand["account_key"]: verified_pools}, now=now)
-            new_pct = (verified_pools.get(pool) or {}).get("pct")
-            pct_note = f" ({pool} at {new_pct:g}%)" if new_pct is not None else ""
-            print(f"usage-gate: antigravity account {active_id[:8]} ({reason}), "
-                  f"switched to {cand['id'][:8]}{pct_note}", file=sys.stderr)
-            return {
-                "account_id": cand["id"], "account_key": cand["account_key"],
-                "email": cand.get("email"), "subject": cand.get("subject"),
-                "pools": verified_pools, "switched_from": active_key,
-            }
-        _mark_agy_account_broken(cand["account_key"], err or "verification failed", now)
-        try:
-            subprocess.run(
-                [ORCA, "account", "select", "--agent", "antigravity", "--account", active_id],
-                capture_output=True, text=True, timeout=10,
-            )
-        except Exception:
-            pass
-        print(f"usage-gate: antigravity switch to {cand['id'][:8]} failed ({err or 'auth check failed'}), "
-              f"rolled back to {active_id[:8]}", file=sys.stderr)
+        outcome, payload = _attempt_agy_candidate_switch(active_id, active_key, cand, pool, reason, now)
+        if outcome == "switched":
+            return payload
+        if outcome == "rollback_failed":
+            return {"rollback_failed": True, "reason": payload}
     return None
 
 
@@ -3653,6 +3780,10 @@ def _agy_apply_switch_to_accounts(agy_accts, switched):
 def _run_antigravity(ceiling, now, live_clock, per_worker=None, model=None, host=None, allow_switch=True):
     """Evaluate Antigravity gate with per-host identity, account-scoped pauses/banners, and safe auto-switching."""
     remote = remote_host(host) if host else None
+    if not remote:
+        rb = _load_agy_switch_state(now).get("rollback_failed")
+        if rb:
+            return _agy_rollback_blocked_result(rb)
     selected_pool = antigravity_pool(model or "gemini-3.8-flash")
     agy_accts = None
     active_key = None
@@ -3706,6 +3837,8 @@ def _run_antigravity(ceiling, now, live_clock, per_worker=None, model=None, host
     switched = None
     if not remote and allow_switch and agy_accts and selected_pool and READERS["antigravity"] is antigravity_reading:
         switched = maybe_switch_antigravity_account(selected_pool, ceiling=ceiling, now=now, accounts=agy_accts)
+        if isinstance(switched, dict) and switched.get("rollback_failed"):
+            return _agy_rollback_blocked_result(switched)
         if switched:
             agy_accts = _agy_apply_switch_to_accounts(agy_accts, switched)
             active_key = switched["account_key"]
@@ -4994,6 +5127,12 @@ def main(argv=None):
         if name == "antigravity" and a.cmd == "show":
             now = time.time()
             remote = remote_host(target_host) if target_host else None
+            if not remote:
+                rb = _load_agy_switch_state(now).get("rollback_failed")
+                if rb:
+                    for pool in ("claude", "gemini-flash", "gemini-pro"):
+                        out.append(_agy_rollback_blocked_result(rb, pool=pool))
+                    continue
             signed_out_path = None
             signed_out_at = None
             has_remote_agy = False
