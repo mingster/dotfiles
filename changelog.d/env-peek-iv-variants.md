@@ -1,0 +1,1 @@
+* `env-peek.py`, `select-changed-script-tests.sh`: mask numbered, camelCase, and prefixed cryptographic IV env key variants (`IV1`, `AES_IV2`, `HASHIV`, `aesIv`, `ivHex`, `HASHIV2`) and run co-located `templates/agent-team/.claude/bin/*.test.py` unit tests in CI and full-suite runs (#3484).

@@ -50,6 +50,28 @@ class EnvPeekIvMaskingTest(unittest.TestCase):
                 self.assertEqual(got[key], f"<set, {len(value)} chars, fp {fp(value)}>")
                 self.assertNotIn(value, self.last_stdout)
 
+    def test_masks_cryptographic_iv_variants(self) -> None:
+        cases = [
+            ("IV1", "fake-iv-num-0001"),
+            ("AES_IV2", "fake-aes-iv-0002"),
+            ("HASHIV", "fake-hashiv-0003"),
+            ("aesIv", "fake-camel-00004"),
+            ("ivHex", "0123456789abcdef"),
+            ("HASHIV2", "fake-hashiv-0005"),
+            ("aesIV", "fake-camel-00006"),
+            ("aesIvHex", "fedcba9876543210"),
+            ("IVHex", "0011223344556677"),
+            ("PAYMENT_HASHIV", "fake-pay-iv-0007"),
+            ("CIPHERIV", "fake-cipher-0008"),
+            ("AES256IV", "fake-aes256-0009"),
+            ("iv1", "fake-lower-iv010"),
+        ]
+        got = self.run_peek(cases)
+        for key, value in cases:
+            with self.subTest(key=key):
+                self.assertEqual(got[key], f"<set, {len(value)} chars, fp {fp(value)}>")
+                self.assertNotIn(value, self.last_stdout)
+
     def test_leaves_non_secret_iv_substrings_unmasked(self) -> None:
         cases = [
             ("LIVE_MODE", "true"),
@@ -58,6 +80,13 @@ class EnvPeekIvMaskingTest(unittest.TestCase):
             ("ACTIVE_ENV", "staging"),
             ("DELIVERY_URL", "standard"),
             ("IVORY_COLOR", "warm"),
+            ("liveMode", "true"),
+            ("archiveDir", "archives"),
+            ("ivoryColor", "warm"),
+            ("IvoryColor", "warm"),
+            ("myIvory", "warm"),
+            ("myIVORY", "warm"),
+            ("DIV1", "header"),
         ]
         got = self.run_peek(cases)
         for key, value in cases:

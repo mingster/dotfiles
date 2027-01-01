@@ -165,7 +165,14 @@ case10_script_plus_already_selected_test() {
     bash "$root/script/select-changed-script-tests.sh" --list-only script/pr-review.sh script/tests/pr-review.test.sh 2>&1)
   grep -Fq 'Fallback:' <<<"$out" && fail "case10 pr-review mix must not fall back"
   count=$(grep -E '^Script tests: [0-9]+$' <<<"$out" | awk '{print $3}')
-  [ "${count:-0}" -eq 7 ] || fail "case10 pr-review want Script tests: 7 got ${count:-0}"
+  want=3
+  for f in "$root"/script/tests/pr-review-*.test.sh; do
+    [ -e "$f" ] || continue
+    grep -Fq "Selected: script/tests/$(basename "$f")" <<<"$out" \
+      || fail "case10 must select $(basename "$f") for pr-review.sh"
+    want=$((want + 1))
+  done
+  [ "${count:-0}" -eq "$want" ] || fail "case10 pr-review want Script tests: $want got ${count:-0}"
   ok "case10 script plus already-selected test avoids full-suite fallback"
 }
 
@@ -973,3 +980,60 @@ case42_lib_py_maps_or_falls_back() {
 }
 
 case42_lib_py_maps_or_falls_back
+
+# #3484: .claude/bin/*.test.py is selected on source touch, test touch, and full suite, and runs cleanly.
+case43_agent_team_bin_test_py() {
+  local out fixture rc
+
+  out=$(list_selector_output templates/agent-team/.claude/bin/env-peek.py)
+  grep -Fxq 'Selected: templates/agent-team/.claude/bin/env-peek.test.py' <<<"$out" \
+    || fail "case43 env-peek.py must select env-peek.test.py: $out"
+  grep -Fxq 'Selected: script/tests/env-peek.test.sh' <<<"$out" \
+    || fail "case43 env-peek.py must still select env-peek.test.sh: $out"
+  grep -Fq 'Fallback:' <<<"$out" && fail "case43 env-peek.py must not fall back: $out"
+
+  out=$(list_selector_output templates/agent-team/.claude/bin/env-peek.test.py)
+  grep -Fxq 'Selected: templates/agent-team/.claude/bin/env-peek.test.py' <<<"$out" \
+    || fail "case43 env-peek.test.py must select itself: $out"
+  grep -Fq 'Fallback:' <<<"$out" && fail "case43 env-peek.test.py must not fall back: $out"
+
+  out=$(list_selector_output script/unmapped-helper.sh)
+  grep -Fxq 'Selected: templates/agent-team/.claude/bin/env-peek.test.py' <<<"$out" \
+    || fail "case43 full suite must include env-peek.test.py: $out"
+
+  rc=0
+  out=$(SELECT_SCRIPT_TESTS_ROOT="$root" SELECT_SCRIPT_TESTS_SKIP=/dev/null \
+    bash "$root/script/select-changed-script-tests.sh" templates/agent-team/.claude/bin/env-peek.test.py 2>&1) || rc=$?
+  [ "$rc" -eq 0 ] || fail "case43 running env-peek.test.py through selector failed (exit $rc): $out"
+  grep -Fq 'unsupported test type' <<<"$out" && fail "case43 env-peek.test.py reported unsupported test type: $out"
+  grep -Eq 'Ran [1-9][0-9]* tests?' <<<"$out" || fail "case43 env-peek.test.py did not execute unittest cases: $out"
+
+  # Negative path: a .claude/bin file with no .test.py beside it selects what it selects today with no error.
+  rc=0
+  out=$(list_selector_output templates/agent-team/.claude/bin/state-of-play.sh) || rc=$?
+  [ "$rc" -eq 0 ] || fail "case43 state-of-play.sh failed (exit $rc): $out"
+  grep -Fxq 'Selected: script/tests/state-of-play.test.sh' <<<"$out" \
+    || fail "case43 state-of-play.sh must still select state-of-play.test.sh: $out"
+  grep -Fq 'state-of-play.test.py' <<<"$out" \
+    && fail "case43 state-of-play.sh must not select nonexistent test.py: $out"
+  grep -Fq 'Fallback:' <<<"$out" && fail "case43 state-of-play.sh must not fall back: $out"
+
+  fixture=$(mktemp -d)
+  trap 'rm -rf "$fixture"' RETURN
+  mkdir -p "$fixture/templates/agent-team/.claude/bin" "$fixture/script/tests"
+  printf '#!/usr/bin/env python3\n' >"$fixture/templates/agent-team/.claude/bin/other-helper.py"
+  printf '#!/usr/bin/env bash\necho ok\n' >"$fixture/script/tests/other-helper.test.sh"
+  rc=0
+  out=$(SELECT_SCRIPT_TESTS_ROOT="$fixture" SELECT_SCRIPT_TESTS_SKIP=/dev/null \
+    bash "$root/script/select-changed-script-tests.sh" --list-only \
+    templates/agent-team/.claude/bin/other-helper.py 2>&1) || rc=$?
+  [ "$rc" -eq 0 ] || fail "case43 bin helper without .test.py failed (exit $rc): $out"
+  grep -Fxq 'Selected: script/tests/other-helper.test.sh' <<<"$out" \
+    || fail "case43 bin helper without .test.py must select its .test.sh: $out"
+  grep -Fq 'other-helper.test.py' <<<"$out" \
+    && fail "case43 bin helper without .test.py must not select missing .test.py: $out"
+  grep -Fq 'Fallback:' <<<"$out" && fail "case43 bin helper without .test.py must not fall back: $out"
+  ok "case43 .claude/bin/*.test.py maps, runs, joins full suite, and skips missing siblings"
+}
+
+case43_agent_team_bin_test_py

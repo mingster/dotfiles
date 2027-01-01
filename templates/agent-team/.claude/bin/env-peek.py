@@ -27,7 +27,13 @@ import sys
 
 GATE = os.environ.get("SECRETS_GATE", "/opt/secrets-gate/secrets-gate")
 
-SECRET_NAME = re.compile(r"SECRET|PASSW|TOKEN|KEY|PRIVATE|CRED|AUTH|SALT|SIGNING|WEBHOOK_ID|DSN|(?<![A-Za-z0-9])IV(?![A-Za-z0-9])", re.I)
+SECRET_NAME = re.compile(
+    r"(?i:SECRET|PASSW|TOKEN|KEY|PRIVATE|CRED|AUTH|SALT|SIGNING|WEBHOOK_ID|DSN)"
+    r"|(?<![A-Za-z])(?i:IV)(?=[0-9]*(?:[^A-Za-z0-9]|$))"
+    r"|(?<![A-Za-z])(?:[Ii]v(?=[0-9]*[A-Z])|IV(?=[0-9]*[A-Z][a-z]))"
+    r"|(?<=[a-z0-9])(?:Iv(?=[0-9]*(?:[^A-Za-z0-9]|[A-Z]|$))|IV(?=[0-9]*(?:[^A-Za-z0-9]|[A-Z][a-z]|$)))"
+    r"|(?i:(?:HASH|AES|CIPHER|CRYPTO|ENC(?:RYPT)?|CBC|GCM|CTR)IV)(?![A-Za-z])"
+)
 # A value with none of these characters is plain text; one with any of them may hold credentials.
 PLAIN = re.compile(r"[^@:;?#=&]*")
 SCHEMES = ("http", "https", "postgres", "postgresql", "mysql", "mariadb", "redis", "rediss",
