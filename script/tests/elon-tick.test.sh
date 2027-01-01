@@ -510,6 +510,119 @@ tests=$((tests + 1))
 floor_on; touch "$FX/gh-issue-o_dot.json.fail"
 expect 'W3 an unreadable list is not a low supply' '[W3] NOT CHECKED: backlog floor: o/dot issue or PR list unreadable'
 [[ $out != *backlog_floor_low* ]] || fail 'W3 an unreadable list never reads as low supply'
+floor_on; touch "$FX/gh-pr-o_proj.json.fail"
+expect 'W3 an unreadable PR list is not a low supply' '[W3] NOT CHECKED: backlog floor: o/proj issue or PR list unreadable'
+[[ $out != *backlog_floor_low* ]] || fail 'W3 an unreadable PR list never reads as low supply'
+
+# #3485: check_backlog_floor passes claimed issues, open PRs, config and live workers to fw.ready_supply.
+# An issue covered by an open PR is excluded from ready_supply (previously silent).
+floor_on; sed -i.bak 's/"target_workers":1/"target_workers":1,"ready_floor":2/' "$FX/config.json"; supply o_proj 2 '[]'
+cat > "$FX/gh-pr-o_proj.json" <<'JSON'
+[{"number":50,"title":"fix 40","body":"Closes #40","headRefName":"mingster/issue-40","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"OPEN","comments":[{"body":"Review: PASS head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},
+ {"number":51,"title":"fix 101","body":"Closes #101","headRefName":"mingster/issue-101","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"OPEN","comments":[{"body":"Review: PASS head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}]
+JSON
+view 51 '{"files":[{"path":"src/file_101.sh"}],"isDraft":false,"createdAt":"2026-12-02T01:00:00Z",'"$detail_rest"'}'
+expect 'W3 ready issue covered by open PR lowers supply' '[W3] backlog_floor_low: ready_supply=1 floor=2'
+
+# An issue whose Allowed files overlap an open PR's files is excluded from ready_supply.
+floor_on; sed -i.bak 's/"target_workers":1/"target_workers":1,"ready_floor":2/' "$FX/config.json"; supply o_proj 2 '[]'
+cat > "$FX/gh-pr-o_proj.json" <<'JSON'
+[{"number":50,"title":"fix 40","body":"Closes #40","headRefName":"mingster/issue-40","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"OPEN","files":[{"path":"src/file_101.sh"}],"comments":[{"body":"Review: PASS head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}]
+JSON
+expect 'W3 ready issue overlapping open PR files lowers supply' '[W3] backlog_floor_low: ready_supply=1 floor=2'
+
+# A live status:進行中 claim (backed by live worker ctx_a on #40) excludes an overlapping ready issue.
+floor_on; sed -i.bak 's/"target_workers":1/"target_workers":1,"ready_floor":2/' "$FX/config.json"
+cat > "$FX/gh-issue-o_proj.json" <<'JSON'
+[{"number":40,"title":"claimed","body":"## Allowed files\n- src/file_101.sh\n","labels":[{"name":"status:進行中"}]}]
+JSON
+supply o_proj 2 '[]'
+expect 'W3 ready issue overlapping live claimed issue lowers supply' '[W3] backlog_floor_low: ready_supply=1 floor=2'
+
+# A stale status:進行中 claim (no live worker, no open PR) is dropped when workers are readable.
+floor_on; sed -i.bak 's/"target_workers":1/"target_workers":1,"ready_floor":2/' "$FX/config.json"
+cat > "$FX/gh-issue-o_proj.json" <<'JSON'
+[{"number":40,"title":"bug","body":"","labels":[]},
+ {"number":41,"title":"stale claim","body":"## Allowed files\n- src/file_101.sh\n","labels":[{"name":"status:進行中"}]}]
+JSON
+supply o_proj 2 '[]'
+tick
+[[ $out == "OK nothing to do" ]] || fail "W3 stale claim with readable workers does not lower ready supply: $out"
+tests=$((tests + 1))
+
+# Negative path: when worker list is unreadable (local or paired host), claims fail closed and never raise the ready count.
+floor_on; sed -i.bak 's/"target_workers":1/"target_workers":1,"ready_floor":2/' "$FX/config.json"
+cat > "$FX/gh-issue-o_proj.json" <<'JSON'
+[{"number":40,"title":"bug","body":"","labels":[]},
+ {"number":41,"title":"stale claim","body":"## Allowed files\n- src/file_101.sh\n","labels":[{"name":"status:進行中"}]}]
+JSON
+supply o_proj 2 '[]'
+touch "$FX/workers-local.fail"
+expect 'W3 unreadable local workers never raises ready supply' '[W3] backlog_floor_low: ready_supply=1 floor=2'
+
+floor_on; sed -i.bak 's/"target_workers":1/"target_workers":1,"ready_floor":2/' "$FX/config.json"
+cat > "$FX/gh-issue-o_proj.json" <<'JSON'
+[{"number":40,"title":"bug","body":"","labels":[]},
+ {"number":41,"title":"stale claim","body":"## Allowed files\n- src/file_101.sh\n","labels":[{"name":"status:進行中"}]}]
+JSON
+supply o_proj 2 '[]'
+echo '{"ok":true,"result":{"environments":[{"id":"e1","name":"h1"}]}}' > "$FX/envs.json"
+touch "$FX/workers-h1.fail"
+expect 'W3 unreadable paired-host workers never raises ready supply' '[W3] backlog_floor_low: ready_supply=1 floor=2'
+
+# Config overlap_shared_paths is honored by check_backlog_floor (same as fleet-watch).
+floor_on
+cat > "$FX/config.json" <<EOF
+{"pr_watch":{"repos":["o/proj","o/dot"]},"repo_roots":{"o/proj":"$FX/root"},"work_order":{"target_workers":1,"ready_floor":2},"overlap_shared_paths":["src/shared.sh"]}
+EOF
+supply o_proj 2 '[]' $'## Allowed files\n- src/shared.sh\n'
+tick
+[[ $out == "OK nothing to do" ]] || fail "W3 configured overlap_shared_paths keeps supply at 2: $out"
+tests=$((tests + 1))
+
+# #3485: W4 splits owner issues into ready-to-ask (first 10 + count, Autopilot 5m timer) vs Waiting on: outside party.
+reset
+cat > "$FX/gh-issue-o_proj.json" <<'JSON'
+[{"number":40,"title":"bug","body":"","labels":[]},
+ {"number":62,"title":"ask b","body":"Need owner choice","labels":[{"name":"owner"}]},
+ {"number":61,"title":"ask a","body":"Need owner choice","labels":[{"name":"owner"}]},
+ {"number":63,"title":"vendor","body":"Waiting on: vendor@example.com since 2026-11-20","labels":[{"name":"owner"}]}]
+JSON
+expect 'W4 owner ready-to-ask names issues and Autopilot timer' '[W4] o/proj has 2 owner issue(s) ready to ask (#61, #62); ask now with a recommended option and arm the 5 minute Autopilot timer in the same turn (reversible questions only)'
+[[ $out == *'[W4] o/proj has 1 owner issue(s) waiting on an outside party (#63); monitor the outside reply'* ]] \
+  || fail "W4 missing outside-party owner line: $out"
+wait_line=$(printf '%s\n' "$out" | grep 'waiting on an outside party')
+[[ $wait_line != *ask* && $wait_line != *timer* && $wait_line != *Autopilot* ]] \
+  || fail "W4 outside-party line must not tell coordinator to ask or set a timer: $wait_line"
+tests=$((tests + 1))
+
+# First 10 issue numbers, then (+N more) count.
+reset
+python3 - <<'PY' > "$FX/gh-issue-o_proj.json"
+import json
+rows = [{'number': 40, 'title': 'bug', 'body': '', 'labels': []}]
+for n in range(101, 113):
+    rows.append({'number': n, 'title': 'q %d' % n, 'body': 'Need decision', 'labels': [{'name': 'owner'}]})
+print(json.dumps(rows))
+PY
+expect 'W4 owner ready-to-ask truncates at 10 plus count' '[W4] o/proj has 12 owner issue(s) ready to ask (#101, #102, #103, #104, #105, #106, #107, #108, #109, #110 (+2 more)); ask now with a recommended option and arm the 5 minute Autopilot timer in the same turn (reversible questions only)'
+[[ $out != *'#111'* && $out != *'#112'* ]] || fail "W4 printed issue numbers past first 10: $out"
+tests=$((tests + 1))
+
+# Negative path: with only outside-party owner issues, the ready-to-ask line does not print.
+reset
+cat > "$FX/gh-issue-o_proj.json" <<'JSON'
+[{"number":40,"title":"bug","body":"","labels":[]},
+ {"number":70,"title":"apple review","body":"Waiting on: Apple App Review since 2026-12-01","labels":[{"name":"owner"}]}]
+JSON
+expect 'W4 outside-party only prints outside-party line' '[W4] o/proj has 1 owner issue(s) waiting on an outside party (#70); monitor the outside reply'
+[[ $out != *'ready to ask'* && $out != *'Autopilot'* ]] || fail "W4 outside-party only must not print ask line: $out"
+tests=$((tests + 1))
+
+# Negative path: with no owner issue, neither owner line prints (healthy fixture).
+reset; tick
+[[ $out == "OK nothing to do" && $out != *'owner issue(s)'* ]] || fail "W4 no owner issue must print neither owner line: $out"
+tests=$((tests + 1))
 
 # A fleet-watch with no recent pass has no fresh record: NOT CHECKED, and no reason line.
 under; ready_issues; fw_end 3600
