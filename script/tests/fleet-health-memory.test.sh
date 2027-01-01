@@ -58,7 +58,13 @@ if [ "${1:-}" = "simctl" ] && [ "${2:-}" = "shutdown" ]; then
 fi
 exit 1'
 stub fakekill 'echo "kill $*" >>"$TEST_LOG"; exit 0'
-stub sudo 'echo "sudo $*" >>"$TEST_LOG"; exit 1'
+stub sudo '
+echo "sudo $*" >>"$TEST_LOG"
+rc=${TEST_SUDO_RC:-1}
+if [ "$rc" = "0" ] && [ -n "${TEST_PS_AFTER_SUDO:-}" ]; then
+  cp "$TEST_PS_AFTER_SUDO" "$TEST_PS_FILE"
+fi
+exit "$rc"'
 stub sleep ':'
 
 export PATH="$tmp/bin:/usr/bin:/bin"
@@ -212,7 +218,9 @@ run_heal() {
   FLEET_HEALTH_HEAVY_GATE_DIR="$hg_dir" \
   FLEET_PROBE_PS_CMD="$tmp/bin/ps" \
   FLEET_PROBE_KILL_CMD="$tmp/bin/fakekill" \
+  FLEET_PROBE_SUDO_CMD="$tmp/bin/sudo" \
   FLEET_PROBE_XCRUN_CMD="$tmp/bin/xcrun" \
+  FLEET_HEALTH_FSEVENTSD_WAIT_SECS=0 \
   TEST_OS_FILE="$tmp/os-$(echo "$os_name" | tr '[:upper:]' '[:lower:]')" \
   TEST_HOST="$host_name" \
   TEST_PS_FILE="$ps_file" \
@@ -221,7 +229,7 @@ run_heal() {
   bash "$root/script/fleet-health-heal.sh" --host "$host_name" memory >"$case_dir/out" 2>&1
 }
 
-# Positive path: idle JVM daemons (both GradleDaemon & KotlinCompileDaemon), idle simulator, dead slot, fseventsd > 4096
+# Positive path (sudo -n refused fallback): cleans idle JVM daemons, idle simulator, dead slot, falls back to alert
 hg_pos="$tmp/hg-pos"
 mkdir -p "$hg_pos/slot-dead" "$hg_pos/slot-live" "$hg_pos/slot-nopid" "$hg_pos/slot-badpid"
 echo "999999" >"$hg_pos/slot-dead/pid"
@@ -234,22 +242,55 @@ printf '%s\n' \
   '  202 800000 /usr/bin/java -cp k.jar org.jetbrains.kotlin.daemon.KotlinCompileDaemon' \
   >"$tmp/ps-heal-pos.txt"
 
-run_heal "$tmp/h-pos" Darwin mac-a "$tmp/ps-heal-pos.txt" "$tmp/sims-1.json" "$hg_pos"
+TEST_SUDO_RC=1 run_heal "$tmp/h-pos" Darwin mac-a "$tmp/ps-heal-pos.txt" "$tmp/sims-1.json" "$hg_pos"
 if grep -Fxq "kill 200" "$tmp/h-pos/log" &&
   grep -Fxq "kill 202" "$tmp/h-pos/log" &&
   grep -Fxq "xcrun simctl shutdown all" "$tmp/h-pos/log" &&
-  ! grep -q '^sudo ' "$tmp/h-pos/log" &&
+  grep -Fxq "sudo -n /usr/bin/killall fseventsd" "$tmp/h-pos/log" &&
   [ ! -d "$hg_pos/slot-dead" ] &&
   [ -d "$hg_pos/slot-live" ] &&
   [ -d "$hg_pos/slot-nopid" ] &&
   [ -d "$hg_pos/slot-badpid" ] &&
   grep -Fq "ssh -t mac-a 'sudo killall fseventsd'" "$tmp/h-pos/out" &&
+  grep -Fq "sudo -n refused" "$tmp/h-pos/out" &&
   grep -Eq '^heal	memory	healed	' "$tmp/h-pos/out" &&
   grep -Eq '^heal	memory	escalate	' "$tmp/h-pos/out"; then
-  ok "heal_memory cleans idle daemons/sim/dead slot, keeps live/invalid slots, escalates fseventsd without sudo"
+  ok "heal_memory cleans idle daemons/sim/dead slot, keeps live/invalid slots, falls back cleanly when sudo -n refused"
 else
   cat "$tmp/h-pos/out" "$tmp/h-pos/log" >&2
-  bad "heal_memory cleans idle daemons/sim/dead slot, keeps live/invalid slots, escalates fseventsd without sudo"
+  bad "heal_memory cleans idle daemons/sim/dead slot, keeps live/invalid slots, falls back cleanly when sudo -n refused"
+fi
+
+# Positive path (sudo -n succeeds and fseventsd respawns below threshold)
+cp "$tmp/ps-fseventsd.txt" "$tmp/ps-sudo-ok.txt"
+printf '%s\n' \
+  '    1     0 /sbin/launchd' \
+  '  101 20480 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd' \
+  >"$tmp/ps-sudo-after-ok.txt"
+TEST_SUDO_RC=0 TEST_PS_AFTER_SUDO="$tmp/ps-sudo-after-ok.txt" \
+  run_heal "$tmp/h-sudo-ok" Darwin mac-a "$tmp/ps-sudo-ok.txt" "$tmp/sims-0.json" "$tmp/hg-none"
+if grep -Fxq "sudo -n /usr/bin/killall fseventsd" "$tmp/h-sudo-ok/log" &&
+  grep -Fq "restarted fseventsd via sudo -n (16200 MB -> 20 MB)" "$tmp/h-sudo-ok/out" &&
+  grep -Eq '^heal	memory	healed	' "$tmp/h-sudo-ok/out" &&
+  ! grep -Eq '^heal	memory	(failed|escalate)	' "$tmp/h-sudo-ok/out"; then
+  ok "heal_memory restarts fseventsd via sudo -n and verifies respawn below threshold"
+else
+  cat "$tmp/h-sudo-ok/out" "$tmp/h-sudo-ok/log" >&2
+  bad "heal_memory restarts fseventsd via sudo -n and verifies respawn below threshold"
+fi
+
+# Negative path (sudo -n exits 0 but fseventsd stays above threshold)
+cp "$tmp/ps-fseventsd.txt" "$tmp/ps-sudo-stuck.txt"
+TEST_SUDO_RC=0 TEST_PS_AFTER_SUDO="$tmp/ps-fseventsd.txt" \
+  run_heal "$tmp/h-sudo-stuck" Darwin mac-a "$tmp/ps-sudo-stuck.txt" "$tmp/sims-0.json" "$tmp/hg-none"
+if grep -Fxq "sudo -n /usr/bin/killall fseventsd" "$tmp/h-sudo-stuck/log" &&
+  grep -Fq "did not recover" "$tmp/h-sudo-stuck/out" &&
+  grep -Eq '^heal	memory	failed	' "$tmp/h-sudo-stuck/out" &&
+  grep -Eq '^heal	memory	escalate	' "$tmp/h-sudo-stuck/out"; then
+  ok "heal_memory reports failed and escalates when fseventsd stays above threshold after sudo -n"
+else
+  cat "$tmp/h-sudo-stuck/out" "$tmp/h-sudo-stuck/log" >&2
+  bad "heal_memory reports failed and escalates when fseventsd stays above threshold after sudo -n"
 fi
 
 # Negative path: active GradleWrapperMain and active xcodebuild must prevent kills and shutdown

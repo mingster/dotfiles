@@ -347,11 +347,11 @@ heal_orca_daemon() {
   say_rec orca_daemon "$fp" orca_daemon "$code" healed "$action" "$killed and Orca answers again"
 }
 
-# --- memory: safe non-root remediation for idle JVM daemons, idle Simulators, and dead heavy-gate slots.
-# Never invokes sudo; root-owned fseventsd > 4096 MB emits an actionable ssh -t escalation line.
+# --- memory: safe remediation for idle JVM daemons, idle Simulators, dead heavy-gate slots, and macOS fseventsd leak.
+# Uses non-interactive `sudo -n /usr/bin/killall fseventsd` only when fseventsd_mb > 4096; never hangs for TTY.
 
 heal_memory() {
-  local action="clean non-root memory leaks" fp out line status act detail had_action=0 had_fail=0
+  local action="clean memory leaks" fp out line status act detail had_action=0 had_fail=0
   fp=$(fp_for memory memory_pressure)
   attempt_allowed memory "$fp" memory memory_pressure "$action" || return 0
   out=$(
@@ -359,15 +359,18 @@ heal_memory() {
     MEM_HOST="$host_name" \
     MEM_PS="${FLEET_PROBE_PS_CMD:-ps}" \
     MEM_KILL="${FLEET_PROBE_KILL_CMD:-kill}" \
+    MEM_SUDO="${FLEET_PROBE_SUDO_CMD:-sudo}" \
     MEM_XCRUN="${FLEET_PROBE_XCRUN_CMD:-xcrun}" \
     MEM_HG_DIR="${FLEET_HEALTH_HEAVY_GATE_DIR:-${HEAVY_GATE_STATE_DIR:-$HOME/.cache/heavy-gate}}" \
     MEM_FSEVENTSD_MAX="${FLEET_HEALTH_FSEVENTSD_MB_MAX:-4096}" \
+    MEM_FSEVENTSD_WAIT_SECS="${FLEET_HEALTH_FSEVENTSD_WAIT_SECS:-1}" \
     python3 - <<'PY' 2>/dev/null
-import fcntl, json, os, re, shutil, subprocess
+import fcntl, json, os, re, shutil, subprocess, time
 
 os_name = os.environ.get("MEM_OS", "")
 host = os.environ.get("MEM_HOST") or "localhost"
 fseventsd_max = int(os.environ.get("MEM_FSEVENTSD_MAX") or "4096")
+fseventsd_wait = max(0.0, float(os.environ.get("MEM_FSEVENTSD_WAIT_SECS") or "1"))
 
 def find_cmd(raw):
     if not raw:
@@ -378,10 +381,34 @@ def find_cmd(raw):
 
 def run_cmd(cmd, timeout=20):
     try:
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", timeout=timeout)
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", timeout=timeout)
         return proc.returncode, proc.stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return 127, ""
+
+def measure_fseventsd_mb(ps_path):
+    if not ps_path:
+        return None
+    rc, out = run_cmd([ps_path, "-axo", "pid=,rss=,args="], timeout=10)
+    if rc != 0:
+        return None
+    self_pid = os.getpid()
+    inspectors = {"grep", "egrep", "fgrep", "rg", "awk", "sed", "vim", "less", "cat"}
+    total_kb = 0
+    for ln in out.splitlines():
+        parts = ln.split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit() or int(parts[0]) == self_pid:
+            continue
+        rss_kb = int(parts[1]) if parts[1].isdigit() else 0
+        args = parts[2].strip()
+        if not args:
+            continue
+        exe_base = os.path.basename(args.split()[0])
+        if exe_base in inspectors:
+            continue
+        if exe_base == "fseventsd":
+            total_kb += rss_kb
+    return total_kb // 1024
 
 def pid_alive(pid):
     if pid <= 0:
@@ -398,6 +425,7 @@ def pid_alive(pid):
 
 ps_bin = find_cmd(os.environ.get("MEM_PS"))
 kill_bin = find_cmd(os.environ.get("MEM_KILL")) or "kill"
+sudo_bin = find_cmd(os.environ.get("MEM_SUDO"))
 xcrun_bin = find_cmd(os.environ.get("MEM_XCRUN"))
 hg_dir = os.environ.get("MEM_HG_DIR") or ""
 
@@ -541,17 +569,39 @@ if hg_dir and os.path.isdir(hg_dir):
             except OSError:
                 pass
 
-# 4. Root-owned fseventsd leak: never attempt sudo, emit actionable ssh -t alert.
-if fseventsd_mb > fseventsd_max:
-    print(f"result\tescalate\tmanual fseventsd restart required\tfseventsd at {fseventsd_mb} MB (> {fseventsd_max} MB); run: ssh -t {host} 'sudo killall fseventsd'")
+# 4. macOS fseventsd leak: attempt non-interactive narrow-sudo restart, verify respawn below threshold,
+# and fall back to an actionable alert when sudo -n is missing or refused (never hangs for TTY).
+if os_name == "Darwin" and fseventsd_mb > fseventsd_max:
+    if not sudo_bin:
+        print(f"result\tescalate\tmanual fseventsd restart required\tfseventsd at {fseventsd_mb} MB (> {fseventsd_max} MB); sudo not found; run: ssh -t {host} 'sudo killall fseventsd'")
+    else:
+        rc, _ = run_cmd([sudo_bin, "-n", "/usr/bin/killall", "fseventsd"], timeout=10)
+        if rc != 0:
+            print(f"result\tescalate\tmanual fseventsd restart required\tfseventsd at {fseventsd_mb} MB (> {fseventsd_max} MB); sudo -n refused (exit {rc}); run: ssh -t {host} 'sudo killall fseventsd'")
+        else:
+            after_mb = measure_fseventsd_mb(ps_bin)
+            attempts = 0
+            while after_mb is not None and after_mb > fseventsd_max and attempts < 3:
+                if fseventsd_wait > 0:
+                    time.sleep(fseventsd_wait)
+                after_mb = measure_fseventsd_mb(ps_bin)
+                attempts += 1
+            if after_mb is not None and after_mb <= fseventsd_max:
+                healed += 1
+                notes.append(f"restarted fseventsd via sudo -n ({fseventsd_mb} MB -> {after_mb} MB)")
+            else:
+                failed += 1
+                seen = f"{after_mb} MB" if after_mb is not None else "unreadable"
+                notes.append(f"fseventsd restart via sudo -n did not recover ({seen} > {fseventsd_max} MB)")
+                print(f"result\tescalate\tmanual fseventsd restart required\tfseventsd still {seen} after sudo -n restart; run: ssh -t {host} 'sudo killall fseventsd'")
 
 if failed:
-    print(f"result\tfailed\tclean non-root memory leaks\t{'; '.join(notes) or 'non-root cleanup failed'}")
+    print(f"result\tfailed\tclean memory leaks\t{'; '.join(notes) or 'memory cleanup failed'}")
 elif healed:
-    print(f"result\thealed\tclean non-root memory leaks\t{'; '.join(notes)}")
+    print(f"result\thealed\tclean memory leaks\t{'; '.join(notes)}")
 else:
     detail = "; ".join(notes) if notes else "no recoverable memory leaks found"
-    print(f"result\tdeferred\tclean non-root memory leaks\t{detail}")
+    print(f"result\tdeferred\tclean memory leaks\t{detail}")
 PY
   ) || { say_rec memory "$fp" memory memory_pressure failed "$action" "memory heal helper failed"; return; }
   while IFS=$'\t' read -r tag status act detail; do
