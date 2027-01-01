@@ -2,8 +2,10 @@
 # Mark completed the Orca tasks of a repo whose issue or PR is already closed or merged.
 # Usage: task-sweep.sh --run RUN_ID [--repo OWNER/REPO] [--apply]   (default: dry run; repo from DOTFILES_REPO or the origin remote)
 # worker-release settles the worker but leaves its task blocked or failed, so the board keeps showing dead work.
-# A blocked or failed task counts only when the brief's Refs line names this repo ("Refs OWNER/REPO#N", or a bare "Refs #N",
-# which the dispatch scripts read as the host repo; with no Refs line, a title that starts "#N|") and N is closed on GitHub (an issue, or a merged or closed PR).
+# A blocked or failed task counts only when the brief's Refs line names this repo ("Refs OWNER/REPO#N", "Refs: OWNER/REPO#N",
+# the short repo name "Refs REPO#N" / "Refs: REPO#N", or a bare "Refs #N" / "Refs: #N" when no later Refs line names a repo
+# for N; a brief with an unreadable Refs line is kept, and a "#N|" title counts only when there is no Refs line at all) and N
+# is closed on GitHub (an issue, or a merged or closed PR).
 # One line per swept task on stdout. A failed orca or gh call skips that task and the script still exits 0.
 set -uo pipefail
 apply=0 repo=${DOTFILES_REPO:-} run=''
@@ -27,10 +29,28 @@ orca=${ORCA_CLI_COMMAND:-orca}
 listed=$("$orca" orchestration task-list --run "$run" --full --json 2>/dev/null) \
   || { echo "task-sweep: could not list tasks of $run; skipped" >&2; exit 0; }
 rows=$(printf '%s' "$listed" | jq -r --arg repo "$repo" '
-  .result.tasks[]? | select(.status == "blocked" or .status == "failed")
-  | ((.spec // "" | capture("(?m)^Refs (?<r>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#(?<n>[0-9]+)"))
-      // (.task_title // "" | capture("^#(?<n>[0-9]+)\\|") | .r = null) // empty) as $ref
-  | select($ref.r == null or $ref.r == $repo)
+  def parse_ref:
+    capture("^Refs:?[ \\t]+(?<r>[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)?#(?<n>[0-9]+)(?=$|[^0-9A-Za-z_#-])");
+  def named_refs:
+    match("(?:^Refs:?[ \\t]+|[ \\t,]+)(?<r>[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)#(?<n>[0-9]+)(?=$|[^0-9A-Za-z_#-])"; "g")
+    | (.captures | map({(.name): .string}) | add);
+  ($repo | split("/") | last) as $short
+  | .result.tasks[]? | select(.status == "blocked" or .status == "failed")
+  | [(.spec // "" | split("\n")[] | sub("\r$"; "") | select(test("^Refs(:|[ \\t]|$)")))] as $ref_lines
+  | (if ($ref_lines | length) == 0 then
+       (.task_title // "" | capture("^#(?<n>[0-9]+)\\|") | .r = null)
+     else
+       ($ref_lines[0] | parse_ref) as $first
+       | if $first.r != null then $first
+         else
+           ([$ref_lines[] | named_refs | select(.n == $first.n)][0]) as $later
+           | if $later != null then $later
+             elif any($ref_lines[1:][]; (parse_ref // null) == null) then empty
+             else $first
+             end
+         end
+     end) as $ref
+  | select($ref.r == null or $ref.r == $repo or $ref.r == $short)
   | "\(.id)\t\($ref.n)\t\(.status)\t\(.task_title // .display_name // "")"' 2>/dev/null) || rows=
 n=0 unread=0
 while IFS=$'\t' read -r id num status title; do

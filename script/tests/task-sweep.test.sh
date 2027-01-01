@@ -20,7 +20,21 @@ cat >"$tmp/tasks.json" <<'EOF'
  {"id":"t_missing","status":"failed","task_title":"#9999|fullstack-dev","spec":"Refs #9999"},
  {"id":"t_title_ref","status":"blocked","task_title":"#10|qa-sdet|verify 11","spec":"Read these files\n\n# verify"},
  {"id":"t_other_title","status":"blocked","task_title":"#12|qa-sdet","spec":"no ref here"},
- {"id":"t_no_ref","status":"blocked","task_title":"New messages","spec":"no ref here"}
+ {"id":"t_no_ref","status":"blocked","task_title":"New messages","spec":"no ref here"},
+ {"id":"t_colon_other_repo","status":"blocked","task_title":"#10|fullstack-dev","spec":"Refs: acme/app#10\n\n# build"},
+ {"id":"t_colon_same_repo","status":"blocked","task_title":"build","spec":"Refs: acme/dots#10\n\n# build"},
+ {"id":"t_colon_bare_closed","status":"failed","task_title":"verify","spec":"Refs: #11\n\n# verify"},
+ {"id":"t_short_same","status":"blocked","task_title":"build","spec":"Refs dots#10\n\n# build"},
+ {"id":"t_short_colon_same","status":"blocked","task_title":"build","spec":"Refs: dots#10\n\n# build"},
+ {"id":"t_short_other","status":"blocked","task_title":"#10|fullstack-dev","spec":"Refs app#10\n\n# build"},
+ {"id":"t_other_owner_same_short","status":"blocked","task_title":"#10|fullstack-dev","spec":"Refs: other/dots#10\n\n# build"},
+ {"id":"t_bare_then_other","status":"blocked","task_title":"#10|fullstack-dev","spec":"Refs #10\n\nRefs: acme/app#10\n# build"},
+ {"id":"t_bare_then_same","status":"blocked","task_title":"build","spec":"Refs #10\n\nRefs: acme/dots#10\n# build"},
+ {"id":"t_bare_then_short_other","status":"blocked","task_title":"#10|fullstack-dev","spec":"Refs #10\n\nRefs app#10\n# build"},
+ {"id":"t_bare_then_diff_num","status":"blocked","task_title":"#10|fullstack-dev","spec":"Refs #10\n\nRefs: acme/app#99\n# build"},
+ {"id":"t_unreadable_url","status":"blocked","task_title":"#10|fullstack-dev","spec":"Refs: https://github.com/acme/app/issues/10\n\n# build"},
+ {"id":"t_unreadable_bare","status":"blocked","task_title":"#10|fullstack-dev","spec":"Refs: bad/path/extra#10\n\n# build"},
+ {"id":"t_unreadable_after_bare","status":"blocked","task_title":"#10|fullstack-dev","spec":"Refs #10\nRefs: https://github.com/acme/app/issues/10\n# build"}
 ]}}
 EOF
 cat >"$tmp/bin/orca" <<'EOF'
@@ -51,16 +65,24 @@ run
 grep -q '^t_blocked_closed blocked -> completed' <<<"$out" && ok || bad "a blocked task with a closed issue is listed ($out)"
 grep -q '^t_failed_closed failed -> completed' <<<"$out" && ok || bad "a bare Refs counts as the host repo ($out)"
 grep -q '^t_title_ref blocked -> completed' <<<"$out" && ok || bad "with no Refs line the #N| title counts ($out)"
-for id in t_blocked_open t_other_title t_done t_other_repo t_missing t_no_ref; do
+grep -q '^t_colon_same_repo blocked -> completed' <<<"$out" && ok || bad "Refs: acme/dots#10 is swept when #10 is closed ($out)"
+grep -q '^t_colon_bare_closed failed -> completed' <<<"$out" && ok || bad "Refs: #11 counts as the host repo ($out)"
+grep -q '^t_short_same blocked -> completed' <<<"$out" && ok || bad "short form Refs dots#10 counts as acme/dots ($out)"
+grep -q '^t_short_colon_same blocked -> completed' <<<"$out" && ok || bad "short form Refs: dots#10 counts as acme/dots ($out)"
+grep -q '^t_bare_then_same blocked -> completed' <<<"$out" && ok || bad "bare #10 followed by Refs: acme/dots#10 is swept ($out)"
+grep -q '^t_bare_then_diff_num blocked -> completed' <<<"$out" && ok || bad "bare #10 followed by another number stays host repo ($out)"
+for id in t_blocked_open t_other_title t_done t_other_repo t_missing t_no_ref \
+  t_colon_other_repo t_short_other t_other_owner_same_short t_bare_then_other \
+  t_bare_then_short_other t_unreadable_url t_unreadable_bare t_unreadable_after_bare; do
   grep -q "$id" <<<"$out" && bad "$id must not be swept ($out)" || ok
 done
 grep -q 'task-update' "$ORCA_LOG" && bad "dry run must not update" || ok
-grep -q '3 stale task' <<<"$out" && ok || bad "summary counts 3 ($out)"
+grep -q '9 stale task' <<<"$out" && ok || bad "summary counts 9 ($out)"
 grep -q '1 task(s) kept' "$tmp/err" && ok || bad "an unreadable issue is counted on stderr ($(cat "$tmp/err"))"
 run --apply
 grep -Fxq 'orchestration task-update --run run_x --id t_blocked_closed --status completed --result swept: acme/dots#10 is closed' "$ORCA_LOG" && ok || bad "apply updates the blocked task ($(cat "$ORCA_LOG"))"
 grep -q -- '--id t_failed_closed' "$ORCA_LOG" && ok || bad "apply updates the failed task"
-[ "$(grep -c task-update "$ORCA_LOG")" = 3 ] && ok || bad "apply updates only the three stale tasks"
+[ "$(grep -c task-update "$ORCA_LOG")" = 9 ] && ok || bad "apply updates only the nine stale tasks"
 ORCA_FAIL=1 run --apply
 [ "$ec" = 0 ] && grep -q 'could not list tasks' "$tmp/err" && ok || bad "a failed task-list exits 0 with a warning"
 set +e
