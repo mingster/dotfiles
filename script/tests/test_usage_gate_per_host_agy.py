@@ -2807,5 +2807,758 @@ class AntigravitySwitchContractTest(unittest.TestCase):
         self.assertFalse(res_blk["all_accounts_exhausted"])
 
 
+class RemoteAntigravitySwitchTest(unittest.TestCase):
+    """End-to-end tests for idle remote Antigravity account switching (#3455).
+
+    Uses a real fake ssh executable that runs the real remote usage-gate.py against
+    a real fake orca executable (never a canned reply) and a sentinel agy binary.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ug-remote-agy-switch-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.coord_state = self.tmp / "coord-state"
+        self.coord_state.mkdir(parents=True)
+        self.coord_tele = self.tmp / "coord-host-telemetry.json"
+        self.coord_banner = self.tmp / "coord-banner.json"
+        self.coord_rt = self.tmp / "coord-rt-pauses.json"
+        self.coord_fl = self.tmp / "coord-fl-pauses.json"
+        raw_cfg = json.loads((SCRIPT_DIR / "usage-gate.config.json").read_text(encoding="utf-8"))
+        raw_cfg.pop("pauses", None)
+        self.cfg = self.tmp / "usage-gate.config.json"
+        _write_json(self.cfg, raw_cfg)
+        self.presets = ROOT_DIR / ".orca" / "presets.json"
+        self.now = time.time()
+        self.fut_ts = self.now + 3 * 86400
+        self.fut_iso = _iso(self.fut_ts)
+        self.five_h_iso = _iso(self.now + 4 * 3600)
+
+        self.ssh_log = self.tmp / "ssh-calls.jsonl"
+        self.agy_log = self.tmp / "agy-calls.log"
+        self.orca_log = self.tmp / "orca-calls.jsonl"
+        self.ssh_mode_file = self.tmp / "ssh-mode.json"
+        self.orca_state_file = self.tmp / "orca-state.json"
+
+        self.hosts_root = self.tmp / "remotes"
+        for host in ("remote-alpha", "remote-beta"):
+            self._init_remote_home(host)
+
+        self.fake_orca = self._write_fake_orca()
+        self.fake_ssh = self._write_fake_ssh()
+        _write_json(self.ssh_mode_file, {"mode": "real"})
+        self._write_orca_state(self._default_orca_state())
+
+    def _init_remote_home(self, host):
+        rhome = self.hosts_root / host
+        (rhome / ".local" / "bin").mkdir(parents=True)
+        (rhome / ".claude" / "state" / "usage-gate").mkdir(parents=True)
+        (rhome / ".local" / "state" / "agent-team").mkdir(parents=True)
+        df = rhome / "dotfiles"
+        (df / "bin").mkdir(parents=True)
+        os.symlink(str(SCRIPT_DIR), str(df / "script"))
+        os.symlink(str(ROOT_DIR / ".orca"), str(df / ".orca"))
+        sentinel = (
+            "#!/usr/bin/env bash\n"
+            f"printf '%s\\n' \"$*\" >> {str(self.agy_log)!r}\n"
+            "echo 'sentinel agy must never be called' >&2\n"
+            "exit 99\n"
+        )
+        for agy_path in (df / "bin" / "agy", rhome / ".local" / "bin" / "agy"):
+            agy_path.write_text(sentinel, encoding="utf-8")
+            agy_path.chmod(0o755)
+
+    def _write_fake_orca(self):
+        script = self.tmp / "fake-orca.py"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "state_path = os.environ['FAKE_ORCA_STATE']\n"
+            "log_path = os.environ['FAKE_ORCA_LOG']\n"
+            "host_ctx = os.environ.get('FAKE_ORCA_HOST', 'coord')\n"
+            "args = sys.argv[1:]\n"
+            "with open(log_path, 'a', encoding='utf-8') as lf:\n"
+            "    lf.write(json.dumps({'host_ctx': host_ctx, 'args': args}) + '\\n')\n"
+            "with open(state_path, encoding='utf-8') as sf:\n"
+            "    st = json.load(sf)\n"
+            "if args[:2] == ['orchestration', 'worker-list']:\n"
+            "    target = host_ctx\n"
+            "    if '--on' in args:\n"
+            "        target = args[args.index('--on') + 1]\n"
+            "    workers = st.get('workers_by_host', {}).get(target, [])\n"
+            "    print(json.dumps({'ok': True, 'result': {'scope': {'source': 'all'}, 'workers': workers}}))\n"
+            "    raise SystemExit(0)\n"
+            "hst = st['hosts'][host_ctx]\n"
+            "if args[:3] == ['account', 'list', '--json']:\n"
+            "    if hst.get('list_fail'):\n"
+            "        sys.stderr.write('orca list error\\n')\n"
+            "        raise SystemExit(1)\n"
+            "    active_id = hst['active_id']\n"
+            "    acct_cfg = hst['account_configs'][active_id]\n"
+            "    signed_out = bool(acct_cfg.get('signed_out', False))\n"
+            "    rl_active = acct_cfg.get('rate_limits') or {'status': 'not-read'}\n"
+            "    rl_accounts = []\n"
+            "    for aid, ac in hst['account_configs'].items():\n"
+            "        if ac.get('inactive_rate_limits'):\n"
+            "            rl_accounts.append({\n"
+            "                'accountId': aid,\n"
+            "                'active': aid == active_id,\n"
+            "                'email': ac['email'],\n"
+            "                'rateLimits': ac['inactive_rate_limits'],\n"
+            "            })\n"
+            "    cur_acct = next((a for a in hst['accounts'] if a['id'] == active_id), {})\n"
+            "    print(json.dumps({'result': {\n"
+            "        'antigravity': {\n"
+            "            'accounts': hst['accounts'],\n"
+            "            'activeAccountId': active_id,\n"
+            "            'currentAccount': {'email': cur_acct.get('email'), 'subject': cur_acct.get('subject')},\n"
+            "            'chatAgySignedOut': signed_out,\n"
+            "        },\n"
+            "        'rateLimits': {\n"
+            "            'antigravity': rl_active,\n"
+            "            'antigravityAccounts': rl_accounts,\n"
+            "        },\n"
+            "    }}))\n"
+            "    raise SystemExit(0)\n"
+            "if args[:4] == ['account', 'select', '--agent', 'antigravity'] and '--account' in args:\n"
+            "    target_id = args[args.index('--account') + 1]\n"
+            "    if target_id in hst.get('fail_select_ids', []):\n"
+            "        sys.stderr.write(f'select failed for {target_id}\\n')\n"
+            "        raise SystemExit(1)\n"
+            "    hst['active_id'] = target_id\n"
+            "    with open(state_path, 'w', encoding='utf-8') as sf:\n"
+            "        json.dump(st, sf)\n"
+            "    raise SystemExit(0)\n"
+            "sys.stderr.write(f'unexpected fake-orca args: {args}\\n')\n"
+            "raise SystemExit(2)\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return script
+
+    def _write_fake_ssh(self):
+        script = self.tmp / "fake-ssh.py"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, subprocess, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "i = 0\n"
+            "while i < len(args) and args[i].startswith('-'):\n"
+            "    if args[i] == '-o':\n"
+            "        i += 2\n"
+            "    else:\n"
+            "        i += 1\n"
+            "host = args[i]\n"
+            "remote_cmd = args[i + 1]\n"
+            "with open(os.environ['FAKE_SSH_LOG'], 'a', encoding='utf-8') as lf:\n"
+            "    lf.write(json.dumps({'host': host, 'cmd': remote_cmd}) + '\\n')\n"
+            "with open(os.environ['FAKE_SSH_MODE'], encoding='utf-8') as mf:\n"
+            "    mcfg = json.load(mf)\n"
+            "mode = mcfg.get('mode', 'real')\n"
+            "if mode == 'fail':\n"
+            "    sys.stderr.write('ssh: connect to host failed\\n')\n"
+            "    raise SystemExit(255)\n"
+            "if mode == 'sleep':\n"
+            "    marker = mcfg.get('started_marker')\n"
+            "    if marker:\n"
+            "        with open(marker, 'w', encoding='utf-8') as mk:\n"
+            "            mk.write(str(os.getpid()))\n"
+            "    time.sleep(float(mcfg.get('sleep_sec', 30)))\n"
+            "    raise SystemExit(0)\n"
+            "rhome = os.path.join(os.environ['FAKE_REMOTES_ROOT'], host)\n"
+            "rstate = os.path.join(rhome, '.claude', 'state', 'usage-gate')\n"
+            "rtele = os.path.join(rhome, '.local', 'state', 'agent-team', 'host-telemetry.json')\n"
+            "env = {\n"
+            "    'HOME': rhome,\n"
+            "    'PATH': os.path.dirname(sys.executable) + ':' + os.environ.get('PATH', '/usr/bin:/bin'),\n"
+            "    'USAGE_GATE_STATE': rstate,\n"
+            "    'HOST_TELEMETRY_FILE': rtele,\n"
+            "    'USAGE_GATE_BANNER_FILE': os.path.join(rstate, 'antigravity-banner.json'),\n"
+            "    'USAGE_GATE_RUNTIME_PAUSES': os.path.join(rstate, 'no-rt-pauses.json'),\n"
+            "    'USAGE_GATE_FLEET_PAUSES': os.path.join(rstate, 'no-fl-pauses.json'),\n"
+            "    'USAGE_GATE_CONFIG': os.environ['FAKE_REMOTE_CONFIG'],\n"
+            "    'USAGE_GATE_PRESETS': os.environ['FAKE_REMOTE_PRESETS'],\n"
+            "    'USAGE_GATE_PROJECT_PRESETS': '',\n"
+            "    'USAGE_GATE_ORCA': os.environ['FAKE_ORCA_BIN'],\n"
+            "    'USAGE_GATE_SSH': '',\n"
+            "    'FAKE_ORCA_STATE': os.environ['FAKE_ORCA_STATE'],\n"
+            "    'FAKE_ORCA_LOG': os.environ['FAKE_ORCA_LOG'],\n"
+            "    'FAKE_ORCA_HOST': host,\n"
+            "}\n"
+            "stdin_data = sys.stdin.read()\n"
+            "proc = subprocess.run(['bash', '-c', remote_cmd], input=stdin_data, env=env, text=True)\n"
+            "raise SystemExit(proc.returncode)\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return script
+
+    def _buckets_all_pools(self, gpro_used, claude_used, gflash_used, gpro_5h_used=None):
+        buckets = [
+            {"group": "Gemini Pro", "windowName": "weekly", "usedPercent": gpro_used, "resetsAt": self.fut_iso},
+            {"group": "Claude", "windowName": "weekly", "usedPercent": claude_used, "resetsAt": self.fut_iso},
+            {"group": "Gemini Flash", "windowName": "weekly", "usedPercent": gflash_used, "resetsAt": self.fut_iso},
+        ]
+        if gpro_5h_used is not None:
+            buckets.append({
+                "group": "Gemini Pro", "windowName": "five_hour",
+                "usedPercent": gpro_5h_used, "resetsAt": self.five_h_iso,
+            })
+        return buckets
+
+    def _default_orca_state(self):
+        now_iso = _iso(self.now)
+        accounts = [
+            {"id": "acct-a", "email": "alpha@example.test", "subject": "sub-a"},
+            {"id": "acct-b", "email": "beta@example.test", "subject": "sub-b"},
+        ]
+
+        def host_entry():
+            return {
+                "active_id": "acct-a",
+                "accounts": accounts,
+                "fail_select_ids": [],
+                "list_fail": False,
+                "account_configs": {
+                    "acct-a": {
+                        "email": "alpha@example.test",
+                        "signed_out": False,
+                        "rate_limits": {
+                            "status": "ok",
+                            "updatedAt": now_iso,
+                            "buckets": self._buckets_all_pools(100, 60, 40),
+                            "usageMetadata": {"readingAccount": {"accountId": "acct-a"}},
+                        },
+                    },
+                    "acct-b": {
+                        "email": "beta@example.test",
+                        "signed_out": False,
+                        "rate_limits": {
+                            "status": "ok",
+                            "updatedAt": now_iso,
+                            "buckets": self._buckets_all_pools(20, 35, 15, gpro_5h_used=10),
+                            "usageMetadata": {"readingAccount": {"accountId": "acct-b"}},
+                        },
+                        "inactive_rate_limits": {
+                            "status": "ok",
+                            "updatedAt": now_iso,
+                            "buckets": self._buckets_all_pools(20, 35, 15, gpro_5h_used=10),
+                            "usageMetadata": {"readingAccount": {"accountId": "acct-b"}},
+                        },
+                    },
+                },
+            }
+
+        return {
+            "workers_by_host": {"remote-alpha": [], "remote-beta": []},
+            "hosts": {"remote-alpha": host_entry(), "remote-beta": host_entry()},
+        }
+
+    def _write_orca_state(self, state):
+        _write_json(self.orca_state_file, state)
+
+    def _coord_env(self, extra=None):
+        env = {
+            **os.environ,
+            "USAGE_GATE_STATE": str(self.coord_state),
+            "USAGE_GATE_CONFIG": str(self.cfg),
+            "HOST_TELEMETRY_FILE": str(self.coord_tele),
+            "USAGE_GATE_BANNER_FILE": str(self.coord_banner),
+            "USAGE_GATE_RUNTIME_PAUSES": str(self.coord_rt),
+            "USAGE_GATE_FLEET_PAUSES": str(self.coord_fl),
+            "USAGE_GATE_PRESETS": str(self.presets),
+            "USAGE_GATE_PROJECT_PRESETS": "",
+            "USAGE_GATE_ORCA": str(self.fake_orca),
+            "USAGE_GATE_SSH": str(self.fake_ssh),
+            "FAKE_ORCA_STATE": str(self.orca_state_file),
+            "FAKE_ORCA_LOG": str(self.orca_log),
+            "FAKE_ORCA_HOST": "coord",
+            "FAKE_SSH_LOG": str(self.ssh_log),
+            "FAKE_SSH_MODE": str(self.ssh_mode_file),
+            "FAKE_REMOTES_ROOT": str(self.hosts_root),
+            "FAKE_REMOTE_CONFIG": str(self.cfg),
+            "FAKE_REMOTE_PRESETS": str(self.presets),
+            "FAKE_ORCA_BIN": str(self.fake_orca),
+        }
+        if extra:
+            env.update(extra)
+        return env
+
+    def _run_coord(self, argv, extra_env=None, timeout=30):
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "usage-gate.py"), *argv],
+            env=self._coord_env(extra_env),
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+        payload = json.loads(proc.stdout) if proc.stdout.strip() else None
+        return proc.returncode, payload, proc.stderr
+
+    def _ssh_calls(self):
+        if not self.ssh_log.exists():
+            return []
+        return [json.loads(line) for line in self.ssh_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def _assert_zero_agy_calls(self):
+        if self.agy_log.exists():
+            self.assertEqual(self.agy_log.read_text(encoding="utf-8").strip(), "", "agy must never be called")
+
+    def _seed_host_quota(self, host, gemini_wk, claude_wk=50, email="alpha@example.test", subject="sub-a"):
+        _write_json(
+            self.coord_state / "hosts" / host / "antigravity-quota.json",
+            _agy_doc(self.now, self.fut_iso, claude_wk=claude_wk, gemini_wk=gemini_wk,
+                     account_email=email, account_subject=subject),
+        )
+
+    def test_case01_and_06_and_09_remote_switch_succeeds_saves_all_pools_and_zero_agy_calls(self):
+        self._seed_host_quota("remote-alpha", gemini_wk=0, claude_wk=40)
+        rc, res, stderr = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc, 0, stderr)
+        self.assertEqual(res["verdict"], "allowed")
+        self.assertEqual(res["host"], "remote-alpha")
+        self.assertEqual(res["account_key"], "sub-b")
+        self.assertEqual(res["switched_from"], "sub-a")
+        self.assertEqual(len(self._ssh_calls()), 1)
+        self._assert_zero_agy_calls()
+        self.assertFalse((self.coord_state / "hosts" / "remote-alpha" / "antigravity-remote-state.json").exists())
+
+        # Case 9: EVERY model pool from the remote reading is saved in host cached quota, not only gemini-pro.
+        cached = json.loads((self.coord_state / "hosts" / "remote-alpha" / "antigravity-quota.json").read_text(encoding="utf-8"))
+        self.assertEqual(cached["agy"]["account_key"], "sub-b")
+        self.assertEqual(cached["agy"]["account_email"], "beta@example.test")
+        pools = cached["agy"]["pools"]
+        self.assertEqual(set(pools.keys()), {"claude", "gemini-flash", "gemini-pro"})
+        self.assertEqual(pools["gemini-pro"]["weekly_remaining_pct"], 80)
+        self.assertEqual(pools["gemini-pro"]["five_hour_remaining_pct"], 90)
+        self.assertEqual(pools["claude"]["weekly_remaining_pct"], 65)
+        self.assertEqual(pools["gemini-flash"]["weekly_remaining_pct"], 85)
+
+        # Follow-up check on another pool uses the updated cache directly without opening SSH.
+        rc_cl, res_cl, _ = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "claude-opus-5-5-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc_cl, 0)
+        self.assertEqual(res_cl["headroom"], 55.0)
+        self.assertEqual(len(self._ssh_calls()), 1)
+
+    def test_case01b_remote_switch_uses_coordinator_peer_stdin_when_remote_inactive_is_not_read(self):
+        # remote-alpha has acct-b unread in its local Orca, while peer remote-beta has fresh acct-b quota on coordinator.
+        st = self._default_orca_state()
+        st["hosts"]["remote-alpha"]["account_configs"]["acct-b"]["inactive_rate_limits"] = None
+        self._write_orca_state(st)
+        self._seed_host_quota("remote-alpha", gemini_wk=0, claude_wk=40, email="alpha@example.test", subject="sub-a")
+        self._seed_host_quota("remote-beta", gemini_wk=80, claude_wk=65, email="beta@example.test", subject="sub-b")
+
+        rc, res, stderr = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc, 0, stderr)
+        self.assertEqual(res["verdict"], "allowed")
+        self.assertEqual(res["account_key"], "sub-b")
+        self.assertEqual(res["switched_from"], "sub-a")
+        self._assert_zero_agy_calls()
+
+    def test_case02_and_06_remote_check_fails_and_rolls_back_cleanly_blocked(self):
+        st = self._default_orca_state()
+        st["hosts"]["remote-alpha"]["account_configs"]["acct-b"]["signed_out"] = True
+        self._write_orca_state(st)
+        self._seed_host_quota("remote-alpha", gemini_wk=0, claude_wk=40)
+
+        rc, res, stderr = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc, 3, stderr)
+        self.assertEqual(res["verdict"], "blocked")
+        self.assertFalse(res.get("rollback_failed", False))
+        self.assertEqual(res["account_key"], "sub-a")
+        self.assertEqual(len(self._ssh_calls()), 1)
+        self._assert_zero_agy_calls()
+        # Clean verified rollback clears coordinator's sticky remote state and restores active_id to acct-a.
+        self.assertFalse((self.coord_state / "hosts" / "remote-alpha" / "antigravity-remote-state.json").exists())
+        final_st = json.loads(self.orca_state_file.read_text(encoding="utf-8"))
+        self.assertEqual(final_st["hosts"]["remote-alpha"]["active_id"], "acct-a")
+
+    def test_case03_and_06_remote_rollback_fails_blocks_now_and_next_check_despite_healthy_cache(self):
+        st = self._default_orca_state()
+        st["hosts"]["remote-alpha"]["account_configs"]["acct-b"]["signed_out"] = True
+        st["hosts"]["remote-alpha"]["fail_select_ids"] = ["acct-a"]
+        self._write_orca_state(st)
+        self._seed_host_quota("remote-alpha", gemini_wk=0, claude_wk=40)
+
+        rc1, res1, stderr1 = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc1, 3, stderr1)
+        self.assertEqual(res1["verdict"], "blocked")
+        self.assertTrue(res1.get("rollback_failed"))
+        self._assert_zero_agy_calls()
+        rstate_path = self.coord_state / "hosts" / "remote-alpha" / "antigravity-remote-state.json"
+        self.assertTrue(rstate_path.is_file())
+        self.assertEqual(json.loads(rstate_path.read_text(encoding="utf-8"))["status"], "rollback_failed")
+
+        # Overwrite cached quota with a fresh healthy reading: next check MUST still stay blocked!
+        self._seed_host_quota("remote-alpha", gemini_wk=95, claude_wk=95)
+        rc_ns, res_ns, _ = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha", "--no-switch",
+        ])
+        self.assertEqual(rc_ns, 3)
+        self.assertEqual(res_ns["verdict"], "blocked")
+        self.assertTrue(res_ns.get("rollback_failed"))
+        self.assertEqual(len(self._ssh_calls()), 1)
+
+        rc2, res2, stderr2 = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc2, 3, stderr2)
+        self.assertEqual(res2["verdict"], "blocked")
+        self.assertTrue(res2.get("rollback_failed"))
+        self.assertEqual(len(self._ssh_calls()), 2)
+        self._assert_zero_agy_calls()
+
+    def test_case04_ssh_failure_and_timeout_remembered_until_clean_answer(self):
+        # Subcase A: SSH exits 255 -> blocked, remembered; later check ignores healthy cache and asks host again.
+        self._seed_host_quota("remote-alpha", gemini_wk=0)
+        _write_json(self.ssh_mode_file, {"mode": "fail"})
+        rc1, res1, _ = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc1, 3)
+        self.assertEqual(res1["verdict"], "blocked")
+        self.assertTrue(res1.get("remote_ssh_failed"))
+        rstate_path = self.coord_state / "hosts" / "remote-alpha" / "antigravity-remote-state.json"
+        self.assertEqual(json.loads(rstate_path.read_text(encoding="utf-8"))["status"], "ssh_failed")
+
+        # Healthy cached quota must NOT bypass the sticky ssh_failed state.
+        self._seed_host_quota("remote-alpha", gemini_wk=95)
+        rc2, res2, _ = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc2, 3)
+        self.assertEqual(res2["verdict"], "blocked")
+        self.assertEqual(len(self._ssh_calls()), 2)
+
+        # Once SSH recovers and remote returns a clean answer, sticky record clears and cache is trusted again.
+        _write_json(self.ssh_mode_file, {"mode": "real"})
+        rc3, res3, stderr3 = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc3, 0, stderr3)
+        self.assertEqual(res3["verdict"], "allowed")
+        self.assertEqual(res3["account_key"], "sub-b")
+        self.assertEqual(len(self._ssh_calls()), 3)
+        self.assertFalse(rstate_path.exists())
+
+        rc4, res4, _ = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc4, 0)
+        self.assertEqual(res4["verdict"], "allowed")
+        self.assertEqual(len(self._ssh_calls()), 3)
+
+        # Subcase B: SSH timeout -> blocked, remembered, re-asked despite healthy cache until clean answer.
+        self._seed_host_quota("remote-beta", gemini_wk=0)
+        _write_json(self.ssh_mode_file, {"mode": "sleep", "sleep_sec": 3})
+        orig_state, orig_cfg, orig_ssh, orig_orca = ug.STATE, ug.CONFIG, ug.SSH, ug.ORCA
+        try:
+            ug.STATE = str(self.coord_state)
+            ug.CONFIG = str(self.cfg)
+            ug.SSH = str(self.fake_ssh)
+            ug.ORCA = str(self.fake_orca)
+            ug.REMOTE_WORKERS.clear()
+            with mock.patch.dict(os.environ, self._coord_env()), \
+                    mock.patch.object(ug, "AGY_REMOTE_SWITCH_TIMEOUT_SEC", 0.3):
+                res_to = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high", host="remote-beta")
+        finally:
+            ug.STATE, ug.CONFIG, ug.SSH, ug.ORCA = orig_state, orig_cfg, orig_ssh, orig_orca
+            ug.REMOTE_WORKERS.clear()
+        self.assertEqual(res_to["verdict"], "blocked")
+        self.assertTrue(res_to.get("remote_ssh_failed"))
+        b_state = self.coord_state / "hosts" / "remote-beta" / "antigravity-remote-state.json"
+        self.assertEqual(json.loads(b_state.read_text(encoding="utf-8"))["status"], "ssh_failed")
+
+        self._seed_host_quota("remote-beta", gemini_wk=95)
+        _write_json(self.ssh_mode_file, {"mode": "real"})
+        before_calls = len(self._ssh_calls())
+        rc_b_ok, res_b_ok, stderr_b = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-beta",
+        ])
+        self.assertEqual(rc_b_ok, 0, stderr_b)
+        self.assertEqual(res_b_ok["verdict"], "allowed")
+        self.assertEqual(len(self._ssh_calls()), before_calls + 1)
+        self.assertFalse(b_state.exists())
+
+    def test_case05_killed_while_ssh_open_persists_record_before_ssh_and_next_check_reasks(self):
+        self._seed_host_quota("remote-alpha", gemini_wk=0)
+        marker = self.tmp / "ssh-open.marker"
+        _write_json(self.ssh_mode_file, {"mode": "sleep", "sleep_sec": 30, "started_marker": str(marker)})
+
+        proc = subprocess.Popen(
+            [sys.executable, str(SCRIPT_DIR / "usage-gate.py"),
+             "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha"],
+            env=self._coord_env(),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        ssh_pid = None
+        try:
+            deadline = time.monotonic() + 10.0
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(marker.exists(), "fake ssh did not start in time")
+            ssh_pid = int(marker.read_text(encoding="utf-8").strip())
+            # Record MUST already exist on disk while SSH is still open!
+            rstate_path = self.coord_state / "hosts" / "remote-alpha" / "antigravity-remote-state.json"
+            self.assertTrue(rstate_path.is_file(), "remote switch state must be saved before opening SSH")
+            self.assertEqual(json.loads(rstate_path.read_text(encoding="utf-8"))["status"], "in_flight")
+            # Hard-kill coordinator check mid-SSH.
+            proc.kill()
+            proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+            if ssh_pid:
+                try:
+                    os.kill(ssh_pid, 9)
+                except OSError:
+                    pass
+
+        # Overwrite cached quota with a healthy reading; next check MUST still ask remote-alpha over SSH!
+        self._seed_host_quota("remote-alpha", gemini_wk=95)
+        _write_json(self.ssh_mode_file, {"mode": "real"})
+        before = len(self._ssh_calls())
+        rc2, res2, stderr2 = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc2, 0, stderr2)
+        self.assertEqual(res2["verdict"], "allowed")
+        self.assertEqual(res2["account_key"], "sub-b")
+        self.assertEqual(len(self._ssh_calls()), before + 1)
+        self.assertFalse((self.coord_state / "hosts" / "remote-alpha" / "antigravity-remote-state.json").exists())
+
+    def test_case07_ssh_timeout_exceeds_switch_plus_rollback_limits(self):
+        remote_budget = (
+            ug.AGY_SELECT_TIMEOUT_SEC + ug.AGY_VERIFY_TIMEOUT_SEC
+            + ug.AGY_SELECT_TIMEOUT_SEC + ug.AGY_ROLLBACK_VERIFY_TIMEOUT_SEC
+        )
+        self.assertGreater(ug.AGY_REMOTE_SWITCH_TIMEOUT_SEC, remote_budget)
+        self.assertLessEqual(ug.AGY_REMOTE_SWITCH_TIMEOUT_SEC, wp.GATE_CHECK_TIMEOUT)
+
+        captured_timeouts = []
+
+        def fake_subproc_run(args, **kwargs):
+            captured_timeouts.append(kwargs.get("timeout"))
+            return mock.Mock(returncode=255, stdout="", stderr="ssh failed")
+
+        with mock.patch.dict(os.environ, {"USAGE_GATE_SSH": "ssh"}), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_subproc_run):
+            ug.fetch_remote_antigravity_switch("remote-alpha", model="gemini-4-neon-high", ceiling=90.0)
+        self.assertEqual(captured_timeouts, [ug.AGY_REMOTE_SWITCH_TIMEOUT_SEC])
+        self.assertGreater(captured_timeouts[0], remote_budget)
+
+    def test_case08_no_switch_and_show_open_no_ssh_connection(self):
+        self._seed_host_quota("remote-alpha", gemini_wk=0, claude_wk=0)
+
+        rc_ns, res_ns, _ = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha", "--no-switch",
+        ])
+        self.assertEqual(rc_ns, 3)
+        self.assertEqual(res_ns["verdict"], "blocked")
+        self.assertEqual(self._ssh_calls(), [])
+
+        rc_show, rows_show, _ = self._run_coord([
+            "show", "--provider", "antigravity", "--host", "remote-alpha", "--json",
+        ])
+        self.assertEqual(rc_show, 0)
+        self.assertEqual(len(rows_show), 3)
+        self.assertEqual(self._ssh_calls(), [])
+
+        # Also when coordinator holds dirty remote state: --no-switch and show stay blocked with zero SSH calls.
+        _write_json(
+            self.coord_state / "hosts" / "remote-alpha" / "antigravity-remote-state.json",
+            {"status": "ssh_failed", "recorded_at": self.now, "reason": "prior timeout"},
+        )
+        self._seed_host_quota("remote-alpha", gemini_wk=95, claude_wk=95)
+        rc_ns2, res_ns2, _ = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha", "--no-switch",
+        ])
+        self.assertEqual(rc_ns2, 3)
+        self.assertEqual(res_ns2["verdict"], "blocked")
+        rc_show2, rows_show2, _ = self._run_coord([
+            "show", "--provider", "antigravity", "--host", "remote-alpha", "--json",
+        ])
+        self.assertEqual(rc_show2, 0)
+        self.assertTrue(all(r["verdict"] == "blocked" for r in rows_show2))
+        self.assertEqual(self._ssh_calls(), [])
+
+    def test_case10_placement_probes_no_switch_first_then_switches_only_idle_remote(self):
+        load_sh = self.tmp / "load.sh"
+        load_sh.write_text(
+            "#!/usr/bin/env bash\n"
+            "echo 'remote-alpha cores=8 load=0.2 0.2 0.2 memfree=16'\n"
+            "echo 'remote-beta cores=8 load=0.5 0.5 0.5 memfree=16'\n",
+            encoding="utf-8",
+        )
+        load_sh.chmod(0o755)
+        wp_cfg = {
+            "local_host": "coord",
+            "host_caps": {"remote-alpha": 4, "remote-beta": 4},
+            "host_load_ceilings": {"remote-alpha": 6, "remote-beta": 6},
+            "worker_placement": {"order": ["remote-alpha", "remote-beta"], "load_sensor": str(load_sh)},
+        }
+
+        gate_calls_log = self.tmp / "gate-calls.jsonl"
+        gate_wrapper = self.tmp / "gate-wrapper.py"
+        gate_wrapper.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            f"with open({str(gate_calls_log)!r}, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            f"os.execv(sys.executable, [sys.executable, {str(SCRIPT_DIR / 'usage-gate.py')!r}, *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        gate_wrapper.chmod(0o755)
+
+        def read_gate_calls():
+            if not gate_calls_log.exists():
+                return []
+            return [json.loads(line) for line in gate_calls_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+        def run_pick():
+            env = self._coord_env({
+                "USAGE_GATE_CLI": str(gate_wrapper),
+                "AGY_UNAVAILABLE_STATE": str(self.tmp / "agy-unavail.json"),
+                "WORKER_PLACEMENT_COUNT_WORKERS": "0",
+                "WORKER_PLACEMENT_RECENT_FILE": str(self.tmp / "recent.json"),
+            })
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()):
+                return wp.pick_host(wp_cfg, None, agent="antigravity", model="gemini-4-neon-high")
+
+        # Subcase A: remote-alpha is exhausted (lower load) and remote-beta is healthy -> picks remote-beta with ZERO SSH.
+        self._seed_host_quota("remote-alpha", gemini_wk=0)
+        self._seed_host_quota("remote-beta", gemini_wk=70)
+        res_a = run_pick()
+        self.assertTrue(res_a["ok"], res_a)
+        self.assertEqual(res_a["host"], "remote-beta")
+        self.assertEqual(self._ssh_calls(), [])
+        calls_a = read_gate_calls()
+        self.assertEqual(len(calls_a), 2)
+        self.assertTrue(all("--no-switch" in argv for argv in calls_a), calls_a)
+
+        # Subcase B: both exhausted, remote-alpha has a live Antigravity worker, remote-beta is idle.
+        # Placement probes both with --no-switch, skips busy remote-alpha, switches idle remote-beta over SSH, and picks it.
+        gate_calls_log.unlink()
+        st = self._default_orca_state()
+        st["workers_by_host"]["remote-alpha"] = [{"agent": "antigravity", "state": "running", "liveness": "alive"}]
+        st["workers_by_host"]["remote-beta"] = []
+        self._write_orca_state(st)
+        self._seed_host_quota("remote-alpha", gemini_wk=0)
+        self._seed_host_quota("remote-beta", gemini_wk=0)
+
+        res_b = run_pick()
+        self.assertTrue(res_b["ok"], res_b)
+        self.assertEqual(res_b["host"], "remote-beta")
+        calls_b = read_gate_calls()
+        self.assertEqual(len(calls_b), 3, calls_b)
+        self.assertTrue(all("--no-switch" in argv for argv in calls_b[:2]), calls_b)
+        self.assertNotIn("--no-switch", calls_b[2])
+        self.assertIn("remote-beta", calls_b[2])
+        self.assertNotIn("remote-alpha", calls_b[2])
+        calls = self._ssh_calls()
+        self.assertEqual([c["host"] for c in calls], ["remote-beta"])
+        self._assert_zero_agy_calls()
+
+        # Direct check on busy remote-alpha also refuses to open SSH while a live Antigravity worker runs there.
+        rc_busy, res_busy, _ = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc_busy, 3)
+        self.assertEqual(res_busy["verdict"], "blocked")
+        self.assertEqual([c["host"] for c in self._ssh_calls()], ["remote-beta"])
+
+    def test_post_switch_fleet_pause_blocks_newly_selected_account(self):
+        # Account A is exhausted (unpaused), while coordinator's fleet pause file pauses Account B.
+        # After remote-alpha switches to B, coordinator MUST re-check fleet pauses against B and block.
+        self._seed_host_quota("remote-alpha", gemini_wk=0, claude_wk=40)
+        _write_json(self.coord_fl, {"pauses": [
+            {"provider": "antigravity/gemini-pro", "account_key": "sub-b",
+             "until": self.fut_ts, "reason": "fleet pause on B"},
+        ]})
+
+        rc, res, stderr = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc, 3, stderr)
+        self.assertEqual(res["verdict"], "blocked")
+        self.assertTrue(res.get("paused"))
+        self.assertTrue(res.get("fleet_pause"))
+        self.assertEqual(res.get("host"), "remote-alpha")
+        self._assert_zero_agy_calls()
+
+    def test_remote_cache_refuses_carried_and_backdates_reading_age(self):
+        # 1. Carried remote reading MUST NOT overwrite host cache.
+        rstate_path = self.coord_state / "hosts" / "remote-alpha" / "antigravity-remote-state.json"
+        _write_json(rstate_path, {"status": "ssh_failed", "recorded_at": self.now - 60, "reason": "prior ssh fail"})
+        stale_obs = self.now - 45 * 60
+        rhome = self.hosts_root / "remote-alpha"
+        rstate = rhome / ".claude" / "state" / "usage-gate"
+        _write_json(rstate / "antigravity-accounts.last-good.json", {
+            "sub-a": {
+                "gemini-pro": {
+                    "pct": 10.0, "resets_at": self.fut_ts, "observed_at": stale_obs,
+                    "resets_at_iso": self.fut_iso, "source": "orca-rate-limits",
+                },
+            },
+        })
+        st = self._default_orca_state()
+        st["hosts"]["remote-alpha"]["account_configs"]["acct-a"]["rate_limits"] = {"status": "not-read"}
+        st["hosts"]["remote-alpha"]["account_configs"]["acct-b"]["inactive_rate_limits"] = None
+        self._write_orca_state(st)
+
+        rc, res, stderr = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc, 0, stderr)
+        self.assertTrue(res.get("carried"), res)
+        self.assertFalse((self.coord_state / "hosts" / "remote-alpha" / "antigravity-quota.json").exists())
+
+        # 2. Fresh non-carried reading aged 10 minutes MUST be backdated in cache, not stamped with now.
+        ten_min_ago = self.now - 600
+        st2 = self._default_orca_state()
+        st2["hosts"]["remote-alpha"]["account_configs"]["acct-b"]["rate_limits"]["updatedAt"] = _iso(ten_min_ago)
+        st2["hosts"]["remote-alpha"]["account_configs"]["acct-b"]["inactive_rate_limits"]["updatedAt"] = _iso(ten_min_ago)
+        self._write_orca_state(st2)
+        self._seed_host_quota("remote-alpha", gemini_wk=0, claude_wk=40)
+
+        rc2, res2, stderr2 = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc2, 0, stderr2)
+        self.assertEqual(res2["account_key"], "sub-b")
+        cached = json.loads((self.coord_state / "hosts" / "remote-alpha" / "antigravity-quota.json").read_text(encoding="utf-8"))
+        self.assertLessEqual(cached["generated_at_epoch"], int(ten_min_ago) + 5)
+        self.assertGreaterEqual(cached["generated_at_epoch"], int(ten_min_ago) - 5)
+
+    def test_blind_remote_answer_does_not_clear_sticky_remote_state(self):
+        # When remote has no reading at all (blind: true), coordinator MUST keep dirty remote state and block.
+        rstate_path = self.coord_state / "hosts" / "remote-alpha" / "antigravity-remote-state.json"
+        _write_json(rstate_path, {"status": "ssh_failed", "recorded_at": self.now - 30, "reason": "prior ssh fail"})
+        st = self._default_orca_state()
+        st["hosts"]["remote-alpha"]["account_configs"]["acct-a"]["rate_limits"] = {"status": "not-read"}
+        st["hosts"]["remote-alpha"]["account_configs"]["acct-b"]["inactive_rate_limits"] = None
+        self._write_orca_state(st)
+
+        rc, res, stderr = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc, 3, stderr)
+        self.assertEqual(res["verdict"], "blocked")
+        self.assertTrue(res.get("blind"))
+        self.assertTrue(rstate_path.is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

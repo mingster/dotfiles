@@ -758,17 +758,17 @@ def claude_gate_verdict(environment: str | None) -> str | None:
     return claude_gate_status(environment)[0]
 
 
-def antigravity_gate_status(
+def _antigravity_gate_check(
     environment: str | None,
     model: str | None = None,
     allow_switch: bool = False,
-) -> tuple[str | None, float | None, bool]:
-    """(verdict, headroom, blind) from usage-gate check for an Antigravity host and model pool.
+) -> tuple[str | None, float | None, bool, int | None]:
+    """(verdict, headroom, blind, running) from usage-gate check for an Antigravity host and model pool.
 
     Defaults to --no-switch so worker-placement prefers hosts already on a healthy Antigravity
-    account before considering an account switch on an idle local host. Uses active_headroom when
-    present so a multi-account local host does not outrank a single-host peer with higher active
-    headroom. Returns (None, None, False) with a warning when the gate binary fails unexpectedly.
+    account before considering an account switch on an idle host. Uses active_headroom when
+    present so a multi-account host does not outrank a single-host peer with higher active
+    headroom. Returns (None, None, False, None) with a warning when the gate binary fails unexpectedly.
     """
     cli = os.environ.get('USAGE_GATE_CLI') or str(Path(__file__).resolve().parent / 'usage-gate.py')
     cmd = [sys.executable, cli, 'check', '--provider', 'antigravity']
@@ -781,13 +781,14 @@ def antigravity_gate_status(
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=GATE_CHECK_TIMEOUT, check=False)
     except (subprocess.TimeoutExpired, OSError):
-        return 'unknown', None, False
+        return 'unknown', None, False, None
     verdict = {0: 'allowed', 3: 'blocked', 4: 'unknown'}.get(proc.returncode)
     if verdict is None:
         print('worker-placement: warning: antigravity usage gate check failed (exit %s); placing by load only' % proc.returncode, file=sys.stderr)
-        return None, None, False
+        return None, None, False, None
     headroom: float | None = None
     blind = False
+    running: int | None = None
     raw = proc.stdout.strip() if isinstance(getattr(proc, 'stdout', None), str) else ''
     if raw:
         try:
@@ -801,6 +802,19 @@ def antigravity_gate_status(
             if not isinstance(hr, bool) and isinstance(hr, (int, float)) and math.isfinite(float(hr)):
                 headroom = float(hr)
             blind = bool(payload.get('blind'))
+            raw_running = payload.get('running')
+            if isinstance(raw_running, int) and not isinstance(raw_running, bool) and raw_running >= 0:
+                running = raw_running
+    return verdict, headroom, blind, running
+
+
+def antigravity_gate_status(
+    environment: str | None,
+    model: str | None = None,
+    allow_switch: bool = False,
+) -> tuple[str | None, float | None, bool]:
+    """(verdict, headroom, blind) from usage-gate check for an Antigravity host and model pool."""
+    verdict, headroom, blind, _running = _antigravity_gate_check(environment, model=model, allow_switch=allow_switch)
     return verdict, headroom, blind
 
 
@@ -1368,13 +1382,11 @@ def _pick_host(
     effective_model = model or (agent_model_part.strip() or None)
     if agent_family.lower() in ('antigravity', 'agy') and effective_model and len(candidates) > 1:
         allowed_agy: list[tuple[tuple, float | None, bool]] = []
-        idle_local_cand = None
+        idle_switch_cands: list[tuple] = []
         gate_broken = False
         for candidate in sorted(candidates):
             name = candidate[4]
-            if name == local_host and candidate[7] == 0:
-                idle_local_cand = candidate
-            verdict, headroom_val, is_blind = antigravity_gate_status(
+            verdict, headroom_val, is_blind, running_agy = _antigravity_gate_check(
                 None if name == local_host else name, model=effective_model, allow_switch=False,
             )
             if verdict is None:
@@ -1383,13 +1395,29 @@ def _pick_host(
             if verdict == 'allowed':
                 allowed_agy.append((candidate, headroom_val, is_blind))
             else:
+                if name == local_host:
+                    agy_idle = candidate[7] == 0
+                else:
+                    agy_idle = (
+                        (running_agy == 0 and pending.get(name, 0) == 0)
+                        if running_agy is not None
+                        else candidate[7] == 0
+                    )
+                if agy_idle:
+                    idle_switch_cands.append(candidate)
                 print('worker-placement: skip %s (antigravity usage gate: %s)' % (name, verdict), file=sys.stderr)
-        if not gate_broken and not allowed_agy and idle_local_cand is not None:
-            verdict, headroom_val, is_blind = antigravity_gate_status(
-                None, model=effective_model, allow_switch=True,
-            )
-            if verdict == 'allowed':
-                allowed_agy.append((idle_local_cand, headroom_val, is_blind))
+        if not gate_broken and not allowed_agy:
+            for idle_cand in idle_switch_cands:
+                name = idle_cand[4]
+                verdict, headroom_val, is_blind, _running_agy = _antigravity_gate_check(
+                    None if name == local_host else name, model=effective_model, allow_switch=True,
+                )
+                if verdict is None:
+                    gate_broken = True
+                    break
+                if verdict == 'allowed':
+                    allowed_agy.append((idle_cand, headroom_val, is_blind))
+                    break
         if not gate_broken:
             if allowed_agy:
                 if weight_heavy and any(item[0][9] >= BIG_HOST_CORES for item in allowed_agy):
