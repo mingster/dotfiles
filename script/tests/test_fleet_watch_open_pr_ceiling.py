@@ -460,7 +460,9 @@ class IssueScanOpenPrCeilingIntegrationTests(unittest.TestCase):
 
     def test_unreadable_pr_list_emits_no_false_pileup_and_preserves_safety_gates(self):
         issues = [_ready_issue(101)]
-        notices, bits, _started = self._run_scan(None, issues, owner_check=lambda _pr, **_kw: None)
+        notices, bits, started = self._run_scan(None, issues, owner_check=lambda _pr, **_kw: None)
+        self.assertEqual(started, [], (notices, bits))
+        self.assertIn('issue_start_skipped=101:pr_list', bits)
         self.assertFalse(any('open_pr_pileup:' in str(n) for n in notices), notices)
         self.assertFalse(any(b.startswith('open_pr_pileup=') for b in bits), bits)
 
@@ -574,6 +576,188 @@ class IssueScanOpenPrCeilingIntegrationTests(unittest.TestCase):
         self.assertFalse(any(b.startswith('issue_start_wip_cap=') for b in bits), bits)
         self.assertIn('issue_start=101', bits)
         self.assertEqual(len(started), 1, (notices, bits))
+
+    def test_open_pr_older_than_newest_50_is_seen_by_issue_scan_and_refill_while_notices_keep_closed(self):
+        """#3533: issue_scan defaults to fetch_open_prs so open PRs older than 50 newer closed PRs stay visible."""
+        older_open = _pr(10, age_min=30, files=['src/new_10.py'], body='Closes #10\n', comments=[
+            {'body': 'Review: PASS head=%s model=claude' % HEAD, 'createdAt': _iso_ago(20)},
+        ])
+        fifty_closed = [
+            _pr(200 + i, age_min=1, state='MERGED', body='Closes #%d\n' % (200 + i))
+            for i in range(50)
+        ]
+        issue_10 = _ready_issue(10, files=['src/new_10.py'])
+        issue_11 = _ready_issue(11, files=['src/new_11.py'])
+        started_cmds = []
+        with tempfile.TemporaryDirectory() as root:
+            cfg = _scan_config(root)
+            cfg['work_order']['ready_floor'] = 2
+            snap_with_old = fw.capture_refill_inputs_snapshot(
+                cfg, [REPO], open_rows_by_repo={REPO: [issue_10, issue_11]}, prs_by_repo={REPO: [older_open]},
+            )
+            state = {
+                'issue_scan_backlog_sweep_at': NOW,
+                'issue_scan_backlog_sweep_exhausted': {
+                    REPO: {'count': 2, 'at': NOW, 'dispatch_id': 'ctx_r1', 'snapshot': snap_with_old},
+                },
+            }
+            with patch.object(fw, 'fetch_prs', return_value=fifty_closed), \
+                    patch.object(fw, 'fetch_open_prs', return_value=[older_open]), \
+                    patch.object(fw, 'pick_role', return_value={'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}}), \
+                    patch.object(fw, 'brief_lint_missing', return_value=[]):
+                notices, bits = fw.issue_scan_pass(
+                    cfg, state, NOW, [],
+                    list_issues=lambda _r: [issue_10, issue_11],
+                    list_open=lambda _r: [issue_10, issue_11],
+                    gate_check=lambda _c: True,
+                    admit_fn=lambda *_a, **_k: {'admitted': True, 'occupied': 0, 'cap': 6},
+                    start_worker=lambda cmd: (started_cmds.append(cmd), 0)[1],
+                    act=lambda _c: 0,
+                    owner_check=lambda _pr, **_kw: None,
+                    ship_drain_done=True,
+                )
+            # 1) Pileup sees the older open PR (#10, 30m overdue).
+            self.assertIn('open_pr_pileup=1:1', bits)
+            self.assertTrue(any('o/r#10 30m needs-verifier' in str(n) for n in notices), notices)
+            # 2) Ready supply excludes #10 (covered by older open PR), leaving 1 < floor 2.
+            self.assertIn('backlog_floor_low=1', bits)
+            # 3) open_pr_for_issue blocks a second start of #10.
+            self.assertIn('issue_open_pr=10', bits)
+            self.assertEqual(started_cmds, [])
+            # 4) Refill snapshot still sees #10 as open, so exhaustion count stays 2.
+            self.assertEqual(state['issue_scan_backlog_sweep_exhausted'][REPO]['count'], 2)
+
+            # 5) Once #10 actually closes (absent from fetch_open_prs), refill snapshot detects the closed PR.
+            with patch.object(fw, 'fetch_prs', return_value=fifty_closed), \
+                    patch.object(fw, 'fetch_open_prs', return_value=[]), \
+                    patch.object(fw, 'pick_role', return_value={'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}}), \
+                    patch.object(fw, 'brief_lint_missing', return_value=[]):
+                fw.issue_scan_pass(
+                    cfg, state, NOW + 60, [],
+                    list_issues=lambda _r: [issue_10, issue_11],
+                    list_open=lambda _r: [issue_10, issue_11],
+                    gate_check=lambda _c: True,
+                    admit_fn=lambda *_a, **_k: {'admitted': True, 'occupied': 0, 'cap': 6},
+                    start_worker=lambda _cmd: 0,
+                    act=lambda _c: 0,
+                    owner_check=lambda _pr, **_kw: None,
+                    ship_drain_done=True,
+                )
+            self.assertNotIn(REPO, state.get('issue_scan_backlog_sweep_exhausted') or {})
+
+    def test_main_passes_open_prs_to_issue_scan_and_all_prs_to_pr_notices(self):
+        import contextlib
+        import io
+        import json
+        import os
+
+        older_open = _pr(10, age_min=30, body='Closes #10\n')
+        merged_recent = dict(_pr(299, age_min=2, state='MERGED', body='Closes #299\n'), mergedAt=_iso_ago(1))
+        seen_scan_prs = []
+        seen_notice_prs = []
+
+        def fake_scan(cfg, st, now_ts, workers, **kw):
+            seen_scan_prs.append(kw['pr_fetch'](REPO))
+            return [], []
+
+        def fake_pr_notices(cfg, st, now_ts, fetch=None):
+            seen_notice_prs.append(fetch(REPO))
+            return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg_path = home / 'config.json'
+            state_path = home / 'state.json'
+            cfg_path.write_text(json.dumps({
+                'runs': [{'id': 'run_1', 'terminal': 'term_1', 'waiter_pattern': 'absent-waiter'}],
+                'pr_watch': {'repos': [REPO]},
+                'issue_scan': {'enabled': True, 'run': 'run_1', 'from_terminal': 'term_1', 'repos': [REPO], 'pr_repos': [REPO], 'repo_roots': {REPO: str(home)}},
+                'babysit': {'repos': [REPO], 'repo_roots': {REPO: str(home)}},
+            }))
+            state_path.write_text('{}')
+
+            def fake_rpc(*args):
+                if args[:2] == ('orchestration', 'inbox'):
+                    return {'messages': []}
+                if args[:2] == ('orchestration', 'worker-list'):
+                    return {'workers': [], 'page': {'hasMore': False}}
+                if args[:2] == ('terminal', 'list'):
+                    return {'terminals': []}
+                return {}
+
+            with contextlib.ExitStack() as stack:
+                for cm in (
+                    fleet_watch_test_env.redirect_main_log_under(str(home)),
+                    patch.dict(os.environ, {
+                        'SHIP_FLEET_PULL_LOG': str(home / 'fleet-pull.log'),
+                        'TEMPLATE_SYNC_STATE': str(home / 'template-sync.json'),
+                    }),
+                    patch('sys.argv', ['fleet-watch', '--config', str(cfg_path), '--state', str(state_path)]),
+                    patch.object(fw, 'bind_pass_config', return_value='ok'),
+                    patch.object(fw, 'coordinator_stage', return_value=([], False)),
+                    patch.object(fw, 'rpc', side_effect=fake_rpc),
+                    patch.object(fw, 'github_rate_limit_remaining', return_value=4500),
+                    patch.object(fw, 'fetch_prs', return_value=[merged_recent]),
+                    patch.object(fw, 'fetch_open_prs', return_value=[older_open]),
+                    patch.object(fw, 'ship_drain_pass', return_value=([], [], {'ships_done': 0, 'merged_prs': [], 'deferred': False})),
+                    patch.object(fw, 'babysit_pass', return_value=([], [], [])),
+                    patch.object(fw, 'issue_scan_pass', side_effect=fake_scan),
+                    patch.object(fw, 'pr_notices', side_effect=fake_pr_notices),
+                    patch.object(fw, 'deliver_notices'),
+                    patch.object(fw.subprocess, 'run', return_value=fw.subprocess.CompletedProcess([], 1, '', '')),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    stack.enter_context(cm)
+                self.assertEqual(fw.main(), 0)
+
+        self.assertEqual([[p['number'] for p in rows] for rows in seen_scan_prs], [[10]])
+        self.assertEqual([[p['number'] for p in rows] for rows in seen_notice_prs], [[299]])
+
+    def test_unreadable_open_pr_list_logs_failure_and_does_not_treat_repo_as_empty(self):
+        older_open = _pr(10, age_min=30, files=['src/new_101.py'], body='Closes #101\n')
+        issue_101 = _ready_issue(101, files=['src/new_101.py'])
+        issue_102 = _ready_issue(102, files=['src/new_102.py'])
+        issue_103 = _ready_issue(103, files=['src/new_103.py'])
+        started_cmds = []
+        with tempfile.TemporaryDirectory() as root:
+            cfg = _scan_config(root)
+            cfg['work_order']['ready_floor'] = 2
+            snap_with_old = fw.capture_refill_inputs_snapshot(
+                cfg, [REPO], open_rows_by_repo={REPO: [issue_101, issue_102, issue_103]}, prs_by_repo={REPO: [older_open]},
+            )
+            state = {
+                'issue_scan_backlog_sweep_at': NOW,
+                'issue_scan_started': {REPO: [101]},
+                'issue_scan_overlap': {REPO: {'102': {'fp': fw.overlap_fingerprint(issue_102, [older_open]), 'passes': 0}}},
+                'issue_scan_backlog_sweep_exhausted': {
+                    REPO: {'count': 2, 'at': NOW, 'dispatch_id': 'ctx_r1', 'snapshot': snap_with_old},
+                },
+            }
+            with patch.object(fw, 'fetch_open_prs', return_value=None), \
+                    patch.object(fw, 'pick_role', return_value={'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}}), \
+                    patch.object(fw, 'brief_lint_missing', return_value=[]):
+                notices, bits = fw.issue_scan_pass(
+                    cfg, state, NOW, [],
+                    list_issues=lambda _r: [issue_101, issue_102, issue_103],
+                    list_open=lambda _r: [issue_101, issue_102, issue_103],
+                    gate_check=lambda _c: True,
+                    admit_fn=lambda *_a, **_k: {'admitted': True, 'occupied': 0, 'cap': 6},
+                    start_worker=lambda cmd: (started_cmds.append(cmd), 0)[1],
+                    act=lambda _c: 0,
+                    owner_check=lambda _pr, **_kw: None,
+                    ship_drain_done=True,
+                )
+        self.assertIn('issue_scan_pr_list_failed=%s' % REPO, bits)
+        self.assertIn('issue_restart_skipped=101:pr_list', bits)
+        self.assertIn('issue_start_skipped=103:pr_list', bits)
+        self.assertIn('102', state['issue_scan_overlap'][REPO])
+        self.assertEqual(started_cmds, [], (notices, bits))
+        self.assertEqual(state['issue_scan_backlog_sweep_exhausted'][REPO]['count'], 2)
+        self.assertTrue(any('supply_degraded' in str(n) for n in notices), notices)
+        self.assertFalse(any('backlog_floor_low' in str(n) for n in notices), notices)
+        self.assertFalse(any('open_pr_pileup:' in str(n) for n in notices), notices)
+        self.assertFalse(any(str(n).startswith('free slots:') for n in notices), notices)
 
 
 class OpenPrCeilingDocTests(unittest.TestCase):

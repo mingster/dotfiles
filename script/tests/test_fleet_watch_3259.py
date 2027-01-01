@@ -1144,6 +1144,14 @@ class DotfilesFirstCooldownExemption(unittest.TestCase):
             with self.subTest(skip=reason):
                 st = json.loads(json.dumps(seeded))
                 rec = self._wave(st, prs, dotfiles=(1, 2))
+                if reason == 'pr_list_unreadable':
+                    # #3533 supersedes #3259 on unreadable PR fetch: hold all starts in that repo, not only restarts.
+                    self.assertEqual(st.get('dotfiles_deferred'), {'1': self.now, '2': self.now})
+                    self.assertIn('issue_restart_skipped=1:pr_list', rec['bits'])
+                    self.assertIn('issue_start_skipped=2:pr_list', rec['bits'])
+                    self.assertIn('issue_start=10', rec['bits'])
+                    self.assertTrue(flag(rec['commands'][0], '--title').startswith('#10|'), rec['commands'])
+                    continue
                 self.assertEqual(st.get('dotfiles_deferred'), {'1': self.now})
                 self.assertTrue(flag(rec['commands'][0], '--title').startswith('#2|'), rec['commands'])
                 refused = self._refuse([self.READY_ONE, self.READY_TWO], st)
