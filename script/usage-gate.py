@@ -1553,6 +1553,9 @@ def _write_json_atomic(path, payload):
         raise
 
 
+_AGY_PEER_STDIN_CACHE = _UNSET
+
+
 def _load_agy_switch_state(now=None):
     now = time.time() if now is None else now
     try:
@@ -1579,6 +1582,18 @@ def _load_agy_switch_state(now=None):
         val = data.get(field)
         if isinstance(val, str) and val.strip():
             out[field] = val.strip()
+    rb = data.get("rollback_failed")
+    if isinstance(rb, dict):
+        rb_until = epoch(rb.get("until"))
+        rb_rec = epoch(rb.get("recorded_at"))
+        if rb_until is not None and math.isfinite(rb_until) and rb_until > now:
+            out["rollback_failed"] = {
+                "recorded_at": rb_rec if (rb_rec is not None and math.isfinite(rb_rec)) else now,
+                "until": rb_until,
+                "from": str(rb.get("from") or "")[:64],
+                "failed_target": str(rb.get("failed_target") or "")[:64],
+                "reason": str(rb.get("reason") or "rollback select failed")[:120],
+            }
     return out
 
 
@@ -1587,6 +1602,236 @@ def _save_agy_switch_state(state):
         _write_json_atomic(_agy_switch_state_path(), state)
     except OSError:
         pass
+
+
+class _AgySwitchLock:
+    """Non-blocking file lock preventing two concurrent usage-gate processes from racing account switches."""
+    def __init__(self, path):
+        self.path = path
+        self.fh = None
+        self.acquired = False
+
+    def __enter__(self):
+        try:
+            import fcntl
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)) or ".", exist_ok=True)
+            self.fh = open(self.path, "a", encoding="utf-8")
+            fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.acquired = True
+        except BlockingIOError:
+            self.acquired = False
+            if self.fh:
+                self.fh.close()
+                self.fh = None
+        except (ImportError, OSError):
+            self.acquired = True
+        return self.acquired
+
+    def __exit__(self, *_exc):
+        if self.fh:
+            try:
+                import fcntl
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                self.fh.close()
+            except OSError:
+                pass
+            self.fh = None
+
+
+def _agy_rollback_failed_check(now):
+    """Return active rollback_failed dict when host may be stranded after a failed rollback, else None.
+    Automatically clears once fresh local host-telemetry.json generated after recorded_at proves signed_in=True."""
+    sw_state = _load_agy_switch_state(now=now)
+    rb = sw_state.get("rollback_failed")
+    if not rb:
+        return None
+    tele_path = os.environ.get("HOST_TELEMETRY_FILE") or HOST_TELEMETRY_FILE
+    doc = _read_agy_quota_doc(tele_path, now, source_label="host-telemetry")
+    broken_keys = set((sw_state.get("auth_broken") or {}).keys())
+    if (doc and doc.get("signed_in") is True and doc.get("pools")
+            and doc["observed_at"] > rb["recorded_at"]):
+        doc_aliases = _agy_account_aliases(doc)
+        if not any(_agy_key_matches(bk, doc_aliases) for bk in broken_keys):
+            sw_state.pop("rollback_failed", None)
+            _save_agy_switch_state(sw_state)
+            return None
+    return rb
+
+
+def _read_peer_agy_stdin(now):
+    """Read optional coordinator-supplied peer Antigravity quota JSON from stdin (USAGE_GATE_AGY_PEER_STDIN=1)."""
+    global _AGY_PEER_STDIN_CACHE
+    if os.environ.get("USAGE_GATE_AGY_PEER_STDIN") != "1":
+        return []
+    if _AGY_PEER_STDIN_CACHE is _UNSET:
+        try:
+            raw = sys.stdin.read()
+            _AGY_PEER_STDIN_CACHE = json.loads(raw) if raw.strip() else {}
+        except (OSError, ValueError):
+            _AGY_PEER_STDIN_CACHE = {}
+    data = _AGY_PEER_STDIN_CACHE
+    if not isinstance(data, dict) or not isinstance(data.get("peers"), list):
+        return []
+    docs = []
+    for item in data["peers"]:
+        if not isinstance(item, dict):
+            continue
+        obs = epoch(item.get("observed_at"))
+        if obs is None or not math.isfinite(obs) or not (-5 <= now - obs <= MAX_AGE):
+            continue
+        raw_pools = item.get("pools")
+        if not isinstance(raw_pools, dict) or not raw_pools:
+            continue
+        pools = {}
+        for pname, r in raw_pools.items():
+            if not isinstance(r, dict):
+                continue
+            cleaned = fresh(r, now)
+            if cleaned:
+                cleaned["source"] = str(r.get("source") or "coordinator-peer")
+                pools[pname] = cleaned
+        if not pools:
+            continue
+        sub = item.get("account_subject")
+        sub = sub.strip() if isinstance(sub, str) and sub.strip() else None
+        em = item.get("account_email")
+        em = em.strip().lower() if isinstance(em, str) and em.strip() else None
+        akey = item.get("account_key")
+        akey = akey.strip() if isinstance(akey, str) and akey.strip() else _agy_account_key(sub, em)
+        if not (sub or em or akey):
+            continue
+        docs.append({
+            "signed_in": True,
+            "account_subject": sub,
+            "account_email": em,
+            "account_key": akey,
+            "observed_at": obs,
+            "pools": pools,
+            "source": "coordinator-peer",
+            "host": item.get("host"),
+        })
+    return docs
+
+
+def _collect_coordinator_agy_peers(now, exclude_host=None):
+    """Collect sanitized fresh peer Antigravity pool readings from coordinator state for remote switch handoff."""
+    peers = []
+    hosts_dir = os.path.join(STATE, "hosts")
+    try:
+        host_names = sorted(os.listdir(hosts_dir))
+    except OSError:
+        host_names = []
+    excl = exclude_host.lower() if isinstance(exclude_host, str) else None
+    for hname in host_names:
+        if excl and hname.lower() == excl:
+            continue
+        qpath = os.path.join(hosts_dir, hname, "antigravity-quota.json")
+        if not os.path.isfile(qpath):
+            continue
+        doc = _read_agy_quota_doc(qpath, now, source_label=f"peer:{hname}", host=hname)
+        if doc and doc["signed_in"] is not False and doc["pools"] and (doc["account_subject"] or doc["account_email"] or doc["account_key"]):
+            peers.append({
+                "host": hname,
+                "account_email": doc["account_email"],
+                "account_subject": doc["account_subject"],
+                "account_key": doc["account_key"],
+                "observed_at": doc["observed_at"],
+                "pools": doc["pools"],
+            })
+    tele_path = os.environ.get("HOST_TELEMETRY_FILE") or HOST_TELEMETRY_FILE
+    local_doc = _read_agy_quota_doc(tele_path, now, source_label=f"peer:{this_host()}", host=this_host())
+    if local_doc and local_doc["signed_in"] is not False and local_doc["pools"] and (local_doc["account_subject"] or local_doc["account_email"] or local_doc["account_key"]):
+        peers.append({
+            "host": this_host(),
+            "account_email": local_doc["account_email"],
+            "account_subject": local_doc["account_subject"],
+            "account_key": local_doc["account_key"],
+            "observed_at": local_doc["observed_at"],
+            "pools": local_doc["pools"],
+        })
+    return peers
+
+
+def _save_remote_agy_quota_from_result(host, payload, target_pool, now):
+    """Best-effort update of STATE/hosts/<host>/antigravity-quota.json after a verified remote switch."""
+    path = remote_agy_path(host)
+    if not path or not isinstance(payload, dict) or not target_pool:
+        return
+    pct = _percent_used(payload.get("weekly_used"))
+    resets = epoch(payload.get("resets_at"))
+    if pct is None or resets is None or resets <= now:
+        return
+    rem = round(max(100.0 - pct, 0.0), 2)
+    iso_now = datetime.fromtimestamp(now).astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+    if len(iso_now) >= 5 and iso_now[-5] in ("+", "-") and ":" not in iso_now[-5:]:
+        iso_now = f"{iso_now[:-2]}:{iso_now[-2:]}"
+    resets_iso = payload.get("resets_at_iso") or datetime.fromtimestamp(resets).astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+    if len(resets_iso) >= 5 and resets_iso[-5] in ("+", "-") and ":" not in resets_iso[-5:]:
+        resets_iso = f"{resets_iso[:-2]}:{resets_iso[-2:]}"
+    pool_entry = {"weekly_remaining_pct": rem, "weekly_resets_at": resets_iso}
+    if payload.get("window") == "five_hour":
+        pool_entry = {"five_hour_remaining_pct": rem, "five_hour_resets_at": resets_iso}
+    agy_block = {"signed_in": True, "pools": {target_pool: pool_entry}}
+    acct_key = payload.get("account_key")
+    if isinstance(acct_key, str) and acct_key.strip():
+        agy_block["account_key"] = acct_key.strip()
+        if "@" in acct_key:
+            agy_block["account_email"] = acct_key.strip().lower()
+            agy_block["account_subject"] = None
+        else:
+            agy_block["account_subject"] = acct_key.strip()
+    doc = {
+        "schema": 1,
+        "host": host,
+        "generated_at": iso_now,
+        "generated_at_epoch": int(now),
+        "agy": agy_block,
+    }
+    try:
+        _write_json_atomic(path, doc)
+    except OSError:
+        pass
+
+
+def fetch_remote_antigravity_switch(host, model=None, ceiling=None, role=None, now=None, peer_docs=None):
+    """Ask an idle remote host over SSH to run its local Antigravity usage-gate (which safely switches
+    to a healthier saved account with post-switch verification and rollback), supplying fresh peer quota."""
+    now = time.time() if now is None else now
+    ssh_bin = os.environ.get("USAGE_GATE_SSH", SSH)
+    if not ssh_bin:
+        return None
+    remote_args = ["check", "--provider", "antigravity"]
+    if model:
+        remote_args += ["--model", model]
+    if ceiling is not None:
+        remote_args += ["--ceiling", str(ceiling)]
+    if role:
+        remote_args += ["--role", role]
+    remote_cmd = (
+        'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH" '
+        'USAGE_GATE_AGY_PEER_STDIN=1 python3 "$HOME/dotfiles/script/usage-gate.py" '
+        + " ".join(shlex.quote(arg) for arg in remote_args)
+    )
+    payload_in = json.dumps({"peers": list(peer_docs or [])})
+    try:
+        response = subprocess.run(
+            [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, remote_cmd],
+            input=payload_in, capture_output=True, text=True, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if response.returncode not in (0, 3, 4):
+        return None
+    try:
+        result = json.loads(response.stdout)
+    except ValueError:
+        return None
+    if not isinstance(result, dict) or result.get("verdict") not in ("allowed", "blocked", "unknown"):
+        return None
+    return result
 
 
 def _read_agy_quota_doc(path, now, source_label=None, host=None):
@@ -1880,7 +2125,8 @@ def orca_antigravity_accounts(now=None, result=None):
 
         raw_pools_by_key = {a["account_key"]: {} for a in parsed_accounts}
 
-        # 1. Cross-host peer quota aggregation from fresh hosts/*/antigravity-quota.json.
+        # 1. Cross-host peer quota aggregation from fresh hosts/*/antigravity-quota.json and optional coordinator stdin handoff.
+        peer_docs = list(_read_peer_agy_stdin(now))
         hosts_dir = os.path.join(STATE, "hosts")
         try:
             host_names = sorted(os.listdir(hosts_dir))
@@ -1891,7 +2137,10 @@ def orca_antigravity_accounts(now=None, result=None):
             if not os.path.isfile(qpath):
                 continue
             doc = _read_agy_quota_doc(qpath, now, source_label=qpath, host=hname)
-            if not doc or doc["signed_in"] is False or not doc["pools"]:
+            if doc:
+                peer_docs.append(doc)
+        for doc in peer_docs:
+            if doc["signed_in"] is False or not doc["pools"]:
                 continue
             if not (doc["account_subject"] or doc["account_email"] or doc["account_key"]):
                 continue
@@ -1984,10 +2233,10 @@ def orca_antigravity_accounts(now=None, result=None):
         return None
 
 
-def _refresh_antigravity_after_switch(expected_acct, now=None):
+def _refresh_antigravity_after_switch(expected_acct, now=None, target_pool=None):
     """Refresh host-telemetry.json via a temp file after an Orca Antigravity account switch and verify
-    sign-in + identity + quota. Atomically replaces HOST_TELEMETRY_FILE only on verification success
-    so a failed switch never poisons local telemetry before rollback."""
+    sign-in + matching identity + non-empty target pool. Atomically replaces HOST_TELEMETRY_FILE only
+    on full verification success so a failed switch never poisons local telemetry before rollback."""
     tele_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "host-telemetry.sh")
     tele_path = os.environ.get("HOST_TELEMETRY_FILE") or HOST_TELEMETRY_FILE
     if not os.path.isfile(tele_script):
@@ -2000,10 +2249,11 @@ def _refresh_antigravity_after_switch(expected_acct, now=None):
     except OSError:
         return None
     try:
+        sub_env = {**os.environ, "HOST_TELEMETRY_TIMEOUT": os.environ.get("HOST_TELEMETRY_TIMEOUT", "15")}
         try:
             proc = subprocess.run(
                 ["bash", tele_script, "--out", tmp_path],
-                capture_output=True, text=True, timeout=25,
+                capture_output=True, text=True, timeout=45, env=sub_env,
             )
         except (OSError, subprocess.SubprocessError):
             return None
@@ -2012,9 +2262,14 @@ def _refresh_antigravity_after_switch(expected_acct, now=None):
         doc = _read_agy_quota_doc(tmp_path, time.time(), source_label="host-telemetry")
         if not doc or doc["signed_in"] is not True or not doc["pools"]:
             return None
-        has_id = bool(doc["account_subject"] or doc["account_email"] or doc["account_key"])
-        if has_id and isinstance(expected_acct, dict):
-            if not _agy_identity_matches(
+        if target_pool and target_pool not in doc["pools"]:
+            return None
+        if isinstance(expected_acct, dict):
+            expect_has_id = bool(expected_acct.get("subject") or expected_acct.get("email") or expected_acct.get("account_key"))
+            doc_has_id = bool(doc["account_subject"] or doc["account_email"] or doc["account_key"])
+            if expect_has_id and not doc_has_id:
+                return None
+            if expect_has_id and not _agy_identity_matches(
                 doc["account_subject"], doc["account_email"], doc["account_key"],
                 expected_acct.get("subject"), expected_acct.get("email"), expected_acct.get("account_key"),
             ):
@@ -2034,6 +2289,18 @@ def _refresh_antigravity_after_switch(expected_acct, now=None):
                 pass
 
 
+def _rollback_agy_account(active_id):
+    """Restore previous Orca Antigravity account. Returns True only when select exits 0."""
+    try:
+        res = subprocess.run(
+            [ORCA, "account", "select", "--agent", "antigravity", "--account", active_id],
+            capture_output=True, text=True, timeout=10,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
 def maybe_switch_antigravity_account(pool, ceiling=None, reserve=0.0, now=None, accounts=None, host=None):
     """Safely switch the local Orca Antigravity account when the active account is exhausted, paused,
     banner-blocked, or below low_headroom_pct while another saved account has >=10pp more headroom.
@@ -2041,9 +2308,10 @@ def maybe_switch_antigravity_account(pool, ceiling=None, reserve=0.0, now=None, 
     Guardrails:
     - Never switches for a remote host query or when USAGE_GATE_NO_SWITCH=1.
     - Never switches while a live Antigravity worker runs on this host (no mid-turn clobber).
+    - Serialized with a non-blocking flock so concurrent checks never race switches.
     - Requires >=10pp headroom advantage and respects switch cooldown when active is merely low-headroom.
-    - Verifies post-switch sign-in and quota; rolls back to the previous account and marks the failed
-      target auth_broken/unread if verification fails.
+    - Verifies post-switch sign-in, identity, and target pool; rolls back to the previous account on
+      failure or select timeout, and fails closed (`rollback_failed`) if rollback itself fails.
     """
     if os.environ.get("USAGE_GATE_NO_SWITCH") == "1" or remote_host(host):
         return None
@@ -2081,119 +2349,133 @@ def maybe_switch_antigravity_account(pool, ceiling=None, reserve=0.0, now=None, 
             )
         return None
 
-    sw_state = _load_agy_switch_state(now=now)
-    cooldown = _agy_switch_cooldown_sec()
-    last_at = epoch(sw_state.get("last_switch_at"))
-    if not active_blocked and last_at is not None and 0 <= now - last_at < cooldown:
-        return None
+    with _AgySwitchLock(os.path.join(STATE, "antigravity-switch.lock")) as locked:
+        if not locked:
+            return None
+        sw_state = _load_agy_switch_state(now=now)
+        if sw_state.get("rollback_failed"):
+            return {"rollback_failed": True, "reason": sw_state["rollback_failed"].get("reason") or "rollback select failed"}
+        cooldown = _agy_switch_cooldown_sec()
+        last_at = epoch(sw_state.get("last_switch_at"))
+        if not active_blocked and last_at is not None and 0 <= now - last_at < cooldown:
+            return None
 
-    broken_map = sw_state.get("auth_broken") or {}
-    measured_candidates = []
-    reset_candidates = []
-    for other in accounts["others"]:
-        oid = other.get("id")
-        okey = other.get("account_key")
-        if not oid or oid == active_id:
-            continue
-        o_aliases = _agy_account_aliases(other)
-        if other.get("auth_broken") or any(_agy_key_matches(bk, o_aliases) for bk in broken_map):
-            continue
-        if _agy_account_paused(o_aliases, target_pool, now):
-            continue
-        if target_pool in read_banners(now, account_key=o_aliases):
-            continue
-        other_r = fresh((other.get("pools") or {}).get(target_pool), now)
-        if other_r is not None:
-            if _agy_pool_exhausted(other_r, ceiling, 0.0):
+        broken_map = sw_state.get("auth_broken") or {}
+        measured_candidates = []
+        reset_candidates = []
+        for other in accounts["others"]:
+            oid = other.get("id")
+            if not oid or oid == active_id:
                 continue
-            other_hr = max(ceiling - other_r["pct"], 0.0)
-            if not active_blocked:
-                if active_headroom is None or (other_hr - active_headroom) < AGY_SWITCH_HYSTERESIS_PCT:
+            o_aliases = _agy_account_aliases(other)
+            if other.get("auth_broken") or any(_agy_key_matches(bk, o_aliases) for bk in broken_map):
+                continue
+            if _agy_account_paused(o_aliases, target_pool, now):
+                continue
+            if target_pool in read_banners(now, account_key=o_aliases):
+                continue
+            other_r = fresh((other.get("pools") or {}).get(target_pool), now)
+            if other_r is not None:
+                if _agy_pool_exhausted(other_r, ceiling, 0.0):
                     continue
-            measured_candidates.append((other_hr, other))
-        elif active_blocked and target_pool in (other.get("reset_eligible_pools") or {}):
-            reset_candidates.append((other["reset_eligible_pools"][target_pool], other))
+                other_hr = max(ceiling - other_r["pct"], 0.0)
+                if not active_blocked:
+                    if active_headroom is None or (other_hr - active_headroom) < AGY_SWITCH_HYSTERESIS_PCT:
+                        continue
+                measured_candidates.append((other_hr, other))
+            elif active_blocked and target_pool in (other.get("reset_eligible_pools") or {}):
+                reset_candidates.append((other["reset_eligible_pools"][target_pool], other))
 
-    measured_candidates.sort(key=lambda item: (-item[0], item[1]["id"]))
-    reset_candidates.sort(key=lambda item: (item[0], item[1]["id"]))
-    ordered = [cand for _, cand in measured_candidates] + [cand for _, cand in reset_candidates]
-    if not ordered:
-        return None
+        measured_candidates.sort(key=lambda item: (-item[0], item[1]["id"]))
+        reset_candidates.sort(key=lambda item: (item[0], item[1]["id"]))
+        ordered = [cand for _, cand in measured_candidates] + [cand for _, cand in reset_candidates]
+        if not ordered:
+            return None
 
-    if active_paused:
-        reason = "account-scoped pause active"
-    elif active_banner:
-        reason = f"{target_pool} banner active"
-    elif active_exhausted:
-        reason = f"{target_pool} exhausted ({active_fresh['pct']:g}%)"
-    else:
-        reason = f"{target_pool} low headroom ({active_headroom:g}%)"
+        if active_paused:
+            reason = "account-scoped pause active"
+        elif active_banner:
+            reason = f"{target_pool} banner active"
+        elif active_exhausted:
+            reason = f"{target_pool} exhausted ({active_fresh['pct']:g}%)"
+        else:
+            reason = f"{target_pool} low headroom ({active_headroom:g}%)"
 
-    for cand in ordered:
-        try:
-            done = subprocess.run(
-                [ORCA, "account", "select", "--agent", "antigravity", "--account", cand["id"]],
-                capture_output=True, text=True, timeout=10,
-            )
-        except Exception:
-            continue
-        if done.returncode != 0:
-            continue
-
-        verified = _refresh_antigravity_after_switch(cand, now=now)
-        verified_target = verified.get(target_pool) if isinstance(verified, dict) else None
-        if not verified or (verified_target is not None and _agy_pool_exhausted(verified_target, ceiling, 0.0)):
-            # Roll back to previous account so this host is never left broken on an expired/exhausted token.
+        for cand in ordered:
+            select_timed_out = False
             try:
-                subprocess.run(
-                    [ORCA, "account", "select", "--agent", "antigravity", "--account", active_id],
+                done = subprocess.run(
+                    [ORCA, "account", "select", "--agent", "antigravity", "--account", cand["id"]],
                     capture_output=True, text=True, timeout=10,
                 )
+            except subprocess.TimeoutExpired:
+                select_timed_out = True
+                done = None
             except Exception:
-                pass
-            if not verified:
-                broken_map[cand["account_key"]] = {
-                    "until": now + AGY_AUTH_BROKEN_COOLDOWN_SEC,
-                    "reason": "post-switch sign-in or quota refresh failed",
-                }
-                sw_state["auth_broken"] = broken_map
-                _save_agy_switch_state(sw_state)
-                carry_agy_account_readings({}, now=now, drop_keys=_agy_account_aliases(cand))
-                print(
-                    f"usage-gate: antigravity account {cand['id'][:8]} failed post-switch auth/refresh, "
-                    f"rolled back to {active_id[:8]}",
-                    file=sys.stderr,
-                )
-            else:
-                carry_agy_account_readings({cand["account_key"]: verified}, now=now)
-                print(
-                    f"usage-gate: antigravity account {cand['id'][:8]} {target_pool} exhausted after refresh, "
-                    f"rolled back to {active_id[:8]}",
-                    file=sys.stderr,
-                )
-            continue
+                continue
+            if not select_timed_out and done.returncode != 0:
+                continue
 
-        carry_agy_account_readings({cand["account_key"]: verified}, now=now)
-        broken_map.pop(cand["account_key"], None)
-        sw_state["auth_broken"] = broken_map
-        sw_state["last_switch_at"] = now
-        sw_state["last_from"] = active_key
-        sw_state["last_to"] = cand["account_key"]
-        _save_agy_switch_state(sw_state)
-        new_pct = (verified.get(target_pool) or {}).get("pct")
-        pct_note = f" at {new_pct:g}%" if isinstance(new_pct, (int, float)) else ""
-        print(
-            f"usage-gate: antigravity account {active_id[:8]} ({reason}), "
-            f"switched to {cand['id'][:8]}{pct_note}",
-            file=sys.stderr,
-        )
-        return {
-            "account_id": cand["id"],
-            "account_key": cand["account_key"],
-            "email": cand.get("email"),
-            "subject": cand.get("subject"),
-            "pools": verified,
-        }
+            verified = None if select_timed_out else _refresh_antigravity_after_switch(
+                cand, now=now, target_pool=target_pool,
+            )
+            verified_target = verified.get(target_pool) if isinstance(verified, dict) else None
+            if select_timed_out or not verified or (verified_target is not None and _agy_pool_exhausted(verified_target, ceiling, 0.0)):
+                rolled_back = _rollback_agy_account(active_id)
+                fail_kind = ("select timed out" if select_timed_out
+                             else "failed post-switch auth/refresh" if not verified
+                             else f"{target_pool} exhausted after refresh")
+                if select_timed_out or not verified:
+                    broken_map[cand["account_key"]] = {
+                        "until": now + AGY_AUTH_BROKEN_COOLDOWN_SEC,
+                        "reason": fail_kind,
+                    }
+                    sw_state["auth_broken"] = broken_map
+                    carry_agy_account_readings({}, now=now, drop_keys=_agy_account_aliases(cand))
+                else:
+                    carry_agy_account_readings({cand["account_key"]: verified}, now=now)
+                if not rolled_back:
+                    rb_reason = f"antigravity account {cand['id'][:8]} {fail_kind} and rollback to {active_id[:8]} failed"
+                    sw_state["rollback_failed"] = {
+                        "recorded_at": now,
+                        "until": now + AGY_AUTH_BROKEN_COOLDOWN_SEC,
+                        "from": active_id,
+                        "failed_target": cand["id"],
+                        "reason": rb_reason,
+                    }
+                    _save_agy_switch_state(sw_state)
+                    print(f"usage-gate: {rb_reason}; failing closed until verified", file=sys.stderr)
+                    return {"rollback_failed": True, "reason": rb_reason}
+                _save_agy_switch_state(sw_state)
+                print(
+                    f"usage-gate: antigravity account {cand['id'][:8]} {fail_kind}, "
+                    f"rolled back to {active_id[:8]}",
+                    file=sys.stderr,
+                )
+                continue
+
+            carry_agy_account_readings({cand["account_key"]: verified}, now=now)
+            broken_map.pop(cand["account_key"], None)
+            sw_state.pop("rollback_failed", None)
+            sw_state["auth_broken"] = broken_map
+            sw_state["last_switch_at"] = now
+            sw_state["last_from"] = active_key
+            sw_state["last_to"] = cand["account_key"]
+            _save_agy_switch_state(sw_state)
+            new_pct = (verified.get(target_pool) or {}).get("pct")
+            pct_note = f" at {new_pct:g}%" if isinstance(new_pct, (int, float)) else ""
+            print(
+                f"usage-gate: antigravity account {active_id[:8]} ({reason}), "
+                f"switched to {cand['id'][:8]}{pct_note}",
+                file=sys.stderr,
+            )
+            return {
+                "account_id": cand["id"],
+                "account_key": cand["account_key"],
+                "email": cand.get("email"),
+                "subject": cand.get("subject"),
+                "pools": verified,
+            }
     return None
 
 
@@ -2266,8 +2548,14 @@ def antigravity_reading(fetch=None, host=None, now=None, account_key=None):
             return None
     pools = (antigravity_telemetry_pools(now=now) if fetch is None else None) or antigravity_pools(fetch) or {}
     if not remote:
+        resolved_key = account_key
+        if resolved_key is None:
+            tele_path = os.environ.get("HOST_TELEMETRY_FILE") or HOST_TELEMETRY_FILE
+            local_doc = _read_agy_quota_doc(tele_path, now, source_label="host-telemetry")
+            aliases = _agy_account_aliases(local_doc) if local_doc else ()
+            resolved_key = aliases or None
         pools = dict(pools)
-        for pool, resets in read_banners(now, account_key=account_key).items():
+        for pool, resets in read_banners(now, account_key=resolved_key, fail_closed_unknown=(resolved_key is None)).items():
             pools[pool] = {"pct": 100.0, "resets_at": resets, "observed_at": now, "source": "banner"}
     return pools or None
 
@@ -2493,7 +2781,7 @@ def _block_pool(pool, until, now, path=None, account_key=_UNSET):
     return pool
 
 
-def read_banners(now, path=None, account_key=None):
+def read_banners(now, path=None, account_key=None, fail_closed_unknown=False):
     top, by_acct = _read_raw_banners(now, path)
     out = dict(top)
     if account_key is not None:
@@ -2502,6 +2790,11 @@ def read_banners(now, path=None, account_key=None):
                 for pool, until in entries.items():
                     if pool not in out or until > out[pool]:
                         out[pool] = until
+    elif fail_closed_unknown:
+        for entries in by_acct.values():
+            for pool, until in entries.items():
+                if pool not in out or until > out[pool]:
+                    out[pool] = until
     return out
 
 
@@ -3815,6 +4108,13 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
                     pause = _active_agy_pause(provider, model, now, include_runtime=False, account_key=remote_agy_aliases)
                 elif remote_agy_aliases:
                     pause = _active_agy_pause(provider, model, now, account_key=remote_agy_aliases)
+                if (pause and not pause.get("_corrupt")
+                        and isinstance(pause.get("account_key"), str) and pause["account_key"].strip()
+                        and remote_agy_status[0] == "ok"
+                        and os.environ.get("USAGE_GATE_NO_SWITCH") != "1"
+                        and os.environ.get("USAGE_GATE_SSH", SSH)):
+                    deferred_agy_pause = pause
+                    pause = None
             else:
                 agy_accts = orca_antigravity_accounts(now=now)
                 active_aliases = _agy_account_aliases(agy_accts["active"]) if agy_accts else None
@@ -3879,15 +4179,80 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
                     aliases = remote_agy_aliases if remote_agy_aliases is not None else _per_host_agy_account_aliases(remote, now)
                     if aliases:
                         active_key = aliases[0]
+                    # If the remote host's active account is exhausted or low-headroom and switching is allowed,
+                    # ask the idle remote host over SSH to switch safely using the coordinator's fresh peer readings.
+                    pool_r = fresh(pools.get(target_pool), now) if target_pool else None
+                    remote_exhausted = bool(pool_r and _agy_pool_exhausted(pool_r, ceiling, 0.0))
+                    remote_hr = max(ceiling - pool_r["pct"], 0.0) if pool_r else None
+                    remote_low = (not remote_exhausted) and (remote_hr is not None) and (remote_hr < low_headroom_floor())
+                    if ((bool(deferred_agy_pause) or remote_exhausted or remote_low)
+                            and os.environ.get("USAGE_GATE_NO_SWITCH") != "1"
+                            and os.environ.get("USAGE_GATE_SSH", SSH)):
+                        peer_docs = _collect_coordinator_agy_peers(now, exclude_host=remote)
+                        has_better_peer = False
+                        for pdoc in peer_docs:
+                            if aliases and _agy_identity_matches(
+                                pdoc.get("account_subject"), pdoc.get("account_email"), pdoc.get("account_key"),
+                                None, None, aliases[0],
+                            ):
+                                continue
+                            pr = fresh((pdoc.get("pools") or {}).get(target_pool), now) if target_pool else None
+                            if pr and not _agy_pool_exhausted(pr, ceiling, 0.0):
+                                phr = max(ceiling - pr["pct"], 0.0)
+                                if bool(deferred_agy_pause) or remote_exhausted or (remote_hr is not None and phr - remote_hr >= AGY_SWITCH_HYSTERESIS_PCT):
+                                    has_better_peer = True
+                                    break
+                        if has_better_peer:
+                            remote_live = live_workers("antigravity", host=remote)
+                            if remote_live is not None and len(remote_live) == 0:
+                                remote_res = fetch_remote_antigravity_switch(
+                                    remote, model=model, ceiling=ceiling, role=role, now=now, peer_docs=peer_docs,
+                                )
+                                if remote_res and remote_res.get("verdict") == "allowed":
+                                    new_key = remote_res.get("account_key")
+                                    if deferred_agy_pause:
+                                        def_key = str(deferred_agy_pause.get("account_key") or "").strip()
+                                        if not new_key or _agy_key_matches(def_key, new_key):
+                                            return paused_result(provider, deferred_agy_pause)
+                                        post_p = _active_agy_pause(provider, model, now, include_runtime=False, account_key=new_key)
+                                        if post_p:
+                                            return paused_result(provider, post_p)
+                                    _save_remote_agy_quota_from_result(remote, remote_res, target_pool, now)
+                                    out = {**remote_res, "provider": "antigravity", "host": remote,
+                                           "source": f"ssh:{remote} ({remote_res.get('source') or 'usage-gate'})"}
+                                    return out
+                    if deferred_agy_pause:
+                        return paused_result(provider, deferred_agy_pause)
                 else:
                     pools = antigravity_reading(now=now) or {}
             else:
+                rb_fail = _agy_rollback_failed_check(now)
+                if rb_fail:
+                    return {
+                        "provider": "antigravity",
+                        "verdict": "blocked",
+                        "reason": rb_fail.get("reason") or "antigravity account rollback failed",
+                        "source": _agy_switch_state_path(),
+                        "reading_age_min": None,
+                        "rollback_failed": True,
+                        "blocked_until": rb_fail["until"],
+                        "blocked_until_local": local(rb_fail["until"]),
+                    }
                 if agy_accts is _UNSET:
                     agy_accts = orca_antigravity_accounts(now=now)
                 if agy_accts:
                     switched_agy = maybe_switch_antigravity_account(
                         target_pool, ceiling=ceiling, reserve=0.0, now=now, accounts=agy_accts,
                     )
+                    if isinstance(switched_agy, dict) and switched_agy.get("rollback_failed"):
+                        return {
+                            "provider": "antigravity",
+                            "verdict": "blocked",
+                            "reason": switched_agy.get("reason") or "antigravity account rollback failed",
+                            "source": _agy_switch_state_path(),
+                            "reading_age_min": None,
+                            "rollback_failed": True,
+                        }
                 if deferred_agy_pause:
                     def_key = str(deferred_agy_pause.get("account_key") or "").strip()
                     if not switched_agy or _agy_key_matches(def_key, _agy_account_aliases(switched_agy)):
@@ -3920,7 +4285,7 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
                 target_pool, ceiling, points, now, accounts=agy_accts, switched=switched_agy,
             )
             if combined and (combined["accounts"] > 1 or combined["unread"]):
-                if os.environ.get("USAGE_GATE_NO_SWITCH") == "1":
+                if os.environ.get("USAGE_GATE_NO_SWITCH") == "1" or result.get("verdict") == "blocked":
                     result["combined_headroom"] = combined["headroom"]
                     result["accounts"] = combined["accounts"]
                     result["unread"] = combined["unread"]

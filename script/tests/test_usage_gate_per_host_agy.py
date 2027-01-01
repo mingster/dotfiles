@@ -995,6 +995,240 @@ class MultiAccountAgyAutoSwitchTest(unittest.TestCase):
         self.assertEqual(still_on_disk["agy"]["account_key"], "sub-alpha")
         self.assertTrue(still_on_disk["agy"]["signed_in"])
 
+        # Strict post-switch check: telemetry missing target_pool or missing account identity must fail verification.
+        fake_agy.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [ \"$*\" = \"login --status\" ]; then echo 'Signed in as beta@example.test (Google OAuth).'; exit 0; fi\n"
+            f"printf 'Claude and GPT models\\tWeekly Limit Remaining\\t80%%\\t{_iso(time.time() + 3 * 86400)}\\n'\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+        with mock.patch.dict(os.environ, env):
+            missing_pool = ug._refresh_antigravity_after_switch(
+                {"id": "acct-b", "email": "beta@example.test", "subject": "sub-beta", "account_key": "sub-beta"},
+                target_pool="gemini-pro",
+            )
+        self.assertIsNone(missing_pool)
+
+        fake_orca.write_text("#!/usr/bin/env bash\necho 1.4.323\n", encoding="utf-8")
+        fake_orca.chmod(0o755)
+        with mock.patch.dict(os.environ, env):
+            missing_id = ug._refresh_antigravity_after_switch(
+                {"id": "acct-b", "email": "beta@example.test", "subject": "sub-beta", "account_key": "sub-beta"},
+                target_pool="claude",
+            )
+        self.assertIsNone(missing_id)
+
+    def test_failed_rollback_fails_closed_and_never_lies_in_stderr(self):
+        _write_json(
+            self.local_tele,
+            self._agy_doc_with_id(self.now, self.fut_iso, gemini_wk=0, email="alpha@example.test", subject="sub-alpha"),
+        )
+        _write_json(
+            self.state / "hosts" / "peer1" / "antigravity-quota.json",
+            self._agy_doc_with_id(self.now - 20, self.fut_iso, gemini_wk=80, email="beta@example.test", subject="sub-beta"),
+        )
+        receipt = self._orca_agy_receipt(active_id="acct-a")
+
+        def fake_run(args, **kwargs):
+            if args[1:3] == ["account", "list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": receipt}))
+            if args[1:3] == ["account", "select"]:
+                # Initial select of acct-b succeeds; rollback select of acct-a FAILS.
+                return mock.Mock(returncode=0 if args[-1] == "acct-b" else 1, stdout="")
+            raise AssertionError(f"unexpected call: {args}")
+
+        stderr_buf = io.StringIO()
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(ug, "_refresh_antigravity_after_switch", return_value=None), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                contextlib.redirect_stderr(stderr_buf):
+            res = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high")
+            # Subsequent check must stay blocked (fail closed) even if telemetry looks healthy from before.
+            res_next = ug.run("antigravity", None, 90.0, now=self.now + 30, model="gemini-4-neon-high")
+        self.assertEqual(res["verdict"], "blocked")
+        self.assertTrue(res.get("rollback_failed"))
+        self.assertEqual(res_next["verdict"], "blocked")
+        self.assertTrue(res_next.get("rollback_failed"))
+        self.assertNotIn("rolled back to", stderr_buf.getvalue())
+        self.assertIn("rollback to acct-a failed", stderr_buf.getvalue())
+
+        # Fresh healthy telemetry generated AFTER rollback_failed recovers the host cleanly.
+        _write_json(
+            self.local_tele,
+            self._agy_doc_with_id(self.now + 60, self.fut_iso, gemini_wk=75, email="alpha@example.test", subject="sub-alpha"),
+        )
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(ug, "live_workers", return_value=[]):
+            res_recovered = ug.run("antigravity", None, 90.0, now=self.now + 90, model="gemini-4-neon-high")
+        self.assertEqual(res_recovered["verdict"], "allowed")
+        self.assertNotIn("rollback_failed", res_recovered)
+
+    def test_first_select_timeout_triggers_rollback_and_quarantine(self):
+        _write_json(
+            self.local_tele,
+            self._agy_doc_with_id(self.now, self.fut_iso, gemini_wk=0, email="alpha@example.test", subject="sub-alpha"),
+        )
+        _write_json(
+            self.state / "hosts" / "peer1" / "antigravity-quota.json",
+            self._agy_doc_with_id(self.now - 20, self.fut_iso, gemini_wk=80, email="beta@example.test", subject="sub-beta"),
+        )
+        receipt = self._orca_agy_receipt(active_id="acct-a")
+        selects = []
+
+        def fake_run(args, **kwargs):
+            if args[1:3] == ["account", "list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": receipt}))
+            if args[1:3] == ["account", "select"]:
+                selects.append(args[-1])
+                if args[-1] == "acct-b":
+                    raise subprocess.TimeoutExpired(args, 10)
+                return mock.Mock(returncode=0, stdout="")
+            raise AssertionError(f"unexpected call: {args}")
+
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            res = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high")
+        self.assertEqual(selects, ["acct-b", "acct-a"])
+        self.assertEqual(res["verdict"], "blocked")
+        sw_state = json.loads((self.state / "antigravity-switch-state.json").read_text(encoding="utf-8"))
+        self.assertIn("sub-beta", sw_state["auth_broken"])
+
+    def test_saved_account_banner_not_dropped_when_orca_unavailable(self):
+        ug.record_quota_banner("Gemini Pro quota reached. Resets in 5h", now=self.now,
+                               path=str(self.banner), account_key="sub-alpha")
+        # Case 1: Orca fails, local telemetry identifies sub-alpha -> stays blocked.
+        _write_json(
+            self.local_tele,
+            self._agy_doc_with_id(self.now, self.fut_iso, gemini_wk=80, email="alpha@example.test", subject="sub-alpha"),
+        )
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "_orca_list", side_effect=RuntimeError("orca down")), \
+                mock.patch.object(ug, "live_workers", return_value=[]):
+            res_a = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high")
+        self.assertEqual(res_a["verdict"], "blocked")
+        self.assertEqual(res_a["source"], "banner")
+
+        # Case 2: Orca fails AND local telemetry has no account identity -> fail closed (banner enforced).
+        _write_json(self.local_tele, _agy_doc(self.now, self.fut_iso, gemini_wk=80))
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "_orca_list", side_effect=RuntimeError("orca down")), \
+                mock.patch.object(ug, "live_workers", return_value=[]):
+            res_unknown = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high")
+        self.assertEqual(res_unknown["verdict"], "blocked")
+        self.assertEqual(res_unknown["source"], "banner")
+
+        # Case 3: Orca fails, local telemetry identifies sub-beta -> sub-beta stays allowed.
+        _write_json(
+            self.local_tele,
+            self._agy_doc_with_id(self.now, self.fut_iso, gemini_wk=80, email="beta@example.test", subject="sub-beta"),
+        )
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "_orca_list", side_effect=RuntimeError("orca down")), \
+                mock.patch.object(ug, "live_workers", return_value=[]):
+            res_b = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high")
+        self.assertEqual(res_b["verdict"], "allowed")
+
+    def test_blocked_verdict_does_not_overwrite_headroom_with_positive_combined_total(self):
+        # Active Account A is exhausted (0% headroom) while live worker prevents switching; peer B has 70% headroom.
+        _write_json(
+            self.local_tele,
+            self._agy_doc_with_id(self.now, self.fut_iso, gemini_wk=0, email="alpha@example.test", subject="sub-alpha"),
+        )
+        _write_json(
+            self.state / "hosts" / "peer1" / "antigravity-quota.json",
+            self._agy_doc_with_id(self.now - 20, self.fut_iso, gemini_wk=80, email="beta@example.test", subject="sub-beta"),
+        )
+        receipt = self._orca_agy_receipt(active_id="acct-a")
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.object(ug, "_orca_list", return_value=receipt), \
+                mock.patch.object(ug, "live_workers", return_value=[{"agent": "antigravity", "state": "running"}]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            res = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high")
+        self.assertEqual(res["verdict"], "blocked")
+        self.assertEqual(res["headroom"], 0.0)
+        self.assertEqual(res["combined_headroom"], 69.0)
+
+    def test_idle_remote_host_switches_over_ssh_and_updates_quota_cache(self):
+        # Remote hostb is exhausted on sub-alpha; peer hosta has healthy sub-beta.
+        _write_json(
+            self.state / "hosts" / "hostb" / "antigravity-quota.json",
+            self._agy_doc_with_id(self.now - 20, self.fut_iso, gemini_wk=0, email="alpha@example.test", subject="sub-alpha"),
+        )
+        _write_json(
+            self.state / "hosts" / "hosta" / "antigravity-quota.json",
+            self._agy_doc_with_id(self.now - 20, self.fut_iso, gemini_wk=75, email="beta@example.test", subject="sub-beta"),
+        )
+        ssh_calls = []
+
+        def fake_run(args, **kwargs):
+            ssh_calls.append((args, kwargs.get("input")))
+            return mock.Mock(
+                returncode=0,
+                stdout=json.dumps({
+                    "provider": "antigravity",
+                    "verdict": "allowed",
+                    "weekly_used": 25.0,
+                    "ceiling": 90.0,
+                    "headroom": 65.0,
+                    "resets_at": self.fut_ts,
+                    "resets_at_iso": self.fut_iso,
+                    "account_key": "sub-beta",
+                    "switched_account": True,
+                    "source": "host-telemetry.json agy usage",
+                }),
+            )
+
+        # 1. Busy remote host must NOT trigger SSH switch.
+        with mock.patch.dict(os.environ, self._env({"USAGE_GATE_SSH": "ssh"})), \
+                mock.patch.object(ug, "this_host", return_value="coord"), \
+                mock.patch.object(ug, "live_workers", return_value=[{"agent": "antigravity", "state": "running"}]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_run):
+            res_busy = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high", host="hostb")
+        self.assertEqual(res_busy["verdict"], "blocked")
+        self.assertEqual(ssh_calls, [])
+
+        # 2. USAGE_GATE_NO_SWITCH=1 (placement probe) must NOT trigger SSH switch.
+        with mock.patch.dict(os.environ, self._env({"USAGE_GATE_SSH": "ssh", "USAGE_GATE_NO_SWITCH": "1"})), \
+                mock.patch.object(ug, "this_host", return_value="coord"), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_run):
+            res_probe = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high", host="hostb")
+        self.assertEqual(res_probe["verdict"], "blocked")
+        self.assertEqual(ssh_calls, [])
+
+        # 3. Idle remote host switches via SSH with peer quota JSON on stdin and refreshes hostb cache.
+        with mock.patch.dict(os.environ, self._env({"USAGE_GATE_SSH": "ssh"})), \
+                mock.patch.object(ug, "this_host", return_value="coord"), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug.subprocess, "run", side_effect=fake_run):
+            res_ok = ug.run("antigravity", None, 90.0, now=self.now, model="gemini-4-neon-high", host="hostb")
+        self.assertEqual(len(ssh_calls), 1)
+        sent_peers = json.loads(ssh_calls[0][1])["peers"]
+        self.assertTrue(any(p.get("account_key") == "sub-beta" for p in sent_peers), sent_peers)
+        self.assertEqual(res_ok["verdict"], "allowed")
+        self.assertEqual(res_ok["host"], "hostb")
+        self.assertEqual(res_ok["account_key"], "sub-beta")
+        self.assertTrue(res_ok.get("switched_account"))
+        cached_b = json.loads((self.state / "hosts" / "hostb" / "antigravity-quota.json").read_text(encoding="utf-8"))
+        self.assertEqual(cached_b["agy"]["account_key"], "sub-beta")
+        self.assertEqual(cached_b["agy"]["pools"]["gemini-pro"]["weekly_remaining_pct"], 75.0)
+
+        # 4. Remote side ingests coordinator stdin peer JSON via USAGE_GATE_AGY_PEER_STDIN=1.
+        orig_cache = ug._AGY_PEER_STDIN_CACHE
+        ug._AGY_PEER_STDIN_CACHE = ug._UNSET
+        try:
+            with mock.patch.dict(os.environ, self._env({"USAGE_GATE_AGY_PEER_STDIN": "1"})), \
+                    mock.patch.object(ug.sys, "stdin", io.StringIO(ssh_calls[0][1])):
+                docs = ug._read_peer_agy_stdin(self.now)
+        finally:
+            ug._AGY_PEER_STDIN_CACHE = orig_cache
+        self.assertTrue(any(d["account_key"] == "sub-beta" and "gemini-pro" in d["pools"] for d in docs), docs)
+
 
 class FleetWatchRemoteAgyVerifierTest(unittest.TestCase):
     def setUp(self):
