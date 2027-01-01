@@ -14520,16 +14520,62 @@ def build_pileup_issue_lookups(issues_by_repo=None, *, allow_live_fetch=False, f
     return _labels_of, _issue_of, _fetch
 
 
+_REWORK_ROLES = _BUILDER_ROLES | {'architect-pm'}
+# The worktree or branch names fleet-watch gives a fixer, with Orca's "-2" when the name was taken.
+_REWORK_NAME_RE = re.compile(r'^(?:(?:issue|rework|fix|fail-pm)-|[bw])([0-9]+)(?:-[0-9]+)?$')
+_ACTIVE_OVERDUE_STAGES = frozenset(('verifying', 'reworking'))
+
+
+def _rework_name_number(name):
+    """The issue or PR number in the last part of a fixer's worktree path, branch or name, else None."""
+    match = _REWORK_NAME_RE.match(str(name or '').rstrip('/').rsplit('/', 1)[-1].lower())
+    return int(match.group(1)) if match else None
+
+
+def _live_rework_worker(repo, pr_row, workers, *, config=None, single_repo=False):
+    """The live builder or architect-pm already fixing this PR, or None (#3507).
+
+    Most Orca rows carry no PR number or branch, only a task title and a worktree, so those count too. Issues and PRs
+    share one number sequence per repo, so one number names one of them. The brief text is never read: it may only
+    mention this PR."""
+    repo_l = repo.lower()
+    branch = pr_row.get('headRefName')
+    targets = {number for ref_repo, number in closing_issue_refs(repo, pr_row.get('body')) if ref_repo.lower() == repo_l}
+    targets |= {pr_row.get('number'), _rework_name_number(branch)}
+    targets.discard(None)
+    for w in workers or ():
+        if (not isinstance(w, dict) or not holds_pass_terminal(w)
+                or worker_terminal_released(w) or worker_settled_kind(w)):
+            continue
+        title = _NEW_TITLE_RE.match(str(w.get('_task_title') or w.get('title') or '').strip())
+        names = [_rework_name_number(name) for name in (
+            w.get('name'), worker_branch_name(w), w.get('_host_workspace') or worker_checkout_path(w))]
+        role = str((w.get('projection') or {}).get('role') or w.get('role') or '').lower()
+        if role in ('', 'worker'):
+            role = title.group(2).lower() if title else ''
+        if role not in _REWORK_ROLES and (role or not any(names)):
+            continue
+        if not (targets & {worker_pr_number(w), int(title.group(1)) if title else None, *names}
+                or (branch and worker_branch_name(w) == branch)):
+            continue
+        w_repo = w.get('_repo') or repo_for_worker(w, config)
+        if w_repo.lower() == repo_l if w_repo else single_repo:
+            return w
+    return None
+
+
 def classify_open_pr_pileup_stage(
     repo, pr_row, *, workers=None, state=None, workflow_watch_prior=None, repo_root=None,
-    issue_fetch=None, labels_of=None, issue_of=None,
+    issue_fetch=None, labels_of=None, issue_of=None, config=None, single_repo=False,
 ):
-    """Exact blocker stage for an open PR in open_pr_pileup (#3459):
-    needs-ship, needs-verifier, needs-secops, pass-notes-refused, needs-rework, checks-pending, or verifying."""
+    """Exact blocker stage for an open PR in open_pr_pileup (#3459, #3507): needs-ship, needs-verifier, needs-secops,
+    pass-notes-refused, needs-rework, reworking (a live worker is on the rework), checks-pending, or verifying."""
     pr_norm = pr_row if pr_row.get('state') else dict(pr_row, state='OPEN')
     if (rework_needed_at_head(pr_norm, workflow_watch_prior, repo, repo_root=repo_root)
             or head_checks_status(pr_norm) == 'FAILURE'
             or bool(uncovered_verdict_fails(pr_norm))):
+        if _live_rework_worker(repo, pr_norm, workers, config=config, single_repo=single_repo) is not None:
+            return 'reworking'
         return 'needs-rework'
     if pr_has_unaddressed_pass_notes(pr_norm):
         return 'pass-notes-refused'
@@ -14622,6 +14668,7 @@ def evaluate_open_pr_pileup(
                 repo, pr_row, workers=workers, state=state,
                 workflow_watch_prior=workflow_watch_prior, repo_root=repo_root,
                 issue_fetch=issue_fetch, labels_of=labels_of, issue_of=issue_of,
+                config=config, single_repo=len(listed) == 1,
             )
             active_items.append({
                 'repo': repo,
@@ -14640,7 +14687,7 @@ def evaluate_open_pr_pileup(
     sla_breached = overdue_count > 0
     breached = ceiling_breached or sla_breached
     at_or_over_ceiling = bool(ceiling and ceiling > 0 and open_count >= ceiling)
-    stuck_overdue = any(it['stage'] != 'verifying' for it in overdue_items)
+    stuck_overdue = any(it['stage'] not in _ACTIVE_OVERDUE_STAGES for it in overdue_items)
     pause_builders = bool(breached and (ceiling_breached or at_or_over_ceiling or stuck_overdue))
     reported_items = active_items if ceiling_breached else overdue_items
     return {
@@ -14658,9 +14705,9 @@ def evaluate_open_pr_pileup(
 
 
 def open_pr_pileup_pauses_builders(pileup):
-    """True when an open_pr_pileup breach should pause net-new non-P0 builders (#3478).
+    """True when an open_pr_pileup breach should pause net-new non-P0 builders (#3478, #3507).
 
-    Does not pause when open < open_pr_ceiling and every overdue PR is already actively verifying."""
+    Does not pause when open < open_pr_ceiling and every overdue PR is already actively verifying or reworking."""
     if not isinstance(pileup, dict) or not pileup.get('breached'):
         return False
     if 'pause_builders' in pileup:
@@ -14670,7 +14717,7 @@ def open_pr_pileup_pauses_builders(pileup):
     if pileup.get('ceiling_breached') or (ceiling > 0 and open_count >= ceiling):
         return True
     overdue = [it for it in (pileup.get('items') or ()) if isinstance(it, dict) and it.get('overdue')]
-    return any(it.get('stage') != 'verifying' for it in overdue)
+    return any(it.get('stage') not in _ACTIVE_OVERDUE_STAGES for it in overdue)
 
 
 def count_open_non_draft_prs(repo, prs, config=None, *, merged_prs=(), owner_check=None):
@@ -14771,7 +14818,9 @@ def format_open_pr_pileup_line(pileup):
     if open_pr_pileup_pauses_builders(pileup):
         action = 'drain open PRs before starting new builders (elon-dispatch.md, Open-PR ceiling)'
     else:
-        action = 'all overdue PRs are actively verifying under ceiling (builders not paused)'
+        reworking = any(item['stage'] == 'reworking' for item in pileup['reported_items'])
+        action = 'all overdue PRs are actively %s under ceiling (builders not paused)' % (
+            'verifying or reworking' if reworking else 'verifying')
     return (
         'open_pr_pileup: open=%d ceiling=%d overdue_%dm=%d (%s); %s'
         % (pileup['open_count'], pileup['ceiling'], sla, pileup['overdue_count'], details, action)
