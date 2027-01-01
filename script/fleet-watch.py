@@ -20022,7 +20022,7 @@ def advance_staging_notices(config, state, now, workers, open_rows, log_bits, st
         state.setdefault('advance_staging_reminded', {})[repo] = {'at': now, 'issues': issues}
         log_bits.append('advance_staging=%s:%d' % (repo, lag[0]))
         notices.append(Relisted(
-            'advance-staging: %s staging is %d commit(s) behind main, no deploy is running and %d open issue(s) wait on a '
+            'advance-staging: %s staging is %d commit(s) behind main, no deploy worker is live and %d open issue(s) wait on a '
             'staging deploy (%s); dispatch release-manager to advance staging now, do not wait for in-flight PRs'
             % (repo, lag[0], len(shown), ', '.join(_blocker_label(ref, repo) for ref in shown)),
             'advance_staging|%s' % repo))
@@ -20066,17 +20066,18 @@ def idle_capacity_notice(config, state, now, log_bits, slots, runnable=None):
     ready_floor (#3426) or runnable() names needs-triage issues the coordinator can dispatch (#3445).
 
     slots is this pass's free-slots line. Live deploy or regression workers never hold the line back. A pass that could
-    not read the queue leaves the reminder as it was; any other pass without the condition clears it."""
+    not read the queue leaves the reminder as it was; any other pass without the condition clears it. runnable() may read
+    GitHub, so it runs only when a line can print: with the seats still free, the cooldown always runs out."""
     supply = next((bit.partition('=')[2] for bit in log_bits if bit.startswith('backlog_floor_low=')), None)
     blind = supply is None and any(bit.startswith(_SCAN_BLIND_BITS + ('ready_supply_partial=',)) for bit in log_bits)
     free = slots is not None and slots.total >= IDLE_CAPACITY_MIN_SLOTS
+    last = state.get('idle_capacity_reminded_at')
+    if free and last is not None and now - last < IDLE_CAPACITY_COOLDOWN_SECONDS:
+        return None
     rows = runnable() if runnable and free and not blind and ready_floor(config) else []
     if not free or (supply is None and not rows):
         if not blind:
             state.pop('idle_capacity_reminded_at', None)
-        return None
-    last = state.get('idle_capacity_reminded_at')
-    if last is not None and now - last < IDLE_CAPACITY_COOLDOWN_SECONDS:
         return None
     state['idle_capacity_reminded_at'] = now
     log_bits.append('idle_capacity_unblock=%d' % slots.total)

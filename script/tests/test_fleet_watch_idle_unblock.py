@@ -88,7 +88,7 @@ class AdvanceStaging(ScanCase):
             make_open(11, ('needs-triage',), 'Staging deploy lag: none\nDo not wait for the staging deploy.'),
         ]
         self.assertEqual(self.lines(rows), [
-            'advance-staging: acme/app staging is 12 commit(s) behind main, no deploy is running and 3 open issue(s) wait on '
+            'advance-staging: acme/app staging is 12 commit(s) behind main, no deploy worker is live and 3 open issue(s) wait on '
             'a staging deploy (#9, #10, #12); dispatch release-manager to advance staging now, do not wait for in-flight PRs'])
 
     def test_active_deploy_suppresses_it_and_it_fires_when_the_deploy_ends(self):
@@ -253,6 +253,14 @@ class RunnableTriage(ScanCase):
         self.assertEqual([row['number'] for _repo, row in found], [])
         unreadable = make_open(40, ('needs-triage', 'role:ops'), 'Blocked by: #3')
         self.assertEqual(fw.coordinator_runnable_triage({REPO: [unreadable]}, NOW, lambda *_ref: None), [])
+
+    def test_blocker_states_are_read_only_when_the_line_can_print(self):
+        rows = [make_open(22, ('needs-triage', 'role:qa'), 'Blocked by: #3')]
+        with patch.object(fw, 'coordinator_runnable_triage', wraps=fw.coordinator_runnable_triage) as read:
+            self.assertEqual(len(self.lines(rows)), 1)
+            self.assertEqual(self.lines(rows, now=NOW + 300), [])
+            self.assertEqual(self.lines(rows, now=NOW + 600, occupied=4), [])
+            self.assertEqual(read.call_count, 1)
 
     def test_four_free_seats_are_enough_even_with_supply_at_the_floor(self):
         rows = [make_open(21, ('needs-triage', 'role:ops'), 'Monthly close setup.')]
