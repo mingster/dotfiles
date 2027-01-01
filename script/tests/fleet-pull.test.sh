@@ -603,24 +603,40 @@ ln -s "$real_elsewhere/other.txt" "$proc_self/123/fd/0"
 self_lsof="$tmp/self-lsof"
 cat >"$self_lsof" <<EOS
 #!/usr/bin/env bash
-mkdir -p "$proc_self/\$PPID/fd"
-ln -sfn "$real_repo1" "$proc_self/\$PPID/cwd"
-ln -sfn / "$proc_self/\$PPID/root"
-ln -sfn "$real_repo1/file.txt" "$proc_self/\$PPID/fd/0"
+cur=\$PPID
+while :; do
+  gp=\$(ps -o ppid= -p "\$cur" | tr -d '[:space:]')
+  [ "\$gp" = "\$TEST_FLEET_PULL_PARENT" ] && break
+  [ -n "\$gp" ] && [ "\$gp" != 0 ] && [ "\$gp" != 1 ] || break
+  cur=\$gp
+done
+mkdir -p "$proc_self/\$cur/fd"
+ln -sfn "$real_repo1" "$proc_self/\$cur/cwd"
+ln -sfn / "$proc_self/\$cur/root"
+ln -sfn "$real_repo1/file.txt" "$proc_self/\$cur/fd/0"
+printf '%s\n' "\$cur" >"$tmp/self-pid"
 exit 1
 EOS
 chmod +x "$self_lsof"
 echo proc-self-edit >>"$repo1/file.txt"
 advance_origin "$repo1_bare" "proc-self-advance"
 repo1_tip=$(git --git-dir="$repo1_bare" rev-parse refs/heads/main)
+rm -f "$tmp/self-pid" "$tmp/self-parent-pid"
 set +e
-out=$(HOME="$test_home" FLEET_PULL_LSOF="$self_lsof" FLEET_PULL_PROC_ROOT="$proc_self" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+out=$(
+  p=$(sh -c 'echo $PPID')
+  printf '%s\n' "$p" >"$tmp/self-parent-pid"
+  exec env -u FLEET_PULL_CONFIG TEST_FLEET_PULL_PARENT="$p" HOME="$test_home" FLEET_PULL_LSOF="$self_lsof" FLEET_PULL_PROC_ROOT="$proc_self" AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1
+)
 ec=$?
 set -e
-if [ "$ec" -eq 0 ] && [ "$(git -C "$repo1" rev-parse HEAD)" = "$repo1_tip" ]; then
+self_pid=$(cat "$tmp/self-pid" 2>/dev/null || true)
+self_parent=$(cat "$tmp/self-parent-pid" 2>/dev/null || true)
+if [ "$ec" -eq 0 ] && [ "$(git -C "$repo1" rev-parse HEAD)" = "$repo1_tip" ] \
+  && [ -n "$self_pid" ] && [ "$self_pid" != "$self_parent" ] && [ -d "$proc_self/$self_pid" ]; then
   ok "proc fallback excludes script own process"
 else
-  bad "proc fallback should exclude script own process (ec=$ec): $out"
+  bad "proc fallback should exclude script own process (ec=$ec self=$self_pid parent=$self_parent): $out"
 fi
 
 # 3r. /proc error handling: other-uid, own-uid permission denied, and vanished pid are skipped; unexpected I/O error fails closed
