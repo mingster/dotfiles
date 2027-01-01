@@ -1083,8 +1083,54 @@ def check_open_pr_pileup(snap):
     return ['[W3] ' + line] if line else []
 
 
+def backlog_floor_workers(snap, fw, repos):
+    """Live worker rows enriched for fw.ready_supply, or (None, False) when workers or tasks are unreadable (#3485).
+
+    Failing closed with (None, False) keeps every status:進行中 claim active so an unreadable worker list never
+    raises the ready count."""
+    workers = snap.get('workers')
+    tasks = snap.get('tasks')
+    if (workers is None or isinstance(workers, Unreadable) or isinstance(tasks, Unreadable)
+            or any('_unreadable_host' in w for w in workers)):
+        return None, False
+    by_name = {}
+    for repo in set(repos) | set(snap.get('repos') or ()):
+        short = repo.split('/')[-1]
+        by_name[short] = None if short in by_name else repo
+    merged_roots = dict((snap.get('config') or {}).get('repo_roots') or {})
+    for block_name in ('issue_scan', 'babysit'):
+        merged_roots.update(((snap.get('config') or {}).get(block_name) or {}).get('repo_roots') or {})
+    roots_cfg = {'babysit': {'repo_roots': merged_roots}}
+    task_map = tasks or {}
+    out = []
+    for w in workers:
+        if not worker_live(w):
+            continue
+        task = task_map.get(w.get('taskId')) or {}
+        row = dict(w)
+        title = task.get('title') or row.get('title') or ''
+        if title and not row.get('_task_title'):
+            row['_task_title'] = title
+        spec = task.get('spec') or ''
+        if spec and not row.get('_task_spec'):
+            row['_task_spec'] = spec
+        if not row.get('_repo'):
+            full = fw.repo_for_worker(row, roots_cfg)
+            if not full:
+                ref_repos = [r for r, _ in brief_refs(spec) if r]
+                full = ref_repos[0] if ref_repos else None
+            if not full:
+                wrepo, _ = worker_numbers(row, task)
+                if wrepo:
+                    full = by_name[wrepo] if wrepo in by_name else wrepo
+            if full:
+                row['_repo'] = full
+        out.append(row)
+    return out, True
+
+
 def check_backlog_floor(snap):
-    """W3: fewer unblocked ready issues than work_order.backlog_floor, by fleet-watch's own count and line (#2920)."""
+    """W3: fewer unblocked ready issues than work_order.backlog_floor, by fleet-watch's own count and line (#2920, #3485)."""
     try:
         fw = fleet_watch()
     except Unreadable as e:
@@ -1097,26 +1143,61 @@ def check_backlog_floor(snap):
     if unread:
         return not_checked('W3', 'backlog floor: %s issue or PR list unreadable' % ', '.join(unread))
     rows = [(repo, issue) for repo in repos for issue in snap['repos'][repo]['issues']]
+    claimed_by_repo = {
+        repo: [issue for issue in snap['repos'][repo]['issues'] if fw.ISSUE_CLAIM_LABEL in label_names(issue)]
+        for repo in repos
+    }
+    prs_by_repo = {repo: snap['repos'][repo]['prs'] for repo in repos}
+    workers_rows, inventory_ok = backlog_floor_workers(snap, fw, repos)
     # A blocker in a repo this tick does not read counts as closed, as in ready_queue.
-    line = fw.backlog_floor_line(snap['config'], fw.ready_supply(
-        rows, lambda repo, issue: any(int(n) in opened.get(r or repo, ()) for r, n in blockers(issue.get('body')))))
+    supply = fw.ready_supply(
+        rows,
+        lambda repo, issue: any(int(n) in opened.get(r or repo, ()) for r, n in blockers(issue.get('body'))),
+        claimed_by_repo=claimed_by_repo,
+        prs_by_repo=prs_by_repo,
+        config=snap['config'],
+        workers=workers_rows,
+        inventory_ok=inventory_ok,
+    )
+    line = fw.backlog_floor_line(snap['config'], supply)
     return ['[W3] ' + line] if line else []
 
 
+def format_issue_numbers(numbers, limit=10):
+    ordered = sorted(int(n) for n in numbers)
+    shown = ', '.join('#%d' % n for n in ordered[:limit])
+    return '%s (+%d more)' % (shown, len(ordered) - limit) if len(ordered) > limit else shown
+
+
 def check_queues(snap):
-    """W4: needs-triage and owner (or retired ready-for-human) issues waiting."""
+    """W4: needs-triage and owner (or retired ready-for-human) issues waiting, split into ready-to-ask vs outside-party (#3485)."""
     out = []
     for repo, entry in snap['repos'].items():
         if isinstance(entry['issues'], Unreadable):
             out += not_checked('W4', entry['issues'])
             continue
-        for name, labels, act in (
-            ('needs-triage', {'needs-triage'}, 'triage them (architect-pm)'),
-            ('owner', {'owner', 'ready-for-human'}, 'batch them to the owner'),
-        ):
-            n = sum(1 for i in entry['issues'] if label_names(i) & labels)
-            if n:
-                out.append('[W4] %s has %d %s issue(s); %s' % (repo, n, name, act))
+        triage = sum(1 for i in entry['issues'] if 'needs-triage' in label_names(i))
+        if triage:
+            out.append('[W4] %s has %d needs-triage issue(s); triage them (architect-pm)' % (repo, triage))
+        owner_ask, owner_wait = [], []
+        for i in entry['issues']:
+            if not (label_names(i) & {'owner', 'ready-for-human'}):
+                continue
+            if WAITING_RE.search(i.get('body') or ''):
+                owner_wait.append(i['number'])
+            else:
+                owner_ask.append(i['number'])
+        if owner_ask:
+            out.append(
+                '[W4] %s has %d owner issue(s) ready to ask (%s); ask now with a recommended option and arm the '
+                '5 minute Autopilot timer in the same turn (reversible questions only)'
+                % (repo, len(owner_ask), format_issue_numbers(owner_ask))
+            )
+        if owner_wait:
+            out.append(
+                '[W4] %s has %d owner issue(s) waiting on an outside party (%s); monitor the outside reply'
+                % (repo, len(owner_wait), format_issue_numbers(owner_wait))
+            )
     return out
 
 

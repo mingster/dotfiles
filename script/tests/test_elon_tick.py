@@ -449,8 +449,8 @@ class PairedHostRunNotFound(unittest.TestCase):
                 self.assertIn('ctx_here', joined)
 
 
-def _issue(number, *labels):
-    return {'number': number, 'title': f'issue {number}', 'labels': [{'name': lbl} for lbl in labels]}
+def _issue(number, *labels, body=''):
+    return {'number': number, 'title': f'issue {number}', 'body': body, 'labels': [{'name': lbl} for lbl in labels]}
 
 
 def _bash_blocks(path):
@@ -462,7 +462,10 @@ class OwnerQueueReaders(unittest.TestCase):
         snap = {'repos': {'o/proj': {'issues': [_issue(10, 'owner')]}}}
         self.assertEqual(
             tick.check_queues(snap),
-            ['[W4] o/proj has 1 owner issue(s); batch them to the owner'],
+            [
+                '[W4] o/proj has 1 owner issue(s) ready to ask (#10); ask now with a recommended option and arm the '
+                '5 minute Autopilot timer in the same turn (reversible questions only)',
+            ],
         )
 
     def test_owner_and_ready_for_human_counts_once_on_one_owner_line(self):
@@ -476,9 +479,29 @@ class OwnerQueueReaders(unittest.TestCase):
             tick.check_queues(snap),
             [
                 '[W4] o/proj has 1 needs-triage issue(s); triage them (architect-pm)',
-                '[W4] o/proj has 3 owner issue(s); batch them to the owner',
+                '[W4] o/proj has 3 owner issue(s) ready to ask (#10, #11, #12); ask now with a recommended option '
+                'and arm the 5 minute Autopilot timer in the same turn (reversible questions only)',
             ],
         )
+
+    def test_owner_split_between_ready_to_ask_and_outside_party(self):
+        snap = {'repos': {'o/proj': {'issues': [
+            _issue(10, 'owner', body='Choose option A or B'),
+            _issue(11, 'owner', body='Waiting on: vendor@example.com since 2026-12-01'),
+            _issue(12, 'ready-for-human', body='Waiting on: Apple Review'),
+        ]}}}
+        out = tick.check_queues(snap)
+        self.assertEqual(
+            out,
+            [
+                '[W4] o/proj has 1 owner issue(s) ready to ask (#10); ask now with a recommended option and arm the '
+                '5 minute Autopilot timer in the same turn (reversible questions only)',
+                '[W4] o/proj has 2 owner issue(s) waiting on an outside party (#11, #12); monitor the outside reply',
+            ],
+        )
+        self.assertNotIn('ask', out[1].lower())
+        self.assertNotIn('timer', out[1].lower())
+        self.assertNotIn('autopilot', out[1].lower())
 
     def test_unreadable_issue_list_prints_w4_not_checked(self):
         snap = {'repos': {
@@ -490,9 +513,43 @@ class OwnerQueueReaders(unittest.TestCase):
             out,
             [
                 '[W4] NOT CHECKED: gh issue list failed',
-                '[W4] o/good has 1 owner issue(s); batch them to the owner',
+                '[W4] o/good has 1 owner issue(s) ready to ask (#20); ask now with a recommended option and arm the '
+                '5 minute Autopilot timer in the same turn (reversible questions only)',
             ],
         )
+
+    def test_backlog_floor_matches_fleet_watch_ready_supply(self):
+        fw = tick.fleet_watch()
+        issues = [
+            _issue(100, 'ready-for-agent', body='## Allowed files\n- src/a.py\n'),
+            _issue(101, 'ready-for-agent', body='## Allowed files\n- src/b.py\n'),
+            _issue(102, 'ready-for-agent', body='## Allowed files\n- src/c.py\n'),
+            _issue(40, 'status:進行中', body='## Allowed files\n- src/c.py\n'),
+        ]
+        prs = [
+            {'number': 50, 'body': 'Closes #101', 'headRefName': 'mingster/issue-101', 'state': 'OPEN', 'files': []},
+        ]
+        config = {'work_order': {'ready_floor': 2}}
+        workers = [{'dispatchId': 'ctx_a', 'taskId': 't1', 'state': 'ready', 'outcome': 'in_progress',
+                    'liveness': 'live', 'terminalState': 'active', 'workspace': '/x/workspaces/proj/issue-40'}]
+        tasks = {'t1': {'title': '#40|fullstack-dev', 'spec': 'Refs o/proj#40\nRole: fullstack-dev'}}
+        snap = {'config': config, 'repos': {'o/proj': {'issues': issues, 'prs': prs}}, 'workers': workers, 'tasks': tasks}
+
+        expected_supply = fw.ready_supply(
+            [('o/proj', row) for row in issues],
+            lambda _r, _i: False,
+            claimed_by_repo={'o/proj': [issues[3]]},
+            prs_by_repo={'o/proj': prs},
+            config=config,
+            workers=[dict(workers[0], _task_title='#40|fullstack-dev', _task_spec='Refs o/proj#40\nRole: fullstack-dev', _repo='o/proj')],
+            inventory_ok=True,
+        )
+        self.assertEqual(expected_supply, 1)
+        self.assertEqual(tick.check_backlog_floor(snap), ['[W3] ' + fw.backlog_floor_line(config, expected_supply)])
+
+        # Unreadable workers must fail closed and never raise ready supply above 1.
+        snap_unread = dict(snap, workers=tick.Unreadable('orca failed'))
+        self.assertEqual(tick.check_backlog_floor(snap_unread), ['[W3] ' + fw.backlog_floor_line(config, 1)])
 
     def test_grill_backlog_command_lists_owner_and_deduplicates_dual_labels(self):
         skill = ROOT / 'templates' / 'agent-team' / '.agents' / 'skills' / 'grill-backlog' / 'SKILL.md'
