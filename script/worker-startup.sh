@@ -2627,9 +2627,9 @@ muggle_scratch_check() { # <scratch> <environment>
 # also see Glob, Grep and every other tool. MUGGLE_SCRATCH makes guard-bash.py apply that policy whatever the brief
 # says. Before writing the hook entry, muggle_prepare_slot archives earlier walk folders/briefs/reports into
 # walks/archive/, writes <walk-id>/brief.md, and fails closed if any stray file remains outside .claude/ and <walk-id>/.
-# Orca takes the folder as a folder workspace (adding it twice is fine). Only Claude runs these hooks (#1940, #3154).
+# Orca takes the folder as a folder workspace (adding it twice is fine), then hides it from the sidebar. Only Claude runs these hooks (#1940, #3154, #3506).
 muggle_scratch_setup() { # <scratch> <agent> <environment> <spec_file> <walk_id>
-  local scratch=$1 agent_name=$2 env_name=$3 spec_file=$4 walk_id=$5 cmd json brief_b64
+  local scratch=$1 agent_name=$2 env_name=$3 spec_file=$4 walk_id=$5 cmd json brief_b64 hide_rc=0
   brief_b64=$(base64 <"$spec_file" | tr -d '\r\n') || die "cannot encode muggle brief $spec_file"
   # jq quotes the paths: printf %q in macOS bash 3.2 breaks a Chinese character (#2953).
   cmd=$(jq -rn --arg dir "$scratch" --arg guard "${muggle_home:-$HOME}/.claude/hooks/guard-bash.py" \
@@ -2647,6 +2647,9 @@ muggle_scratch_setup() { # <scratch> <agent> <environment> <spec_file> <walk_id>
   fi
   "$orca" repo add --path "$scratch" --kind folder ${env_name:+--environment "$env_name"} --json >/dev/null 2>&1 \
     || die "Orca did not take $scratch as a folder workspace (orca repo add --kind folder)"
+  "$orca" repo hide --repo "path:$scratch" ${env_name:+--environment "$env_name"} --json >/dev/null 2>&1 || hide_rc=$?
+  [ "$hide_rc" -eq 0 ] \
+    || echo "worker-startup: WARNING: could not hide muggle folder workspace $scratch (orca repo hide exit $hide_rc)" >&2
   [ "$agent_name" = claude ] || echo "worker-startup: WARNING: a $agent_name muggle is not held by the read hook (only Claude runs it, #1940)" >&2
 }
 

@@ -1,0 +1,1 @@
+`script/worker-startup.sh` now hides each muggle scratch folder workspace from the Orca sidebar immediately after `orca repo add --kind folder` succeeds, passing `--environment` for remote hosts and warning on stderr instead of aborting if `orca repo hide` fails (#3506).
