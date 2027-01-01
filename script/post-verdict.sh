@@ -11,7 +11,8 @@
 # --author other than ctx_* or unknown must be listed in coordinator_ids of script/ship.local.json.
 # The PR's current head must equal --head, or it refuses (stale head) and posts nothing.
 # --ship (PASS or PASS+NOTES only) runs ship.sh --repo --pr right after the Verdict is posted at the head, with no bypass flag.
-# For a repo named dotfiles it then runs git pull in ~/dotfiles and script/fleet-pull.sh. A refusal prints
+# For a repo named dotfiles it prints the log path of the background fleet-pull.sh sync that ship.sh starts
+# (~/.claude/state/fleet-pull-after-ship.log, or SHIP_FLEET_PULL_LOG when set). A refusal prints
 # "post-verdict: SHIP REFUSED: <ship.sh's reason>" and exits 0 (the Verdict stays posted): put that line in worker_done.
 # --print shows the comment body and posts nothing. The comment is always new: an edit never counts.
 # A FAIL needs --command and at least one "- [ ]" fix line in --notes.
@@ -225,9 +226,8 @@ fi
 if ship_out=$(cd "$ship_cwd" && bash "$ship_sh" --repo "$repo" --pr "$pr" 2>&1); then
   echo "post-verdict: shipped PR $pr"
   if [ "${repo##*/}" = dotfiles ]; then
-    df=${POST_VERDICT_DOTFILES:-$HOME/dotfiles}
-    git -C "$df" pull --ff-only >/dev/null 2>&1 || echo "post-verdict: git pull in $df failed, run it by hand"
-    bash "$df/script/fleet-pull.sh" >/dev/null 2>&1 || echo "post-verdict: fleet-pull.sh failed, run it by hand"
+    sync_log=${SHIP_FLEET_PULL_LOG:-$HOME/.claude/state/fleet-pull-after-ship.log}
+    echo "post-verdict: dotfiles sync runs in the background (log: $sync_log)"
   fi
 else
   echo "post-verdict: SHIP REFUSED: $(tail -n 1 <<<"$ship_out")"

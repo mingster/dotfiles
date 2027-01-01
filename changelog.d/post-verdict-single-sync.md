@@ -1,0 +1,1 @@
+post-verdict: `--ship` no longer runs a second `git pull` or `fleet-pull.sh` after a dotfiles merge, avoiding the race with the locked background sync that `ship.sh` already starts. It now prints the sync log path (`~/.claude/state/fleet-pull-after-ship.log`, or `SHIP_FLEET_PULL_LOG` when set) (#3483).
