@@ -86,12 +86,18 @@ class ShipCap(unittest.TestCase):
         self.assertEqual(len(shipped), 1, bits)
         self.assertEqual(len([b for b in bits if b.startswith('ship_budget=')]), 1, bits)
 
-    def test_the_first_ship_still_holds_at_the_start_line(self):
+    def test_the_first_ship_uses_pass_hard_end_not_the_140s_start_line(self):
+        # #3458: ready ships use start_fits_pass so 150s is not starved by START_FINISH_BY (140s),
+        # while a ship past PASS_HARD_END stays held with ship_budget=1.
         state = {'issue_scan_backlog_sweep_at': NOW}
-        # 150 s in, nothing shipped yet: the first ship keeps START_FINISH_BY (#1820), so it is held.
         shipped, _n, bits = ship_pass(state, [tier_pr(1, TEST_FILES)], start_at=150.0)
-        self.assertEqual(shipped, [], bits)
-        self.assertIn('ship_budget=1', bits)
+        self.assertEqual(shipped, [1], bits)
+        self.assertFalse([b for b in bits if b.startswith('ship_budget=')], bits)
+
+        state2 = {'issue_scan_backlog_sweep_at': NOW}
+        shipped2, _n2, bits2 = ship_pass(state2, [tier_pr(1, TEST_FILES)], start_at=fw.PASS_HARD_END - 5)
+        self.assertEqual(shipped2, [], bits2)
+        self.assertIn('ship_budget=1', bits2)
 
     def test_a_held_ship_never_skips_its_gates(self):
         state = {'issue_scan_backlog_sweep_at': NOW}

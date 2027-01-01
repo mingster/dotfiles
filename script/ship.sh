@@ -1745,8 +1745,7 @@ fi
 # A Closes line whose issue cannot be read refuses (fail closed). The qa Verdict and the secops Verdict may come in either order.
 if [ "$lane" != generated ]; then
   secops_why=""
-  # No grep -m1: it closes the pipe early and pipefail would then read a large file list as "no match".
-  money_hit=$(jq -r '.[]' <<<"$files_money" | grep -iE -- "$REVIEW_MODEL_MONEY" | head -n 1 || true)
+  money_hit=$(jq -r '.[]' <<<"$files_money" | secops_money_path_hit)
   [ -z "$money_hit" ] || secops_why="money path $money_hit"
   [ -z "$secops_issue" ] || secops_why="issue #$secops_issue says Secops: required"
   if [ -n "$secops_why" ]; then

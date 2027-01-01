@@ -107,21 +107,21 @@ def push_remote_main(pusher, message):
 
 
 class FastShipFallbackAndRetry(unittest.TestCase):
-    def test_constants_are_two_minutes(self):
-        self.assertEqual(fw.SHIP_FALLBACK_AFTER, 120)
+    def test_constants_match_fast_fallback_and_retry(self):
+        self.assertEqual(fw.SHIP_FALLBACK_AFTER, 30)
         self.assertEqual(fw.SHIP_RETRY_AFTER, 120)
 
-    def test_fallback_waits_at_60s_and_ships_at_121s_without_resolution(self):
+    def test_fallback_waits_at_15s_and_ships_at_31s_without_resolution(self):
         row = verified_pr(verdict_at=NOW)
         state = {'issue_scan_backlog_sweep_at': NOW + 300}
 
-        starts_60, _, _, bits_60 = run_scan(row, state, NOW + 60)
-        self.assertEqual(starts_60, [])
-        self.assertIn('ship_wait=10', bits_60)
+        starts_15, _, _, bits_15 = run_scan(row, state, NOW + 15)
+        self.assertEqual(starts_15, [])
+        self.assertIn('ship_wait=10', bits_15)
 
-        starts_121, _, _, bits_121 = run_scan(row, state, NOW + 121)
-        self.assertEqual(len(starts_121), 1, bits_121)
-        self.assertIn('ship_start=' + HEAD[:8], bits_121)
+        starts_31, _, _, bits_31 = run_scan(row, state, NOW + 31)
+        self.assertEqual(len(starts_31), 1, bits_31)
+        self.assertIn('ship_start=' + HEAD[:8], bits_31)
 
     def test_transient_retry_waits_at_60s_and_retries_at_121s(self):
         row = verified_pr(verdict_at=NOW - 300)
@@ -210,7 +210,7 @@ class PostVerdictResolutionBypass(unittest.TestCase):
                 row['comments'] = list(comments)
                 self.assertFalse(fw.has_post_verdict_resolution(row), label)
                 state = {'issue_scan_backlog_sweep_at': NOW + 300}
-                starts, _, _, bits = run_scan(row, state, NOW + 60)
+                starts, _, _, bits = run_scan(row, state, NOW + 15)
                 self.assertEqual(starts, [], (label, bits))
                 self.assertIn('ship_wait=10', bits, (label, bits))
 

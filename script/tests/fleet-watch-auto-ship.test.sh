@@ -78,11 +78,11 @@ class AutoShip(unittest.TestCase):
         self.assertEqual(len(starts), 1)
         self.assertEqual(fw.classify_open_pr(row), 'ready')
 
-    def test_pass_younger_than_two_minutes_waits_for_the_verifier(self):
+    def test_pass_younger_than_fallback_waits_for_the_verifier(self):
         state = {}
-        starts, _n, _l = scan([pr(HEAD, 60)], state)
+        starts, _n, _l = scan([pr(HEAD, 15)], state)
         self.assertEqual(starts, [])
-        starts, _n, _l = scan([pr(HEAD, 121)], state)
+        starts, _n, _l = scan([pr(HEAD, 31)], state)
         self.assertEqual(len(starts), 1)
 
     def test_pass_at_an_old_head_does_not_ship(self):

@@ -523,6 +523,40 @@ so_case "Body" web/app/x.ts; post_verdict "$so_pr" PASS "$so_head"
 jq '.files[0].previous_filename = "web/payments/x.ts"' "$MF_GH_DIR/pr-$so_pr.json" > "$MF_GH_DIR/pr-$so_pr.tmp" && mv "$MF_GH_DIR/pr-$so_pr.tmp" "$MF_GH_DIR/pr-$so_pr.json"
 run_ship --repo example/repo --pr "$so_pr"; so_expect "a rename away from a money path needs secops" refused 'needs secops-finops Verdict'
 
+# #3458: test-only and locale-only paths containing billing/payment do NOT trigger secops-finops when zero
+# production money paths changed and the linked issue has no Secops: required line.
+so_case "Body" web/src/billing/__tests__/plan.test.tsx; post_verdict "$so_pr" PASS "$so_head"
+jq '.files = [
+  {"filename":"web/src/billing/__tests__/plan.test.tsx","path":"web/src/billing/__tests__/plan.test.tsx","additions":10,"deletions":2},
+  {"filename":"web/src/locales/zh-TW/billing.json","path":"web/src/locales/zh-TW/billing.json","additions":4,"deletions":1},
+  {"filename":"web/src/payments/checkout.spec.ts","path":"web/src/payments/checkout.spec.ts","additions":5,"deletions":0}
+]' "$MF_GH_DIR/pr-$so_pr.json" > "$MF_GH_DIR/pr-$so_pr.tmp" && mv "$MF_GH_DIR/pr-$so_pr.tmp" "$MF_GH_DIR/pr-$so_pr.json"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "test-only and locale-only billing/payment paths do not require secops" merged
+
+# Negative path (#3458): adding any production billing/*.ts alongside tests/locales STILL requires secops-finops.
+so_case "Body" web/src/billing/__tests__/plan.test.tsx; post_verdict "$so_pr" PASS "$so_head"
+jq '.files = [
+  {"filename":"web/src/billing/__tests__/plan.test.tsx","path":"web/src/billing/__tests__/plan.test.tsx","additions":10,"deletions":2},
+  {"filename":"web/src/locales/zh-TW/billing.json","path":"web/src/locales/zh-TW/billing.json","additions":4,"deletions":1},
+  {"filename":"web/src/billing/charge.ts","path":"web/src/billing/charge.ts","additions":8,"deletions":1}
+]' "$MF_GH_DIR/pr-$so_pr.json" > "$MF_GH_DIR/pr-$so_pr.tmp" && mv "$MF_GH_DIR/pr-$so_pr.tmp" "$MF_GH_DIR/pr-$so_pr.json"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "production billing/*.ts alongside test/locale paths still requires secops" refused 'needs secops-finops Verdict'
+
+# Negative path (#3458): renaming a production billing/*.ts into __tests__/ STILL requires secops-finops via previous_filename.
+so_case "Body" web/src/billing/__tests__/charge.test.ts; post_verdict "$so_pr" PASS "$so_head"
+jq '.files = [
+  {"filename":"web/src/billing/__tests__/charge.test.ts","path":"web/src/billing/__tests__/charge.test.ts","previous_filename":"web/src/billing/charge.ts","additions":1,"deletions":1}
+]' "$MF_GH_DIR/pr-$so_pr.json" > "$MF_GH_DIR/pr-$so_pr.tmp" && mv "$MF_GH_DIR/pr-$so_pr.tmp" "$MF_GH_DIR/pr-$so_pr.json"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "rename away from production billing/*.ts into __tests__/ still requires secops" refused 'needs secops-finops Verdict'
+
+# Negative path (#3458): test/locale-only paths on a Secops: required issue STILL require secops-finops.
+so_case "Closes #900" web/src/billing/__tests__/plan.test.tsx; post_verdict "$so_pr" PASS "$so_head"
+jq '.files = [
+  {"filename":"web/src/billing/__tests__/plan.test.tsx","path":"web/src/billing/__tests__/plan.test.tsx","additions":10,"deletions":2},
+  {"filename":"web/src/locales/zh-TW/billing.json","path":"web/src/locales/zh-TW/billing.json","additions":4,"deletions":1}
+]' "$MF_GH_DIR/pr-$so_pr.json" > "$MF_GH_DIR/pr-$so_pr.tmp" && mv "$MF_GH_DIR/pr-$so_pr.tmp" "$MF_GH_DIR/pr-$so_pr.json"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "test/locale-only paths on Secops: required issue still require secops" refused 'needs secops-finops Verdict'
+
 # Link forms GitHub accepts: "Closes: #N" and a full issue URL.
 so_case "Closes: #900"; post_verdict "$so_pr" PASS "$so_head"
 run_ship --repo example/repo --pr "$so_pr"; so_expect "Closes: #N is checked for Secops: required" refused 'needs secops-finops Verdict'

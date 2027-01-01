@@ -20,16 +20,18 @@ from test_fleet_watch_pass_deadline import Clock, T0  # noqa: E402
 
 # 150 s in: a 45 s ship misses START_FINISH_BY (140 s) but fits PASS_HARD_END with its tail (150 + 45 + 25 = 220 <= 250).
 LATE = 150.0
+TOO_LATE = fw.PASS_HARD_END - 5
 NOW = 1_700_000_000.0
 
 
-def ship_pass(state, elapsed):
+def ship_pass(state, elapsed, prs=None):
     starts = []
+    rows = [tier_pr(1, TEST_FILES)] if prs is None else prs
     with patch.object(fw.time, 'time', Clock(elapsed)):
         fw.begin_pass_clock(now=T0)
         notices, bits = fw.issue_scan_pass(
             tier_config('/tmp/app'), state, NOW, [], list_issues=lambda _r: [],
-            pr_fetch=lambda _r: [tier_pr(1, TEST_FILES)],
+            pr_fetch=lambda _r: list(rows),
             gate_check=lambda _c: True, admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0},
             start_worker=lambda cmd: (starts.append(cmd), 0)[1],
         )
@@ -61,19 +63,25 @@ class BudgetCarry(unittest.TestCase):
     def tearDown(self):
         fw.end_pass_clock()
 
-    def test_a_ship_held_for_budget_ships_on_the_next_pass(self):
-        state = {'issue_scan_backlog_sweep_at': NOW}
-        starts, _n, bits = ship_pass(state, LATE)
-        self.assertEqual(starts, [], bits)
-        self.assertIn('ship_budget=1', bits)
-        starts, _n, bits = ship_pass(state, LATE)
+    def test_a_ship_past_140s_is_not_starved_and_a_hard_end_hold_carries_first_next_pass(self):
+        # #3458: ready ships use start_fits_pass so 150s is not starved by START_FINISH_BY (140s).
+        starts, _n, bits = ship_pass({'issue_scan_backlog_sweep_at': NOW}, LATE)
         self.assertEqual(len(starts), 1, bits)
         self.assertTrue(any(b.startswith('ship_start=') for b in bits), bits)
+
+        # A ship held at PASS_HARD_END carries over and goes ahead of lower-numbered PRs on the next pass.
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        starts, _n, bits = ship_pass(state, TOO_LATE, prs=[tier_pr(3, TEST_FILES)])
+        self.assertEqual(starts, [], bits)
+        self.assertIn('ship_budget=3', bits)
+        starts, _n, bits = ship_pass(state, 10.0, prs=[tier_pr(2, TEST_FILES), tier_pr(3, TEST_FILES)])
+        self.assertEqual(len(starts), 2, bits)
+        self.assertEqual(int(starts[0][starts[0].index('--pr') + 1]), 3, starts)
 
     def test_a_ship_past_the_hard_end_stays_held_and_the_third_hold_prints_a_fill_gap(self):
         state = {'issue_scan_backlog_sweep_at': NOW}
         for held in (1, 2, 3):
-            starts, notices, bits = ship_pass(state, fw.PASS_HARD_END - 5)
+            starts, notices, bits = ship_pass(state, TOO_LATE)
             self.assertEqual(starts, [])
             gaps = [n for n in notices if str(n).startswith('fill gap:')]
             self.assertEqual(len(gaps), 1 if held == 3 else 0, (held, notices))
@@ -82,7 +90,7 @@ class BudgetCarry(unittest.TestCase):
 
     def test_a_ship_that_goes_ahead_clears_its_count(self):
         state = {'issue_scan_backlog_sweep_at': NOW}
-        ship_pass(state, LATE)
+        ship_pass(state, TOO_LATE)
         ship_pass(state, LATE)
         self.assertEqual(state['budget_skips']['ship'], {})
 
