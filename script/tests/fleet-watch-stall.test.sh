@@ -218,7 +218,7 @@ class Stall(unittest.TestCase):
         self.assertFalse(any(c[:2] == ('orchestration', 'worker-stop') for c in calls))
 
     def remote_worker_fleet(self):
-        """A coordinator whose one worker runs on another host, silent for 31 minutes at T0 (#2996).
+        """A coordinator whose one worker runs on another host, silent for 16 minutes at T0 (#2996, tightened #3491).
 
         Rows recorded from Orca on 2026-12-26, ids and host names replaced: the coordinator's row for a worker on
         another host has no terminal, and the worker's own host lists its terminal and output time. A line typed
@@ -227,7 +227,7 @@ class Stall(unittest.TestCase):
         calls, delivered = [], []
         clock = {'now': T0}
         host_terminal = {'handle': 'term_host_b', 'title': '#77|fullstack-dev', 'connected': True, 'verdict': 'live',
-                         'lastOutputAt': int((T0 - 31 * 60) * 1000), 'worktreePath': '/w/dev-77'}
+                         'lastOutputAt': int((T0 - 16 * 60) * 1000), 'worktreePath': '/w/dev-77'}
         coordinator_row = {'dispatchId': 'ctx_remote', 'taskId': 'task_remote', 'state': 'ready', 'host': 'host-b',
                            'asOf': '2026-12-25T17:49:45Z'}
         host_row = {'dispatchId': 'ctx_remote', 'taskId': 'task_remote', 'state': 'ready', 'outcome': 'in_progress',
@@ -291,13 +291,13 @@ class Stall(unittest.TestCase):
         self.assertEqual(len(sends), 1, sends)
         self.assertEqual(sends[0][2:4], ('--terminal', 'term_host_b'))
         self.assertEqual(sends[0][-2:], ('--environment', 'host-b'))
-        self.assertIn('no terminal output for 31 minutes', sends[0][5])
-        self.assertTrue(any('past its size L nudge budget of 30 min; nudged in its terminal' in n
+        self.assertIn('no terminal output for 16 minutes', sends[0][5])
+        self.assertTrue(any('past its size L nudge budget of 15 min; nudged in its terminal' in n
                             for n in delivered), delivered)
-        # The nudge itself printed on the worker's screen. Fifteen minutes on, nothing else has.
-        run_pass(15)
+        # The nudge itself printed on the worker's screen. Ten minutes on, nothing else has.
+        run_pass(10)
 
-        urgent = [n for n in delivered if 'past its size L urgent budget of 45 min' in n]
+        urgent = [n for n in delivered if 'past its size L urgent budget of 25 min' in n]
         self.assertEqual(len(urgent), 1, delivered)
         self.assertIsInstance(urgent[0], watch.Urgent)
         self.assertIn('checkout on another host, not read', urgent[0])
@@ -311,7 +311,7 @@ class Stall(unittest.TestCase):
         run_pass, _calls, delivered, _host_terminal = self.remote_worker_fleet()
         with patch.object(watch, 'hung_child_pass', side_effect=RuntimeError('ps: not found')):
             run_pass(0)
-        nudged = [n for n in delivered if 'past its size L nudge budget of 30 min' in n]
+        nudged = [n for n in delivered if 'past its size L nudge budget of 15 min' in n]
         self.assertEqual(len(nudged), 1, delivered)
         self.assertIn('child processes not read', nudged[0])
         self.assertNotIn('show no hung command', nudged[0])
@@ -319,22 +319,22 @@ class Stall(unittest.TestCase):
     def ladder_nudged_remote_worker(self):
         """The fleet above, taken to the pass that types the ladder nudge: two stall windows of silence."""
         run_pass, calls, delivered, host_terminal = self.remote_worker_fleet()
-        for minutes in (0, 15, 29):
+        for minutes in (0, 10, 14):
             run_pass(minutes)
         sends = [c for c in calls if c[:2] == ('terminal', 'send')]
         self.assertEqual(len(sends), 2, sends)
         self.assertIn('no new commit', sends[1][5])
         self.assertEqual(sends[1][-2:], ('--environment', 'host-b'))
-        self.assertEqual(host_terminal['lastOutputAt'], int((T0 + 29 * 60 + 5) * 1000))
+        self.assertEqual(host_terminal['lastOutputAt'], int((T0 + 14 * 60 + 5) * 1000))
         return run_pass, calls, delivered, host_terminal
 
     def test_the_ladder_nudge_printing_on_a_remote_screen_is_not_the_worker_resuming(self):
         run_pass, calls, delivered, _host_terminal = self.ladder_nudged_remote_worker()
-        for minutes in (34, 45, 58):
+        for minutes in (19, 25, 28):
             run_pass(minutes)
         held = [n for n in delivered if 'stalled worker ctx_remote: no new commit for 3 windows after a nudge' in n]
         self.assertEqual(held, [])
-        run_pass(60)
+        run_pass(30)
 
         held = [n for n in delivered if 'stalled worker ctx_remote: no new commit for 3 windows after a nudge' in n]
         self.assertEqual(len(held), 1, delivered)
@@ -348,10 +348,10 @@ class Stall(unittest.TestCase):
 
     def test_a_remote_worker_that_prints_after_the_ladder_nudge_is_off_the_ladder(self):
         run_pass, calls, delivered, host_terminal = self.ladder_nudged_remote_worker()
-        host_terminal['lastOutputAt'] = int((T0 + 33 * 60) * 1000)  # the worker itself, four minutes on
-        run_pass(34)
+        host_terminal['lastOutputAt'] = int((T0 + 18 * 60) * 1000)  # the worker itself, four minutes on
+        run_pass(19)
         self.assertEqual(json.loads(self.state_path.read_text())['stall_ladder'], {})
-        for minutes in (45, 60, 62):
+        for minutes in (25, 30, 32):
             run_pass(minutes)
 
         self.assertEqual([n for n in delivered if 'did not stop it' in n], [])

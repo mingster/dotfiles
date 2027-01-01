@@ -2317,7 +2317,7 @@ HEAVY_GATE_MEDIAN_LIMIT = 2 * 60
 HEAVY_GATE_WAIT_MEDIAN_DEFAULT_MAX_AGE_SECONDS = 24 * 3600
 WRAP_UP_STALE_LIMIT = 20 * 60
 WRAP_UP_STALE_LOG = 10 * 60
-STALL_IDLE_LIMIT_DEFAULT = 30 * 60
+STALL_IDLE_LIMIT_DEFAULT = 15 * 60
 VERIFIER_REWORK_IDLE_SECONDS = 60 * 60
 _AVOID_FAMILIES = {'claude', 'gpt', 'gemini', 'composer', 'grok'}
 STALL_RESTART_RECORD_TTL_DEFAULT = 24 * 3600
@@ -2325,17 +2325,21 @@ PASS_FAIL_LIMIT = 4 * 60
 
 
 def stall_idle_limit_seconds(config):
-    """Seconds of terminal silence before stall; config or FLEET_WATCH_STALL_IDLE_SECONDS override default."""
+    """Seconds of terminal silence before stall; config or FLEET_WATCH_STALL_IDLE_SECONDS override default.
+
+    Never loosens above STALL_IDLE_LIMIT_DEFAULT."""
     cfg = (config or {}).get('worker_stall') or {}
     if 'stall_idle_seconds' in cfg:
-        try:
-            return max(0, int(cfg['stall_idle_seconds']))
-        except (TypeError, ValueError):
-            pass
+        raw = cfg['stall_idle_seconds']
+        if not isinstance(raw, bool):
+            try:
+                return min(STALL_IDLE_LIMIT_DEFAULT, max(0, int(raw)))
+            except (TypeError, ValueError):
+                pass
     env_raw = os.environ.get('FLEET_WATCH_STALL_IDLE_SECONDS')
     if env_raw is not None and str(env_raw).strip() != '':
         try:
-            return max(0, int(env_raw.strip(), 10))
+            return min(STALL_IDLE_LIMIT_DEFAULT, max(0, int(env_raw.strip(), 10)))
         except ValueError:
             pass
     return STALL_IDLE_LIMIT_DEFAULT
@@ -7786,9 +7790,9 @@ def worker_stall_pass(config, state, now, workers, term_times, rpc_call, act=Non
     return notices, log_bits
 
 
-# Size budgets (#2996, owner 2026-12-26), in minutes: terminal silence before a nudge, silence before an urgent
+# Size budgets (#2996, tightened #3491), in minutes: terminal silence before a nudge, silence before an urgent
 # escalation, and total runtime before the worker is validated. L is also a builder whose issue has no size label.
-STALL_BUDGET_MINUTES = {'S': (10, 15, 25), 'M': (20, 30, 45), 'L': (30, 45, 75), 'verifier': (15, 25, 30)}
+STALL_BUDGET_MINUTES = {'S': (6, 10, 18), 'M': (10, 15, 28), 'L': (15, 25, 45), 'verifier': (8, 12, 20)}
 STALL_BUDGET_KEYS = ('nudge_minutes', 'urgent_minutes', 'runtime_minutes')
 VERIFIER_BUDGET_ROLES = ('qa-sdet', 'secops-finops')
 BUDGET_NUDGE_TEXT = ('fleet-watch: no terminal output for %d minutes, past the %d minute budget for a size %s task. '
@@ -7800,15 +7804,17 @@ BUDGET_RUNTIME_TEXT = ('fleet-watch: this task has run %d minutes, past the %d m
 
 def stall_budget_seconds(config, size_class):
     """(nudge, urgent, runtime) seconds for S, M, L or verifier. `worker_stall.budgets.<class>.<key>`, in minutes,
-    overrides one default; a value that is not a positive number keeps the default."""
+    overrides one default downward; invalid values fall back to default and values above default clamp to default."""
     rows = ((config or {}).get('worker_stall') or {}).get('budgets')
     row = rows.get(size_class) if isinstance(rows, dict) else None
     row = row if isinstance(row, dict) else {}
     out = []
     for key, default in zip(STALL_BUDGET_KEYS, STALL_BUDGET_MINUTES[size_class]):
         value = row.get(key, default)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
             value = default
+        else:
+            value = min(default, value)
         out.append(int(value * 60))
     return tuple(out)
 
@@ -18800,7 +18806,7 @@ def _review_run_matches_pr(run, meta, number, head, branch):
     return 'other'
 
 
-def _review_stage_over_budget(state, repo, pr_row, head, now):
+def _review_stage_over_budget(state, repo, pr_row, head, now, config=None):
     """True when the PR has waited past its Review stage budget at head."""
     entry = ((state.get('stage_budget') or {}).get(repo) or {}).get(str(pr_row.get('number'))) or {}
     size = entry.get('size') if entry.get('size') in STAGE_BUDGET_MINUTES else None
@@ -18810,7 +18816,7 @@ def _review_stage_over_budget(state, repo, pr_row, head, now):
             for lbl in (pr_row.get('labels') or [])
         }
         size = next((s for s in ('L', 'S') if 'size:' + s in names), 'M')
-    budget = STAGE_BUDGET_MINUTES.get(size) or STAGE_BUDGET_MINUTES['M']
+    budget = stage_budget_minutes(config, size)
     if entry.get('head') == head and entry.get('round') and isinstance(entry.get('head_at'), (int, float)):
         started = float(entry['head_at'])
     else:
@@ -19208,7 +19214,7 @@ def babysit_pass(
                 latest_run, latest_meta = run_row, meta
                 break
         if latest_run is None:
-            if _review_stage_over_budget(state, repo_name, pr_row, head, now):
+            if _review_stage_over_budget(state, repo_name, pr_row, head, now, config=config):
                 lines.append(_babysit_line(repo_name, number, head, 'skip', 'review-no-rerun-target'))
                 log_bits.append('review_retry_no_run=%s' % number)
                 return True
@@ -19218,7 +19224,7 @@ def babysit_pass(
             return False
         result_tag = str((latest_meta or {}).get('result') or latest_run.get('result') or latest_run.get('reason') or '').lower()
         is_no_reviewer = result_tag == 'no_reviewer'
-        over_budget = _review_stage_over_budget(state, repo_name, pr_row, head, now)
+        over_budget = _review_stage_over_budget(state, repo_name, pr_row, head, now, config=config)
         if not is_no_reviewer and not over_budget:
             return False
         if review_retried >= review_retry_cap:
@@ -20587,13 +20593,36 @@ def handoff_escalation_sender(config, rpc_call=None, subject='handoff waiting fo
     return escalate
 
 
-# Stage budgets in minutes per size (#2244, owner decision 2026-12-01). An issue with no size label is M.
+# Stage budgets in minutes per size (#2244, tightened #3491). An issue with no size label is M.
 STAGE_BUDGET_MINUTES = {
-    'S': {'Build': 15, 'Review': 5, 'Verify': 7, 'Merge': 3, 'Total': 30},
-    'M': {'Build': 25, 'Review': 6, 'Verify': 10, 'Merge': 4, 'Total': 45},
-    'L': {'Build': 35, 'Review': 8, 'Verify': 12, 'Merge': 5, 'Total': 60},
+    'S': {'Build': 10, 'Review': 3, 'Verify': 6, 'Merge': 2, 'Total': 20},
+    'M': {'Build': 15, 'Review': 4, 'Verify': 8, 'Merge': 2, 'Total': 28},
+    'L': {'Build': 25, 'Review': 5, 'Verify': 10, 'Merge': 3, 'Total': 42},
 }
 _STAGES = ('Build', 'Review', 'Verify', 'Merge')
+
+
+def stage_budget_minutes(config, size):
+    """Stage budget dict in minutes for S, M, or L (unknown falls back to M).
+
+    `stage_budgets.<size>.<stage>`, in minutes, overrides one default downward; invalid values fall back
+    to default and values above the tightened default clamp to default."""
+    size_key = size if size in STAGE_BUDGET_MINUTES else 'M'
+    defaults = STAGE_BUDGET_MINUTES[size_key]
+    rows = (config or {}).get('stage_budgets') if isinstance(config, dict) else None
+    row = rows.get(size_key) if isinstance(rows, dict) else None
+    row = row if isinstance(row, dict) else {}
+    out = {}
+    for stage, default in defaults.items():
+        value = row.get(stage, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            value = default
+        else:
+            value = min(default, value)
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        out[stage] = value
+    return out
 
 
 def _receipt_at(pr, label, head):
@@ -20676,8 +20705,8 @@ def pr_owner_handle(workers, pr_row):
     return ''
 
 
-def stage_budget_pass(state, now, repo, prs, workers, size_of, nudge, escalate, started_rows=None):
-    """Track each open PR's stage against its size budget (#2244).
+def stage_budget_pass(state, now, repo, prs, workers, size_of, nudge, escalate, started_rows=None, config=None):
+    """Track each open PR's stage against its size budget (#2244, #3491).
 
     First pass a stage (or the Total) is over its budget: one nudge to the owner worker. At twice the budget: one
     escalation to the coordinator naming the likely cause; a failed send falls back to an Urgent line. Every PR over
@@ -20708,7 +20737,7 @@ def stage_budget_pass(state, now, repo, prs, workers, size_of, nudge, escalate, 
             size = size_of(repo, pr)
             if size in STAGE_BUDGET_MINUTES:
                 entry['size'] = size  # unknown is never cached
-        budget = STAGE_BUDGET_MINUTES.get(size) or STAGE_BUDGET_MINUTES['M']
+        budget = stage_budget_minutes(config, size)
         stage, started = pr_stage_clock(entry, pr, now)
         head = entry['head']
         sent = entry.setdefault('sent', {})
@@ -28466,7 +28495,8 @@ def _main():
                     if repo not in open_prs_cache:
                         open_prs_cache[repo] = fetch_open_prs(repo)
                     out += stage_budget_pass(state, now, repo, open_prs_cache[repo], workers,
-                                             lambda r, pr: pr_budget_size(r, pr), nudge, escalate, started_rows)
+                                             lambda r, pr: pr_budget_size(r, pr), nudge, escalate, started_rows,
+                                             config=config)
                 except Exception as error:
                     print('fleet-watch: stage budget check skipped for %s: %s' % (repo, repr(error)), file=sys.stderr)
             return out

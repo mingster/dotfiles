@@ -1720,14 +1720,14 @@ class RemoteHostClock(unittest.TestCase):
             return bits
 
         self.assertEqual(run(0), [])
-        self.assertEqual(run(30), ['budget_nudge=ctx_remote'])
-        self.assertEqual(run(45), ['budget_urgent=ctx_remote:silence'])
-        self.assertEqual(run(75), ['budget_urgent=ctx_remote:runtime'])
-        self.assertEqual(run(106), [])
+        self.assertEqual(run(15), ['budget_nudge=ctx_remote'])
+        self.assertEqual(run(25), ['budget_urgent=ctx_remote:silence'])
+        self.assertEqual(run(45), ['budget_urgent=ctx_remote:runtime'])
+        self.assertEqual(run(60), [])
         self.assertEqual(len([c for c in calls if c[:2] == ('terminal', 'send')]), 2)
-        row['_host_last_output'] = int((T0 + 110 * 60) * 1000)  # the worker itself
-        self.assertEqual(run(111), [])
-        self.assertEqual(run(141), ['budget_nudge=ctx_remote'])
+        row['_host_last_output'] = int((T0 + 65 * 60) * 1000)  # the worker itself
+        self.assertEqual(run(66), [])
+        self.assertEqual(run(81), ['budget_nudge=ctx_remote'])
         self.assertEqual(stops_in(calls), [])
 
     def test_a_line_typed_over_an_unknown_output_time_is_never_an_earlier_silence(self):
@@ -1818,9 +1818,9 @@ def labels_for(size_class):
 
 
 class SizeBudgets(unittest.TestCase):
-    """Silence and runtime budgets by task size (#2996, owner 2026-12-26). Messages only, never a stop."""
+    """Silence and runtime budgets by task size (#2996, tightened #3491). Messages only, never a stop."""
 
-    TABLE = {'S': (10, 15, 25), 'M': (20, 30, 45), 'L': (30, 45, 75), 'verifier': (15, 25, 30)}
+    TABLE = {'S': (6, 10, 18), 'M': (10, 15, 28), 'L': (15, 25, 45), 'verifier': (8, 12, 20)}
 
     def setUp(self):
         self.calls = []
@@ -1841,11 +1841,14 @@ class SizeBudgets(unittest.TestCase):
     def test_default_budgets_and_overrides(self):
         for size_class, minutes in self.TABLE.items():
             self.assertEqual(fw.stall_budget_seconds({}, size_class), tuple(m * 60 for m in minutes))
-        config = stall_test_config({'budgets': {'S': {'nudge_minutes': 5, 'runtime_minutes': 'soon'},
+        config = stall_test_config({'budgets': {'S': {'nudge_minutes': 5, 'urgent_minutes': 20, 'runtime_minutes': 'soon'},
                                                 'verifier': {'urgent_minutes': 0}}})
-        self.assertEqual(fw.stall_budget_seconds(config, 'S'), (300, 900, 1500))
-        self.assertEqual(fw.stall_budget_seconds(config, 'verifier'), (900, 1500, 1800))
-        self.assertEqual(fw.stall_budget_seconds(config, 'M'), (1200, 1800, 2700))
+        self.assertEqual(fw.stall_budget_seconds(config, 'S'), (300, 600, 1080))
+        self.assertEqual(fw.stall_budget_seconds(config, 'verifier'), (480, 720, 1200))
+        self.assertEqual(fw.stall_budget_seconds(config, 'M'), (600, 900, 1680))
+        # stall_idle_limit_seconds clamps looser overrides to the tightened 15 min default.
+        self.assertEqual(fw.stall_idle_limit_seconds({'worker_stall': {'stall_idle_seconds': 1800}}), 900)
+        self.assertEqual(fw.stall_idle_limit_seconds({'worker_stall': {'stall_idle_seconds': 600}}), 600)
 
     def test_class_comes_from_the_size_label_or_the_verifier_role(self):
         cfg = stall_test_config()
@@ -1929,27 +1932,27 @@ class SizeBudgets(unittest.TestCase):
     def test_a_busy_worker_inside_its_budgets_gets_nothing(self):
         state, w = {}, sized_worker('S')
         asked = []
-        for minute in range(0, 24, 4):
+        for minute in range(0, 17, 4):
             now = T0 + minute * 60
             self.assertEqual(self.run_pass(state, now, w, now - 20, labels_of=lambda r, n: asked.append(n)), ([], []))
         self.assertEqual((self.calls, asked), ([], []))
 
     def test_output_after_the_nudge_ends_the_silence_and_a_new_one_nudges_again(self):
         state, w = {}, sized_worker('S')
-        self.run_pass(state, T0 + 600, w, T0, 'S')
+        self.run_pass(state, T0 + 360, w, T0, 'S')
         self.assertEqual(len(self.sends()), 1)
-        working = T0 + 600 + 240
+        working = T0 + 360 + 240
         self.assertEqual(self.run_pass(state, working + 60, w, working, 'S'), ([], []))
         self.assertNotIn('nudged_at', state['stall_budget']['disp_S'])
-        notices, bits = self.run_pass(state, working + 600, w, working, 'S')
+        notices, bits = self.run_pass(state, working + 360, w, working, 'S')
         self.assertEqual(bits, ['budget_nudge=disp_S'])
         self.assertEqual(len(self.sends()), 2)
 
     def test_unknown_output_time_is_never_silence(self):
         state, w = {}, sized_worker('S')
-        for now in (T0, T0 + 900, T0 + 1200):
+        for now in (T0, T0 + 600, T0 + 900):
             self.assertEqual(self.run_pass(state, now, w, None, 'S'), ([], []))
-        notices, bits = self.run_pass(state, T0 + 1500, w, None, 'S')
+        notices, bits = self.run_pass(state, T0 + 1080, w, None, 'S')
         self.assertEqual(bits, ['budget_urgent=disp_S:runtime'])
         self.assertIn('terminal output time unknown', notices[0])
         self.assertFalse(any('silent' in bit for bit in bits))
@@ -1965,13 +1968,13 @@ class SizeBudgets(unittest.TestCase):
             return {}
 
         kw = dict(labels_of=labels_for('S'), holds_work=lambda _w: True)
-        notices, bits = fw.worker_budget_pass(stall_test_config(), state, T0 + 600, [w],
+        notices, bits = fw.worker_budget_pass(stall_test_config(), state, T0 + 360, [w],
                                               {'term_fix': T0 * 1000}, rpc, **kw)
         self.assertEqual(bits, ['budget_nudge_undelivered=disp_S'])
         self.assertIn('the nudge could not be delivered', notices[0])
         self.assertIn('checkout holds unpushed commits or changed files', notices[0])
         fail['on'] = False
-        notices, bits = fw.worker_budget_pass(stall_test_config(), state, T0 + 900, [w],
+        notices, bits = fw.worker_budget_pass(stall_test_config(), state, T0 + 600, [w],
                                               {'term_fix': T0 * 1000}, rpc, **kw)
         self.assertEqual(bits, ['budget_urgent=disp_S:silence', 'budget_nudge=disp_S'])
         self.assertEqual(stops_in(self.calls), [])
@@ -1980,24 +1983,24 @@ class SizeBudgets(unittest.TestCase):
         state = {}
         row = remote_row(int(T0 * 1000))
         notices, bits = fw.worker_budget_pass(
-            stall_test_config(), state, T0 + 1800, [row], {}, self.rpc, labels_of=labels_for('L'),
+            stall_test_config(), state, T0 + 900, [row], {}, self.rpc, labels_of=labels_for('L'),
             children={'ctx_remote': 'not read'})
         self.assertEqual(bits, ['budget_nudge=ctx_remote'])
         self.assertEqual(self.sends()[0][2:4], ('--terminal', 'term_host_b'))
         self.assertEqual(self.sends()[0][-2:], ('--environment', 'host-b'))
         self.assertIn('checkout on another host, not read', notices[0])
         self.assertIn('child processes not read', notices[0])
-        row['_host_last_output'] = int((T0 + 1805) * 1000)
+        row['_host_last_output'] = int((T0 + 905) * 1000)
         notices, bits = fw.worker_budget_pass(
-            stall_test_config(), state, T0 + 2700, [row], {}, self.rpc, labels_of=labels_for('L'))
+            stall_test_config(), state, T0 + 1500, [row], {}, self.rpc, labels_of=labels_for('L'))
         self.assertEqual(bits, ['budget_urgent=ctx_remote:silence'])
         self.assertEqual(stops_in(self.calls), [])
 
     def test_a_child_check_that_did_not_run_is_not_read_never_no_hung_command(self):
         w = sized_worker('S')
-        notices, _bits = self.run_pass({}, T0 + 600, w, T0, size_class='S')
+        notices, _bits = self.run_pass({}, T0 + 360, w, T0, size_class='S')
         self.assertIn('child processes not read', notices[0])
-        notices, _bits = self.run_pass({}, T0 + 600, w, T0, size_class='S', children={})
+        notices, _bits = self.run_pass({}, T0 + 360, w, T0, size_class='S', children={})
         self.assertIn('child processes show no hung command', notices[0])
 
     def test_a_worker_waiting_on_its_coordinator_is_not_silent(self):
@@ -2172,18 +2175,18 @@ class HungChild(unittest.TestCase):
         state = {}
         self.assertEqual(self.run_pass(state, T0, [self.proc()])[0], [])
         self.assertEqual(self.run_pass(state, T0 + 300, [self.proc()])[:2], ([], {}))
-        notices, findings, calls = self.run_pass(state, T0 + 600, [self.proc()])
+        notices, findings, calls = self.run_pass(state, T0 + 360, [self.proc()])
         self.assertEqual(len(notices), 1)
         self.assertIsInstance(notices[0], fw.Urgent)
         self.assertIn('hung command, worker ctx_kid: PID 912', notices[0])
-        self.assertIn('at 0% CPU for 10 minutes', notices[0])
+        self.assertIn('at 0% CPU for 6 minutes', notices[0])
         self.assertIn('Nothing was killed', notices[0])
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][:4], ('terminal', 'send', '--terminal', 'term_kid'))
         self.assertIn('PID 912', findings['ctx_kid'])
-        notices, findings, calls = self.run_pass(state, T0 + 900, [self.proc()])
+        notices, findings, calls = self.run_pass(state, T0 + 600, [self.proc()])
         self.assertEqual((notices, calls), ([], []))
-        self.assertIn('at 0% CPU for 15 minutes', findings['ctx_kid'])
+        self.assertIn('at 0% CPU for 10 minutes', findings['ctx_kid'])
 
     def test_any_cpu_use_starts_the_count_again(self):
         state = {}
@@ -2191,7 +2194,7 @@ class HungChild(unittest.TestCase):
         self.run_pass(state, T0 + 300, [self.proc(cpu=0.4)])
         self.assertEqual(self.run_pass(state, T0 + 600, [self.proc()])[0], [])
         self.assertEqual(self.run_pass(state, T0 + 900, [self.proc()])[0], [])
-        self.assertEqual(len(self.run_pass(state, T0 + 1200, [self.proc()])[0]), 1)
+        self.assertEqual(len(self.run_pass(state, T0 + 960, [self.proc()])[0]), 1)
 
     def test_a_young_process_a_reused_pid_or_no_owner_is_not_hung(self):
         state = {}
@@ -2203,18 +2206,18 @@ class HungChild(unittest.TestCase):
 
     def test_the_window_is_the_workers_own_nudge_budget(self):
         state = {}
-        for minute in (0, 10, 20, 25):
+        for minute in (0, 5, 10, 14):
             self.assertEqual(self.run_pass(state, T0 + minute * 60, [self.proc()], size_class='L')[0], [])
-        self.assertEqual(len(self.run_pass(state, T0 + 30 * 60, [self.proc()], size_class='L')[0]), 1)
+        self.assertEqual(len(self.run_pass(state, T0 + 15 * 60, [self.proc()], size_class='L')[0]), 1)
 
     def test_a_remote_host_is_read_only_when_listed_and_told_on_that_host(self):
         row = dict(self.ROW, _host='env-b', _host_terminal='term_remote_kid')
         state = {}
-        notices, findings, _calls = self.run_pass(state, T0 + 600, [self.proc()], row=row)
+        notices, findings, _calls = self.run_pass(state, T0 + 360, [self.proc()], row=row)
         self.assertEqual((notices, findings), ([], {'ctx_kid': 'not read'}))
         config = {'hung_child': {'hosts': ['host-b']}}
         self.run_pass(state, T0, [self.proc()], row=row, config=config)
-        notices, _findings, calls = self.run_pass(state, T0 + 600, [self.proc()], row=row, config=config)
+        notices, _findings, calls = self.run_pass(state, T0 + 360, [self.proc()], row=row, config=config)
         self.assertIn('worker ctx_kid on host-b', notices[0])
         self.assertEqual(calls[0][2:4], ('--terminal', 'term_remote_kid'))
         self.assertEqual(calls[0][-2:], ('--environment', 'env-b'))
@@ -2224,7 +2227,7 @@ class HungChild(unittest.TestCase):
         self.run_pass(state, T0, [self.proc()])
         notices, findings, _calls = self.run_pass(state, T0 + 300, None)
         self.assertEqual((notices, findings), ([], {'ctx_kid': 'not read'}))
-        self.assertEqual(len(self.run_pass(state, T0 + 600, [self.proc()])[0]), 1)
+        self.assertEqual(len(self.run_pass(state, T0 + 360, [self.proc()])[0]), 1)
 
     def test_disabled_by_config(self):
         self.assertEqual(self.run_pass({}, T0, [self.proc()], config={'hung_child': {'enabled': False}})[:2], ([], None))
@@ -2236,21 +2239,21 @@ class HungChild(unittest.TestCase):
         procs = lambda _rpc, _host: [self.proc()]  # noqa: E731
         config = stall_test_config()
         row = dict(self.ROW)
-        for minute in (0, 5, 10, 15, 20, 25):
+        for minute in (0, 3, 6, 12, 15, 18):
             now = T0 + minute * 60
             hung, findings = fw.hung_child_pass(config, state, now, [row], rpc, processes=procs,
                                                 labels_of=labels_for('S'))
             notices, bits = fw.worker_budget_pass(
                 config, state, now, [row], {'term_kid': int((now - 2) * 1000)}, rpc, children=findings,
                 labels_of=labels_for('S'), holds_work=lambda _w: False)
-            if minute == 10:
+            if minute == 6:
                 self.assertEqual(len(hung), 1)
-            if minute < 25:
+            if minute < 18:
                 self.assertEqual(notices, [])
         self.assertEqual(bits, ['budget_urgent=ctx_kid:runtime'])
         self.assertIn('terminal silent 0 min', notices[0])
         self.assertIn('child processes PID 912', notices[0])
-        self.assertIn('at 0% CPU for 25 minutes', notices[0])
+        self.assertIn('at 0% CPU for 18 minutes', notices[0])
         self.assertEqual(stops_in(calls), [])
 
     def test_the_remote_listing_is_the_format_the_host_read_parses(self):
