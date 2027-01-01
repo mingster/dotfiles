@@ -88,6 +88,16 @@ long=$(printf 'x%.0s' $(seq 61))
 printf 'LONG=%s\n' "$long" >"$tmp/long.env"
 check "plain key with a value over 60 chars is masked" "$([ "$(python3 "$peek" "$tmp/long.env" LONG)" = "LONG = <set, 61 chars, fp $(fp "$long")>" ] && echo 0 || echo 1)"
 
+# An IV joined to other letters is masked (#3499); an ordinary word holding "iv" is not.
+iv_names="AESIVHEX AES_IVHEX hashivHex IVBASE64 MERCHANTIV DESIV ENCRYPTIONIV IVS ivs INIT_VECTOR initVector"
+iv_words="LIVE_MODE ARCHIVE_DIR DRIVER_NAME ACTIVE_ENV DELIVERY_URL IVORY_COLOR DIV1"
+for k in $iv_names $iv_words; do printf '%s=%s\n' "$k" "$S_PLAIN"; done >"$tmp/iv.env"
+ivout=$(python3 "$peek" "$tmp/iv.env")
+for k in $iv_names; do
+  check "$k masked" "$(grep -qxF "$k = <set, ${#S_PLAIN} chars, fp $(fp "$S_PLAIN")>" <<<"$ivout" && echo 0 || echo 1)"
+done
+for k in $iv_words; do check "$k shown" "$(grep -qxF "$k = $S_PLAIN" <<<"$ivout" && echo 0 || echo 1)"; done
+
 printf 'not a dotenv file, just text\n' >"$tmp/note.txt"
 size=$(wc -c <"$tmp/note.txt" | tr -d " ")
 nd=$(python3 "$peek" "$tmp/note.txt")
