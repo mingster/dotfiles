@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""#3478: open_pr_pileup builder-pause exemptions for under-ceiling verifying PRs and P0 issues."""
+"""#3478, #3507: open_pr_pileup builder-pause exemptions for under-ceiling verifying or reworking PRs and P0 issues."""
 from __future__ import annotations
 
 import datetime
@@ -93,6 +93,42 @@ def _verifier_worker(pr_number):
     }
 
 
+def _orca_row(title='', folder='', **fields):
+    """A worker-list row as Orca returns it: no PR number, branch or name, only a joined task title and a worktree."""
+    row = {
+        'dispatchId': 'ctx_orca',
+        'dispatchStatus': 'dispatched',
+        'workerState': 'ready',
+        'terminalState': 'active',
+        'projection': {'role': 'worker', 'outcome': 'in_progress', 'liveness': {'verdict': 'live'}},
+    }
+    if title:
+        row['_task_title'] = title
+    if folder:
+        row['resource'] = {'worktreeId': 'repo-id::/w/orca/workspaces/r/%s' % folder}
+    row.update(fields)
+    return row
+
+
+def _failed_pr(number, *, age_min=25, closes=None, branch=None):
+    pr_row = _pr(number, age_min=age_min, comments=[
+        {'body': 'Review: PASS head=%s model=claude' % HEAD, 'createdAt': _iso_ago(age_min - 2)},
+        {'body': 'Verdict: FAIL head=%s verifier=qa author=dev\n- defect' % HEAD, 'createdAt': _iso_ago(age_min - 4)},
+    ])
+    if closes is not None:
+        pr_row['body'] = pr_row['body'].replace('Closes #%d' % number, 'Closes #%d' % closes)
+        pr_row['headRefName'] = 'mingster/issue-%d' % closes
+    if branch is not None:
+        pr_row['headRefName'] = branch
+    return pr_row
+
+
+def _reviewed_pr(number, *, age_min=25):
+    return _pr(number, age_min=age_min, comments=[
+        {'body': 'Review: PASS head=%s model=claude' % HEAD, 'createdAt': _iso_ago(age_min - 2)},
+    ])
+
+
 def _scan_config(root, *, open_pr_ceiling=4, open_pr_age_sla_min=15, open_pr_inflight_headroom=None, repos=None):
     work_order = {
         'ready_floor': 0,
@@ -134,7 +170,7 @@ def _builder_worker(issue_number, *, repo=None, state='running', liveness='live'
     return w
 
 
-class OpenPrPileupBuilderPauseTests(unittest.TestCase):
+class OpenPrPileupScanCase(unittest.TestCase):
     def setUp(self):
         fleet_watch_test_env.guard_gh_writes(self)
         fw.begin_pass_counts()
@@ -174,6 +210,8 @@ class OpenPrPileupBuilderPauseTests(unittest.TestCase):
                 )
         return notices, bits, started_cmds
 
+
+class OpenPrPileupBuilderPauseTests(OpenPrPileupScanCase):
     def test_under_ceiling_with_all_overdue_prs_verifying_does_not_pause_builders(self):
         # 2 open PRs (< ceiling=4): #41 fresh checks-pending, #42 overdue 25m actively verifying.
         prs = [
@@ -306,6 +344,139 @@ class OpenPrPileupBuilderPauseTests(unittest.TestCase):
         self.assertIn('issue_start=202', bits3)
         self.assertIn('issue_start_pr_drain=201', bits3)
         self.assertEqual(len(started3), 1, bits3)
+
+
+class OpenPrPileupReworkingTests(OpenPrPileupScanCase):
+    """#3507: an overdue PR a live builder or architect-pm is already fixing does not pause builders under the ceiling."""
+
+    def _pileup(self, prs, workers, *, config=None, listed=None):
+        return fw.evaluate_open_pr_pileup(
+            listed or {REPO: prs}, config or {}, NOW, workers=workers, owner_check=lambda _pr, **_kw: None,
+        )
+
+    def _stages(self, pileup):
+        return {it['number']: it['stage'] for it in pileup['items']}
+
+    def _assert_builders_start(self, prs, workers):
+        _n, bits, started = self._run_scan(prs, [_ready_issue(301)], workers=workers)
+        self.assertFalse(any(b.startswith('pr_drain_backpressure=') for b in bits), bits)
+        self.assertIn('issue_start=301', bits)
+        self.assertEqual(len(started), 1, bits)
+
+    def _assert_builders_pause(self, prs, workers, reason):
+        _n, bits, started = self._run_scan(prs, [_ready_issue(301)], workers=workers)
+        self.assertIn('pr_drain_backpressure=open_pr_pileup:%s' % reason, bits)
+        self.assertIn('issue_start_pr_drain=301', bits)
+        self.assertEqual(started, [], bits)
+
+    def test_live_rework_worker_under_ceiling_does_not_pause_builders(self):
+        pr_row = _failed_pr(96, closes=500)
+        cases = {
+            'title_only_pr': _orca_row('#96|fullstack-dev'),
+            'title_only_issue': _orca_row('#500|fullstack-dev'),
+            'title_with_suffix': _orca_row('#96|fullstack-dev|strong'),
+            'architect_pm_on_linked_issue': _orca_row('#500|architect-pm'),
+            'flat_title_field': {'title': '#96|fullstack-dev', 'state': 'running', 'liveness': 'live', 'terminalState': 'active'},
+            'folder_only_rework': _orca_row(folder='rework-96'),
+            'folder_only_deduped_issue': _orca_row(folder='issue-500-2'),
+            'folder_only_remote': _orca_row(_host_workspace='repo-id::/w/orca/workspaces/r/rework-96'),
+            'fail_pm_folder_names_pr': _orca_row('#777|architect-pm', folder='fail-pm-96'),
+            'pr_number_field': _orca_row('#777|fullstack-dev', prNumber=96),
+            'branch_field': _orca_row('#777|fullstack-dev', branch='mingster/issue-500'),
+        }
+        for label, worker in cases.items():
+            with self.subTest(case=label):
+                pileup = self._pileup([pr_row], [worker])
+                self.assertEqual(self._stages(pileup), {96: 'reworking'})
+                self.assertTrue(pileup['breached'])
+                self.assertFalse(fw.open_pr_pileup_pauses_builders(pileup))
+                self.assertIn(
+                    'all overdue PRs are actively verifying or reworking under ceiling (builders not paused)',
+                    fw.format_open_pr_pileup_line(pileup),
+                )
+        self._assert_builders_start([pr_row], [cases['title_only_pr']])
+
+    def test_issue_builder_matches_pr_that_only_refs_its_issue_by_head_branch(self):
+        pr_row = _failed_pr(96, branch='mingster/issue-500-2')
+        pr_row['body'] = pr_row['body'].replace('Closes #96', 'Refs #500')
+        self.assertEqual(self._stages(self._pileup([pr_row], [_orca_row('#500|fullstack-dev')])), {96: 'reworking'})
+
+    def test_failed_pr_without_a_live_rework_worker_still_pauses(self):
+        pr_row = _failed_pr(96, closes=500)
+        cases = {
+            'none': [],
+            'released': [_orca_row('#96|fullstack-dev', released=True)],
+            'completed': [_orca_row('#96|fullstack-dev', dispatchStatus='completed')],
+            'settled': [_orca_row('#96|fullstack-dev', workerState='failed')],
+            'exited': [_orca_row('#96|fullstack-dev', projection={'role': 'worker', 'liveness': {'verdict': 'exited'}})],
+            'remote_host_says_finished': [_orca_row('#96|fullstack-dev', _host='mini', _state='completed')],
+            'no_role_on_pr_number': [_orca_row(prNumber=96)],
+            'verifier': [_orca_row('#96|qa-sdet', folder='rework-96')],
+            'secops': [_orca_row('#96|secops-finops', folder='rework-96', prNumber=96)],
+            'release_manager': [_orca_row('#96|release-manager')],
+            'ux_uat': [_orca_row('#500|ux-uat')],
+            'role_field_not_a_fixer': [_orca_row(folder='rework-96', projection={
+                'role': 'secops-finops', 'outcome': 'in_progress', 'liveness': {'verdict': 'live'}})],
+            'verifier_folder': [_orca_row(folder='verify-96')],
+            'backlog_sweep': [_orca_row('#0|architect-pm')],
+            'other_issue': [_orca_row('#501|fullstack-dev', folder='issue-501')],
+            'other_issue_whose_brief_refs_ours': [
+                _orca_row('#3507|fullstack-dev', _task_spec='Refs: #500, #96\nIssues: #500\n')],
+            'other_repo': [_orca_row('#96|fullstack-dev', _repo='o/other')],
+        }
+        for label, workers in cases.items():
+            with self.subTest(case=label):
+                pileup = self._pileup([pr_row], workers)
+                self.assertEqual(self._stages(pileup), {96: 'needs-rework'})
+                self.assertTrue(fw.open_pr_pileup_pauses_builders(pileup))
+                self.assertIn('drain open PRs', fw.format_open_pr_pileup_line(pileup))
+        self._assert_builders_pause([pr_row], [], '1:1')
+
+    def test_closing_reference_to_another_repo_does_not_match_our_issue_number(self):
+        pr_row = _failed_pr(96, branch='mingster/patch')
+        pr_row['body'] = pr_row['body'].replace('Closes #96', 'Closes o/other#500')
+        self.assertEqual(self._stages(self._pileup([pr_row], [_orca_row('#500|fullstack-dev')])), {96: 'needs-rework'})
+
+    def test_worker_with_unknown_repo_counts_only_when_one_repo_is_watched(self):
+        pr_row = _failed_pr(96)
+        listed = {REPO: [pr_row], 'o/other': []}
+        unknown = _orca_row('#96|fullstack-dev', _repo='')
+        self.assertEqual(self._stages(self._pileup(None, [unknown], listed=listed)), {96: 'needs-rework'})
+        self.assertEqual(self._stages(self._pileup([pr_row], [unknown])), {96: 'reworking'})
+        # elon-tick passes rows without _repo: the configured checkout root names the repo.
+        rooted = _orca_row('#96|fullstack-dev', folder='rework-96')
+        config = {'issue_scan': {'repo_roots': {REPO: '/w/orca/workspaces/r'}}}
+        self.assertEqual(self._stages(self._pileup(None, [rooted], listed=listed, config=config)), {96: 'reworking'})
+        config = {'issue_scan': {'repo_roots': {'o/other': '/w/orca/workspaces/r'}}}
+        self.assertEqual(self._stages(self._pileup(None, [rooted], listed=listed, config=config)), {96: 'needs-rework'})
+
+    def test_at_ceiling_pauses_even_when_the_overdue_pr_is_reworking(self):
+        prs = [_pr(n, rollup=_pending_rollup()) for n in (81, 82, 83)] + [_failed_pr(96)]
+        workers = [_orca_row('#96|fullstack-dev')]
+        pileup = self._pileup(prs, workers)
+        self.assertEqual(self._stages(pileup)[96], 'reworking')
+        self.assertTrue(fw.open_pr_pileup_pauses_builders(pileup))
+        self._assert_builders_pause(prs, workers, '4:1')
+
+    def test_verifying_and_reworking_mix_under_ceiling_does_not_pause(self):
+        prs = [_reviewed_pr(91), _failed_pr(96)]
+        workers = [_verifier_worker(91), _orca_row('#96|fullstack-dev')]
+        pileup = self._pileup(prs, workers)
+        self.assertEqual(self._stages(pileup), {91: 'verifying', 96: 'reworking'})
+        self.assertFalse(fw.open_pr_pileup_pauses_builders(pileup))
+        self._assert_builders_start(prs, workers)
+
+    def test_reworking_and_needs_verifier_mix_under_ceiling_pauses(self):
+        prs = [_reviewed_pr(91), _failed_pr(96)]
+        workers = [_orca_row('#96|fullstack-dev')]
+        pileup = self._pileup(prs, workers)
+        self.assertEqual(self._stages(pileup), {91: 'needs-verifier', 96: 'reworking'})
+        self.assertTrue(fw.open_pr_pileup_pauses_builders(pileup))
+        self._assert_builders_pause(prs, workers, '2:2')
+
+    def test_verifying_only_line_keeps_its_wording(self):
+        pileup = self._pileup([_reviewed_pr(91)], [_verifier_worker(91)])
+        self.assertIn('all overdue PRs are actively verifying under ceiling', fw.format_open_pr_pileup_line(pileup))
 
 
 class OpenPrInflightWipCapTests(unittest.TestCase):

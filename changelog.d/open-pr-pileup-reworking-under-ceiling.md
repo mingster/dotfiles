@@ -1,0 +1,1 @@
+- fleet-watch: an overdue PR that a live builder or `architect-pm` is already fixing now reads `reworking` and no longer pauses new builders while the open PR count is below the ceiling (#3507).
