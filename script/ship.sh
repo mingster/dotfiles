@@ -764,6 +764,7 @@ single_note_re = re.compile(
 item_re = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])\s+\S")
 hr_re = re.compile(r"^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$")
 fence_re = re.compile(r"^(`{3,}|~{3,})")
+bullet_fence_re = re.compile(r"^(?:[-*+]|\d+[.)])\s+(`{3,}(?=[^`]*$)|~{3,})")
 receipt_re = re.compile(r"^(Checks:|Review:|Verdict:|Countersign:)")
 verified_re = re.compile(r"\bverified safe:\s*\S", re.I)
 issue_re = re.compile(r"(?:^|[\s(,:;\[])#[1-9][0-9]*\b")
@@ -786,19 +787,35 @@ def has_closing_fence(seq, start, ch, width):
     return any(close_re.match(raw.strip()) for raw in seq[start:])
 
 
+def indent_of(raw):
+    lead = raw.expandtabs(4)
+    return len(lead) - len(lead.lstrip())
+
+
+# A block opened on a bullet line (#3537): the bullet stays "text", so it is still a note, and its code is "bullet_body".
+# A line not indented past the bullet has left the block, so it stays "text" even when the closing fence comes later.
+# The next bullet, heading or opening fence there ends a block that was never closed.
 def iter_with_fences(seq):
     fence = None
+    bullet = None
     for i, raw in enumerate(seq):
         s = raw.strip()
         if fence is not None:
-            yield raw, "body"
-            if re.match(rf"^{re.escape(fence[0])}{{{fence[1]},}}\s*$", s):
-                fence = None
-            continue
+            closes = re.match(rf"^{re.escape(fence[0])}{{{fence[1]},}}\s*$", s)
+            left = bullet is not None and s and not closes and indent_of(raw) <= bullet
+            if not (left and (item_re.match(raw) or heading_re.match(s) or fence_re.match(s))):
+                yield raw, "text" if left else "body" if bullet is None else "bullet_body"
+                if closes:
+                    fence = None
+                continue
+            fence = None
         mf = fence_re.match(s)
-        if mf and has_closing_fence(seq, i + 1, mf.group(1)[0], len(mf.group(1))):
-            fence = (mf.group(1)[0], len(mf.group(1)))
-            yield raw, "open"
+        mb = bullet_fence_re.match(s)
+        m = mf or mb
+        if m and has_closing_fence(seq, i + 1, m.group(1)[0], len(m.group(1))):
+            fence = (m.group(1)[0], len(m.group(1)))
+            bullet = indent_of(raw) if mb else None
+            yield raw, "text" if mb else "open"
             continue
         yield raw, "text"
 
@@ -838,7 +855,7 @@ def extract_section_items(sec_lines):
     in_item = False
     saw_blank = False
     for raw, kind in tagged:
-        if kind == "body":
+        if kind in ("body", "bullet_body"):
             continue
         s = raw.strip()
         if kind == "text" and not s:
@@ -894,6 +911,8 @@ def extract_single_note_items(seq):
         list_top_indent = None
 
     for raw, kind in iter_with_fences(seq):
+        if kind == "bullet_body":
+            continue
         if kind != "text":
             flush()
             continue
