@@ -54,7 +54,12 @@ STAGE_BUDGET_FLOORS = {
 }
 
 _RECEIPT_RE = re.compile(r'^(Checks|Review|Verdict):\s+PASS\b', re.M)
-_GH_PR_FIELDS = 'number,createdAt,mergedAt,isDraft,labels,comments,statusCheckRollup'
+_CLOSING_REF_RE = re.compile(
+    r'(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#(\d+)\b'
+)
+_BUILDER_TITLE_RE = re.compile(r'^#(\d+)\|([^|\s]+)')
+_VERIFIER_ROLES = frozenset(('qa-sdet', 'secops-finops'))
+_GH_PR_FIELDS = 'number,body,createdAt,mergedAt,isDraft,labels,closingIssuesReferences,comments,statusCheckRollup'
 
 
 def _is_valid_number(value):
@@ -62,6 +67,8 @@ def _is_valid_number(value):
 
 
 def _iso_epoch(raw):
+    if _is_valid_number(raw):
+        return float(raw)
     if not isinstance(raw, str) or not raw.strip():
         return None
     text = raw.strip()
@@ -125,7 +132,6 @@ def ratchet_threshold(current, samples, floor, *, min_samples=MIN_SAMPLES, headr
             'reason': 'insufficient_samples',
         }
     raw = math.ceil(p75 * headroom)
-    # Never loosen above current; clamp to hard safety floor when current >= floor.
     target = max(floor, min(current, raw))
     proposed = min(current, target)
     changed = proposed < current
@@ -148,19 +154,119 @@ def ratchet_threshold(current, samples, floor, *, min_samples=MIN_SAMPLES, headr
     }
 
 
-def _pr_size(pr):
+def _label_names(raw_labels):
+    """Extract label name strings from REST/CLI list or GraphQL {nodes: [...]} shape, else None."""
+    if raw_labels is None:
+        return None
+    if isinstance(raw_labels, dict):
+        raw_labels = raw_labels.get('nodes')
+    if not isinstance(raw_labels, list):
+        return None
+    names = []
+    for lbl in raw_labels:
+        name = lbl.get('name') if isinstance(lbl, dict) else lbl
+        if isinstance(name, str) and name.strip():
+            names.append(name.strip())
+    return names
+
+
+def pr_closing_issue_numbers(pr):
+    """Return sorted unique closing issue numbers from closingIssuesReferences and PR body."""
+    found = set()
+    for ref in pr.get('closingIssuesReferences') or ():
+        if isinstance(ref, dict):
+            num = ref.get('number')
+            if isinstance(num, int) and not isinstance(num, bool) and num > 0:
+                found.add(num)
+    for match in _CLOSING_REF_RE.findall(str(pr.get('body') or '')):
+        found.add(int(match))
+    return sorted(found)
+
+
+def _pr_size(pr, issue_labels=None):
+    """Resolve S/M/L matching fleet-watch pr_budget_size: closing issue labels decide (largest wins).
+
+    Returns '' when a closing issue's labels cannot be read so the caller skips sizing instead of
+    misclassifying S or L PRs into M.
+    """
     explicit = pr.get('size')
     if explicit in DEFAULT_STAGE_BUDGETS:
         return explicit
-    names = set()
-    for lbl in pr.get('labels') or ():
-        name = lbl.get('name') if isinstance(lbl, dict) else lbl
-        if isinstance(name, str):
-            names.add(name.strip())
-    for size in ('L', 'M', 'S'):
-        if 'size:' + size in names:
-            return size
-    return 'M'
+
+    inline_by_num = {}
+    for ref in pr.get('closingIssuesReferences') or ():
+        if not isinstance(ref, dict):
+            continue
+        num = ref.get('number')
+        if isinstance(num, int) and not isinstance(num, bool) and num > 0 and 'labels' in ref:
+            parsed = _label_names(ref.get('labels'))
+            if parsed is not None:
+                inline_by_num[num] = parsed
+
+    issues = pr_closing_issue_numbers(pr)
+    if issues:
+        rank = {'S': 1, 'M': 2, 'L': 3}
+        best = ''
+        for num in issues:
+            names = inline_by_num.get(num)
+            if names is None and isinstance(issue_labels, dict):
+                names = issue_labels.get(num)
+                if names is None:
+                    names = issue_labels.get(str(num))
+            if names is None:
+                return ''
+            issue_size = next((s for s in ('L', 'M', 'S') if 'size:' + s in names), 'M')
+            if not best or rank[issue_size] > rank[best]:
+                best = issue_size
+        return best or 'M'
+
+    pr_names = _label_names(pr.get('labels')) or []
+    return next((s for s in ('L', 'M', 'S') if 'size:' + s in pr_names), 'M')
+
+
+def read_durations_log(path):
+    """Read worker-durations.jsonl into {dispatch: {'started': epoch, 'title': str}}."""
+    rows = {}
+    try:
+        lines = Path(path).read_text(encoding='utf-8').splitlines()
+    except FileNotFoundError:
+        return rows
+    for line in lines:
+        try:
+            rec = json.loads(line)
+            dispatch, event, at = rec['dispatch'], rec['event'], float(rec['at'])
+        except (ValueError, KeyError, TypeError):
+            continue
+        if event != 'start':
+            continue
+        row = rows.setdefault(dispatch, {})
+        row.setdefault('started', at)
+        title = rec.get('title')
+        if isinstance(title, str) and title.strip():
+            row['title'] = title.strip()
+    return rows
+
+
+def builder_started_at(pr, started_rows=None):
+    """Earliest builder dispatch start epoch for a PR (explicit startedAt or worker-durations.jsonl)."""
+    explicit = _iso_epoch(pr.get('startedAt') or pr.get('builderStartedAt'))
+    if explicit is not None:
+        return explicit
+    if not started_rows:
+        return None
+    issues = {str(n) for n in pr_closing_issue_numbers(pr)}
+    if not issues:
+        return None
+    starts = []
+    for row in started_rows.values():
+        title = str(row.get('title') or '')
+        match = _BUILDER_TITLE_RE.match(title)
+        if not match:
+            continue
+        issue_str, role = match.group(1), match.group(2).lower()
+        if issue_str in issues and role not in _VERIFIER_ROLES and _is_valid_number(row.get('started')):
+            starts.append(float(row['started']))
+    return min(starts) if starts else None
 
 
 def _pr_receipt_epochs(pr):
@@ -194,80 +300,116 @@ def _pr_receipt_epochs(pr):
     return epochs
 
 
-def _extract_single_pr_timings(pr, max_pr_minutes):
-    """Extract {stage: minutes} from one PR dict, or None if draft or parked past max_pr_minutes."""
+def _extract_single_pr_timings(pr, max_pr_minutes, started_rows=None):
+    """Extract (timings_dict, missing_dispatch_start) from one PR dict, or (None, False) if skipped.
+
+    Build and Total require a real builder dispatch start time (`startedAt` or `worker-durations.jsonl`
+    match) so PR coding time before PR creation is never dropped. Merge counts strictly from Verdict PASS
+    to merged, matching `stage_budget_pass` in `fleet-watch.py`.
+    """
     if not isinstance(pr, dict) or pr.get('isDraft') is True:
-        return None
+        return None, False
     timings = {}
     if any(stage in pr for stage in STAGE_NAMES):
+        total = pr.get('Total')
+        if _is_valid_number(total) and total > max_pr_minutes:
+            return None, False
         for stage in STAGE_NAMES:
             val = pr.get(stage)
             if _is_valid_number(val) and 0 <= val <= max_pr_minutes:
                 timings[stage] = float(val)
-        total = pr.get('Total')
-        if _is_valid_number(total) and total > max_pr_minutes:
-            return None
-        return timings if timings else None
+        return (timings, False) if timings else (None, False)
+
     created = _iso_epoch(pr.get('createdAt'))
     merged = _iso_epoch(pr.get('mergedAt'))
     if created is None or merged is None or merged < created:
-        return None
-    total_min = (merged - created) / 60.0
-    if total_min > max_pr_minutes:
-        return None
-    timings['Total'] = total_min
+        return None, False
+    pr_open_min = (merged - created) / 60.0
+    if pr_open_min > max_pr_minutes:
+        return None, False
+
+    dispatch_start = builder_started_at(pr, started_rows)
+    missing_dispatch = dispatch_start is None
+    if dispatch_start is not None:
+        if merged < dispatch_start:
+            return None, False
+        total_min = (merged - dispatch_start) / 60.0
+        if total_min > max_pr_minutes:
+            return None, False
+        timings['Total'] = total_min
+
     epochs = _pr_receipt_epochs(pr)
     checks_at = epochs.get('Checks')
     review_at = epochs.get('Review')
     verdict_at = epochs.get('Verdict')
-    if checks_at is not None and checks_at >= created:
-        timings['Build'] = (checks_at - created) / 60.0
+    if dispatch_start is not None and checks_at is not None and checks_at >= dispatch_start:
+        timings['Build'] = (checks_at - dispatch_start) / 60.0
     if checks_at is not None and review_at is not None and review_at >= checks_at:
         timings['Review'] = (review_at - checks_at) / 60.0
     if review_at is not None and verdict_at is not None and verdict_at >= review_at:
         timings['Verify'] = (verdict_at - review_at) / 60.0
     if verdict_at is not None and merged >= verdict_at:
         timings['Merge'] = (merged - verdict_at) / 60.0
-    elif review_at is not None and merged >= review_at and verdict_at is None:
-        timings['Merge'] = (merged - review_at) / 60.0
-    return timings
+    return (timings, missing_dispatch) if timings else (None, missing_dispatch)
 
 
-def extract_pr_stage_samples(prs, *, max_pr_minutes=MAX_PR_MINUTES):
-    """Collect per-size stage timing arrays (minutes) from PR records, skipping drafts and parked PRs."""
+def extract_pr_stage_samples(prs, *, max_pr_minutes=MAX_PR_MINUTES, started_rows=None, issue_labels=None):
+    """Collect per-size stage timing arrays (minutes) from PR records, skipping drafts/parked/unsized PRs."""
     stages = {size: {stage: [] for stage in STAGE_NAMES} for size in DEFAULT_STAGE_BUDGETS}
     used = 0
     skipped = 0
+    skipped_unknown_size = 0
+    missing_dispatch = 0
     for pr in prs or ():
-        timings = _extract_single_pr_timings(pr, max_pr_minutes)
+        size = _pr_size(pr, issue_labels=issue_labels)
+        if not size:
+            skipped += 1
+            skipped_unknown_size += 1
+            continue
+        timings, no_dispatch = _extract_single_pr_timings(pr, max_pr_minutes, started_rows=started_rows)
+        if no_dispatch:
+            missing_dispatch += 1
         if timings is None:
             skipped += 1
             continue
-        size = _pr_size(pr)
         for stage, minutes in timings.items():
             stages[size][stage].append(minutes)
         used += 1
-    return stages, used, skipped
+    meta = {
+        'prs_used': used,
+        'prs_skipped': skipped,
+        'prs_skipped_unknown_size': skipped_unknown_size,
+        'build_total_skipped_no_dispatch': missing_dispatch,
+    }
+    return stages, meta
 
 
-def extract_samples(payload, *, max_pr_minutes=MAX_PR_MINUTES):
+def extract_samples(payload, *, max_pr_minutes=MAX_PR_MINUTES, started_rows=None, issue_labels=None):
     """Normalize JSON input (PR list or structured sample dict) into stage, stall, and idle series."""
     stage_samples = {size: {stage: [] for stage in STAGE_NAMES} for size in DEFAULT_STAGE_BUDGETS}
     stall_samples = {cls: {k: [] for k in STALL_BUDGET_KEYS} for cls in DEFAULT_STALL_BUDGETS}
     idle_samples = []
-    meta = {'prs_used': 0, 'prs_skipped': 0}
+    meta = {
+        'prs_used': 0,
+        'prs_skipped': 0,
+        'prs_skipped_unknown_size': 0,
+        'build_total_skipped_no_dispatch': 0,
+    }
 
     if isinstance(payload, list):
-        pr_stages, used, skipped = extract_pr_stage_samples(payload, max_pr_minutes=max_pr_minutes)
-        meta['prs_used'], meta['prs_skipped'] = used, skipped
-        return {'stage_budgets': pr_stages, 'stall_budgets': stall_samples, 'stall_idle_minutes': idle_samples}, meta
+        pr_stages, pr_meta = extract_pr_stage_samples(
+            payload, max_pr_minutes=max_pr_minutes, started_rows=started_rows, issue_labels=issue_labels,
+        )
+        return {'stage_budgets': pr_stages, 'stall_budgets': stall_samples, 'stall_idle_minutes': idle_samples}, pr_meta
 
     if not isinstance(payload, dict):
         raise ValueError('input JSON must be an object or a list of PR records')
 
+    labels_map = issue_labels if issue_labels is not None else payload.get('issue_labels')
     if isinstance(payload.get('prs'), list):
-        pr_stages, used, skipped = extract_pr_stage_samples(payload['prs'], max_pr_minutes=max_pr_minutes)
-        meta['prs_used'], meta['prs_skipped'] = used, skipped
+        pr_stages, meta = extract_pr_stage_samples(
+            payload['prs'], max_pr_minutes=max_pr_minutes, started_rows=started_rows, issue_labels=labels_map,
+        )
         for size in DEFAULT_STAGE_BUDGETS:
             for stage in STAGE_NAMES:
                 stage_samples[size][stage].extend(pr_stages[size][stage])
@@ -307,7 +449,10 @@ def extract_samples(payload, *, max_pr_minutes=MAX_PR_MINUTES):
 
 
 def current_budgets_from_config(config):
-    """Resolve current effective budgets from a fleet-watch config (never looser than tightened defaults)."""
+    """Resolve current effective budgets from a fleet-watch config (never looser than tightened defaults).
+
+    Preserves `stall_idle_seconds: 0` (disabled ladder) so the ratchet never turns it back on.
+    """
     cfg = config if isinstance(config, dict) else {}
     stage_current = {}
     raw_stages = cfg.get('stage_budgets') if isinstance(cfg.get('stage_budgets'), dict) else {}
@@ -335,7 +480,9 @@ def current_budgets_from_config(config):
                 stall_current[cls][key] = default
 
     raw_idle = ws.get('stall_idle_seconds')
-    if _is_valid_number(raw_idle) and raw_idle > 0:
+    if _is_valid_number(raw_idle) and raw_idle == 0:
+        idle_current = 0
+    elif _is_valid_number(raw_idle) and raw_idle > 0:
         idle_current = int(min(DEFAULT_STALL_IDLE_MINUTES, raw_idle // 60))
     else:
         idle_current = DEFAULT_STALL_IDLE_MINUTES
@@ -423,8 +570,12 @@ def load_json_file(path):
 
 
 def write_json_atomic(path, data):
-    """Write JSON atomically via temp file in same directory + fsync + os.replace."""
-    target = Path(path)
+    """Write JSON atomically via temp file in same directory + fsync + os.replace.
+
+    Follows symlinks so updating a symlinked config writes to its target without replacing the link.
+    """
+    raw_target = Path(path)
+    target = raw_target.resolve() if raw_target.is_symlink() else raw_target
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix='.' + target.name + '.', suffix='.tmp', dir=str(target.parent))
     try:
@@ -497,7 +648,10 @@ def fetch_merged_prs(repo, limit=100, run=None):
         '--limit', str(int(limit)),
         '--json', _GH_PR_FIELDS,
     ]
-    proc = runner(cmd, capture_output=True, text=True, timeout=60, check=False)
+    try:
+        proc = runner(cmd, capture_output=True, text=True, timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError('gh pr list failed: %s' % exc) from exc
     if proc.returncode != 0:
         msg = (proc.stderr or proc.stdout or 'gh pr list failed').strip()
         raise RuntimeError('gh pr list failed (%d): %s' % (proc.returncode, msg))
@@ -507,12 +661,53 @@ def fetch_merged_prs(repo, limit=100, run=None):
     return data
 
 
+def fetch_issue_labels(repo, issue_numbers, run=None):
+    """Batch-fetch closing issue label names via GraphQL. Missing or unreadable issues are omitted."""
+    numbers = sorted({int(n) for n in issue_numbers if isinstance(n, int) and n > 0})
+    if not numbers or '/' not in str(repo):
+        return {}
+    owner, name = str(repo).split('/', 1)
+    runner = run or subprocess.run
+    labels = {}
+    batch_size = 50
+    for start in range(0, len(numbers), batch_size):
+        chunk = numbers[start:start + batch_size]
+        fields = ' '.join('i%d: issue(number: %d) { labels(first: 20) { nodes { name } } }' % (n, n) for n in chunk)
+        query = 'query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { %s } }' % fields
+        cmd = ['gh', 'api', 'graphql', '-f', 'query=' + query, '-f', 'owner=' + owner, '-f', 'name=' + name]
+        try:
+            proc = runner(cmd, capture_output=True, text=True, timeout=60, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError('gh api graphql failed: %s' % exc) from exc
+        if proc.returncode != 0:
+            msg = (proc.stderr or proc.stdout or 'gh api graphql failed').strip()
+            raise RuntimeError('gh api graphql failed (%d): %s' % (proc.returncode, msg))
+        doc = json.loads(proc.stdout or '{}')
+        repo_node = ((doc.get('data') or {}).get('repository') or {}) if isinstance(doc, dict) else {}
+        for num in chunk:
+            node = repo_node.get('i%d' % num)
+            if isinstance(node, dict):
+                parsed = _label_names(node.get('labels'))
+                if parsed is not None:
+                    labels[num] = parsed
+    return labels
+
+
 def format_summary(result, meta, *, applied=False, apply_path=None):
     """Render concise human-readable ratchet report."""
     lines = []
     if meta.get('prs_used') or meta.get('prs_skipped'):
-        lines.append('PR samples: %d used, %d skipped (drafts or >240 min)' % (
-            meta['prs_used'], meta['prs_skipped']))
+        detail = 'PR samples: %d used, %d skipped (drafts, >240 min, or unreadable closing issue size)' % (
+            meta['prs_used'], meta['prs_skipped'])
+        if meta.get('prs_skipped_unknown_size'):
+            detail += '; %d skipped for unknown closing issue size' % meta['prs_skipped_unknown_size']
+        lines.append(detail)
+    if meta.get('build_total_skipped_no_dispatch'):
+        lines.append(
+            'Note: Build and Total skipped for %d PR(s) with no builder dispatch start '
+            '(pass --durations-log <worker-durations.jsonl> to tune Build and Total).'
+            % meta['build_total_skipped_no_dispatch']
+        )
     changes = result.get('changes') or []
     if not changes:
         lines.append('No budgets tightened (all thresholds unchanged).')
@@ -534,6 +729,7 @@ def build_parser():
     source.add_argument('--input', help='Path to JSON timing samples or merged PR list ("-" for stdin).')
     source.add_argument('--repo', help='GitHub owner/name to read recent merged PRs via gh pr list.')
     parser.add_argument('--limit', type=int, default=100, help='Max merged PRs to fetch with --repo (default 100).')
+    parser.add_argument('--durations-log', help='Path to worker-durations.jsonl for Build/Total dispatch starts.')
     parser.add_argument('--config', help='Existing fleet-watch config JSON to read current budgets from (dry run).')
     parser.add_argument('--apply', help='Fleet-watch config JSON to read and atomically update downward.')
     parser.add_argument('--min-samples', type=int, default=MIN_SAMPLES, help='Minimum sample count (default 20).')
@@ -553,6 +749,15 @@ def main(argv=None):
         print('tune-worker-budgets: --headroom must be positive', file=sys.stderr)
         return 2
 
+    started_rows = None
+    if args.durations_log:
+        try:
+            started_rows = read_durations_log(args.durations_log)
+        except OSError as exc:
+            print('tune-worker-budgets: failed to read durations log %s: %s' % (args.durations_log, exc), file=sys.stderr)
+            return 1
+
+    issue_labels = None
     try:
         if args.input is not None:
             if args.input == '-':
@@ -561,7 +766,15 @@ def main(argv=None):
                 payload = load_json_file(args.input)
         else:
             payload = fetch_merged_prs(args.repo, limit=args.limit)
-        samples, meta = extract_samples(payload, max_pr_minutes=args.max_pr_minutes)
+            needed = set()
+            for pr in payload:
+                if isinstance(pr, dict) and not pr.get('size'):
+                    needed.update(pr_closing_issue_numbers(pr))
+            if needed:
+                issue_labels = fetch_issue_labels(args.repo, needed)
+        samples, meta = extract_samples(
+            payload, max_pr_minutes=args.max_pr_minutes, started_rows=started_rows, issue_labels=issue_labels,
+        )
     except (OSError, ValueError, RuntimeError) as exc:
         print('tune-worker-budgets: %s' % exc, file=sys.stderr)
         return 1
