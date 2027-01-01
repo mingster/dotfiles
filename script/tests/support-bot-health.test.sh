@@ -71,6 +71,11 @@ case "$1 $2" in
     cat "$FAKE_STATE/orca.terminals.json"
     ;;
   "terminal create")
+    # Orca goes down: the create fails and so does every later terminal list.
+    if [ -f "$FAKE_STATE/orca.create.fail" ]; then
+      rm -f "$FAKE_STATE/orca.terminals.json"
+      exit 1
+    fi
     title=""
     shift 2
     while [ $# -gt 0 ]; do
@@ -311,7 +316,13 @@ run_check --auto-heal --json
 [ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log")" = 1 ] || { cat "$FAKE_STATE/orca.log" >&2; fail "(b) terminal create not called exactly once"; }
 grep -Fq -- '--keep-open' "$FAKE_STATE/orca.log" || fail "(b) missing --keep-open on terminal create"
 [ "$(grep -c '^kickstart ' "$FAKE_STATE/launchctl.log")" = 1 ] || { cat "$FAKE_STATE/launchctl.log" >&2; fail "(b) kickstart not called exactly once"; }
-grep -Fq '"status": "healed"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "(b) heal should be confirmed healed"; }
+python3 -c '
+import json, sys
+heals = json.load(open(sys.argv[1]))["heals"]
+assert [h["code"] for h in heals] == ["no_sender_terminal", "terminal_missing"], heals
+assert [h["status"] for h in heals] == ["healed", "healed"], heals
+assert "already recreated in this pass" in heals[1]["detail"], heals
+' "$tmp/stdout" || fail "(b) both faults on the recreated terminal should be healed"
 python3 -c '
 import json, sys
 s = json.load(open(sys.argv[1]))
@@ -330,6 +341,26 @@ run_check --json
 [ "$rc" = 1 ] || fail "(b) brand-new no_sender_terminal after recovery must fire P1"
 grep -Fq '"code": "no_sender_terminal"' "$tmp/stdout" || fail "(b) missing new no_sender_terminal fault"
 no_leak no-sender-terminal
+
+# Failed create: the second fault on that terminal is failed too, with no second create (#3538).
+reset_fake
+rm -f "$tmp/state/state.json"
+: > "$FAKE_STATE/orca.create.fail"
+printf '100 0 com.example.project-a.relay\n' > "$FAKE_STATE/launchctl.list"
+printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.project-a.relay"
+printf 'fatal: no_sender_terminal\n' > "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --auto-heal --json
+[ "$rc" = 1 ] || fail "(b-create-fail) failed create must keep P1 (got $rc)"
+[ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log")" = 1 ] || { cat "$FAKE_STATE/orca.log" >&2; fail "(b-create-fail) create must be tried exactly once"; }
+python3 -c '
+import json, sys
+heals = json.load(open(sys.argv[1]))["heals"]
+assert [h["code"] for h in heals] == ["no_sender_terminal", "terminal_missing"], heals
+assert [h["status"] for h in heals] == ["failed", "failed"], heals
+assert "create failed" in heals[1]["detail"], heals
+assert "already recreated" not in heals[1]["detail"], heals
+' "$tmp/stdout" || fail "(b-create-fail) second fault must be failed and say the create failed"
 
 # Failing no_sender_terminal heal (relay stays stopped) must NOT advance offset and escalates on run 2.
 reset_fake
