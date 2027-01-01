@@ -660,6 +660,111 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
         self.assertFalse(res["restored"])
         self.assertEqual(switch_state["rollback_failed"]["expected_account_id"], "acct-1")
 
+    def _run_probe_agy_cli(self, orca_payload=None, live_workers=(), save_state_ok=True):
+        buf = io.StringIO()
+        orca_val = self._orca_two_agy() if orca_payload is None else orca_payload
+        workers_val = [] if live_workers == () else live_workers
+        with mock.patch.object(self.ug, "_orca_list", return_value=orca_val), \
+                mock.patch.object(self.ug, "live_workers", return_value=workers_val), \
+                mock.patch.object(self.ug, "_save_agy_switch_state", return_value=save_state_ok), \
+                mock.patch.object(self.ug.subprocess, "run") as run_mock, \
+                mock.patch.object(self.ug, "this_host", return_value="miniu"), \
+                contextlib.redirect_stdout(buf):
+            rc = self.ug.main(["probe-agy", "--json"])
+        return rc, json.loads(buf.getvalue()), run_mock
+
+    def test_probe_agy_cli_keeps_restored_false_while_recovery_is_pending(self):
+        fresh_both = self._orca_two_agy(
+            rl_inactive=_orca_agy_rl(
+                status="ok", gemini_used=25.0, claude_used=40.0,
+                updated_ms=int((self.now - 60) * 1000), reset_ms=int(self.fut * 1000),
+                account_id="acct-2", email="beta.owner@example.test",
+            ),
+        )
+        states = {
+            "rollback_failed": {
+                "rollback_failed": {
+                    "expected_account_id": "acct-1",
+                    "expected_account_key": self.AGY_1_SUB,
+                    "actual_account_id": "acct-2",
+                    "reason": "restore select exited 1",
+                    "recorded_at": self.now - 60,
+                },
+            },
+            "pending_switch": {
+                "pending_switch": {
+                    "from_id": "acct-1",
+                    "from_key": self.AGY_1_SUB,
+                    "to_id": "acct-2",
+                    "to_key": self.AGY_2_SUB,
+                    "started_at": self.now - 60,
+                },
+            },
+        }
+        for label, sw_doc in states.items():
+            for payload_label, orca_payload in (("stale_secondary", self._orca_two_agy()), ("all_fresh", fresh_both)):
+                with self.subTest(state=label, accounts=payload_label):
+                    (self.state / "antigravity-accounts.last-good.json").unlink(missing_ok=True)
+                    _write_json(self.state / "antigravity-switch-state.json", sw_doc)
+                    for _run in range(2):
+                        rc, payload, run_mock = self._run_probe_agy_cli(orca_payload=orca_payload)
+                        self.assertEqual(rc, 1)
+                        self.assertFalse(payload["restored"])
+                        self.assertEqual(payload["skipped"], "switch recovery pending")
+                        self.assertEqual(payload["probed"], [])
+                        run_mock.assert_not_called()
+
+                    # Clearing recovery state returns to normal behavior.
+                    self.assertTrue(self.ug._clear_agy_rollback_failed(self.now))
+                    rc_after, payload_after, run_mock_after = self._run_probe_agy_cli(orca_payload=fresh_both)
+                    self.assertEqual(rc_after, 0)
+                    self.assertTrue(payload_after["restored"])
+                    self.assertEqual(payload_after["skipped"], "all accounts fresh")
+                    run_mock_after.assert_not_called()
+
+        # Contrast: an active switch holding the lock with pending_switch written is in progress, not broken.
+        (self.state / "antigravity-accounts.last-good.json").unlink(missing_ok=True)
+        _write_json(self.state / "antigravity-switch-state.json", states["pending_switch"])
+        with self.ug._agy_switch_lock(exclusive=True) as locked:
+            self.assertTrue(locked)
+            rc_busy, payload_busy, run_mock_busy = self._run_probe_agy_cli()
+        self.assertEqual(rc_busy, 0)
+        self.assertTrue(payload_busy["restored"])
+        self.assertEqual(payload_busy["skipped"], "switch in progress")
+        run_mock_busy.assert_not_called()
+
+    def test_probe_agy_cli_other_skips_stay_restored_true_and_exit_zero(self):
+        one_acct = self._orca_two_agy()
+        one_acct["antigravity"]["accounts"] = [one_acct["antigravity"]["accounts"][0]]
+        fresh_both = self._orca_two_agy(
+            rl_inactive=_orca_agy_rl(
+                status="ok", gemini_used=25.0, claude_used=40.0,
+                updated_ms=int((self.now - 60) * 1000), reset_ms=int(self.fut * 1000),
+                account_id="acct-2", email="beta.owner@example.test",
+            ),
+        )
+        cases = [
+            ("fewer than 2 saved accounts", one_acct, [], True, False),
+            ("all accounts fresh", fresh_both, [], True, False),
+            ("worker state unreadable", None, None, True, False),
+            ("active antigravity workers running", None, [{"agent": "antigravity", "model": "gemini-4-neon-high"}], True, False),
+            ("switch in progress", None, [], True, True),
+            ("switch state unwritable", None, [], False, False),
+        ]
+        for expected_skip, orca_payload, workers, save_ok, hold_lock in cases:
+            with self.subTest(skipped=expected_skip):
+                (self.state / "antigravity-accounts.last-good.json").unlink(missing_ok=True)
+                ctx = self.ug._agy_switch_lock(exclusive=True) if hold_lock else contextlib.nullcontext(True)
+                with ctx:
+                    rc, payload, run_mock = self._run_probe_agy_cli(
+                        orca_payload=orca_payload, live_workers=workers, save_state_ok=save_ok,
+                    )
+                self.assertEqual(rc, 0)
+                self.assertTrue(payload["restored"])
+                self.assertEqual(payload["skipped"], expected_skip)
+                self.assertEqual(payload["probed"], [])
+                run_mock.assert_not_called()
+
     def test_probe_rereads_workers_after_taking_the_lock(self):
         started = [{"agent": "antigravity", "model": "gemini-4-neon-high"}]
         reads = [[], started]
@@ -827,6 +932,116 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
         self.assertEqual(probe_log.read_text(encoding="utf-8").splitlines(),
                          ["probe-agy --max-age-min 60 --json --host miniu"])
         self.assertIn("agy_probe", proc3.stdout + proc3.stderr)
+
+    def test_fleet_health_check_keeps_agy_probe_warning_on_second_run(self):
+        fake_bin = self.tmp / "fh2-bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        select_log = self.tmp / "fh2-select.log"
+        active_file = self.tmp / "fh2-active.txt"
+        active_file.write_text("acct-1", encoding="utf-8")
+
+        acct1_list = json.dumps({"result": self._orca_two_agy(active_id="acct-1")})
+        acct2_list = json.dumps({
+            "result": self._orca_two_agy(
+                active_id="acct-2",
+                rl_active=_orca_agy_rl(status="error"),
+                rl_inactive=_orca_agy_rl(status="not-read"),
+            ),
+        })
+        orca_stub = fake_bin / "orca"
+        orca_stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            f"active_file = pathlib.Path({str(active_file)!r})\n"
+            f"select_log = pathlib.Path({str(select_log)!r})\n"
+            f"list_by_acct = {{'acct-1': {acct1_list!r}, 'acct-2': {acct2_list!r}}}\n"
+            "if args[:1] == ['--version']:\n"
+            "    print('1.0.0'); sys.exit(0)\n"
+            "if args[:2] == ['orchestration', 'worker-list']:\n"
+            "    print('{\"result\":{\"scope\":{\"source\":\"all\"},\"workers\":[],\"hasMore\":false}}'); sys.exit(0)\n"
+            "if args[:3] == ['account', 'list', '--json']:\n"
+            "    print(list_by_acct[active_file.read_text(encoding='utf-8').strip()]); sys.exit(0)\n"
+            "if args[:2] == ['account', 'select']:\n"
+            "    target = args[-1]\n"
+            "    with select_log.open('a', encoding='utf-8') as fh: fh.write(target + '\\n')\n"
+            "    if target == 'acct-2':\n"
+            "        active_file.write_text('acct-2', encoding='utf-8')\n"
+            "    sys.exit(1)\n"
+            "print('{\"result\":[]}'); sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        os.chmod(orca_stub, 0o755)
+
+        agy_signin_stub = fake_bin / "agy-signin"
+        agy_signin_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        os.chmod(agy_signin_stub, 0o755)
+
+        fake_home = self.tmp / "fh2-home"
+        od_lib = fake_home / "dotfiles" / "script" / "lib" / "orca-daemon.sh"
+        od_lib.parent.mkdir(parents=True, exist_ok=True)
+        od_lib.write_text('orca_liveness_report() { echo "orca_daemon alive"; }\n', encoding="utf-8")
+        _write_json(
+            fake_home / ".local" / "state" / "agent-team" / "host-telemetry.json",
+            {
+                "schema": 1,
+                "generated_at": _iso_utc(self.now - 30),
+                "generated_at_epoch": int(self.now - 30),
+                "agy": {
+                    "installed": True,
+                    "signed_in": True,
+                    "account_email": "alpha.owner@example.test",
+                    "account_subject": self.AGY_1_SUB,
+                    "account_key": self.AGY_1_SUB,
+                    "saved_account_keys": [self.AGY_1_SUB, self.AGY_2_SUB],
+                    "pools": {
+                        "gemini": {"weekly_remaining_pct": 80, "weekly_resets_at": self.fut_iso},
+                    },
+                    "usage_ok": True,
+                },
+                "claude": {"installed": True, "logged_in": True, "auth_method": "claude.ai"},
+                "orca": {"alive": True, "version": "1.0.0", "checked_at": _iso_utc(self.now - 30)},
+            },
+        )
+
+        out_dir = self.tmp / "fh2-out"
+        env = {
+            **os.environ,
+            "HOME": str(fake_home),
+            "USAGE_GATE_STATE": str(self.state),
+            "USAGE_GATE_ORCA": str(orca_stub),
+            "FLEET_HEALTH_HOSTS": "bluedevil",
+            "FLEET_HEALTH_LOCAL_HOST": "bluedevil",
+            "FLEET_HEALTH_DOTFILES": str(fake_home / "dotfiles"),
+            "FLEET_HEALTH_USAGE_GATE": str(UG_PATH),
+            "FLEET_HEALTH_AGY_SIGNIN": str(agy_signin_stub),
+            "FLEET_ORCA_CMD": str(orca_stub),
+            "FLEET_HEALTH_NOW": str(int(self.now)),
+        }
+        env.pop("HOST_TELEMETRY_FILE", None)
+        env.pop("FLEET_HEALTH_TELEMETRY_PATH", None)
+        env.pop("FLEET_HEALTH_CONFIG", None)
+        env.pop("FLEET_PULL_CONFIG", None)
+
+        run1 = subprocess.run(
+            ["bash", str(FLEET_HEALTH_PATH), "--tier", "fast", "--out-dir", str(out_dir)],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        self.assertIn(run1.returncode, (0, 1), run1.stdout + "\n" + run1.stderr)
+        self.assertIn("agy_probe", run1.stdout + run1.stderr)
+        selects_after_run1 = select_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(selects_after_run1, ["acct-2", "acct-1"])
+        sw_state = json.loads((self.state / "antigravity-switch-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(sw_state["rollback_failed"]["expected_account_id"], "acct-1")
+
+        # Second run: recovery is still pending; fleet health still reports agy_probe and selects no account.
+        run2 = subprocess.run(
+            ["bash", str(FLEET_HEALTH_PATH), "--tier", "fast", "--out-dir", str(out_dir)],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        self.assertIn(run2.returncode, (0, 1), run2.stdout + "\n" + run2.stderr)
+        self.assertIn("agy_probe", run2.stdout + run2.stderr)
+        self.assertEqual(select_log.read_text(encoding="utf-8").splitlines(), selects_after_run1)
 
 
 if __name__ == "__main__":
