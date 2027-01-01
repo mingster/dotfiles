@@ -244,6 +244,7 @@ def run_wave(
     pick_fn=None,
     messages=None,
     list_needs_triage=None,
+    list_open=None,
     read_full=None,
     act=None,
     host_maps_repo=None,
@@ -315,6 +316,7 @@ def run_wave(
                 messages=messages,
                 read_full=read_full,
                 list_needs_triage=list_needs_triage,
+                list_open=list_open,
                 persist_state=persist_state,
             )
         finally:
@@ -652,39 +654,23 @@ class RefillSchedulingHostSupplyAndStop(unittest.TestCase):
             self.assertIn('backlog_sweep_start=architect-pm', rec1['bits'])
             self.assertEqual(st['issue_scan_backlog_sweep_run']['dispatch_id'], 'ctx_refill_1')
 
-            # Outcome stated only in the worker_done payload (worker row absent) still settles and marks exhausted.
-            done_msg = {
+            # First succeeded nothing-left report adds count=1 without backoff or HIGH alert; refill #2 starts when timer is due.
+            done_msg_1 = {
                 'id': 'm1', 'type': 'worker_done',
                 'body': 'Promoted: none\nFiled: none\nRefill: nothing left\n',
                 'payload': {'dispatchId': 'ctx_refill_1', 'outcome': 'succeeded'},
             }
             rec2 = run_wave(
-                {REPO: []}, config=cfg, state=st, now=NOW + 2400,
-                workers=[], messages=[done_msg],
-                list_needs_triage=lambda _r: dict(triage_rows),
-            )
-            self.assertIn('backlog_sweep_skip_exhausted', rec2['bits'])
-            self.assertEqual(rec2['commands'], [])
-            self.assertIn(REPO, st['issue_scan_backlog_sweep_exhausted'])
-
-            # Still nothing changed -> stays stopped.
-            rec3 = run_wave(
-                {REPO: []}, config=cfg, state=st, now=NOW + 7200,
-                list_needs_triage=lambda _r: dict(triage_rows),
-            )
-            self.assertIn('backlog_sweep_skip_exhausted', rec3['bits'])
-            self.assertEqual(rec3['commands'], [])
-
-            # Existing needs-triage issue updated -> re-arms and starts refill!
-            triage_rows['50'] = {'updated_at': '2026-12-30T02:00:00Z', 'labels': ['needs-triage']}
-            rec4 = run_wave(
-                {REPO: []}, config=cfg, state=st, now=NOW + 7500,
+                {REPO: []}, config=cfg, state=st, now=NOW + 200,
+                workers=[], messages=[done_msg_1],
                 reply=lambda _c: fw.BabysitStartResult(0, '', 'ctx_refill_2'),
                 list_needs_triage=lambda _r: dict(triage_rows),
             )
-            self.assertIn('backlog_sweep_start=architect-pm', rec4['bits'])
+            self.assertEqual(st['issue_scan_backlog_sweep_exhausted'][REPO]['count'], 1)
+            self.assertFalse(any(n.startswith('HIGH refill-nothing-left:') for n in rec2['notices']), rec2['notices'])
+            self.assertIn('backlog_sweep_start=architect-pm', rec2['bits'])
 
-            # Truncated message resolved via read_full + remote rejected copy also marks exhausted.
+            # Second succeeded nothing-left (via read_full + remote rejected copy) hits count=2 -> 1h backoff + immediate HIGH notice.
             remote_rejected = {
                 'id': 'm2', 'type': 'worker_done',
                 'body': 'Orca rejected this worker_done: worker_done references unknown dispatch\n\nOriginal body:\nChecking...' + fw._TRUNCATED_SUFFIX,
@@ -694,25 +680,39 @@ class RefillSchedulingHostSupplyAndStop(unittest.TestCase):
                 'dispatchId': 'ctx_refill_2', 'state': 'succeeded', 'terminalState': 'released',
                 '_task_title': '#0|architect-pm',
             }
-            rec5 = run_wave(
-                {REPO: []}, config=cfg, state=st, now=NOW + 9600,
+            rec3 = run_wave(
+                {REPO: []}, config=cfg, state=st, now=NOW + 400,
                 workers=[remote_worker], messages=[remote_rejected],
                 read_full=lambda: {'m2': 'Orca rejected this worker_done\n\nOriginal body:\nNo unblocked needs-triage issues left. No accepted spec without tickets.'},
                 list_needs_triage=lambda _r: dict(triage_rows),
             )
-            self.assertIn('backlog_sweep_skip_exhausted', rec5['bits'])
+            self.assertEqual(st['issue_scan_backlog_sweep_exhausted'][REPO]['count'], 2)
+            self.assertIn('backlog_sweep_skip_backoff', rec3['bits'])
+            self.assertEqual(rec3['commands'], [])
+            self.assertTrue(any(n.startswith('HIGH refill-nothing-left:') for n in rec3['notices']), rec3['notices'])
 
-            # Spec changes from Proposed to Accepted -> re-arms immediately!
+            # Editing timestamp/labels on already-open issue #50 does NOT clear count or backoff (#3489).
+            triage_rows['50'] = {'updated_at': '2026-12-30T02:00:00Z', 'labels': ['owner']}
+            rec4 = run_wave(
+                {REPO: []}, config=cfg, state=st, now=NOW + 1200,
+                list_needs_triage=lambda _r: dict(triage_rows),
+            )
+            self.assertIn('backlog_sweep_skip_backoff', rec4['bits'])
+            self.assertEqual(rec4['commands'], [])
+            self.assertEqual(st['issue_scan_backlog_sweep_exhausted'][REPO]['count'], 2)
+
+            # Spec changes from Proposed to Accepted -> clears count and wait; normal timer already elapsed so refill starts.
             spec_file.write_text('Status: Accepted\n', encoding='utf-8')
-            rec6 = run_wave(
-                {REPO: []}, config=cfg, state=st, now=NOW + 9900,
+            rec5 = run_wave(
+                {REPO: []}, config=cfg, state=st, now=NOW + 1500,
                 reply=lambda _c: fw.BabysitStartResult(0, '', 'ctx_refill_3'),
                 list_needs_triage=lambda _r: dict(triage_rows),
             )
-            self.assertIn('backlog_sweep_start=architect-pm', rec6['bits'])
+            self.assertNotIn('issue_scan_backlog_sweep_exhausted', st)
+            self.assertIn('backlog_sweep_start=architect-pm', rec5['bits'])
 
     def test_two_repo_refill_exhaustion_is_tracked_per_repo(self):
-        """A nothing-left report from repo B marks only B exhausted; repo A still refills once a host maps it."""
+        """Two consecutive nothing-left reports from repo B back off only repo B; repo A still refills normally."""
         with tempfile.TemporaryDirectory() as tmp:
             root_a = Path(tmp) / 'app-a'
             root_b = Path(tmp) / 'app-b'
@@ -730,56 +730,88 @@ class RefillSchedulingHostSupplyAndStop(unittest.TestCase):
             }
             st = {}
 
-            # Pass 1: coordinator overloaded, host-a only maps REPO_B -> refill starts in REPO_B.
+            # Pass 1: coordinator overloaded, host-a only maps REPO_B -> refill #1 starts in REPO_B.
             rec1 = run_wave(
                 {REPO: [], REPO_B: []}, config=cfg, state=st, now=NOW,
                 admit_fn=lambda h, _c, _w: {'admitted': h == 'host-a', 'occupied': 0, 'cap': 4, 'reason': 'load'},
                 host_maps_repo=lambda _c, h, r: h == 'host-a' and r == REPO_B,
-                reply=lambda _c: fw.BabysitStartResult(0, '', 'ctx_b'),
+                reply=lambda _c: fw.BabysitStartResult(0, '', 'ctx_b1'),
                 list_needs_triage=lambda r: dict(triage[r]),
             )
             self.assertIn('backlog_sweep_start=architect-pm', rec1['bits'])
             self.assertEqual(st['issue_scan_backlog_sweep_run']['repo'], REPO_B)
 
-            # Pass 2 (30 min later): REPO_B reports nothing left; coordinator is now free -> next refill targets REPO (not blocked by REPO_B!).
-            done_b = {
-                'id': 'mb', 'type': 'worker_done',
-                'body': 'Refill: nothing left',
-                'payload': {'dispatchId': 'ctx_b', 'outcome': 'succeeded'},
+            # Pass 2: REPO_B reports nothing left #1 -> count=1; host-a starts REPO_B refill #2 after 120s.
+            done_b1 = {
+                'id': 'mb1', 'type': 'worker_done', 'body': 'Refill: nothing left',
+                'payload': {'dispatchId': 'ctx_b1', 'outcome': 'succeeded'},
             }
             rec2 = run_wave(
-                {REPO: [], REPO_B: []}, config=cfg, state=st, now=NOW + 1800,
-                messages=[done_b],
-                reply=lambda _c: fw.BabysitStartResult(0, '', 'ctx_a'),
-                list_needs_triage=lambda r: dict(triage[r]),
-            )
-            self.assertIn('backlog_sweep_start=architect-pm', rec2['bits'])
-            self.assertIn(REPO_B, st['issue_scan_backlog_sweep_exhausted'])
-            self.assertNotIn(REPO, st['issue_scan_backlog_sweep_exhausted'])
-            self.assertEqual(st['issue_scan_backlog_sweep_run']['repo'], REPO)
-
-            # Pass 3 (30 min later): REPO also reports nothing left -> now all repos are exhausted and refills stop.
-            done_a = {
-                'id': 'ma', 'type': 'worker_done',
-                'body': 'Refill: nothing left',
-                'payload': {'dispatchId': 'ctx_a', 'outcome': 'succeeded'},
-            }
-            rec3 = run_wave(
-                {REPO: [], REPO_B: []}, config=cfg, state=st, now=NOW + 3600,
-                messages=[done_a],
-                list_needs_triage=lambda r: dict(triage[r]),
-            )
-            self.assertIn('backlog_sweep_skip_exhausted', rec3['bits'])
-            self.assertEqual(rec3['commands'], [])
-
-            # Pass 4: new needs-triage issue in REPO_B re-arms only REPO_B and starts refill there immediately.
-            triage[REPO_B]['99'] = {'updated_at': '2026-12-30T03:00:00Z', 'labels': ['needs-triage']}
-            rec4 = run_wave(
-                {REPO: [], REPO_B: []}, config=cfg, state=st, now=NOW + 3900,
+                {REPO: [], REPO_B: []}, config=cfg, state=st, now=NOW + 180,
+                admit_fn=lambda h, _c, _w: {'admitted': h == 'host-a', 'occupied': 0, 'cap': 4, 'reason': 'load'},
+                host_maps_repo=lambda _c, h, r: h == 'host-a' and r == REPO_B,
+                messages=[done_b1],
                 reply=lambda _c: fw.BabysitStartResult(0, '', 'ctx_b2'),
                 list_needs_triage=lambda r: dict(triage[r]),
             )
+            self.assertEqual(st['issue_scan_backlog_sweep_exhausted'][REPO_B]['count'], 1)
+            self.assertIn('backlog_sweep_start=architect-pm', rec2['bits'])
+            self.assertEqual(st['issue_scan_backlog_sweep_run']['repo'], REPO_B)
+
+            # Pass 3: REPO_B reports nothing left #2 -> REPO_B enters 1h backoff; coordinator is free -> REPO_A starts!
+            done_b2 = {
+                'id': 'mb2', 'type': 'worker_done', 'body': 'Refill: nothing left',
+                'payload': {'dispatchId': 'ctx_b2', 'outcome': 'succeeded'},
+            }
+            rec3 = run_wave(
+                {REPO: [], REPO_B: []}, config=cfg, state=st, now=NOW + 360,
+                messages=[done_b2],
+                reply=lambda _c: fw.BabysitStartResult(0, '', 'ctx_a1'),
+                list_needs_triage=lambda r: dict(triage[r]),
+            )
+            self.assertEqual(st['issue_scan_backlog_sweep_exhausted'][REPO_B]['count'], 2)
+            self.assertNotIn(REPO, st['issue_scan_backlog_sweep_exhausted'])
+            self.assertIn('backlog_sweep_start=architect-pm', rec3['bits'])
+            self.assertEqual(st['issue_scan_backlog_sweep_run']['repo'], REPO)
+
+            # Pass 4 & 5: REPO_A also reports nothing left twice -> now both repos are in 1h backoff.
+            done_a1 = {
+                'id': 'ma1', 'type': 'worker_done', 'body': 'Refill: nothing left',
+                'payload': {'dispatchId': 'ctx_a1', 'outcome': 'succeeded'},
+            }
+            rec4 = run_wave(
+                {REPO: [], REPO_B: []}, config=cfg, state=st, now=NOW + 540,
+                messages=[done_a1],
+                reply=lambda _c: fw.BabysitStartResult(0, '', 'ctx_a2'),
+                list_needs_triage=lambda r: dict(triage[r]),
+            )
+            self.assertEqual(st['issue_scan_backlog_sweep_exhausted'][REPO]['count'], 1)
             self.assertIn('backlog_sweep_start=architect-pm', rec4['bits'])
+            self.assertEqual(st['issue_scan_backlog_sweep_run']['repo'], REPO)
+
+            done_a2 = {
+                'id': 'ma2', 'type': 'worker_done', 'body': 'Refill: nothing left',
+                'payload': {'dispatchId': 'ctx_a2', 'outcome': 'succeeded'},
+            }
+            rec5 = run_wave(
+                {REPO: [], REPO_B: []}, config=cfg, state=st, now=NOW + 720,
+                messages=[done_a2],
+                list_needs_triage=lambda r: dict(triage[r]),
+            )
+            self.assertEqual(st['issue_scan_backlog_sweep_exhausted'][REPO]['count'], 2)
+            self.assertIn('backlog_sweep_skip_backoff', rec5['bits'])
+            self.assertEqual(rec5['commands'], [])
+
+            # Pass 6: new issue in REPO_B clears only REPO_B's backoff and starts REPO_B (normal timer elapsed).
+            triage[REPO_B]['99'] = {'updated_at': '2026-12-30T03:00:00Z', 'labels': ['needs-triage']}
+            rec6 = run_wave(
+                {REPO: [], REPO_B: []}, config=cfg, state=st, now=NOW + 900,
+                reply=lambda _c: fw.BabysitStartResult(0, '', 'ctx_b3'),
+                list_needs_triage=lambda r: dict(triage[r]),
+            )
+            self.assertNotIn(REPO_B, st.get('issue_scan_backlog_sweep_exhausted') or {})
+            self.assertIn(REPO, st.get('issue_scan_backlog_sweep_exhausted') or {})
+            self.assertIn('backlog_sweep_start=architect-pm', rec6['bits'])
             self.assertEqual(st['issue_scan_backlog_sweep_run']['repo'], REPO_B)
 
     def test_failed_stopped_or_unclear_refill_never_counts_as_nothing_left(self):
@@ -1117,6 +1149,298 @@ class DotfilesFirstCooldownExemption(unittest.TestCase):
                 refused = self._refuse([self.READY_ONE, self.READY_TWO], st)
                 self.assertNotEqual(refused.returncode, 0)
                 self.assertIn('dotfiles issue #2 is ready and not started', refused.stderr)
+
+
+class RefillNothingLeftBackoffAndNotice(unittest.TestCase):
+    """#3489: per-repo nothing-left count, 1h backoff, HIGH urgent notice, wake triggers, and negative paths."""
+
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+        fw.end_pass_clock()
+
+    @staticmethod
+    def _open_issue(number, labels, body='', updated_at='2027-01-01T00:00:00Z'):
+        return {
+            'number': number,
+            'title': 'Issue #%d' % number,
+            'body': body,
+            'updatedAt': updated_at,
+            'labels': [{'name': lbl} for lbl in labels],
+        }
+
+    @staticmethod
+    def _done(dispatch_id, body='Refill: nothing left', outcome='succeeded', msg_id='m1'):
+        return {
+            'id': msg_id,
+            'type': 'worker_done',
+            'body': body,
+            'payload': {'dispatchId': dispatch_id, 'outcome': outcome},
+        }
+
+    @staticmethod
+    def _high_refill_notices(rec):
+        return [n for n in rec['notices'] if n.startswith('HIGH refill-nothing-left:')]
+
+    def test_two_nothing_left_reports_with_own_edits_trigger_backoff_and_hourly_high_notice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'app'
+            root.mkdir()
+            cfg = fleet_config(repos=(REPO,), repo_roots={REPO: str(root)})
+            open_rows = [
+                self._open_issue(10, ('owner', 'P1'), 'Decide billing plan.'),
+                self._open_issue(11, ('owner', 'P0'), 'Waiting on: Apple App Review since 2026-12-01'),
+                self._open_issue(12, ('blocked', 'P0'), 'Blocked by: #99'),
+                self._open_issue(13, ('needs-triage', 'P2'), 'Check cache.'),
+            ]
+            open_prs = [{'number': 501, 'state': 'OPEN', 'isDraft': False, 'headRefName': 'feat-a', 'headRefOid': 'aaa', 'comments': [{'body': 'Checks: PASS head=aaa'}]}]
+            st = {}
+
+            with patch.object(fw, 'fetch_refill_backlog', side_effect=AssertionError('must not make extra gh call')):
+                # Start refill #1.
+                rec1 = run_wave(
+                    {REPO: []}, config=cfg, state=st, now=NOW,
+                    reply=lambda _c: fw.BabysitStartResult(0, '', 'ctx_1'),
+                    list_open=lambda _r: list(open_rows),
+                    pr_fetch=lambda _r: list(open_prs),
+                )
+                self.assertIn('backlog_sweep_start=architect-pm', rec1['bits'])
+
+                # Refill #1 comments on and relabels already-open #13 before reporting nothing left.
+                open_rows[3] = self._open_issue(13, ('blocked', 'P2'), 'Blocked by: #99', updated_at='2027-01-01T00:05:00Z')
+                rec2 = run_wave(
+                    {REPO: []}, config=cfg, state=st, now=NOW + 180,
+                    messages=[self._done('ctx_1', msg_id='m1')],
+                    reply=lambda _c: fw.BabysitStartResult(0, '', 'ctx_2'),
+                    list_open=lambda _r: list(open_rows),
+                    pr_fetch=lambda _r: list(open_prs),
+                )
+                # Count increments to 1 despite refill's own comment/label edit; no HIGH notice on count=1; refill #2 starts.
+                self.assertEqual(st['issue_scan_backlog_sweep_exhausted'][REPO]['count'], 1)
+                self.assertEqual(self._high_refill_notices(rec2), [])
+                self.assertIn('backlog_sweep_start=architect-pm', rec2['bits'])
+
+                # Refill #2 also edits #10 timestamp before reporting nothing left -> count hits 2 -> immediate HIGH + 1h backoff.
+                open_rows[0] = self._open_issue(10, ('owner', 'P1'), 'Decide billing plan.', updated_at='2027-01-01T00:10:00Z')
+                rec3 = run_wave(
+                    {REPO: []}, config=cfg, state=st, now=NOW + 240,
+                    messages=[self._done('ctx_2', msg_id='m2')],
+                    list_open=lambda _r: list(open_rows),
+                    pr_fetch=lambda _r: list(open_prs),
+                )
+                self.assertEqual(st['issue_scan_backlog_sweep_exhausted'][REPO]['count'], 2)
+                self.assertIn('backlog_sweep_skip_backoff', rec3['bits'])
+                self.assertEqual(rec3['commands'], [])
+                high3 = self._high_refill_notices(rec3)
+                self.assertEqual(len(high3), 1, rec3['notices'])
+                self.assertIn(REPO, high3[0])
+                self.assertIn('ready_supply=0', high3[0])
+                self.assertIn('floor=12', high3[0])
+                self.assertIn('2 times in a row', high3[0])
+                self.assertIn('owner to ask (#10): gh issue list --repo acme/app --state open --label owner', high3[0])
+                self.assertNotIn('#11', high3[0])
+                self.assertIn('blocked (#12, #13): gh issue list --repo acme/app --state open --label blocked', high3[0])
+
+                # 30 minutes later: still in 1h backoff and no second HIGH notice.
+                rec4 = run_wave(
+                    {REPO: []}, config=cfg, state=st, now=NOW + 180 + 1800,
+                    list_open=lambda _r: list(open_rows),
+                    pr_fetch=lambda _r: list(open_prs),
+                )
+                self.assertIn('backlog_sweep_skip_backoff', rec4['bits'])
+                self.assertEqual(rec4['commands'], [])
+                self.assertEqual(self._high_refill_notices(rec4), [])
+
+                # 59m59s after Refill #2 start: still backed off.
+                rec5 = run_wave(
+                    {REPO: []}, config=cfg, state=st, now=NOW + 180 + 3599,
+                    list_open=lambda _r: list(open_rows),
+                    pr_fetch=lambda _r: list(open_prs),
+                )
+                self.assertIn('backlog_sweep_skip_backoff', rec5['bits'])
+                self.assertEqual(rec5['commands'], [])
+
+                # At 1h after Refill #2 start (NOW + 180 + 3600): refill #3 can start; HIGH notice still waits until 1h after alert.
+                rec6 = run_wave(
+                    {REPO: []}, config=cfg, state=st, now=NOW + 180 + 3600,
+                    reply=lambda _c: fw.BabysitStartResult(0, '', 'ctx_3'),
+                    list_open=lambda _r: list(open_rows),
+                    pr_fetch=lambda _r: list(open_prs),
+                )
+                self.assertIn('backlog_sweep_start=architect-pm', rec6['bits'])
+                self.assertEqual(self._high_refill_notices(rec6), [])
+
+                # At 1h after first HIGH notice (NOW + 240 + 3600) with refill #3 also reporting nothing left: count=3 and hourly HIGH fires.
+                rec7 = run_wave(
+                    {REPO: []}, config=cfg, state=st, now=NOW + 240 + 3600,
+                    messages=[self._done('ctx_3', msg_id='m3')],
+                    list_open=lambda _r: list(open_rows),
+                    pr_fetch=lambda _r: list(open_prs),
+                )
+                self.assertEqual(st['issue_scan_backlog_sweep_exhausted'][REPO]['count'], 3)
+                high7 = self._high_refill_notices(rec7)
+                self.assertEqual(len(high7), 1, rec7['notices'])
+                self.assertIn('3 times in a row', high7[0])
+                self.assertIn('backlog_sweep_skip_backoff', rec7['bits'])
+
+    def test_wake_triggers_clear_count_and_backoff_but_keep_normal_timer(self):
+        cases = ('pr_closed', 'open_issue_closed', 'new_issue', 'spec_changed')
+        for trigger in cases:
+            with self.subTest(trigger=trigger):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp) / 'app'
+                    spec_dir = root / 'docs' / 'intent' / 'feat-a'
+                    spec_dir.mkdir(parents=True)
+                    spec_file = spec_dir / 'spec.md'
+                    spec_file.write_text('Status: Proposed\n', encoding='utf-8')
+                    cfg = fleet_config(repos=(REPO,), repo_roots={REPO: str(root)})
+                    open_rows = [
+                        self._open_issue(10, ('status:進行中', 'P1'), 'In flight.'),
+                        self._open_issue(20, ('blocked', 'P1'), 'Blocked by: #10'),
+                    ]
+                    open_prs = [{'number': 501, 'state': 'OPEN', 'isDraft': False, 'headRefName': 'feat-a', 'headRefOid': 'aaa', 'comments': [{'body': 'Checks: PASS head=aaa'}]}]
+                    # Seed state after Refill #2 started at NOW and finished at NOW+30 with count=2.
+                    snap = fw.capture_refill_inputs_snapshot(
+                        cfg, [REPO], open_rows_by_repo={REPO: open_rows}, prs_by_repo={REPO: open_prs},
+                    )
+                    st = {
+                        'issue_scan_backlog_sweep_at': NOW,
+                        'issue_scan_backlog_sweep_repo_at': {REPO: NOW},
+                        'issue_scan_backlog_sweep_finished_repo_at': {REPO: NOW},
+                        'issue_scan_backlog_sweep_exhausted': {
+                            REPO: {'count': 2, 'at': NOW + 30, 'dispatch_id': 'ctx_2', 'snapshot': snap, 'alerted_at': NOW + 30},
+                        },
+                    }
+
+                    if trigger == 'pr_closed':
+                        open_prs = []
+                    elif trigger == 'open_issue_closed':
+                        open_rows = [open_rows[1]]  # status:進行中 issue #10 closed
+                    elif trigger == 'new_issue':
+                        open_rows = open_rows + [self._open_issue(30, ('needs-triage', 'P1'), 'New ticket.')]
+                    elif trigger == 'spec_changed':
+                        spec_file.write_text('Status: Accepted\n', encoding='utf-8')
+
+                    # At NOW + 60 (< 120s normal under-floor timer): count & backoff clear, but refill still waits for normal timer!
+                    rec_early = run_wave(
+                        {REPO: []}, config=cfg, state=st, now=NOW + 60,
+                        list_open=lambda _r: list(open_rows),
+                        pr_fetch=lambda _r: list(open_prs),
+                    )
+                    self.assertNotIn('issue_scan_backlog_sweep_exhausted', st, trigger)
+                    self.assertIn('backlog_sweep_skip_recent', rec_early['bits'], trigger)
+                    self.assertEqual(rec_early['commands'], [], trigger)
+                    self.assertEqual(self._high_refill_notices(rec_early), [], trigger)
+
+                    # At NOW + 120 (normal timer elapsed): refill starts!
+                    rec_due = run_wave(
+                        {REPO: []}, config=cfg, state=st, now=NOW + 120,
+                        reply=lambda _c: fw.BabysitStartResult(0, '', 'ctx_wake'),
+                        list_open=lambda _r: list(open_rows),
+                        pr_fetch=lambda _r: list(open_prs),
+                    )
+                    self.assertIn('backlog_sweep_start=architect-pm', rec_due['bits'], trigger)
+
+    def test_negative_paths_failed_report_above_floor_already_open_edit_and_list_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'app'
+            root.mkdir()
+            cfg = fleet_config(repos=(REPO,), repo_roots={REPO: str(root)})
+            open_rows = [
+                self._open_issue(10, ('owner', 'P1'), 'Waiting on: vendor@example.com'),
+                self._open_issue(20, ('blocked', 'P1'), 'Blocked by: #99'),
+            ]
+            open_prs = [{'number': 600, 'state': 'OPEN', 'isDraft': False, 'headRefName': 'b', 'headRefOid': 'bbb', 'comments': [{'body': 'Checks: PASS head=bbb'}]}]
+            snap = fw.capture_refill_inputs_snapshot(
+                cfg, [REPO], open_rows_by_repo={REPO: open_rows}, prs_by_repo={REPO: open_prs},
+            )
+
+            # 1) Failed, stopped, or unreadable report when count=1 never increments to 2 and sends no HIGH notice.
+            for label, outcome, body in (
+                ('failed', 'failed', 'Refill: nothing left'),
+                ('stopped', 'stopped', 'Refill: nothing left'),
+                ('truncated_unread', 'succeeded', 'Checking...' + fw._TRUNCATED_SUFFIX),
+                ('no_messages', 'succeeded', None),
+            ):
+                with self.subTest(bad_report=label):
+                    st = {
+                        'issue_scan_backlog_sweep_at': NOW,
+                        'issue_scan_backlog_sweep_repo_at': {REPO: NOW},
+                        'issue_scan_backlog_sweep_runs': {REPO: {'dispatch_id': 'ctx_bad', 'started_at': NOW, 'repo': REPO}},
+                        'issue_scan_backlog_sweep_exhausted': {
+                            REPO: {'count': 1, 'at': NOW - 300, 'dispatch_id': 'ctx_1', 'snapshot': snap},
+                        },
+                    }
+                    worker = {'dispatchId': 'ctx_bad', 'state': outcome, 'terminalState': 'released', '_task_title': '#0|architect-pm'}
+                    msgs = [] if body is None else [self._done('ctx_bad', body=body, outcome=outcome)]
+                    rec = run_wave(
+                        {REPO: []}, config=cfg, state=st, now=NOW + 60,
+                        workers=[worker], messages=msgs,
+                        list_open=lambda _r: list(open_rows),
+                        pr_fetch=lambda _r: list(open_prs),
+                    )
+                    self.assertEqual(st['issue_scan_backlog_sweep_exhausted'][REPO]['count'], 1, label)
+                    self.assertEqual(self._high_refill_notices(rec), [], label)
+
+            # 2) At or above the floor: count=2 emits no HIGH notice.
+            st_above = {
+                'issue_scan_backlog_sweep_at': NOW,
+                'issue_scan_backlog_sweep_repo_at': {REPO: NOW},
+                'issue_scan_backlog_sweep_exhausted': {
+                    REPO: {'count': 2, 'at': NOW, 'dispatch_id': 'ctx_2', 'snapshot': snap},
+                },
+            }
+            ready_12 = [make_issue(100 + i, 'src/f_%d.sh' % i) for i in range(12)]
+            open_12 = list(open_rows) + ready_12
+            st_above['issue_scan_backlog_sweep_exhausted'][REPO]['snapshot'] = fw.capture_refill_inputs_snapshot(
+                cfg, [REPO], open_rows_by_repo={REPO: open_12}, prs_by_repo={REPO: open_prs},
+            )
+            rec_above = run_wave(
+                {REPO: ready_12}, config=cfg, state=st_above, now=NOW + 60,
+                list_open=lambda _r: list(open_12),
+                pr_fetch=lambda _r: list(open_prs),
+            )
+            self.assertEqual(self._high_refill_notices(rec_above), [], rec_above['notices'])
+            self.assertEqual(st_above['issue_scan_backlog_sweep_exhausted'][REPO]['count'], 2)
+
+            # 3) Comment or label change on already-open issue does not clear count or backoff.
+            st_edit = {
+                'issue_scan_backlog_sweep_at': NOW,
+                'issue_scan_backlog_sweep_repo_at': {REPO: NOW},
+                'issue_scan_backlog_sweep_exhausted': {
+                    REPO: {'count': 2, 'at': NOW, 'dispatch_id': 'ctx_2', 'snapshot': snap, 'alerted_at': NOW},
+                },
+            }
+            edited_rows = [
+                self._open_issue(10, ('owner', 'P0'), 'Waiting on: vendor@example.com\nAdded comment.', updated_at='2027-01-01T01:00:00Z'),
+                self._open_issue(20, ('needs-triage', 'P1'), 'Relabeled by refill.', updated_at='2027-01-01T01:00:00Z'),
+            ]
+            rec_edit = run_wave(
+                {REPO: []}, config=cfg, state=st_edit, now=NOW + 600,
+                list_open=lambda _r: list(edited_rows),
+                pr_fetch=lambda _r: list(open_prs),
+            )
+            self.assertEqual(st_edit['issue_scan_backlog_sweep_exhausted'][REPO]['count'], 2)
+            self.assertIn('backlog_sweep_skip_backoff', rec_edit['bits'])
+
+            # 4) Failed open issue list, failed ready issue list, or failed PR list keeps count and backoff as they were.
+            for fail_kind in ('list_open_failed', 'list_issues_failed', 'pr_list_failed'):
+                with self.subTest(fail_kind=fail_kind):
+                    st_fail = {
+                        'issue_scan_backlog_sweep_at': NOW,
+                        'issue_scan_backlog_sweep_repo_at': {REPO: NOW},
+                        'issue_scan_backlog_sweep_exhausted': {
+                            REPO: {'count': 2, 'at': NOW, 'dispatch_id': 'ctx_2', 'snapshot': snap, 'alerted_at': NOW},
+                        },
+                    }
+                    with patch.object(fw, 'fetch_refill_backlog', side_effect=AssertionError('must not make extra gh call')):
+                        rec_fail = run_wave(
+                            {REPO: None if fail_kind == 'list_issues_failed' else []},
+                            config=cfg, state=st_fail, now=NOW + 600,
+                            list_open=(lambda _r: None) if fail_kind == 'list_open_failed' else (lambda _r: []),
+                            pr_fetch=(lambda _r: None) if fail_kind == 'pr_list_failed' else (lambda _r: []),
+                        )
+                    self.assertEqual(st_fail['issue_scan_backlog_sweep_exhausted'][REPO]['count'], 2, fail_kind)
+                    self.assertEqual(rec_fail['commands'], [], fail_kind)
 
 
 if __name__ == '__main__':
