@@ -14564,12 +14564,24 @@ def classify_open_pr_pileup_stage(
     return 'needs-verifier'
 
 
+def _open_pr_hold_labels(config):
+    """Configured (needs-elon, needs-redesign) hold label names from worker_stall (#3490)."""
+    stall = config.get('worker_stall') if isinstance(config, dict) else None
+    if not isinstance(stall, dict):
+        stall = {}
+    return (
+        stall.get('needs_elon_label') or 'needs-elon',
+        stall.get('needs_redesign_label') or 'needs-redesign',
+    )
+
+
 def evaluate_open_pr_pileup(
     listed, config, now, *, workers=None, state=None, workflow_watch_prior=None,
     merged_prs=(), owner_check=None, issue_fetch=None, labels_of=None, issue_of=None,
 ):
-    """Evaluate active open non-draft, non-owner-only PRs against open_pr_ceiling and open_pr_age_sla_min (#3459).
+    """Evaluate active open non-draft, non-hold, non-owner-only PRs against open_pr_ceiling and open_pr_age_sla_min (#3459, #3490).
 
+    Skips closed, draft, `needs-redesign`/`needs-elon` (or configured names), and owner-only PRs.
     Returns None when disabled or when any repo's PR list or owner-only check is unreadable (fail safe)."""
     ceiling = open_pr_ceiling(config)
     sla_min = open_pr_age_sla_min(config)
@@ -14579,6 +14591,7 @@ def evaluate_open_pr_pileup(
         return None
     if any(not isinstance(prs, list) for prs in listed.values()):
         return None
+    needs_elon, needs_redesign = _open_pr_hold_labels(config)
     merged = set(merged_prs or ())
     active_items = []
     for repo in sorted(listed):
@@ -14591,6 +14604,8 @@ def evaluate_open_pr_pileup(
             if state_str != 'OPEN' or pr_row.get('mergedAt') or pr_row.get('closedAt'):
                 continue
             if pr_row.get('isDraft'):
+                continue
+            if pr_has_label(pr_row, needs_elon) or pr_has_label(pr_row, needs_redesign):
                 continue
             pr_num = pr_row.get('number')
             if (repo, pr_num) in merged:
@@ -14659,11 +14674,12 @@ def open_pr_pileup_pauses_builders(pileup):
 
 
 def count_open_non_draft_prs(repo, prs, config=None, *, merged_prs=(), owner_check=None):
-    """Count open non-draft, non-owner-only PRs for one repo (#3501).
+    """Count open non-draft, non-hold, non-owner-only PRs for one repo (#3501, #3490).
 
     Returns None when prs is not a list or owner-only check errors (fail safe)."""
     if not isinstance(prs, list):
         return None
+    needs_elon, needs_redesign = _open_pr_hold_labels(config)
     merged = set(merged_prs or ())
     root = _issue_scan_repo_root(config, repo) if isinstance(config, dict) else None
     repo_root = root if root and os.path.isdir(root) else None
@@ -14675,6 +14691,8 @@ def count_open_non_draft_prs(repo, prs, config=None, *, merged_prs=(), owner_che
         if state_str != 'OPEN' or pr_row.get('mergedAt') or pr_row.get('closedAt'):
             continue
         if pr_row.get('isDraft'):
+            continue
+        if pr_has_label(pr_row, needs_elon) or pr_has_label(pr_row, needs_redesign):
             continue
         if (repo, pr_row.get('number')) in merged:
             continue
@@ -19321,8 +19339,7 @@ def pr_drain_deferred_from_logs(log_bits):
 def count_open_prs_awaiting_close(listed, config, workflow_watch_prior=None, merged_prs=(), owner_check=None):
     """Count open non-draft, non-hold, non-owner-only PRs that are ready-to-verify or ready-to-merge (#3458)."""
     merged = set(merged_prs or ())
-    needs_elon = (config.get('worker_stall') or {}).get('needs_elon_label', 'needs-elon')
-    needs_redesign = (config.get('worker_stall') or {}).get('needs_redesign_label', 'needs-redesign')
+    needs_elon, needs_redesign = _open_pr_hold_labels(config)
     check_owner = owner_check or pr_owner_only_reason
     total = 0
     for repo, prs in (listed or {}).items():
