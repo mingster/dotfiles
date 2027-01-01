@@ -318,6 +318,12 @@ def _guard_missing_kickoff(title_of):
 
 class Urgent(str):
     """A notice that skips the digest wait. alerts() returns this type, so routing never reads the text."""
+    key = None
+
+    def __new__(cls, text, key=None):
+        obj = str.__new__(cls, text)
+        obj.key = key
+        return obj
 
 
 class Relisted(str):
@@ -8971,7 +8977,7 @@ def unlabeled_issues_notices(config, state, now, list_open=None, log_bits=None):
     return notices
 
 
-OWNER_GRILL_COOLDOWN_SECONDS = 4 * 60 * 60
+OWNER_GRILL_COOLDOWN_SECONDS = 15 * 60
 UX_SALES_UNBLOCK_COOLDOWN_SECONDS = 4 * 60 * 60
 UX_SALES_COMMENT_FETCH_LIMIT = 20
 
@@ -9148,7 +9154,7 @@ def _clear_reminded_repo(state, key, repo):
 def backlog_unblock_notices(
     config, state, now, ready_count, open_rows_by_repo, fetch_comments=None, log_bits=None,
 ):
-    """Emit grill-owner-needed and unblock-ux-sales digest notices when ready_supply < ready_floor (#3425)."""
+    """Emit HIGH grill-owner-needed and unblock-ux-sales notices when ready_supply < ready_floor (#3425, #3478)."""
     floor = ready_floor(config)
     if ready_count is None or floor is None or floor <= 0 or ready_count >= floor:
         return []
@@ -9169,11 +9175,12 @@ def backlog_unblock_notices(
             ):
                 state.setdefault('owner_grill_reminded', {})[repo] = {'at': now, 'issues': owner_ids}
                 line = (
-                    'grill-owner-needed: %s has %d open owner issue(s) (%s) '
-                    'while ready_supply=%d < floor=%d; batch-grill the owner on highest-unblock issues now'
+                    'HIGH grill-owner-needed: %s has %d open owner issue(s) (%s) '
+                    'while ready_supply=%d < floor=%d; ask the owner now and apply the '
+                    '5-minute Autopilot default if unanswered'
                     % (repo, len(owner_rows), _format_issue_ids(owner_rows), ready_count, floor)
                 )
-                notices.append(Relisted(line, 'grill_owner|%s' % repo))
+                notices.append(Urgent(line, 'grill_owner|%s' % repo))
                 if log_bits is not None:
                     log_bits.append('grill_owner_needed=%s:%d' % (repo, len(owner_rows)))
         else:
@@ -14223,9 +14230,13 @@ def evaluate_open_pr_pileup(
     ceiling_breached = bool(ceiling and ceiling > 0 and open_count > ceiling)
     sla_breached = overdue_count > 0
     breached = ceiling_breached or sla_breached
+    at_or_over_ceiling = bool(ceiling and ceiling > 0 and open_count >= ceiling)
+    stuck_overdue = any(it['stage'] != 'verifying' for it in overdue_items)
+    pause_builders = bool(breached and (ceiling_breached or at_or_over_ceiling or stuck_overdue))
     reported_items = active_items if ceiling_breached else overdue_items
     return {
         'breached': breached,
+        'pause_builders': pause_builders,
         'ceiling_breached': ceiling_breached,
         'sla_breached': sla_breached,
         'open_count': open_count,
@@ -14237,8 +14248,24 @@ def evaluate_open_pr_pileup(
     }
 
 
+def open_pr_pileup_pauses_builders(pileup):
+    """True when an open_pr_pileup breach should pause net-new non-P0 builders (#3478).
+
+    Does not pause when open < open_pr_ceiling and every overdue PR is already actively verifying."""
+    if not isinstance(pileup, dict) or not pileup.get('breached'):
+        return False
+    if 'pause_builders' in pileup:
+        return bool(pileup['pause_builders'])
+    ceiling = pileup.get('ceiling') or 0
+    open_count = int(pileup.get('open_count') or 0)
+    if pileup.get('ceiling_breached') or (ceiling > 0 and open_count >= ceiling):
+        return True
+    overdue = [it for it in (pileup.get('items') or ()) if isinstance(it, dict) and it.get('overdue')]
+    return any(it.get('stage') != 'verifying' for it in overdue)
+
+
 def format_open_pr_pileup_line(pileup):
-    """Format the shared `open_pr_pileup:` line for fleet-watch and elon-tick (#3459)."""
+    """Format the shared `open_pr_pileup:` line for fleet-watch and elon-tick (#3459, #3478)."""
     if not pileup or not pileup.get('breached'):
         return None
     sla = pileup['sla_min'] if pileup['sla_min'] > 0 else OPEN_PR_AGE_SLA_MIN
@@ -14251,10 +14278,13 @@ def format_open_pr_pileup_line(pileup):
         )
         for item in pileup['reported_items']
     )
+    if open_pr_pileup_pauses_builders(pileup):
+        action = 'drain open PRs before starting new builders (elon-dispatch.md, Open-PR ceiling)'
+    else:
+        action = 'all overdue PRs are actively verifying under ceiling (builders not paused)'
     return (
-        'open_pr_pileup: open=%d ceiling=%d overdue_%dm=%d (%s); '
-        'drain open PRs before starting new builders (elon-dispatch.md, Open-PR ceiling)'
-        % (pileup['open_count'], pileup['ceiling'], sla, pileup['overdue_count'], details)
+        'open_pr_pileup: open=%d ceiling=%d overdue_%dm=%d (%s); %s'
+        % (pileup['open_count'], pileup['ceiling'], sla, pileup['overdue_count'], details, action)
     )
 
 
@@ -20322,13 +20352,15 @@ def exempt_dotfiles_issue(state, now, repo, number, persist_state=None):
         persist_state()
 
 
-def defer_issue(state, now, repo, number, reason, deferred, notices, log_bits, persist_state=None):
-    """Record that a ready issue was not started this pass (#1778, #3340).
+def defer_issue(
+    state, now, repo, number, reason, deferred, notices, log_bits, persist_state=None, immediate_notice=None,
+):
+    """Record that a ready issue was not started this pass (#1778, #3340, #3478).
 
-    Counts consecutive passes with the same reason and escalates to elon on the third.
-    overlap_held is a log metric only and never escalates to the coordinator. A dotfiles
-    issue is also written to state['dotfiles_deferred'], which worker-startup reads so that a
-    dotfiles issue that cannot start does not hold back other repos."""
+    Counts consecutive passes with the same reason and escalates to elon on the third, or on the
+    first pass when immediate_notice is supplied. overlap_held is a log metric only and never escalates
+    to the coordinator. A dotfiles issue is also written to state['dotfiles_deferred'], which
+    worker-startup reads so that a dotfiles issue that cannot start does not hold back other repos."""
     reason = skip_reason_text(reason)
     if reason != 'overlap_held':
         deferred.append(reason)
@@ -20346,7 +20378,10 @@ def defer_issue(state, now, repo, number, reason, deferred, notices, log_bits, p
     else:
         entry = repo_book[str(number)] = {'reason': reason, 'passes': 1, 'at': now}
     # Waiting at max_workers, target_workers, or overlap_held is normal queueing, not a stuck start, so it never escalates (#1957, #2454, #3340).
-    if entry['passes'] >= ISSUE_DEFER_ESCALATE_PASSES and not entry.get('notified') and reason not in (MAX_WORKERS_REASON, 'target_workers', 'overlap_held'):
+    if immediate_notice and not entry.get('notified'):
+        entry['notified'] = True
+        notices.append(Urgent(immediate_notice))
+    elif entry['passes'] >= ISSUE_DEFER_ESCALATE_PASSES and not entry.get('notified') and reason not in (MAX_WORKERS_REASON, 'target_workers', 'overlap_held'):
         entry['notified'] = True
         notices.append(Urgent('%s #%d deferred %d passes in a row (%s): elon resolves it this wake' % (
             repo, number, entry['passes'], reason)))
@@ -23877,7 +23912,7 @@ def _issue_scan_pass(
         pr_drain_bp_reason = pr_drain_deferred_from_logs(prior_pr_log_bits)
     if not pr_drain_bp_reason:
         pr_drain_bp_reason = pr_drain_deferred_from_logs(log_bits)
-    if not pr_drain_bp_reason and open_pr_pileup and open_pr_pileup['breached']:
+    if not pr_drain_bp_reason and open_pr_pileup and open_pr_pileup_pauses_builders(open_pr_pileup):
         pr_drain_bp_reason = 'open_pr_pileup:%d:%d' % (
             open_pr_pileup['open_count'], open_pr_pileup['overdue_count'],
         )
@@ -23989,11 +24024,15 @@ def _issue_scan_pass(
         return notices, log_bits
 
     if pr_drain_bp_reason:
-        # Hold net-new builders so seats and pass budget drain open PRs first (#3458); fix-rounds for open PRs still run.
+        # Hold net-new builders so seats and pass budget drain open PRs first (#3458);
+        # fix-rounds for open PRs, P0 issues, and main-red/red-gate CI fixes still run (#3478).
         held_new = []
         kept_fix = []
         for cand_repo, cand_row in candidates:
-            if (cand_repo, cand_row['number']) in fix_round_prs:
+            is_urgent_fix = _issue_is_p0(cand_row) or str(cand_row.get('title') or '').startswith(
+                (MAIN_RED_TITLE_PREFIX, RED_GATE_TITLE_PREFIX)
+            )
+            if (cand_repo, cand_row['number']) in fix_round_prs or is_urgent_fix:
                 kept_fix.append((cand_repo, cand_row))
             else:
                 held_new.append((cand_repo, cand_row))
@@ -24677,9 +24716,18 @@ def _issue_scan_pass(
                     if relabeled:
                         notices.append('brief-lint demoted %s #%d to needs-triage: %s' % (repo, row['number'], reason_text))
                 else:
-                    # The body is clean, so the failing brief came from an Acceptance comment: that comment needs the fix.
-                    defer_issue(state, now, repo, row['number'], 'brief_lint: start brief missing %s' % ' and '.join(missing),
-                                deferred, notices, log_bits, persist_state)
+                    # The body is clean, so the failing brief came from an Acceptance comment: escalate HIGH on pass 1 (#3478).
+                    reason_text = 'brief_lint: start brief missing %s' % ' and '.join(missing)
+                    high_notice = (
+                        'HIGH %s #%d deferred (%s): issue body passed brief-lint, '
+                        'but a newer Acceptance comment failed; fix the comment now'
+                        % (repo, row['number'], reason_text)
+                    )
+                    defer_issue(
+                        state, now, repo, row['number'], reason_text,
+                        deferred, notices, log_bits, persist_state,
+                        immediate_notice=high_notice,
+                    )
                 continue
             if attempts or waiting:
                 seen_gate = len(USAGE_GATE_REFUSALS)

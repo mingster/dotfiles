@@ -86,41 +86,42 @@ class OwnerGrillTrigger(unittest.TestCase):
         owner_101 = make_open(101, ('owner', 'P1'), 'Need owner decision on billing.')
         owner_102 = make_open(102, ('owner', 'P0'), 'Need owner decision on pricing.')
 
-        # Pass 1: ready_supply=4 < floor=12 -> emits grill-owner-needed with P0 first.
+        # Pass 1: ready_supply=4 < floor=12 -> emits HIGH Urgent grill-owner-needed with P0 first.
         n1, b1 = run_scan(ready_rows, [owner_101, owner_102], state, now=NOW)
-        grill1 = notices_with_prefix(n1, 'grill-owner-needed:')
+        grill1 = notices_with_prefix(n1, 'HIGH grill-owner-needed:')
         self.assertEqual(len(grill1), 1, n1)
         self.assertEqual(
             grill1[0],
-            'grill-owner-needed: acme/app has 2 open owner issue(s) (#102, #101) '
-            'while ready_supply=4 < floor=12; batch-grill the owner on highest-unblock issues now',
+            'HIGH grill-owner-needed: acme/app has 2 open owner issue(s) (#102, #101) '
+            'while ready_supply=4 < floor=12; ask the owner now and apply the '
+            '5-minute Autopilot default if unanswered',
         )
         self.assertIn('grill_owner_needed=acme/app:2', b1)
         self.assertEqual(state['owner_grill_reminded'][REPO]['issues'], [101, 102])
 
-        # Pass 2: 30 min later, same owner issue set -> deduped.
-        n2, b2 = run_scan(ready_rows, [owner_101, owner_102], state, now=NOW + 1800)
-        self.assertEqual(notices_with_prefix(n2, 'grill-owner-needed:'), [], n2)
+        # Pass 2: 10 min later (< 15m cooldown), same owner issue set -> deduped.
+        n2, b2 = run_scan(ready_rows, [owner_101, owner_102], state, now=NOW + 600)
+        self.assertEqual(notices_with_prefix(n2, 'HIGH grill-owner-needed:'), [], n2)
         self.assertNotIn('grill_owner_needed=acme/app:2', b2)
 
-        # Pass 3: 1 hour later, a new owner issue #103 appears -> re-triggers immediately.
+        # Pass 3: 12 min later, a new owner issue #103 appears -> re-triggers immediately.
         owner_103 = make_open(103, ('owner', 'P2'), 'Need owner scope decision.')
-        n3, b3 = run_scan(ready_rows, [owner_101, owner_102, owner_103], state, now=NOW + 3600)
-        grill3 = notices_with_prefix(n3, 'grill-owner-needed:')
+        n3, b3 = run_scan(ready_rows, [owner_101, owner_102, owner_103], state, now=NOW + 720)
+        grill3 = notices_with_prefix(n3, 'HIGH grill-owner-needed:')
         self.assertEqual(len(grill3), 1, n3)
         self.assertIn('3 open owner issue(s) (#102, #101, #103)', grill3[0])
         self.assertEqual(state['owner_grill_reminded'][REPO]['issues'], [101, 102, 103])
 
-        # Pass 4: 4 hours after Pass 3 with unchanged set -> cooldown expired, re-triggers.
+        # Pass 4: 15 minutes after Pass 3 with unchanged set -> cooldown expired, re-triggers.
         n4, _b4 = run_scan(
             ready_rows, [owner_101, owner_102, owner_103], state,
-            now=NOW + 3600 + fw.OWNER_GRILL_COOLDOWN_SECONDS,
+            now=NOW + 720 + fw.OWNER_GRILL_COOLDOWN_SECONDS,
         )
-        self.assertEqual(len(notices_with_prefix(n4, 'grill-owner-needed:')), 1, n4)
+        self.assertEqual(len(notices_with_prefix(n4, 'HIGH grill-owner-needed:')), 1, n4)
 
         # Pass 5: owner issues cleared -> reminder state cleaned up.
-        n5, _b5 = run_scan(ready_rows, [], state, now=NOW + 3600 + fw.OWNER_GRILL_COOLDOWN_SECONDS + 300)
-        self.assertEqual(notices_with_prefix(n5, 'grill-owner-needed:'), [], n5)
+        n5, _b5 = run_scan(ready_rows, [], state, now=NOW + 720 + fw.OWNER_GRILL_COOLDOWN_SECONDS + 300)
+        self.assertEqual(notices_with_prefix(n5, 'HIGH grill-owner-needed:'), [], n5)
         self.assertNotIn(REPO, state.get('owner_grill_reminded') or {})
 
 
@@ -240,7 +241,7 @@ class NegativePaths(unittest.TestCase):
             make_open(402, ('needs-triage', 'role:ux', 'P1'), 'UX reviewed: pending'),
         ]
         notices, bits = run_scan(ready_rows, open_rows, state, now=NOW, floor=12)
-        self.assertEqual(notices_with_prefix(notices, 'grill-owner-needed:'), [], notices)
+        self.assertEqual([n for n in notices if 'grill-owner-needed:' in str(n)], [], notices)
         self.assertEqual(notices_with_prefix(notices, 'unblock-ux-sales:'), [], notices)
         self.assertNotIn('owner_grill_reminded', state)
         self.assertNotIn('ux_sales_unblock_reminded', state)
@@ -254,7 +255,7 @@ class NegativePaths(unittest.TestCase):
             make_open(502, ('blocked', 'P1'), 'Blocked by: #999'),
         ]
         notices, _bits = run_scan(ready_rows, open_rows, state, now=NOW, floor=12)
-        self.assertEqual(notices_with_prefix(notices, 'grill-owner-needed:'), [], notices)
+        self.assertEqual([n for n in notices if 'grill-owner-needed:' in str(n)], [], notices)
         self.assertEqual(notices_with_prefix(notices, 'unblock-ux-sales:'), [], notices)
 
     def test_finished_review_notes_and_qa_table_rows_emit_no_unblock_notice(self):
@@ -299,11 +300,11 @@ class NegativePaths(unittest.TestCase):
         owner_row = make_open(601, ('owner', 'P0'), 'Need owner.')
         ux_row = make_open(602, ('needs-triage', 'role:ux', 'P1'), 'Pending mockup.')
         n_off, _ = run_scan([make_ready(1)], [owner_row, ux_row], {'issue_scan_backlog_sweep_at': NOW}, floor=0)
-        self.assertEqual(notices_with_prefix(n_off, 'grill-owner-needed:'), [])
+        self.assertEqual([n for n in n_off if 'grill-owner-needed:' in str(n)], [])
         self.assertEqual(notices_with_prefix(n_off, 'unblock-ux-sales:'), [])
 
         n_none, _ = run_scan([make_ready(1)], None, {'issue_scan_backlog_sweep_at': NOW}, floor=12)
-        self.assertEqual(notices_with_prefix(n_none, 'grill-owner-needed:'), [])
+        self.assertEqual([n for n in n_none if 'grill-owner-needed:' in str(n)], [])
         self.assertEqual(notices_with_prefix(n_none, 'unblock-ux-sales:'), [])
 
 
