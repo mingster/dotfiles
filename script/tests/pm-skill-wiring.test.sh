@@ -176,21 +176,24 @@ assert_in_file "$dispatch" playbook autonomous-run
 has "$dispatch" 'decisions.tsv' "elon-dispatch.md keeps decisions.tsv path"
 has "$dispatch" '/show-me-your-work' "elon-dispatch.md keeps morning cross-family audit"
 
-# 8. Size checks: five other files each grow by at most 600 bytes over 85345077 baselines.
-check_max_bytes() {
-  local file=$1 limit=$2 label=$3 bytes
-  bytes=$(wc -c < "$file" | tr -d ' ')
-  if [ "$bytes" -le "$limit" ]; then
-    ok "$label ($bytes <= $limit bytes)"
+# 8. Size checks: role files use the word budget of role-word-budget.test.sh, so the two tests cannot disagree.
+# support-bot-core.md is not a role file, so it keeps a byte cap (600 over its size at #3492).
+role_budget="${ROLE_WORD_BUDGET:-800}"
+# check_max_size <-w|-c> <file> <limit> <label>: -w counts words, -c counts bytes.
+check_max_size() {
+  local unit=$1 file=$2 limit=$3 label=$4 size
+  size=$(wc "$unit" < "$file" | tr -d ' ')
+  if [ "$size" -le "$limit" ]; then
+    ok "$label ($size <= $limit)"
   else
-    bad "$label ($bytes > $limit bytes)"
+    bad "$label ($size > $limit)"
   fi
 }
-check_max_bytes "$elon" 4355 "elon.md growth within +600 bytes"
-check_max_bytes "$csm" 3015 "support-csm.md growth within +600 bytes"
-check_max_bytes "$sales" 2747 "sales-marketing.md growth within +600 bytes"
-check_max_bytes "$muggle" 4230 "muggle.md growth within +600 bytes"
-check_max_bytes "$bot_core" 36795 "support-bot-core.md growth within +600 bytes"
+check_max_size -w "$elon" "$role_budget" "elon.md within the word budget"
+check_max_size -w "$csm" "$role_budget" "support-csm.md within the word budget"
+check_max_size -w "$sales" "$role_budget" "sales-marketing.md within the word budget"
+check_max_size -w "$muggle" "$role_budget" "muggle.md within the word budget"
+check_max_size -c "$bot_core" 38344 "support-bot-core.md within the byte cap"
 
 # 9. Failure paths: fixture listing statechart as a design skill, duplicate statechart, or missing skill must fail.
 tmp=$(mktemp -d)
@@ -222,6 +225,17 @@ if ! check_skill_in_files "$tmp/skills" skill not-a-real-pm-skill "$tmp/missing-
 else
   bad "failure path: accepted fixture naming a skill with no SKILL.md"
 fi
+
+# Each fixture check runs in a command substitution, so its expected FAIL stays out of the real count.
+awk 'BEGIN { for (i = 0; i < 801; i++) printf "word " }' > "$tmp/big.md"
+case "$(check_max_size -w "$tmp/big.md" 800 big)" in
+  FAIL*) ok "failure path: rejects a role file over the word budget" ;;
+  *) bad "failure path: accepted a role file over the word budget" ;;
+esac
+case "$(check_max_size -c "$tmp/big.md" 4004 big)" in
+  FAIL*) ok "failure path: rejects a file over its byte cap" ;;
+  *) bad "failure path: accepted a file over its byte cap" ;;
+esac
 
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

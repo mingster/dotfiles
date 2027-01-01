@@ -71,6 +71,7 @@ map_script_py_base() {
   add_if_exists "script/tests/${base}.test.sh"
   add_glob_under_root "script/tests/${base}-*.test.sh"
   add_if_exists "script/tests/${base}.test.py"
+  add_glob_under_root "script/tests/${base}-*.test.py"
   add_if_exists "script/tests/test_${py}.py"
   add_glob_under_root "script/tests/test_${py}_*.py"
 }
@@ -179,6 +180,16 @@ map_file() {
     .github/workflows/checks.yml|script/shellcheck-dotfiles.sh|script/select-changed-script-tests.sh)
       add_if_exists "script/tests/check-ci-perf-guards.test.sh"
       add_if_exists "script/tests/checks-sharding.test.sh"
+      ;;
+  esac
+  # These files have a size limit in pm-skill-wiring.test.sh (#3492). Its own case, so they keep their tests below.
+  case "$path" in
+    templates/agent-team/.claude/agents/elon.md|templates/agent-team/.claude/agents/support-csm.md|templates/agent-team/.claude/agents/sales-marketing.md|templates/agent-team/.claude/agents/muggle.md)
+      add_if_exists "script/tests/pm-skill-wiring.test.sh"
+      ;;
+    docs/agents/support-bot-core.md)
+      add_if_exists "script/tests/pm-skill-wiring.test.sh"
+      add_if_exists "script/tests/role-word-budget.test.sh"
       ;;
   esac
   case "$path" in
