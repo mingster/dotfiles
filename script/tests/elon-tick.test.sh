@@ -1002,4 +1002,61 @@ expect 'W3 unreadable PR list fails safe' '[W3] NOT CHECKED: open PR ceiling: o/
 [[ $out != *open_pr_pileup* ]] || fail "W3 unreadable PR list emitted false open_pr_pileup: $out"
 tests=$((tests + 1))
 
+# Small-lane size:S PR -> needs-ship, and non-money PR with linked issue `Secops: required` -> needs-secops (zero extra gh calls).
+reset
+old_ts=$(iso_ago 22)
+python3 - "$old_ts" <<'PY' > "$FX/gh-pr-o_proj.json"
+import json, sys
+ts = sys.argv[1]
+head = 'a' * 40
+print(json.dumps([
+    {
+        'number': 50,
+        'title': 'small 50',
+        'body': 'Closes #40',
+        'headRefName': 'mingster/issue-40',
+        'headRefOid': head,
+        'state': 'OPEN',
+        'isDraft': False,
+        'createdAt': ts,
+        'files': [{'path': 'src/helper.py'}],
+        'labels': [],
+        'comments': [
+            {'body': 'Review: PASS head=%s model=claude' % head, 'createdAt': ts},
+        ],
+        'statusCheckRollup': [{'name': 'head-checks', 'status': 'COMPLETED', 'conclusion': 'SUCCESS', 'isRequired': True}],
+    },
+    {
+        'number': 51,
+        'title': 'secops 51',
+        'body': 'Closes #41',
+        'headRefName': 'mingster/issue-41',
+        'headRefOid': head,
+        'state': 'OPEN',
+        'isDraft': False,
+        'createdAt': ts,
+        'files': [{'path': 'src/normal.py'}],
+        'labels': [],
+        'comments': [
+            {'body': 'Review: PASS head=%s model=claude' % head, 'createdAt': ts},
+            {'body': 'Verdict: PASS head=%s verifier=qa author=dev' % head, 'createdAt': ts},
+        ],
+        'statusCheckRollup': [{'name': 'head-checks', 'status': 'COMPLETED', 'conclusion': 'SUCCESS', 'isRequired': True}],
+    },
+]))
+PY
+cat > "$FX/gh-issue-o_proj.json" <<'EOF'
+[
+  {"number":40,"title":"small","body":"## Acceptance\n- [ ] ok","labels":[{"name":"size:S"}]},
+  {"number":41,"title":"secops","body":"Secops: required\n## Acceptance\n- [ ] ok","labels":[{"name":"size:M"}]}
+]
+EOF
+workers "ctx_a t1 in_progress /x/workspaces/proj/issue-40" "ctx_b t2 in_progress /x/workspaces/proj/issue-41" > "$FX/workers-local-active.json"
+echo '{"ok":true,"result":{"tasks":[{"id":"t1","title":"#40|fullstack-dev"},{"id":"t2","title":"#41|fullstack-dev"}]}}' > "$FX/tasks.json"
+echo '{"ok":true,"result":{"tasks":[]}}' > "$FX/tasks-full.json"
+echo 2 > "$FX/real"
+expect 'W3 small-lane needs-ship and linked Secops: required needs-secops' '[W3] open_pr_pileup: open=2 ceiling=4 overdue_15m=2 (o/proj#50 22m needs-ship, o/proj#51 22m needs-secops)'
+[[ $(grep -c '^gh ' "$FX/calls") -eq 4 ]] || fail "W3 stage lookup made extra gh calls: $(grep '^gh ' "$FX/calls")"
+tests=$((tests + 1))
+
 echo "elon-tick: $tests tests passed"

@@ -1034,8 +1034,8 @@ def check_open_pr_pileup(snap):
     if (ceiling is None or ceiling == 0) and (sla_min is None or sla_min == 0):
         return []
     pr_repos = (
-        (snap['config'].get('pr_watch') or {}).get('repos')
-        or (snap['config'].get('issue_scan') or {}).get('pr_repos')
+        (snap['config'].get('issue_scan') or {}).get('pr_repos')
+        or (snap['config'].get('pr_watch') or {}).get('repos')
         or (snap['config'].get('issue_scan') or {}).get('repos')
         or list(snap['repos'])
     )
@@ -1059,25 +1059,12 @@ def check_open_pr_pileup(snap):
             if not row.get('title') and row.get('taskId') in task_map:
                 row['title'] = (task_map[row['taskId']] or {}).get('title') or ''
             workers_rows.append(row)
-    issues_index = {}
-    for repo in pr_repos:
-        rows = snap['repos'][repo].get('issues')
-        if isinstance(rows, list):
-            for row in rows:
-                if isinstance(row, dict) and row.get('number') is not None:
-                    issues_index[(repo, int(row['number']))] = row
-
-    def _labels_of(repo, number):
-        row = issues_index.get((repo, int(number)))
-        if row is None:
-            return None
-        return [l.get('name') for l in (row.get('labels') or []) if isinstance(l, dict) and l.get('name')]
-
-    def _issue_of(repo, number):
-        row = issues_index.get((repo, int(number)))
-        if row is None:
-            return None
-        return (_labels_of(repo, number), row.get('body') or '')
+    issues_by_repo = {
+        repo: snap['repos'][repo].get('issues')
+        for repo in pr_repos
+        if isinstance(snap['repos'][repo].get('issues'), list)
+    }
+    labels_of, issue_of, issue_fetch = fw.build_pileup_issue_lookups(issues_by_repo, allow_live_fetch=False)
 
     state = None if isinstance(snap.get('state'), Unreadable) else snap.get('state')
     pileup = fw.evaluate_open_pr_pileup(
@@ -1086,8 +1073,9 @@ def check_open_pr_pileup(snap):
         snap['now'],
         workers=workers_rows,
         state=state,
-        issue_of=_issue_of,
-        labels_of=_labels_of,
+        issue_fetch=issue_fetch,
+        issue_of=issue_of,
+        labels_of=labels_of,
     )
     if pileup is None:
         return not_checked('W3', 'open PR ceiling: PR owner-only gate unreadable')

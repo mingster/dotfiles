@@ -262,6 +262,19 @@ class OpenPrCeilingHelperTests(unittest.TestCase):
             {REPO: [_pr(1, age_min=60)]}, {}, NOW, owner_check=lambda _pr, **_kw: 'error',
         ))
 
+    def test_unreadable_money_paths_pattern_fails_closed_as_needs_secops(self):
+        pr_ready = _pr(30, age_min=20, comments=[
+            {'body': 'Review: PASS head=%s model=claude' % HEAD, 'createdAt': _iso_ago(18)},
+            {'body': 'Verdict: PASS head=%s verifier=qa author=dev' % HEAD, 'createdAt': _iso_ago(16)},
+        ])
+        with patch.object(fw, 'secops_money_path_hit', return_value=None):
+            self.assertEqual(fw.classify_open_pr_pileup_stage(REPO, pr_ready), 'needs-secops')
+
+    def test_root_claude_hooks_path_is_excluded_without_spawning_shell(self):
+        pr_hook = _pr(31, age_min=45, files=['.claude/hooks/guard.sh'])
+        with patch.object(fw, 'pr_owner_only_reason', side_effect=AssertionError('should short-circuit')):
+            self.assertTrue(fw._is_open_pr_owner_gated(pr_hook))
+
 
 class IssueScanOpenPrCeilingIntegrationTests(unittest.TestCase):
     def setUp(self):
@@ -271,7 +284,7 @@ class IssueScanOpenPrCeilingIntegrationTests(unittest.TestCase):
     def tearDown(self):
         fw.end_pass_clock()
 
-    def _run_scan(self, prs, issues, *, cfg_kw=None, owner_check=None, workers=None):
+    def _run_scan(self, prs, issues, *, cfg_kw=None, owner_check=None, workers=None, open_issues=None, fetch_issue=None):
         started_cmds = []
 
         def fake_start(cmd):
@@ -289,6 +302,8 @@ class IssueScanOpenPrCeilingIntegrationTests(unittest.TestCase):
                     NOW,
                     workers or [],
                     list_issues=lambda _r: list(issues),
+                    list_open=(lambda _r: list(open_issues)) if open_issues is not None else None,
+                    fetch_issue=fetch_issue,
                     pr_fetch=(lambda _r: None) if prs is None else (lambda _r: list(prs)),
                     gate_check=lambda _c: True,
                     admit_fn=lambda *_a, **_k: {'admitted': True, 'occupied': 0, 'cap': 6},
@@ -384,6 +399,29 @@ class IssueScanOpenPrCeilingIntegrationTests(unittest.TestCase):
             )
         self.assertTrue(any('open_pr_pileup: open=1 ceiling=4 overdue_15m=1 (o/r#21 30m needs-verifier)' in str(n) for n in notices), notices)
         self.assertEqual(started, [], (notices, bits))
+
+    def test_issue_scan_classifies_small_lane_ready_and_linked_secops_required_accurately(self):
+        # 1) size:S PR with green checks + cold Review PASS (no QA verdict) -> needs-ship (not needs-verifier).
+        pr_small = _pr(70, age_min=20, files=['src/helper.py'], comments=[
+            {'body': 'Review: PASS head=%s model=claude' % HEAD, 'createdAt': _iso_ago(18)},
+        ])
+        # 2) non-money-path PR whose linked issue says "Secops: required", with QA Verdict PASS but no secops verdict -> needs-secops.
+        pr_secops = _pr(71, age_min=20, files=['src/normal.py'], comments=[
+            {'body': 'Review: PASS head=%s model=claude' % HEAD, 'createdAt': _iso_ago(18)},
+            {'body': 'Verdict: PASS head=%s verifier=qa author=dev' % HEAD, 'createdAt': _iso_ago(16)},
+        ])
+        open_issues = [
+            {'number': 70, 'title': 'small fix', 'body': '## Acceptance\n- [ ] ok', 'labels': [{'name': 'size:S'}]},
+            {'number': 71, 'title': 'secops task', 'body': 'Secops: required\n## Acceptance\n- [ ] ok', 'labels': [{'name': 'size:M'}]},
+        ]
+        notices, bits, _started = self._run_scan(
+            [pr_small, pr_secops], [], open_issues=open_issues, owner_check=lambda _pr, **_kw: None,
+        )
+        pileup_lines = [str(n) for n in notices if 'open_pr_pileup:' in str(n)]
+        self.assertEqual(len(pileup_lines), 1, notices)
+        self.assertIn('o/r#70 20m needs-ship', pileup_lines[0])
+        self.assertIn('o/r#71 20m needs-secops', pileup_lines[0])
+        self.assertIn('open_pr_pileup=2:2', bits)
 
 
 class OpenPrCeilingDocTests(unittest.TestCase):

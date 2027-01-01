@@ -13850,7 +13850,7 @@ def _is_open_pr_owner_gated(pr_row, repo_root=None, owner_check=None):
         return bool(res)
     paths = pr_file_paths(pr_row)
     for path in paths:
-        norm = path.lstrip('./')
+        norm = path[2:] if path.startswith('./') else path
         if (norm.startswith('docs/intent/') or '/docs/intent/' in norm
                 or norm.startswith('.claude/hooks/') or '/.claude/hooks/' in norm):
             return True
@@ -14011,6 +14011,81 @@ def _pileup_ready_to_ship(repo, pr_norm, *, repo_root=None, labels_of=None, issu
     return False
 
 
+def build_pileup_issue_lookups(issues_by_repo=None, *, allow_live_fetch=False, fallback_issue_fetch=None):
+    """Build (labels_of, issue_of, issue_fetch) lookups backed by in-memory issue rows (#3459).
+
+    Uses in-memory issue rows first (zero extra gh calls). When allow_live_fetch is True, falls back
+    to fleet-watch's cached issue readers; otherwise never triggers live gh issue view calls."""
+    index = {}
+    for repo, rows in (issues_by_repo or {}).items():
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if isinstance(row, dict) and row.get('number') is not None:
+                index[(repo, int(row['number']))] = row
+
+    def _row_labels(row):
+        if not isinstance(row, dict) or not isinstance(row.get('labels'), list):
+            return None
+        return [l.get('name') for l in row['labels'] if isinstance(l, dict) and l.get('name')]
+
+    def _fetch(repo, number):
+        key = (repo, int(number))
+        if key in index:
+            return index[key]
+        if fallback_issue_fetch is not None:
+            fetched = fallback_issue_fetch(repo, int(number))
+            if isinstance(fetched, dict):
+                index[key] = fetched
+                return fetched
+            return {}
+        if allow_live_fetch:
+            fetched = fetch_lint_issue(repo, int(number))
+            if isinstance(fetched, dict):
+                index[key] = fetched
+                return fetched
+            return None
+        return {}
+
+    def _labels_of(repo, number):
+        key = (repo, int(number))
+        row = index.get(key)
+        if row is not None:
+            labels = _row_labels(row)
+            if labels is not None:
+                return labels
+        if fallback_issue_fetch is not None:
+            fetched = fallback_issue_fetch(repo, int(number))
+            if isinstance(fetched, dict):
+                index[key] = fetched
+                labels = _row_labels(fetched)
+                if labels is not None:
+                    return labels
+        if allow_live_fetch:
+            return issue_label_names_or_none(repo, int(number))
+        return None
+
+    def _issue_of(repo, number):
+        key = (repo, int(number))
+        row = index.get(key)
+        if row is not None:
+            labels = _row_labels(row)
+            if labels is not None:
+                return (labels, row.get('body') or '')
+        if fallback_issue_fetch is not None:
+            fetched = fallback_issue_fetch(repo, int(number))
+            if isinstance(fetched, dict):
+                index[key] = fetched
+                labels = _row_labels(fetched)
+                if labels is not None:
+                    return (labels, fetched.get('body') or '')
+        if allow_live_fetch:
+            return issue_labels_and_body_or_none(repo, int(number))
+        return None
+
+    return _labels_of, _issue_of, _fetch
+
+
 def classify_open_pr_pileup_stage(
     repo, pr_row, *, workers=None, state=None, workflow_watch_prior=None, repo_root=None,
     issue_fetch=None, labels_of=None, issue_of=None,
@@ -14032,7 +14107,9 @@ def classify_open_pr_pileup_stage(
             item.get(key) for key in ('path', 'filename', 'previous_filename', 'previousPath')
         ] if isinstance(item, dict) else []
         all_paths.extend(p for p in names if isinstance(p, str) and p)
-    secops_needed = bool(secops_money_path_hit(all_paths))
+    money_hit = secops_money_path_hit(all_paths)
+    # Fail closed when lib/money-paths.sh is unreadable, matching secops_required_reason.
+    secops_needed = (money_hit is None) or bool(money_hit)
     if not secops_needed and issue_fetch is not None:
         secops_reason = secops_required_reason(repo, pr_norm, issue_fetch=issue_fetch)
         secops_needed = bool(secops_reason)
@@ -14150,13 +14227,14 @@ def format_open_pr_pileup_line(pileup):
 
 def open_pr_pileup_line(
     config, listed, now, *, workers=None, state=None, workflow_watch_prior=None,
-    merged_prs=(), owner_check=None, issue_fetch=None,
+    merged_prs=(), owner_check=None, issue_fetch=None, labels_of=None, issue_of=None,
 ):
     """The `open_pr_pileup` line when open PRs exceed ceiling or SLA, else None. elon-tick prints the same line (#3459)."""
     pileup = evaluate_open_pr_pileup(
         listed, config, now, workers=workers, state=state,
         workflow_watch_prior=workflow_watch_prior, merged_prs=merged_prs,
         owner_check=owner_check, issue_fetch=issue_fetch,
+        labels_of=labels_of, issue_of=issue_of,
     )
     return format_open_pr_pileup_line(pileup)
 
@@ -23367,51 +23445,7 @@ def _issue_scan_pass(
         log_bits.append('issue_scan_off')
         return notices, log_bits
 
-    # Open-PR Ceiling (<=4) and 15-minute Close SLA (#3459): emit open_pr_pileup in digest and log_bits,
-    # and enforce drain-first mode in issue_scan while breached. Fails safe when any repo PR list is unreadable.
-    open_pr_pileup = None
-    if pr_repos and all(isinstance(listed.get(r), list) for r in pr_repos):
-        open_pr_pileup = evaluate_open_pr_pileup(
-            {r: listed[r] for r in pr_repos},
-            config,
-            now,
-            workers=workers,
-            state=state,
-            workflow_watch_prior=workflow_watch_prior,
-            merged_prs=merged_this_pass,
-            owner_check=owner_check,
-        )
-    if open_pr_pileup and open_pr_pileup['breached']:
-        pileup_line = format_open_pr_pileup_line(open_pr_pileup)
-        if pileup_line:
-            notices.append(pileup_line)
-        log_bits.append('open_pr_pileup=%d:%d' % (open_pr_pileup['open_count'], open_pr_pileup['overdue_count']))
-
-    # PR-drain WIP backpressure (#3458) and Open-PR Ceiling drain-first mode (#3459): pause net-new builders
-    # when open non-draft, non-owner-only PRs were deferred, >=4 await verification/merge, or open_pr_pileup fires.
-    pr_drain_bp_reason = ''
-    if isinstance(pr_drain_deferred, str) and pr_drain_deferred:
-        pr_drain_bp_reason = pr_drain_deferred
-    elif pr_drain_deferred:
-        pr_drain_bp_reason = 'pr_deferred'
-    if not pr_drain_bp_reason:
-        pr_drain_bp_reason = pr_drain_deferred_from_logs(prior_pr_log_bits)
-    if not pr_drain_bp_reason:
-        pr_drain_bp_reason = pr_drain_deferred_from_logs(log_bits)
-    if not pr_drain_bp_reason and open_pr_pileup and open_pr_pileup['breached']:
-        pr_drain_bp_reason = 'open_pr_pileup:%d:%d' % (
-            open_pr_pileup['open_count'], open_pr_pileup['overdue_count'],
-        )
-    if not pr_drain_bp_reason:
-        awaiting_close = count_open_prs_awaiting_close(
-            listed, config, workflow_watch_prior=workflow_watch_prior, merged_prs=merged_this_pass,
-            owner_check=owner_check,
-        )
-        if awaiting_close >= PR_DRAIN_BACKPRESSURE_THRESHOLD:
-            pr_drain_bp_reason = 'open_prs:%d' % awaiting_close
-    if pr_drain_bp_reason:
-        log_bits.append('pr_drain_backpressure=%s' % pr_drain_bp_reason)
-
+    injected_issue_list = list_issues is not None
     if list_claimed is None:
         # A caller that injects the ready list (tests) gets no claimed list unless it injects one too.
         list_claimed = fetch_claimed_issues if list_issues is None else (lambda _repo: [])
@@ -23754,6 +23788,67 @@ def _issue_scan_pass(
                 '(refill and low-supply alarm paused)'
                 % (degraded_reason, floor_str)
             )
+
+    # Open-PR Ceiling (<=4) and 15-minute Close SLA (#3459): evaluate using in-memory open/claimed/ready issues
+    # so small-lane fast-ship PRs and linked `Secops: required` issues classify identically to elon-tick and ship.sh.
+    pileup_issues_by_repo = {}
+    for src_map in (open_rows_by_repo, claimed_by_repo):
+        for src_repo, src_rows in (src_map or {}).items():
+            if isinstance(src_rows, list):
+                pileup_issues_by_repo.setdefault(src_repo, []).extend(src_rows)
+    for src_repo, src_row in ready_rows:
+        if isinstance(src_row, dict):
+            pileup_issues_by_repo.setdefault(src_repo, []).append(src_row)
+    pileup_labels_of, pileup_issue_of, pileup_issue_fetch = build_pileup_issue_lookups(
+        pileup_issues_by_repo,
+        allow_live_fetch=not injected_issue_list,
+        fallback_issue_fetch=fetch_issue,
+    )
+    open_pr_pileup = None
+    if pr_repos and all(isinstance(listed.get(r), list) for r in pr_repos):
+        open_pr_pileup = evaluate_open_pr_pileup(
+            {r: listed[r] for r in pr_repos},
+            config,
+            now,
+            workers=workers,
+            state=state,
+            workflow_watch_prior=workflow_watch_prior,
+            merged_prs=merged_this_pass,
+            owner_check=owner_check,
+            issue_fetch=pileup_issue_fetch,
+            labels_of=pileup_labels_of,
+            issue_of=pileup_issue_of,
+        )
+    if open_pr_pileup and open_pr_pileup['breached']:
+        pileup_line = format_open_pr_pileup_line(open_pr_pileup)
+        if pileup_line:
+            notices.append(pileup_line)
+        log_bits.append('open_pr_pileup=%d:%d' % (open_pr_pileup['open_count'], open_pr_pileup['overdue_count']))
+
+    # PR-drain WIP backpressure (#3458) and Open-PR Ceiling drain-first mode (#3459): pause net-new builders
+    # when open non-draft, non-owner-only PRs were deferred, >=4 await verification/merge, or open_pr_pileup fires.
+    pr_drain_bp_reason = ''
+    if isinstance(pr_drain_deferred, str) and pr_drain_deferred:
+        pr_drain_bp_reason = pr_drain_deferred
+    elif pr_drain_deferred:
+        pr_drain_bp_reason = 'pr_deferred'
+    if not pr_drain_bp_reason:
+        pr_drain_bp_reason = pr_drain_deferred_from_logs(prior_pr_log_bits)
+    if not pr_drain_bp_reason:
+        pr_drain_bp_reason = pr_drain_deferred_from_logs(log_bits)
+    if not pr_drain_bp_reason and open_pr_pileup and open_pr_pileup['breached']:
+        pr_drain_bp_reason = 'open_pr_pileup:%d:%d' % (
+            open_pr_pileup['open_count'], open_pr_pileup['overdue_count'],
+        )
+    if not pr_drain_bp_reason:
+        awaiting_close = count_open_prs_awaiting_close(
+            listed, config, workflow_watch_prior=workflow_watch_prior, merged_prs=merged_this_pass,
+            owner_check=owner_check,
+        )
+        if awaiting_close >= PR_DRAIN_BACKPRESSURE_THRESHOLD:
+            pr_drain_bp_reason = 'open_prs:%d' % awaiting_close
+    if pr_drain_bp_reason:
+        log_bits.append('pr_drain_backpressure=%s' % pr_drain_bp_reason)
 
     if refused and not remote_hosts:
         if supply_degraded and 'backlog_sweep_list_failed' not in log_bits:
