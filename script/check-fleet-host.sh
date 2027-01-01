@@ -415,10 +415,21 @@ summary = (
     f"dead_heavy_gate_slots={dead_slots}"
 )
 fails = []
-if mempct is not None and mempct < 50:
-    fails.append(f"mempct {mempct}% < 50%")
-if swapused_gb is not None and swapused_gb >= 8:
-    fails.append(f"swapused_gb {swapused_gb} >= 8")
+if mempct is not None and mempct < 25:
+    fails.append(f"mempct {mempct}% < 25%")
+elif mempct is not None and mempct < 35:
+    pressure_parts = []
+    if swapused_gb is not None and swapused_gb >= 6:
+        pressure_parts.append(f"swapused_gb {swapused_gb} >= 6")
+    if memfree_gb is not None and memfree_gb < 4:
+        pressure_parts.append(f"memfree_gb {memfree_gb} < 4")
+    if pressure_parts:
+        fails.append(f"mempct {mempct}% < 35% with {', '.join(pressure_parts)}")
+if swapused_gb is not None:
+    if swapused_gb >= 12:
+        fails.append(f"swapused_gb {swapused_gb} >= 12")
+    elif swapused_gb >= 8 and mempct is not None and mempct < 50:
+        fails.append(f"swapused_gb {swapused_gb} >= 8 with mempct {mempct}% < 50%")
 if fseventsd_mb > 4096:
     fails.append(f"fseventsd_mb {fseventsd_mb} > 4096 (run: ssh -t {host} 'sudo killall fseventsd')")
 

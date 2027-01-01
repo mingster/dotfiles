@@ -1487,7 +1487,10 @@ DISK_P0_GB, DISK_P1_GB, WRAP_UP_MAX_HOURS = 50, 100, 16
 CLAUDE_CEILING, PUBLISH_TIMEOUT = 99, 35
 CLAUDE_AUTH_EXPIRY_WARN_DAYS, LOW_HEADROOM_PCT = 7, 10
 LOAD_PER_CORE, RAM_MIN_GB = 2, 1
-MEM_FREE_PCT_MIN, SWAP_USED_GB_MAX, FSEVENTSD_MB_MAX = 50, 8, 4096
+MEM_FREE_PCT_MIN, MEM_PRESSURE_PCT_MAX = 25, 35
+MEM_PRESSURE_SWAP_GB, MEM_PRESSURE_FREE_GB = 6, 4
+SWAP_USED_GB_HARD_MAX, SWAP_USED_GB_MAX, SWAP_ACTIVE_MEMPCT_MAX = 12, 8, 50
+FSEVENTSD_MB_MAX = 4096
 TELEMETRY_MAX_AGE_S = 900
 SSH_DEBOUNCE_TICKS = 3
 HISTORY_WINDOW_S = 7 * 86400
@@ -1868,8 +1871,9 @@ def sync_agy_unavailable(host, t_status, t_agy):
 
 def number(got, key):
     try:
-        return float(got[key][0])
-    except (KeyError, ValueError):
+        val = float(got[key][0])
+        return val if math.isfinite(val) else None
+    except (KeyError, ValueError, TypeError):
         return None
 
 
@@ -1929,8 +1933,21 @@ def check_memory(got, facts, host=None):
     issues = []
     if mempct is not None and mempct < MEM_FREE_PCT_MIN:
         issues.append(f"mempct {mempct:g}% < {MEM_FREE_PCT_MIN}%")
-    if swapused_gb is not None and swapused_gb >= SWAP_USED_GB_MAX:
-        issues.append(f"swapused_gb {swapused_gb:g} >= {SWAP_USED_GB_MAX}")
+    elif mempct is not None and mempct < MEM_PRESSURE_PCT_MAX:
+        pressure_parts = []
+        if swapused_gb is not None and swapused_gb >= MEM_PRESSURE_SWAP_GB:
+            pressure_parts.append(f"swapused_gb {swapused_gb:g} >= {MEM_PRESSURE_SWAP_GB}")
+        if memfree_gb is not None and memfree_gb < MEM_PRESSURE_FREE_GB:
+            pressure_parts.append(f"memfree_gb {memfree_gb:g} < {MEM_PRESSURE_FREE_GB}")
+        if pressure_parts:
+            issues.append(f"mempct {mempct:g}% < {MEM_PRESSURE_PCT_MAX}% with {', '.join(pressure_parts)}")
+    if swapused_gb is not None:
+        if swapused_gb >= SWAP_USED_GB_HARD_MAX:
+            issues.append(f"swapused_gb {swapused_gb:g} >= {SWAP_USED_GB_HARD_MAX}")
+        elif swapused_gb >= SWAP_USED_GB_MAX and mempct is not None and mempct < SWAP_ACTIVE_MEMPCT_MAX:
+            issues.append(
+                f"swapused_gb {swapused_gb:g} >= {SWAP_USED_GB_MAX} with mempct {mempct:g}% < {SWAP_ACTIVE_MEMPCT_MAX}%"
+            )
     if fseventsd_mb > FSEVENTSD_MB_MAX:
         target = host or "localhost"
         issues.append(f"fseventsd_mb {fseventsd_mb} > {FSEVENTSD_MB_MAX} (run: ssh -t {target} 'sudo killall fseventsd')")

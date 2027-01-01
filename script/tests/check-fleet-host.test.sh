@@ -478,6 +478,13 @@ cat >"$T_MEM/bin/mp-mem" <<'EOF'
 #!/usr/bin/env bash
 echo "System-wide memory free percentage: ${FAKE_MEMPCT:-85}%"
 EOF
+cat >"$T_MEM/bin/vm-mem" <<'EOF'
+#!/usr/bin/env bash
+echo "Mach Virtual Memory Statistics: (page size of 16384 bytes)"
+echo "Pages free: ${FAKE_FREE_PAGES:-1000000}."
+echo "Pages inactive: 0."
+echo "Pages speculative: 0."
+EOF
 cat >"$T_MEM/bin/ps-mem" <<'EOF'
 #!/usr/bin/env bash
 cat "$FAKE_PS_FILE"
@@ -491,7 +498,7 @@ cat >"$T_MEM/bin/systemctl" <<'EOF'
 if [ "${1:-}" = "is-enabled" ]; then echo "masked"; exit 0; fi
 exit 1
 EOF
-chmod +x "$T_MEM/bin/sysctl-mem" "$T_MEM/bin/mp-mem" "$T_MEM/bin/ps-mem" "$T_MEM/bin/xcrun-mem" "$T_MEM/bin/systemctl"
+chmod +x "$T_MEM/bin/sysctl-mem" "$T_MEM/bin/mp-mem" "$T_MEM/bin/vm-mem" "$T_MEM/bin/ps-mem" "$T_MEM/bin/xcrun-mem" "$T_MEM/bin/systemctl"
 
 mkdir -p "$T_MEM/hg/slot-dead" "$T_MEM/hg/slot-live"
 echo "999999" >"$T_MEM/hg/slot-dead/pid"
@@ -535,26 +542,86 @@ fi
 
 out="$(HOME="$T_MEM/home" PATH="$T_MEM/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin FLEET_CHECK_HOSTNAME=mac-a \
   FLEET_CHECK_SYSCTL_CMD="$T_MEM/bin/sysctl-mem" FLEET_CHECK_MEMORY_PRESSURE_CMD="$T_MEM/bin/mp-mem" \
-  FLEET_CHECK_PS_CMD="$T_MEM/bin/ps-mem" FLEET_CHECK_XCRUN_CMD="$T_MEM/bin/xcrun-mem" \
+  FLEET_CHECK_VM_STAT_CMD="$T_MEM/bin/vm-mem" FLEET_CHECK_PS_CMD="$T_MEM/bin/ps-mem" FLEET_CHECK_XCRUN_CMD="$T_MEM/bin/xcrun-mem" \
   FLEET_CHECK_HEAVY_GATE_DIR="$T_MEM/hg" FAKE_PS_FILE="$T_MEM/ps-idle.txt" FAKE_SIM_FILE="$T_MEM/sims-booted.json" \
-  FAKE_MEMPCT=46 FAKE_SWAP=512.00M bash "$SCRIPT" 2>&1)"
+  FAKE_MEMPCT=42 FAKE_SWAP=3.00G FAKE_FREE_PAGES=450000 bash "$SCRIPT" 2>&1)"
 rc=$?
-if [ "$rc" -ne 0 ] && grep -q '^FAIL memory: .*mempct 46% < 50%' <<<"$out"; then
-  ok "macOS mempct < 50% fails memory check"
+if [ "$rc" -eq 0 ] && grep -q '^PASS memory: .*mempct=42%.*swapused_gb=3.0' <<<"$out"; then
+  ok "macOS busy healthy dip (mempct=42%, swap=3.0G) passes memory check"
 else
-  bad "macOS mempct < 50% fails memory check (rc=$rc, out=$out)"
+  bad "macOS busy healthy dip (mempct=42%, swap=3.0G) passes memory check (rc=$rc, out=$out)"
 fi
 
 out="$(HOME="$T_MEM/home" PATH="$T_MEM/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin FLEET_CHECK_HOSTNAME=mac-a \
   FLEET_CHECK_SYSCTL_CMD="$T_MEM/bin/sysctl-mem" FLEET_CHECK_MEMORY_PRESSURE_CMD="$T_MEM/bin/mp-mem" \
-  FLEET_CHECK_PS_CMD="$T_MEM/bin/ps-mem" FLEET_CHECK_XCRUN_CMD="$T_MEM/bin/xcrun-mem" \
+  FLEET_CHECK_VM_STAT_CMD="$T_MEM/bin/vm-mem" FLEET_CHECK_PS_CMD="$T_MEM/bin/ps-mem" FLEET_CHECK_XCRUN_CMD="$T_MEM/bin/xcrun-mem" \
   FLEET_CHECK_HEAVY_GATE_DIR="$T_MEM/hg" FAKE_PS_FILE="$T_MEM/ps-idle.txt" FAKE_SIM_FILE="$T_MEM/sims-booted.json" \
-  FAKE_MEMPCT=80 FAKE_SWAP=8.00G bash "$SCRIPT" 2>&1)"
+  FAKE_MEMPCT=85 FAKE_SWAP=8.50G FAKE_FREE_PAGES=1400000 bash "$SCRIPT" 2>&1)"
 rc=$?
-if [ "$rc" -ne 0 ] && grep -q '^FAIL memory: .*swapused_gb 8.0 >= 8' <<<"$out"; then
-  ok "macOS swapused_gb >= 8 fails memory check"
+if [ "$rc" -eq 0 ] && grep -q '^PASS memory: .*mempct=85%.*swapused_gb=8.5' <<<"$out"; then
+  ok "macOS lazy swap (8.5G at mempct=85%) passes memory check"
 else
-  bad "macOS swapused_gb >= 8 fails memory check (rc=$rc, out=$out)"
+  bad "macOS lazy swap (8.5G at mempct=85%) passes memory check (rc=$rc, out=$out)"
+fi
+
+out="$(HOME="$T_MEM/home" PATH="$T_MEM/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin FLEET_CHECK_HOSTNAME=mac-a \
+  FLEET_CHECK_SYSCTL_CMD="$T_MEM/bin/sysctl-mem" FLEET_CHECK_MEMORY_PRESSURE_CMD="$T_MEM/bin/mp-mem" \
+  FLEET_CHECK_VM_STAT_CMD="$T_MEM/bin/vm-mem" FLEET_CHECK_PS_CMD="$T_MEM/bin/ps-mem" FLEET_CHECK_XCRUN_CMD="$T_MEM/bin/xcrun-mem" \
+  FLEET_CHECK_HEAVY_GATE_DIR="$T_MEM/hg" FAKE_PS_FILE="$T_MEM/ps-idle.txt" FAKE_SIM_FILE="$T_MEM/sims-booted.json" \
+  FAKE_MEMPCT=22 FAKE_SWAP=512.00M FAKE_FREE_PAGES=450000 bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q '^FAIL memory: .*mempct 22% < 25%' <<<"$out"; then
+  ok "macOS mempct < 25% fails memory check"
+else
+  bad "macOS mempct < 25% fails memory check (rc=$rc, out=$out)"
+fi
+
+out="$(HOME="$T_MEM/home" PATH="$T_MEM/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin FLEET_CHECK_HOSTNAME=mac-a \
+  FLEET_CHECK_SYSCTL_CMD="$T_MEM/bin/sysctl-mem" FLEET_CHECK_MEMORY_PRESSURE_CMD="$T_MEM/bin/mp-mem" \
+  FLEET_CHECK_VM_STAT_CMD="$T_MEM/bin/vm-mem" FLEET_CHECK_PS_CMD="$T_MEM/bin/ps-mem" FLEET_CHECK_XCRUN_CMD="$T_MEM/bin/xcrun-mem" \
+  FLEET_CHECK_HEAVY_GATE_DIR="$T_MEM/hg" FAKE_PS_FILE="$T_MEM/ps-idle.txt" FAKE_SIM_FILE="$T_MEM/sims-booted.json" \
+  FAKE_MEMPCT=32 FAKE_SWAP=6.50G FAKE_FREE_PAGES=450000 bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q '^FAIL memory: .*mempct 32% < 35% with swapused_gb 6.5 >= 6' <<<"$out"; then
+  ok "macOS mempct < 35% with swapused_gb >= 6 fails memory check"
+else
+  bad "macOS mempct < 35% with swapused_gb >= 6 fails memory check (rc=$rc, out=$out)"
+fi
+
+out="$(HOME="$T_MEM/home" PATH="$T_MEM/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin FLEET_CHECK_HOSTNAME=mac-a \
+  FLEET_CHECK_SYSCTL_CMD="$T_MEM/bin/sysctl-mem" FLEET_CHECK_MEMORY_PRESSURE_CMD="$T_MEM/bin/mp-mem" \
+  FLEET_CHECK_VM_STAT_CMD="$T_MEM/bin/vm-mem" FLEET_CHECK_PS_CMD="$T_MEM/bin/ps-mem" FLEET_CHECK_XCRUN_CMD="$T_MEM/bin/xcrun-mem" \
+  FLEET_CHECK_HEAVY_GATE_DIR="$T_MEM/hg" FAKE_PS_FILE="$T_MEM/ps-idle.txt" FAKE_SIM_FILE="$T_MEM/sims-booted.json" \
+  FAKE_MEMPCT=32 FAKE_SWAP=2.00G FAKE_FREE_PAGES=150000 bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q '^FAIL memory: .*mempct 32% < 35% with memfree_gb 2.3 < 4' <<<"$out"; then
+  ok "macOS mempct < 35% with memfree_gb < 4 fails memory check"
+else
+  bad "macOS mempct < 35% with memfree_gb < 4 fails memory check (rc=$rc, out=$out)"
+fi
+
+out="$(HOME="$T_MEM/home" PATH="$T_MEM/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin FLEET_CHECK_HOSTNAME=mac-a \
+  FLEET_CHECK_SYSCTL_CMD="$T_MEM/bin/sysctl-mem" FLEET_CHECK_MEMORY_PRESSURE_CMD="$T_MEM/bin/mp-mem" \
+  FLEET_CHECK_VM_STAT_CMD="$T_MEM/bin/vm-mem" FLEET_CHECK_PS_CMD="$T_MEM/bin/ps-mem" FLEET_CHECK_XCRUN_CMD="$T_MEM/bin/xcrun-mem" \
+  FLEET_CHECK_HEAVY_GATE_DIR="$T_MEM/hg" FAKE_PS_FILE="$T_MEM/ps-idle.txt" FAKE_SIM_FILE="$T_MEM/sims-booted.json" \
+  FAKE_MEMPCT=46 FAKE_SWAP=8.50G FAKE_FREE_PAGES=450000 bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q '^FAIL memory: .*swapused_gb 8.5 >= 8 with mempct 46% < 50%' <<<"$out"; then
+  ok "macOS swapused_gb >= 8 with mempct < 50% fails memory check"
+else
+  bad "macOS swapused_gb >= 8 with mempct < 50% fails memory check (rc=$rc, out=$out)"
+fi
+
+out="$(HOME="$T_MEM/home" PATH="$T_MEM/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin FLEET_CHECK_HOSTNAME=mac-a \
+  FLEET_CHECK_SYSCTL_CMD="$T_MEM/bin/sysctl-mem" FLEET_CHECK_MEMORY_PRESSURE_CMD="$T_MEM/bin/mp-mem" \
+  FLEET_CHECK_VM_STAT_CMD="$T_MEM/bin/vm-mem" FLEET_CHECK_PS_CMD="$T_MEM/bin/ps-mem" FLEET_CHECK_XCRUN_CMD="$T_MEM/bin/xcrun-mem" \
+  FLEET_CHECK_HEAVY_GATE_DIR="$T_MEM/hg" FAKE_PS_FILE="$T_MEM/ps-idle.txt" FAKE_SIM_FILE="$T_MEM/sims-booted.json" \
+  FAKE_MEMPCT=85 FAKE_SWAP=12.50G FAKE_FREE_PAGES=1400000 bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q '^FAIL memory: .*swapused_gb 12.5 >= 12' <<<"$out"; then
+  ok "macOS swapused_gb >= 12 fails memory check even at high mempct"
+else
+  bad "macOS swapused_gb >= 12 fails memory check even at high mempct (rc=$rc, out=$out)"
 fi
 
 printf '%s\n' \
@@ -600,7 +667,7 @@ out="$(HOME="$T_MEM/home" PATH="$T_MEM/bin:/usr/bin:/bin" FLEET_CHECK_OS=Linux F
   FLEET_CHECK_MEMINFO_PATH="$T_MEM/meminfo-low" FLEET_CHECK_PS_CMD="$T_MEM/bin/ps-mem" \
   FLEET_CHECK_HEAVY_GATE_DIR="$T_MEM/hg-empty" FAKE_PS_FILE="$T_MEM/ps-linux.txt" bash "$SCRIPT" 2>&1)"
 rc=$?
-if [ "$rc" -ne 0 ] && grep -q '^FAIL memory: .*mempct 31.2% < 50%; swapused_gb 10.0 >= 8' <<<"$out"; then
+if [ "$rc" -ne 0 ] && grep -q '^FAIL memory: .*mempct 31.2% < 35% with swapused_gb 10.0 >= 6; swapused_gb 10.0 >= 8 with mempct 31.2% < 50%' <<<"$out"; then
   ok "Linux low MemAvailable and high swap fail memory check"
 else
   bad "Linux low MemAvailable and high swap fail memory check (rc=$rc, out=$out)"

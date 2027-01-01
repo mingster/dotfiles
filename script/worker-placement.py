@@ -23,12 +23,18 @@ LOCAL_MAX_LOAD_PER_CORE = 0.7
 DEFAULT_RECENT_START_SECONDS = 300
 DEFAULT_CORES_PER_WORKER = 2.0
 DEFAULT_MEM_GB_PER_WORKER = 4.0
-DEFAULT_MIN_MEMPCT = 50.0
+DEFAULT_MIN_MEMPCT = 30.0
+DEFAULT_PRESSURE_MEMPCT_BAND = 5.0
 DEFAULT_MAX_SWAP_GB = 8.0
+DEFAULT_HARD_SWAP_MULTIPLIER = 1.5
+DEFAULT_PRESSURE_SWAP_RATIO = 0.75
+DEFAULT_SWAP_ACTIVE_MEMPCT = 50.0
+DEFAULT_MAX_FSEVENTSD_MB = 4096.0
 MEMFREE = re.compile(r'\bmemfree=(?P<gb>[0-9]+(?:\.[0-9]+)?)')
 MEMTOTAL = re.compile(r'\bmemtotal=(?P<gb>[0-9]+(?:\.[0-9]+)?)')
 SWAPUSED = re.compile(r'\bswapused=(?P<gb>[0-9]+(?:\.[0-9]+)?)')
 MEMPCT = re.compile(r'\bmempct=(?P<pct>[0-9]+(?:\.[0-9]+)?)%?')
+FSEVENTSD_MB = re.compile(r'\bfseventsd_mb=(?P<mb>[0-9]+(?:\.[0-9]+)?)')
 BROWSER_ROLE_LINE = re.compile(r'^Host role:\s*browser\s*$', re.IGNORECASE | re.MULTILINE)
 LOAD_LINE = re.compile(
     r'^(?P<host>[A-Za-z0-9._-]+)\s+.*\bcores=(?P<cores>[0-9]+).*'
@@ -105,11 +111,13 @@ class LoadSample(tuple):
         memtotal: float | None = None,
         swapused: float | None = None,
         mempct: float | None = None,
+        fseventsd_mb: float | None = None,
     ) -> 'LoadSample':
         obj = super().__new__(cls, (load, cores, load5, memfree))
         obj.memtotal = memtotal
         obj.swapused = swapused
         obj.mempct = mempct
+        obj.fseventsd_mb = fseventsd_mb
         return obj
 
 
@@ -130,7 +138,10 @@ class _Candidate(NamedTuple):
 
 def _match_float(pattern: re.Pattern[str], line: str, group: str) -> float | None:
     match = pattern.search(line)
-    return float(match.group(group)) if match else None
+    if not match:
+        return None
+    val = float(match.group(group))
+    return val if math.isfinite(val) else None
 
 
 def sample_memory(sample: tuple) -> tuple[float | None, float | None, float | None, float | None]:
@@ -184,6 +195,7 @@ def read_loads(sensor: Path, timeout: float) -> dict[str, LoadSample | None]:
                 memtotal=_match_float(MEMTOTAL, line, 'gb'),
                 swapused=_match_float(SWAPUSED, line, 'gb'),
                 mempct=_match_float(MEMPCT, line, 'pct'),
+                fseventsd_mb=_match_float(FSEVENTSD_MB, line, 'mb'),
             )
         except ValueError:
             out[host] = None
@@ -985,19 +997,36 @@ def memory_pressure_reason(
     min_free_gb: float | None = None,
     min_mempct: float = DEFAULT_MIN_MEMPCT,
     max_swap_gb: float = DEFAULT_MAX_SWAP_GB,
+    fseventsd_mb: float | None = None,
+    max_fseventsd_mb: float = DEFAULT_MAX_FSEVENTSD_MB,
 ) -> str | None:
     """Return a refusal token when the host is memory-pressured, or None when healthy.
 
-    Legacy sensors that omit mempct or swapused skip those checks cleanly.
+    Legacy sensors that omit mempct, swapused, or fseventsd_mb skip those checks cleanly.
     """
     floor_gb = gb_per_worker if min_free_gb is None else min_free_gb
+    hard_swap_gb = max_swap_gb * DEFAULT_HARD_SWAP_MULTIPLIER
+    pressure_mempct = min_mempct + DEFAULT_PRESSURE_MEMPCT_BAND
+    pressure_swap_gb = max_swap_gb * DEFAULT_PRESSURE_SWAP_RATIO
     parts: list[str] = []
     if mem_free is not None and mem_free - recent_starts * gb_per_worker < floor_gb:
         parts.append('free=%sGB' % mem_free)
-    if mempct is not None and mempct < min_mempct:
-        parts.append('mempct=%g%%<%g%%' % (mempct, min_mempct))
-    if swapused is not None and swapused >= max_swap_gb:
-        parts.append('swapused=%sGB>=%gGB' % (swapused, max_swap_gb))
+    combined_swap = False
+    if min_mempct > 0 and mempct is not None:
+        if mempct < min_mempct:
+            parts.append('mempct=%g%%<%g%%' % (mempct, min_mempct))
+        elif mempct < pressure_mempct and swapused is not None and swapused >= pressure_swap_gb:
+            parts.append('mempct=%g%%<%g%%' % (mempct, pressure_mempct))
+            combined_swap = True
+    if swapused is not None:
+        if swapused >= hard_swap_gb:
+            parts.append('swapused=%sGB>=%gGB' % (swapused, hard_swap_gb))
+        elif swapused >= max_swap_gb and mempct is not None and mempct < DEFAULT_SWAP_ACTIVE_MEMPCT:
+            parts.append('swapused=%sGB>=%gGB' % (swapused, max_swap_gb))
+        elif combined_swap:
+            parts.append('swapused=%sGB>=%gGB' % (swapused, pressure_swap_gb))
+    if fseventsd_mb is not None and fseventsd_mb > max_fseventsd_mb:
+        parts.append('fseventsd_mb=%g>%g' % (fseventsd_mb, max_fseventsd_mb))
     if not parts:
         return None
     return 'memory(%s)' % ','.join(parts)
@@ -1012,8 +1041,10 @@ def memory_full(
     min_free_gb: float | None = None,
     min_mempct: float = DEFAULT_MIN_MEMPCT,
     max_swap_gb: float = DEFAULT_MAX_SWAP_GB,
+    fseventsd_mb: float | None = None,
+    max_fseventsd_mb: float = DEFAULT_MAX_FSEVENTSD_MB,
 ) -> bool:
-    """True when free RAM, free percent, or swap usage puts the host under memory pressure."""
+    """True when free RAM, free percent, swap usage, or fseventsd RSS puts the host under memory pressure."""
     return memory_pressure_reason(
         mem_free,
         recent_starts,
@@ -1023,6 +1054,8 @@ def memory_full(
         min_free_gb=min_free_gb,
         min_mempct=min_mempct,
         max_swap_gb=max_swap_gb,
+        fseventsd_mb=fseventsd_mb,
+        max_fseventsd_mb=max_fseventsd_mb,
     ) is not None
 
 
@@ -1451,6 +1484,7 @@ def _pick_host(
             min_free_gb=min_free_gb,
             min_mempct=min_mempct,
             max_swap_gb=max_swap_gb,
+            fseventsd_mb=getattr(sample, 'fseventsd_mb', None),
         )
         if mem_reason:
             print('worker-placement: skip %s (%s)' % (host, mem_reason), file=sys.stderr)
@@ -1468,7 +1502,7 @@ def _pick_host(
                 refusals[host] = refusal
                 continue
         mem_warn = (
-            (1 if (min_mempct > 0 and mempct is not None and mempct < min_mempct + 10.0) else 0)
+            (1 if (min_mempct > 0 and mempct is not None and mempct < max(min_mempct + 10.0, DEFAULT_SWAP_ACTIVE_MEMPCT)) else 0)
             + (1 if (swapused is not None and swapused >= max_swap_gb / 2.0) else 0)
         )
         share = workers / cap
@@ -1780,6 +1814,7 @@ def judge_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
             min_free_gb=memory_threshold(config, 'min_free_gb', mem_per_worker),
             min_mempct=memory_threshold(config, 'min_mempct', DEFAULT_MIN_MEMPCT, allow_zero=True),
             max_swap_gb=memory_threshold(config, 'max_swap_gb', DEFAULT_MAX_SWAP_GB),
+            fseventsd_mb=getattr(sample, 'fseventsd_mb', None),
         )
         if mem_reason:
             return {'ok': False, 'host': name, 'reason': mem_reason}

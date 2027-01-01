@@ -75,6 +75,7 @@ class WorkerPlacementMemoryTests(unittest.TestCase):
         self.assertEqual(mini5.memtotal, 32.0)
         self.assertEqual(mini5.swapused, 22.1)
         self.assertEqual(mini5.mempct, 46.0)
+        self.assertEqual(mini5.fseventsd_mb, 450.0)
 
         miniu = loads['miniu']
         self.assertEqual(miniu, (1.0, 8, 0.9, 8.0))
@@ -119,8 +120,8 @@ class WorkerPlacementMemoryTests(unittest.TestCase):
     def test_read_loads_handles_invalid_and_missing_optional_memory_fields(self):
         sensor = self._write_sensor(
             "cat <<'EOF'\n"
-            "host-na cores=8 load=0.5 0.4 0.3 memfree=na memtotal=bad swapused=unknown mempct=na\n"
-            "host-empty cores=8 load=0.6 0.5 0.4 memfree= memtotal=N/A swapused=- mempct=err%\n"
+            "host-na cores=8 load=0.5 0.4 0.3 memfree=na memtotal=bad swapused=unknown mempct=na fseventsd_mb=bad\n"
+            "host-empty cores=8 load=0.6 0.5 0.4 memfree= memtotal=N/A swapused=- mempct=err% fseventsd_mb=\n"
             "host-bare cores=4 load=0.2 0.2 0.2\n"
             "EOF\n"
         )
@@ -135,6 +136,7 @@ class WorkerPlacementMemoryTests(unittest.TestCase):
             self.assertIsNone(sample.memtotal)
             self.assertIsNone(sample.swapused)
             self.assertIsNone(sample.mempct)
+            self.assertIsNone(sample.fseventsd_mb)
 
         cfg = self._config(sensor, ['host-na', 'host-empty', 'host-bare'])
         result = wp.pick_host(cfg, None)
@@ -176,8 +178,8 @@ class WorkerPlacementMemoryTests(unittest.TestCase):
     def test_mempct_gating_skips_pressured_host(self):
         sensor = self._write_sensor(
             "cat <<'EOF'\n"
-            "host-low cores=8 load=0.2 0.2 0.2 bun=1.2 memfree=16.0 memtotal=64.0 swapused=0.5 mempct=49\n"
-            "host-edge cores=8 load=1.0 1.0 1.0 bun=1.2 memfree=16.0 memtotal=64.0 swapused=0.5 mempct=50\n"
+            "host-low cores=8 load=0.2 0.2 0.2 bun=1.2 memfree=16.0 memtotal=64.0 swapused=0.5 mempct=29\n"
+            "host-edge cores=8 load=1.0 1.0 1.0 bun=1.2 memfree=16.0 memtotal=64.0 swapused=0.5 mempct=30\n"
             "EOF\n"
         )
         cfg = self._config(sensor, ['host-low', 'host-edge'])
@@ -185,15 +187,73 @@ class WorkerPlacementMemoryTests(unittest.TestCase):
         self.assertTrue(result['ok'], result)
         self.assertEqual(result['host'], 'host-edge')
 
+    def test_busy_healthy_mac_and_lazy_swap_not_hard_skipped(self):
+        # Busy healthy Mac (blueDevil during Playwright burst): mempct=42%, memfree=6.8, swap=3.0, fseventsd_mb=6
+        sensor_busy = self._write_sensor(
+            "cat <<'EOF'\n"
+            "blueDevil cores=10 load=2.0 2.0 1.8 bun=1.2 memfree=6.8 memtotal=24.0 swapused=3.0 mempct=42 fseventsd_mb=6\n"
+            "EOF\n"
+        )
+        cfg_busy = self._config(sensor_busy, ['blueDevil'])
+        res_busy = wp.pick_host(cfg_busy, None)
+        self.assertTrue(res_busy['ok'], res_busy)
+        self.assertEqual(res_busy['host'], 'blueDevil')
+
+        # Lazy macOS swap after recovery: mempct=85%, memfree=21.1, swap=8.5
+        sensor_lazy = self._write_sensor(
+            "cat <<'EOF'\n"
+            "blueDevil cores=10 load=1.0 1.0 1.0 bun=1.2 memfree=21.1 memtotal=24.0 swapused=8.5 mempct=85 fseventsd_mb=6\n"
+            "EOF\n"
+        )
+        cfg_lazy = self._config(sensor_lazy, ['blueDevil'])
+        res_lazy = wp.pick_host(cfg_lazy, None)
+        self.assertTrue(res_lazy['ok'], res_lazy)
+        self.assertEqual(res_lazy['host'], 'blueDevil')
+
+        # Cooler healthy Mac still wins over busy healthy Mac via soft ranking penalty.
+        sensor_rank = self._write_sensor(
+            "cat <<'EOF'\n"
+            "blueDevil cores=10 load=1.0 1.0 1.0 bun=1.2 memfree=6.8 memtotal=24.0 swapused=3.0 mempct=42 fseventsd_mb=6\n"
+            "coolMac cores=10 load=1.5 1.5 1.5 bun=1.2 memfree=20.0 memtotal=32.0 swapused=0.5 mempct=80 fseventsd_mb=6\n"
+            "EOF\n"
+        )
+        cfg_rank = self._config(sensor_rank, ['blueDevil', 'coolMac'])
+        self.assertEqual(wp.pick_host(cfg_rank, None)['host'], 'coolMac')
+
+    def test_real_pressure_triggers_are_hard_skipped(self):
+        # mempct=22% (< 30%), mempct=32% + swap=6.5, mempct=32% + memfree=3.5,
+        # swap=12.5 (>= 12), active swap=8.5 at mempct=46%, fseventsd_mb=5000 (> 4096)
+        sensor = self._write_sensor(
+            "cat <<'EOF'\n"
+            "h-lowpct cores=8 load=0.5 0.5 0.5 memfree=8.0 memtotal=32.0 swapused=1.0 mempct=22 fseventsd_mb=6\n"
+            "h-combo-swap cores=8 load=0.5 0.5 0.5 memfree=8.0 memtotal=32.0 swapused=6.5 mempct=32 fseventsd_mb=6\n"
+            "h-combo-free cores=8 load=0.5 0.5 0.5 memfree=3.5 memtotal=32.0 swapused=1.0 mempct=32 fseventsd_mb=6\n"
+            "h-hard-swap cores=8 load=0.5 0.5 0.5 memfree=20.0 memtotal=64.0 swapused=12.5 mempct=85 fseventsd_mb=6\n"
+            "h-active-swap cores=8 load=0.5 0.5 0.5 memfree=10.0 memtotal=32.0 swapused=8.5 mempct=46 fseventsd_mb=6\n"
+            "h-fseventsd cores=8 load=0.5 0.5 0.5 memfree=20.0 memtotal=64.0 swapused=1.0 mempct=85 fseventsd_mb=5000\n"
+            "EOF\n"
+        )
+        hosts = ['h-lowpct', 'h-combo-swap', 'h-combo-free', 'h-hard-swap', 'h-active-swap', 'h-fseventsd']
+        cfg = self._config(sensor, hosts)
+        res = wp.pick_host(cfg, None)
+        self.assertFalse(res['ok'], res)
+        self.assertEqual(res['refusals']['h-lowpct'], 'memory(mempct=22%<30%)')
+        self.assertEqual(res['refusals']['h-combo-swap'], 'memory(mempct=32%<35%,swapused=6.5GB>=6GB)')
+        self.assertEqual(res['refusals']['h-combo-free'], 'memory(free=3.5GB)')
+        self.assertEqual(res['refusals']['h-hard-swap'], 'memory(swapused=12.5GB>=12GB)')
+        self.assertEqual(res['refusals']['h-active-swap'], 'memory(swapused=8.5GB>=8GB)')
+        self.assertEqual(res['refusals']['h-fseventsd'], 'memory(fseventsd_mb=5000>4096)')
+
     def test_swapused_gating_skips_host_at_or_above_ceiling(self):
         sensor = self._write_sensor(
             "cat <<'EOF'\n"
             "mini5 cores=10 load=0.5 0.5 0.5 bun=1.2 memfree=14.0 memtotal=32.0 swapused=22.1 mempct=46\n"
-            "host-swap cores=8 load=0.5 0.5 0.5 bun=1.2 memfree=20.0 memtotal=64.0 swapused=8.0 mempct=62\n"
-            "host-ok cores=8 load=1.0 1.0 1.0 bun=1.2 memfree=20.0 memtotal=64.0 swapused=7.9 mempct=62\n"
+            "host-swap-active cores=8 load=0.5 0.5 0.5 bun=1.2 memfree=20.0 memtotal=64.0 swapused=8.0 mempct=49\n"
+            "host-swap-hard cores=8 load=0.5 0.5 0.5 bun=1.2 memfree=20.0 memtotal=64.0 swapused=12.0 mempct=80\n"
+            "host-ok cores=8 load=1.0 1.0 1.0 bun=1.2 memfree=20.0 memtotal=64.0 swapused=8.5 mempct=85\n"
             "EOF\n"
         )
-        cfg = self._config(sensor, ['mini5', 'host-swap', 'host-ok'])
+        cfg = self._config(sensor, ['mini5', 'host-swap-active', 'host-swap-hard', 'host-ok'])
         result = wp.pick_host(cfg, None)
         self.assertTrue(result['ok'], result)
         self.assertEqual(result['host'], 'host-ok')
@@ -285,19 +345,19 @@ class WorkerPlacementMemoryTests(unittest.TestCase):
     def test_all_hosts_memory_pressured_refuses_with_exact_reason(self):
         sensor = self._write_sensor(
             "cat <<'EOF'\n"
-            "mini5 cores=10 load=0.5 0.5 0.5 bun=1.2 memfree=10.2 memtotal=32.0 swapused=22.1 mempct=46\n"
-            "host-b cores=8 load=0.5 0.5 0.5 bun=1.2 memfree=3.0 memtotal=16.0 swapused=9.5 mempct=60\n"
+            "mini5 cores=10 load=0.5 0.5 0.5 bun=1.2 memfree=10.2 memtotal=32.0 swapused=22.1 mempct=22\n"
+            "host-b cores=8 load=0.5 0.5 0.5 bun=1.2 memfree=3.0 memtotal=16.0 swapused=9.5 mempct=45\n"
             "EOF\n"
         )
         cfg = self._config(sensor, ['mini5', 'host-b'])
         result = wp.pick_host(cfg, None)
         self.assertFalse(result['ok'])
         self.assertEqual(result['reason'], 'all eligible hosts under memory pressure (free,mempct,swapused)')
-        self.assertEqual(result['refusals']['mini5'], 'memory(mempct=46%<50%,swapused=22.1GB>=8GB)')
+        self.assertEqual(result['refusals']['mini5'], 'memory(mempct=22%<30%,swapused=22.1GB>=12GB)')
         self.assertEqual(result['refusals']['host-b'], 'memory(free=3.0GB,swapused=9.5GB>=8GB)')
         line = wp.format_line(result)
         self.assertIn('all eligible hosts under memory pressure', line)
-        self.assertIn('mini5=memory(mempct=46%<50%,swapused=22.1GB>=8GB)', line)
+        self.assertIn('mini5=memory(mempct=22%<30%,swapused=22.1GB>=12GB)', line)
         self.assertIn('host-b=memory(free=3.0GB,swapused=9.5GB>=8GB)', line)
 
     def test_check_host_refuses_pressured_host_but_allows_force_host(self):
@@ -309,12 +369,12 @@ class WorkerPlacementMemoryTests(unittest.TestCase):
         cfg = self._config(sensor, ['mini5'])
         result = wp.check_host(cfg, 'mini5', None)
         self.assertFalse(result['ok'])
-        self.assertEqual(result['reason'], 'memory(mempct=46%<50%,swapused=22.1GB>=8GB)')
+        self.assertEqual(result['reason'], 'memory(swapused=22.1GB>=12GB)')
         # Not marked heavy_rule/ios_release_rule/over_double, so --force-host lifts it.
         self.assertFalse(result.get('heavy_rule'))
         self.assertFalse(result.get('ios_release_rule'))
         self.assertFalse(result.get('over_double'))
-        self.assertIn('memory(mempct=46%<50%,swapused=22.1GB>=8GB)', wp.format_check_line(result))
+        self.assertIn('memory(swapused=22.1GB>=12GB)', wp.format_check_line(result))
 
 
 class CheckFleetStatusMemoryTests(unittest.TestCase):
