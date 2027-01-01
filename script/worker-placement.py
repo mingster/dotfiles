@@ -96,8 +96,6 @@ def load_sensor_path(config: dict) -> Path:
 class LoadSample(tuple):
     """4-tuple (load, cores, load5, memfree) with optional memory telemetry attributes."""
 
-    __slots__ = ('memtotal', 'swapused', 'mempct')
-
     def __new__(
         cls,
         load: float,

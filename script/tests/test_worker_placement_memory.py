@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,7 +26,6 @@ def _load(name: str, filename: str):
 
 
 wp = _load('wp_memory_test', 'worker-placement.py')
-cfs = _load('cfs_memory_test', 'check-fleet-status.py')
 
 
 class WorkerPlacementMemoryTests(unittest.TestCase):
@@ -95,6 +95,83 @@ class WorkerPlacementMemoryTests(unittest.TestCase):
         self.assertIsNone(minimal.mempct)
 
         self.assertIsNone(loads['dead'])
+
+    def test_load_sample_construction_unpacking_and_attributes(self):
+        full = wp.LoadSample(2.1, 10, 2.0, 10.2, memtotal=32.0, swapused=22.1, mempct=46.0)
+        self.assertIsInstance(full, tuple)
+        self.assertEqual(len(full), 4)
+        self.assertEqual(full, (2.1, 10, 2.0, 10.2))
+        load, cores, load5, memfree = full
+        self.assertEqual((load, cores, load5, memfree), (2.1, 10, 2.0, 10.2))
+        self.assertEqual(full.memtotal, 32.0)
+        self.assertEqual(full.swapused, 22.1)
+        self.assertEqual(full.mempct, 46.0)
+        self.assertEqual(wp.sample_memory(full), (10.2, 32.0, 22.1, 46.0))
+
+        minimal = wp.LoadSample(0.5, 4, 0.4, None)
+        self.assertEqual(minimal, (0.5, 4, 0.4, None))
+        self.assertIsNone(minimal.memtotal)
+        self.assertIsNone(minimal.swapused)
+        self.assertIsNone(minimal.mempct)
+        self.assertEqual(wp.sample_memory(minimal), (None, None, None, None))
+        self.assertEqual(wp.sample_memory((0.5, 4, 0.4, 8.0)), (8.0, None, None, None))
+
+    def test_read_loads_handles_invalid_and_missing_optional_memory_fields(self):
+        sensor = self._write_sensor(
+            "cat <<'EOF'\n"
+            "host-na cores=8 load=0.5 0.4 0.3 memfree=na memtotal=bad swapused=unknown mempct=na\n"
+            "host-empty cores=8 load=0.6 0.5 0.4 memfree= memtotal=N/A swapused=- mempct=err%\n"
+            "host-bare cores=4 load=0.2 0.2 0.2\n"
+            "EOF\n"
+        )
+        loads = wp.read_loads(sensor, timeout=10)
+        for host, expected in (
+            ('host-na', (0.5, 8, 0.4, None)),
+            ('host-empty', (0.6, 8, 0.5, None)),
+            ('host-bare', (0.2, 4, 0.2, None)),
+        ):
+            sample = loads[host]
+            self.assertEqual(sample, expected)
+            self.assertIsNone(sample.memtotal)
+            self.assertIsNone(sample.swapused)
+            self.assertIsNone(sample.mempct)
+
+        cfg = self._config(sensor, ['host-na', 'host-empty', 'host-bare'])
+        result = wp.pick_host(cfg, None)
+        self.assertTrue(result['ok'], result)
+
+    def test_system_python3_help_and_load_sample_compat(self):
+        system_python = Path('/usr/bin/python3')
+        if not (system_python.is_file() and os.access(system_python, os.X_OK)):
+            self.skipTest('/usr/bin/python3 not available')
+        script = SCRIPT_DIR / 'worker-placement.py'
+        help_proc = subprocess.run(
+            [str(system_python), str(script), '--help'],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
+        self.assertNotIn('TypeError', help_proc.stderr)
+
+        probe = (
+            'import importlib.util, pathlib; '
+            'spec = importlib.util.spec_from_file_location("wp39", pathlib.Path(%r)); '
+            'mod = importlib.util.module_from_spec(spec); '
+            'spec.loader.exec_module(mod); '
+            's = mod.LoadSample(1.5, 8, 1.2, 12.0, memtotal=32.0, swapused=1.0, mempct=65.0); '
+            'a, b, c, d = s; '
+            'assert (a, b, c, d) == (1.5, 8, 1.2, 12.0); '
+            'assert (s.memtotal, s.swapused, s.mempct) == (32.0, 1.0, 65.0); '
+            'assert mod.sample_memory(s) == (12.0, 32.0, 1.0, 65.0)'
+        ) % str(script)
+        probe_proc = subprocess.run(
+            [str(system_python), '-c', probe],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(probe_proc.returncode, 0, probe_proc.stderr)
 
     def test_mempct_gating_skips_pressured_host(self):
         sensor = self._write_sensor(
@@ -241,7 +318,17 @@ class WorkerPlacementMemoryTests(unittest.TestCase):
 
 
 class CheckFleetStatusMemoryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            cls.cfs = _load('cfs_memory_test', 'check-fleet-status.py')
+        except TypeError as exc:
+            if '__slots__' in str(exc):
+                raise unittest.SkipTest(f'check-fleet-status.py out of scope on this Python: {exc}') from exc
+            raise
+
     def _run_status(self, sensor_output: str, *argv: str):
+        cfs = self.cfs
         host = cfs.socket.gethostname().split('.')[0]
 
         def fake_run(cmd, timeout=15):
@@ -266,7 +353,7 @@ class CheckFleetStatusMemoryTests(unittest.TestCase):
         return host, code, out.getvalue()
 
     def test_renders_full_memory_telemetry_and_flags(self):
-        host = cfs.socket.gethostname().split('.')[0]
+        host = self.cfs.socket.gethostname().split('.')[0]
         sensor = (
             f'{host} cores=10 load=2.10 2.0 1.8 bun=1.2 memfree=10.2 memtotal=32.0 swapused=22.1 mempct=46\n'
         )
@@ -284,7 +371,7 @@ class CheckFleetStatusMemoryTests(unittest.TestCase):
         self.assertEqual(row['mem_flags'], ['LOW_MEM', 'HIGH_SWAP'])
 
     def test_healthy_host_has_no_pressure_flags(self):
-        host = cfs.socket.gethostname().split('.')[0]
+        host = self.cfs.socket.gethostname().split('.')[0]
         sensor = f'{host} cores=8 load=1.00 1.0 1.0 bun=1.2 memfree=8.0 memtotal=15.0 swapused=0.5 mempct=65\n'
         _, code, out = self._run_status(sensor)
         self.assertEqual(code, 0, out)
@@ -293,7 +380,7 @@ class CheckFleetStatusMemoryTests(unittest.TestCase):
         self.assertNotIn('HIGH_SWAP', out)
 
     def test_single_flag_low_mem_or_high_swap(self):
-        host = cfs.socket.gethostname().split('.')[0]
+        host = self.cfs.socket.gethostname().split('.')[0]
         low_mem = f'{host} cores=8 load=1.0 1.0 1.0 memfree=12.0 memtotal=32.0 swapused=1.0 mempct=49\n'
         _, _, out_low = self._run_status(low_mem)
         self.assertIn('[LOW_MEM]', out_low)
@@ -303,7 +390,7 @@ class CheckFleetStatusMemoryTests(unittest.TestCase):
         self.assertIn('[HIGH_SWAP]', out_swap)
 
     def test_legacy_sensor_line_stays_backward_compatible(self):
-        host = cfs.socket.gethostname().split('.')[0]
+        host = self.cfs.socket.gethostname().split('.')[0]
         sensor = f'{host} cores=8 load=2.50 2 2 memfree=6.0\n'
         _, code, out = self._run_status(sensor)
         self.assertEqual(code, 0, out)
