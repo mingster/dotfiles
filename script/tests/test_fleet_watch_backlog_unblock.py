@@ -18,18 +18,24 @@ FW_SPEC.loader.exec_module(fw)
 
 from test_fleet_watch_1204 import fake_rpc  # noqa: E402
 from test_fleet_watch_1216 import row as base_row  # noqa: E402
-from test_fleet_watch_park import scan_config  # noqa: E402
+from test_fleet_watch_park import BRIEF, scan_config  # noqa: E402
 import test_fleet_watch_triage as triage  # noqa: E402
 
 NOW = triage.NOW
 REPO = 'acme/app'
 
 
-def make_ready(number):
+def make_ready(number, body=None, comments=()):
     out = base_row(number, labels=('ready-for-agent',))
-    out['body'] = (
-        '## Acceptance\n- [ ] ok\n\n## Allowed files\n- `src/file_%d.py`\n' % number
+    default_body = (
+        'Grill approved: owner 2027-01-01\n\n'
+        '## Acceptance\n- [ ] ok\n\n'
+        '## Out of scope\nother files\n\n'
+        '## Verify\n- exit 0\n\n'
+        '## Allowed files\n- `src/file_%d.py`\n' % number
     )
+    out['body'] = body if body is not None else default_body
+    out['comments'] = [{'body': c} if isinstance(c, str) else c for c in comments]
     return out
 
 
@@ -45,7 +51,7 @@ def make_open(number, labels, body='', comments=None):
     return out
 
 
-def run_scan(ready_rows, open_rows, state, now=NOW, floor=12, fetch_comments=None):
+def run_scan(ready_rows, open_rows, state, now=NOW, floor=12, fetch_comments=None, start_lint=(), body_lint=None):
     cfg = scan_config('/work/app')
     cfg['work_order'] = {'ready_floor': floor}
     cfg['host_caps'] = {'local': 4}
@@ -53,14 +59,24 @@ def run_scan(ready_rows, open_rows, state, now=NOW, floor=12, fetch_comments=Non
     kwargs = {}
     if fetch_comments is not None:
         kwargs['fetch_comments'] = fetch_comments
-    with patch.object(fw, 'rpc', side_effect=fake_rpc), \
-            patch.object(fw, 'brief_lint_missing', return_value=[]):
+    patches = [
+        patch.object(fw, 'rpc', side_effect=fake_rpc),
+        patch.object(fw, 'start_fits_pass', return_value=True),
+    ]
+    if start_lint is not None:
+        patches.append(patch.object(fw, 'brief_lint_missing', return_value=list(start_lint)))
+    if body_lint is not None:
+        patches.append(patch.object(fw, 'lint_issue_body', return_value=body_lint))
+    for p in patches:
+        p.start()
+    try:
         fw.begin_pass_counts()
         return fw.issue_scan_pass(
             cfg, state, now, [],
             pr_fetch=lambda _r: [],
             list_issues=lambda _r: list(ready_rows),
             list_open=(lambda _r: None) if open_rows is None else (lambda _r: list(open_rows)),
+            list_claimed=lambda _r: [],
             gate_check=lambda _c: True,
             admit_fn=lambda *_a: {'admitted': True, 'occupied': 0, 'cap': 4},
             start_worker=lambda _c: 0,
@@ -69,10 +85,17 @@ def run_scan(ready_rows, open_rows, state, now=NOW, floor=12, fetch_comments=Non
             list_backlog=lambda _r: 0,
             **kwargs,
         )
+    finally:
+        for p in patches:
+            p.stop()
 
 
 def notices_with_prefix(notices, prefix):
     return [str(n) for n in notices if str(n).startswith(prefix)]
+
+
+def notices_containing(notices, needle):
+    return [n for n in notices if needle in str(n)]
 
 
 class OwnerGrillTrigger(unittest.TestCase):
@@ -81,47 +104,104 @@ class OwnerGrillTrigger(unittest.TestCase):
         fw.end_pass_clock()
 
     def test_emits_once_dedupes_unchanged_and_refires_on_new_issue_or_cooldown(self):
+        self.assertEqual(fw.OWNER_GRILL_COOLDOWN_SECONDS, 15 * 60)
         state = {'issue_scan_backlog_sweep_at': NOW}
         ready_rows = [make_ready(n) for n in range(1, 5)]
         owner_101 = make_open(101, ('owner', 'P1'), 'Need owner decision on billing.')
         owner_102 = make_open(102, ('owner', 'P0'), 'Need owner decision on pricing.')
 
-        # Pass 1: ready_supply=4 < floor=12 -> emits grill-owner-needed with P0 first.
+        # Pass 1: ready_supply=4 < floor=12 -> emits HIGH Urgent grill-owner-needed with P0 first.
         n1, b1 = run_scan(ready_rows, [owner_101, owner_102], state, now=NOW)
-        grill1 = notices_with_prefix(n1, 'grill-owner-needed:')
+        grill1 = notices_containing(n1, 'grill-owner-needed:')
         self.assertEqual(len(grill1), 1, n1)
+        self.assertIsInstance(grill1[0], fw.Urgent)
         self.assertEqual(
-            grill1[0],
-            'grill-owner-needed: acme/app has 2 open owner issue(s) (#102, #101) '
-            'while ready_supply=4 < floor=12; batch-grill the owner on highest-unblock issues now',
+            str(grill1[0]),
+            'HIGH grill-owner-needed: acme/app has 2 open owner issue(s) (#102, #101) '
+            'while ready_supply=4 < floor=12; ask the owner now and apply the 5-minute Autopilot default if unanswered',
         )
         self.assertIn('grill_owner_needed=acme/app:2', b1)
         self.assertEqual(state['owner_grill_reminded'][REPO]['issues'], [101, 102])
 
-        # Pass 2: 30 min later, same owner issue set -> deduped.
-        n2, b2 = run_scan(ready_rows, [owner_101, owner_102], state, now=NOW + 1800)
-        self.assertEqual(notices_with_prefix(n2, 'grill-owner-needed:'), [], n2)
+        # Pass 2: 14 min later (within 15m cooldown), same owner issue set -> deduped.
+        n2, b2 = run_scan(ready_rows, [owner_101, owner_102], state, now=NOW + 14 * 60)
+        self.assertEqual(notices_containing(n2, 'grill-owner-needed:'), [], n2)
         self.assertNotIn('grill_owner_needed=acme/app:2', b2)
 
-        # Pass 3: 1 hour later, a new owner issue #103 appears -> re-triggers immediately.
-        owner_103 = make_open(103, ('owner', 'P2'), 'Need owner scope decision.')
-        n3, b3 = run_scan(ready_rows, [owner_101, owner_102, owner_103], state, now=NOW + 3600)
-        grill3 = notices_with_prefix(n3, 'grill-owner-needed:')
+        # Pass 3: 15 min after Pass 1 with unchanged set -> 15m cooldown expired, re-triggers HIGH.
+        n3, b3 = run_scan(
+            ready_rows, [owner_101, owner_102], state,
+            now=NOW + fw.OWNER_GRILL_COOLDOWN_SECONDS,
+        )
+        grill3 = notices_containing(n3, 'grill-owner-needed:')
         self.assertEqual(len(grill3), 1, n3)
-        self.assertIn('3 open owner issue(s) (#102, #101, #103)', grill3[0])
-        self.assertEqual(state['owner_grill_reminded'][REPO]['issues'], [101, 102, 103])
+        self.assertIsInstance(grill3[0], fw.Urgent)
+        self.assertIn('grill_owner_needed=acme/app:2', b3)
 
-        # Pass 4: 4 hours after Pass 3 with unchanged set -> cooldown expired, re-triggers.
+        # Pass 4: 2 min later, a new owner issue #103 appears -> re-triggers immediately inside cooldown.
+        owner_103 = make_open(103, ('owner', 'P2'), 'Need owner scope decision.')
         n4, _b4 = run_scan(
             ready_rows, [owner_101, owner_102, owner_103], state,
-            now=NOW + 3600 + fw.OWNER_GRILL_COOLDOWN_SECONDS,
+            now=NOW + fw.OWNER_GRILL_COOLDOWN_SECONDS + 120,
         )
-        self.assertEqual(len(notices_with_prefix(n4, 'grill-owner-needed:')), 1, n4)
+        grill4 = notices_containing(n4, 'grill-owner-needed:')
+        self.assertEqual(len(grill4), 1, n4)
+        self.assertIsInstance(grill4[0], fw.Urgent)
+        self.assertIn('3 open owner issue(s) (#102, #101, #103)', str(grill4[0]))
+        self.assertEqual(state['owner_grill_reminded'][REPO]['issues'], [101, 102, 103])
 
         # Pass 5: owner issues cleared -> reminder state cleaned up.
-        n5, _b5 = run_scan(ready_rows, [], state, now=NOW + 3600 + fw.OWNER_GRILL_COOLDOWN_SECONDS + 300)
-        self.assertEqual(notices_with_prefix(n5, 'grill-owner-needed:'), [], n5)
+        n5, _b5 = run_scan(
+            ready_rows, [], state,
+            now=NOW + fw.OWNER_GRILL_COOLDOWN_SECONDS + 300,
+        )
+        self.assertEqual(notices_containing(n5, 'grill-owner-needed:'), [], n5)
         self.assertNotIn(REPO, state.get('owner_grill_reminded') or {})
+
+
+class BriefLintShadowCommentAlert(unittest.TestCase):
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+        fw.end_pass_clock()
+
+    def test_pass_1_high_notice_when_passing_body_deferred_by_comment_brief_lint(self):
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        issue = make_ready(312, body=BRIEF, comments=['## Acceptance\n- [ ] updated scope without allowed files'])
+
+        # Real brief-lint.sh runs on both issue body (passes) and comment-shadowed start brief (fails).
+        n1, b1 = run_scan([issue], [], state, now=NOW, start_lint=None)
+        alerts1 = [n for n in n1 if isinstance(n, fw.Urgent) and 'HIGH brief_lint:' in str(n)]
+        self.assertEqual(len(alerts1), 1, (n1, b1))
+        alert_text = str(alerts1[0])
+        self.assertIn('#312', alert_text)
+        self.assertIn('brief_lint: start brief missing', alert_text)
+        self.assertIn('Allowed files', alert_text)
+        self.assertIn('Grill approved', alert_text)
+
+        # Pass 2 with the same missing fields stays deduped (already notified on pass 1).
+        n2, _b2 = run_scan([issue], [], state, now=NOW + 60, start_lint=None)
+        self.assertEqual([n for n in n2 if isinstance(n, fw.Urgent) and '#312' in str(n)], [], n2)
+
+        # If the comment changes so different fields are missing, a fresh HIGH notice fires immediately.
+        n3, _b3 = run_scan(
+            [issue], [], state, now=NOW + 120,
+            body_lint=('clean', []), start_lint=['Grill approved'],
+        )
+        alerts3 = [n for n in n3 if isinstance(n, fw.Urgent) and 'HIGH brief_lint:' in str(n)]
+        self.assertEqual(len(alerts3), 1, n3)
+        self.assertIn('#312', str(alerts3[0]))
+        self.assertIn('Grill approved', str(alerts3[0]))
+
+    def test_failing_body_demotes_to_needs_triage_without_shadow_comment_high_notice(self):
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        bad_body = BRIEF.replace('## Out of scope\nother files\n\n', '')
+        issue = make_ready(313, body=bad_body)
+        n1, b1 = run_scan(
+            [issue], [], state, now=NOW,
+            body_lint=('fail', ['Out of scope']), start_lint=['Out of scope'],
+        )
+        self.assertIn('issue_needs_triage=313', b1)
+        self.assertEqual([n for n in n1 if 'HIGH brief_lint:' in str(n)], [], n1)
 
 
 class UxSalesUnblockTrigger(unittest.TestCase):
@@ -240,7 +320,7 @@ class NegativePaths(unittest.TestCase):
             make_open(402, ('needs-triage', 'role:ux', 'P1'), 'UX reviewed: pending'),
         ]
         notices, bits = run_scan(ready_rows, open_rows, state, now=NOW, floor=12)
-        self.assertEqual(notices_with_prefix(notices, 'grill-owner-needed:'), [], notices)
+        self.assertEqual(notices_containing(notices, 'grill-owner-needed:'), [], notices)
         self.assertEqual(notices_with_prefix(notices, 'unblock-ux-sales:'), [], notices)
         self.assertNotIn('owner_grill_reminded', state)
         self.assertNotIn('ux_sales_unblock_reminded', state)
@@ -254,7 +334,7 @@ class NegativePaths(unittest.TestCase):
             make_open(502, ('blocked', 'P1'), 'Blocked by: #999'),
         ]
         notices, _bits = run_scan(ready_rows, open_rows, state, now=NOW, floor=12)
-        self.assertEqual(notices_with_prefix(notices, 'grill-owner-needed:'), [], notices)
+        self.assertEqual(notices_containing(notices, 'grill-owner-needed:'), [], notices)
         self.assertEqual(notices_with_prefix(notices, 'unblock-ux-sales:'), [], notices)
 
     def test_finished_review_notes_and_qa_table_rows_emit_no_unblock_notice(self):
@@ -299,11 +379,11 @@ class NegativePaths(unittest.TestCase):
         owner_row = make_open(601, ('owner', 'P0'), 'Need owner.')
         ux_row = make_open(602, ('needs-triage', 'role:ux', 'P1'), 'Pending mockup.')
         n_off, _ = run_scan([make_ready(1)], [owner_row, ux_row], {'issue_scan_backlog_sweep_at': NOW}, floor=0)
-        self.assertEqual(notices_with_prefix(n_off, 'grill-owner-needed:'), [])
+        self.assertEqual(notices_containing(n_off, 'grill-owner-needed:'), [])
         self.assertEqual(notices_with_prefix(n_off, 'unblock-ux-sales:'), [])
 
         n_none, _ = run_scan([make_ready(1)], None, {'issue_scan_backlog_sweep_at': NOW}, floor=12)
-        self.assertEqual(notices_with_prefix(n_none, 'grill-owner-needed:'), [])
+        self.assertEqual(notices_containing(n_none, 'grill-owner-needed:'), [])
         self.assertEqual(notices_with_prefix(n_none, 'unblock-ux-sales:'), [])
 
 
