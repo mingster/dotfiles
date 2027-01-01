@@ -1,0 +1,1 @@
+* `env-peek.py`: mask an IV key when the letters after `IV` start with a vowel (`AESIVUTF8`, `IVOUTPUT`, `IVINPUT`). Ordinary words such as `LIVE_MODE`, `IVORY_COLOR` and `PIVOT` stay readable (#3535).
