@@ -4,6 +4,17 @@ This page describes the current single pass. The target design, and the feature 
 
 Orca registration for scheduled fleet jobs (including this pass) lives in [Orca automations](orca-automations.md).
 
+## Goals
+
+Fleet watch exists to keep six operational invariants true across every watched repository:
+
+1. **Backlog supply ahead of builders:** proactively keep `ready_supply >= 12` targeting `24` (`ready_floor + min_active`) before builders drain the queue.
+2. **Fleet utilization:** keep the fleet filled to `min_active` (`12`) ordered by priority, host load, and model family.
+3. **Open-PR ceiling and SLA:** drain every open non-draft, non-owner-only PR within `15` minutes and keep the active count at or below ceiling `4`.
+4. **High-urgency blocker escalation:** escalate human and specialist blockers (`grill-owner-needed:`, `unblock-ux-sales:`, `idle-capacity-unblock:`) at `HIGH` priority whenever `ready_supply` falls below floor `12`.
+5. **Deploy-Parallelism on staging:** advance staging immediately when behind `main` without stalling parallel backlog refill, triage, specialist reviews, or non-schema work on `main`.
+6. **Fleet health and hygiene:** maintain host health, long-run worker reviews, stale worktree cleanup, and fleet-wide dotfiles sync.
+
 Run `python3 script/fleet-watch.py --config <private-json> --state <private-state>` every 5 minutes from a supervisor independent of the coordinator's inbox waiter. Hand-kept keys: `repo_roots`, `host_caps`, `backup.stamp`, `heavy_gate.hosts`, `wrap_up.hosts`. `repo_roots` is the list of checkout paths on this machine. `host_caps` maps a host name to a count. A worker-list host that is an Orca environment id counts on that environment's name. The other three are the per-host paths that turn that monitor on. Each pass reads the coordinator Run id and terminal from `orchestration run-list --full` and `orchestration run-show --full`. The coordinator is the newest run with a coordinator terminal that is not a `peer:` handle (another host's coordinator, which this host cannot send to) and whose terminal `terminal show` still finds. A run whose terminal is gone is skipped and the next one is tried. A terminal check that fails any other way logs `unread` and keeps the loaded file, with no fallback to another run. A `run-show` that names a different terminal from the one checked also logs `unread`, so only a checked terminal is ever used (#2611). The mail-watch and recorder runs are never chosen. It reads each repo `owner/name` from the `origin` remote of a `repo_roots` path. A pass that finds no coordinator Run logs `no coordinator run`, leaves notices queued, and exits 0, unless a Run that lost its coordinator terminal still has live workers (see Stale coordinator below). A backup host still sets `coordinator_watch`, which is not a hand-kept key. Keep paths and host ids in the private config, never in this repository.
 
 Each pass appends one summary line to `~/.orca/logs/fleet-watch.log` (pass duration, backup stamp age when `backup.stamp` is set, heavy-gate wait medians, worktree cleanup round ages, and any worker-stall or issue-scan actions). It never logs terminal screen content.
