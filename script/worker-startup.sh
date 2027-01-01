@@ -994,12 +994,22 @@ with_finish_block() { # <spec_file> <run_id> <agent> <model> [title]
   printf '%s\n' "$out"
 }
 
-# A title "#<issue>|<role>" already names the issue, so a brief without a Refs line gets "Refs #<issue>" in a copy (#1201).
-# Keeps any leading worker.md kickoff line on line 1. Prints the spec path to use.
+# A title "#<issue>|<role>" names the started issue, so the brief copy carries "Refs #<issue>" as its first Refs line
+# (#1201). guard-bash.py reads a builder's live Allowed files from that line, so a brief that quotes another issue first
+# gets the started one put above it (#3430). A verifier title holds a PR number, so its brief gets the line only when it
+# names no issue at all. Keeps any leading worker.md kickoff line on line 1. Prints the spec path to use.
 with_refs_line() { # <spec_file> <title>
-  local spec_file=$1 issue out first_line
+  local spec_file=$1 issue out first_line first_refs
   case "$2" in "#"[0-9]*"|"*) issue=${2#\#}; issue=${issue%%|*} ;; *) printf '%s\n' "$spec_file"; return 0 ;; esac
-  if grep -qE '(Refs|Closes|Fixes|Resolves):?[[:space:]]+[A-Za-z0-9_./-]*#[0-9]+' "$spec_file"; then
+  case "$issue" in *[!0-9]*) printf '%s\n' "$spec_file"; return 0 ;; esac
+  first_refs=$(grep -m1 -E '^Refs:?[[:blank:]]+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|dotfiles)?#[0-9]+' "$spec_file" \
+    | sed -E 's/^[^#]*#([0-9]+).*/\1/' || true)
+  if [ "$first_refs" = "$issue" ]; then
+    printf '%s\n' "$spec_file"
+    return 0
+  fi
+  if is_verifier_start "$spec_file" "$2" \
+    && grep -qE '(Refs|Closes|Fixes|Resolves):?[[:space:]]+[A-Za-z0-9_./-]*#[0-9]+' "$spec_file"; then
     printf '%s\n' "$spec_file"
     return 0
   fi
@@ -2648,8 +2658,8 @@ build_brief_spec() { # <orig_spec> <run> <title> <agent> <model> [repo_dir]
   fi
   [ -n "$repo_dir" ] || repo_dir=$(resolve_preamble_repo_dir "${claim_repo_sel:-${repo:-}}" "${wt:-}")
   s=$(with_finish_block "$1" "$2" "$4" "$5" "$3") || return $?
-  s=$(with_refs_line "$s" "$3") || return $?
   s=$(with_owner_decisions "$s" "$3" "$4") || return $?
+  s=$(with_refs_line "$s" "$3") || return $?
   if [ -n "${PR_START_NUMBER:-}" ] && [ -n "${PR_START_BRANCH:-}" ]; then
     s=$(with_pr_branch_line "$s" "$PR_START_NUMBER" "$PR_START_BRANCH") || return $?
   fi
