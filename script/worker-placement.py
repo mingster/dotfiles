@@ -14,6 +14,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from typing import NamedTuple
 
 NON_WORKER_ROLES = frozenset({'heavy', 'release'})
 BROWSER_ROLE = 'browser'
@@ -22,7 +23,12 @@ LOCAL_MAX_LOAD_PER_CORE = 0.7
 DEFAULT_RECENT_START_SECONDS = 300
 DEFAULT_CORES_PER_WORKER = 2.0
 DEFAULT_MEM_GB_PER_WORKER = 4.0
+DEFAULT_MIN_MEMPCT = 50.0
+DEFAULT_MAX_SWAP_GB = 8.0
 MEMFREE = re.compile(r'\bmemfree=(?P<gb>[0-9]+(?:\.[0-9]+)?)')
+MEMTOTAL = re.compile(r'\bmemtotal=(?P<gb>[0-9]+(?:\.[0-9]+)?)')
+SWAPUSED = re.compile(r'\bswapused=(?P<gb>[0-9]+(?:\.[0-9]+)?)')
+MEMPCT = re.compile(r'\bmempct=(?P<pct>[0-9]+(?:\.[0-9]+)?)%?')
 BROWSER_ROLE_LINE = re.compile(r'^Host role:\s*browser\s*$', re.IGNORECASE | re.MULTILINE)
 LOAD_LINE = re.compile(
     r'^(?P<host>[A-Za-z0-9._-]+)\s+.*\bcores=(?P<cores>[0-9]+).*'
@@ -87,7 +93,60 @@ def load_sensor_path(config: dict) -> Path:
     return Path(expand('~/.claude/state/fleet-load.sh'))
 
 
-def read_loads(sensor: Path, timeout: float) -> dict[str, tuple[float, int, float, float | None] | None]:
+class LoadSample(tuple):
+    """4-tuple (load, cores, load5, memfree) with optional memory telemetry attributes."""
+
+    __slots__ = ('memtotal', 'swapused', 'mempct')
+
+    def __new__(
+        cls,
+        load: float,
+        cores: int,
+        load5: float,
+        memfree: float | None,
+        memtotal: float | None = None,
+        swapused: float | None = None,
+        mempct: float | None = None,
+    ) -> 'LoadSample':
+        obj = super().__new__(cls, (load, cores, load5, memfree))
+        obj.memtotal = memtotal
+        obj.swapused = swapused
+        obj.mempct = mempct
+        return obj
+
+
+class _Candidate(NamedTuple):
+    small: bool
+    share: float
+    mem_warn: int
+    load_ratio: float
+    mem_rank: tuple[float, float, float]
+    index: int
+    host: str
+    load: float
+    ceiling: float
+    workers: int
+    cap: int
+    cores: int
+
+
+def _match_float(pattern: re.Pattern[str], line: str, group: str) -> float | None:
+    match = pattern.search(line)
+    return float(match.group(group)) if match else None
+
+
+def sample_memory(sample: tuple) -> tuple[float | None, float | None, float | None, float | None]:
+    """Extract (memfree, memtotal, swapused, mempct) from a LoadSample or legacy 4-tuple."""
+    memfree = sample[3] if len(sample) >= 4 else None
+    return (
+        memfree,
+        getattr(sample, 'memtotal', None),
+        getattr(sample, 'swapused', None),
+        getattr(sample, 'mempct', None),
+    )
+
+
+def read_loads(sensor: Path, timeout: float) -> dict[str, LoadSample | None]:
     if not sensor.is_file():
         raise LoadSensorError(f'missing load sensor {sensor}')
     try:
@@ -102,7 +161,7 @@ def read_loads(sensor: Path, timeout: float) -> dict[str, tuple[float, int, floa
         raise LoadSensorError(f'load sensor failed ({exc})') from exc
     if proc.returncode != 0:
         raise LoadSensorError('load sensor failed')
-    out: dict[str, tuple[float, int, float, float | None] | None] = {}
+    out: dict[str, LoadSample | None] = {}
     for line in proc.stdout.splitlines():
         if UNREACHABLE.search(line):
             host = line.split(None, 1)[0] if line.split() else ''
@@ -119,8 +178,15 @@ def read_loads(sensor: Path, timeout: float) -> dict[str, tuple[float, int, floa
             cores = int(match.group('cores'))
             if cores < 1:
                 cores = 1
-            mem = MEMFREE.search(line)
-            out[host] = (load, cores, load5, float(mem.group('gb')) if mem else None)
+            out[host] = LoadSample(
+                load,
+                cores,
+                load5,
+                _match_float(MEMFREE, line, 'gb'),
+                memtotal=_match_float(MEMTOTAL, line, 'gb'),
+                swapused=_match_float(SWAPUSED, line, 'gb'),
+                mempct=_match_float(MEMPCT, line, 'pct'),
+            )
         except ValueError:
             out[host] = None
     return out
@@ -900,11 +966,79 @@ def scaled_cap(cap: int, cores: int, cores_per_worker: float) -> int:
     return max(1, min(cap, int(cores // cores_per_worker)))
 
 
-def memory_full(mem_free: float | None, recent_starts: int, gb_per_worker: float) -> bool:
-    """Free memory the sensor read, less what the recent starts have yet to take, leaves no room."""
-    if mem_free is None:
-        return False
-    return mem_free - recent_starts * gb_per_worker < gb_per_worker
+def memory_threshold(config: dict, key: str, default: float, allow_zero: bool = False) -> float:
+    placement = config.get('worker_placement') or {}
+    raw = placement.get(key) if isinstance(placement, dict) and placement.get(key) is not None else config.get(key)
+    try:
+        value = float(raw) if raw is not None else default
+    except (TypeError, ValueError):
+        return default
+    if allow_zero:
+        return value if value >= 0 else default
+    return value if value > 0 else default
+
+
+def memory_pressure_reason(
+    mem_free: float | None,
+    recent_starts: int,
+    gb_per_worker: float,
+    mempct: float | None = None,
+    swapused: float | None = None,
+    min_free_gb: float | None = None,
+    min_mempct: float = DEFAULT_MIN_MEMPCT,
+    max_swap_gb: float = DEFAULT_MAX_SWAP_GB,
+) -> str | None:
+    """Return a refusal token when the host is memory-pressured, or None when healthy.
+
+    Legacy sensors that omit mempct or swapused skip those checks cleanly.
+    """
+    floor_gb = gb_per_worker if min_free_gb is None else min_free_gb
+    parts: list[str] = []
+    if mem_free is not None and mem_free - recent_starts * gb_per_worker < floor_gb:
+        parts.append('free=%sGB' % mem_free)
+    if mempct is not None and mempct < min_mempct:
+        parts.append('mempct=%g%%<%g%%' % (mempct, min_mempct))
+    if swapused is not None and swapused >= max_swap_gb:
+        parts.append('swapused=%sGB>=%gGB' % (swapused, max_swap_gb))
+    if not parts:
+        return None
+    return 'memory(%s)' % ','.join(parts)
+
+
+def memory_full(
+    mem_free: float | None,
+    recent_starts: int,
+    gb_per_worker: float,
+    mempct: float | None = None,
+    swapused: float | None = None,
+    min_free_gb: float | None = None,
+    min_mempct: float = DEFAULT_MIN_MEMPCT,
+    max_swap_gb: float = DEFAULT_MAX_SWAP_GB,
+) -> bool:
+    """True when free RAM, free percent, or swap usage puts the host under memory pressure."""
+    return memory_pressure_reason(
+        mem_free,
+        recent_starts,
+        gb_per_worker,
+        mempct=mempct,
+        swapused=swapused,
+        min_free_gb=min_free_gb,
+        min_mempct=min_mempct,
+        max_swap_gb=max_swap_gb,
+    ) is not None
+
+
+def memory_rank(
+    mem_free: float | None,
+    mempct: float | None,
+    swapused: float | None,
+) -> tuple[float, float, float]:
+    """Lower is healthier: prefer lower swap, higher free %, then higher free GB."""
+    return (
+        swapused if swapused is not None else 0.0,
+        -mempct if mempct is not None else 0.0,
+        -mem_free if mem_free is not None else 0.0,
+    )
 
 
 def recent_file_path(config: dict) -> Path:
@@ -1245,6 +1379,9 @@ def _pick_host(
     heavy_claims = live_heavy_claims(config, recent_rows, released_ids, known_dispatches, now, weight=True)
     cores_per_worker = placement_float(config, 'cores_per_worker', DEFAULT_CORES_PER_WORKER)
     mem_per_worker = placement_float(config, 'mem_gb_per_worker', DEFAULT_MEM_GB_PER_WORKER)
+    min_free_gb = memory_threshold(config, 'min_free_gb', mem_per_worker)
+    min_mempct = memory_threshold(config, 'min_mempct', DEFAULT_MIN_MEMPCT, allow_zero=True)
+    max_swap_gb = memory_threshold(config, 'max_swap_gb', DEFAULT_MAX_SWAP_GB)
     try:
         gate_lock = load_fleet_watch().head_checks_gate_lock
     except Exception as exc:  # advisory like the worker count; never block placement on it
@@ -1253,7 +1390,7 @@ def _pick_host(
     considered: dict[str, float] = {}
     full: dict[str, str] = {}
     refusals: dict[str, str] = {}  # #2671: every skipped host with its reason token, for the refusal line
-    candidates: list[tuple[bool, float, float, int, str, float, float, int, int, int]] = []
+    candidates: list[_Candidate] = []
     unmapped = 0
     for index, host in enumerate(hosts):
         if not host_has_repo_mapping(config, host, local_host, repo_selector, repo_path=repo_path):
@@ -1273,6 +1410,7 @@ def _pick_host(
             refusals[host] = 'no_load'
             continue
         load, cores, load5, mem_free = sample
+        _, _mem_total, swapused, mempct = sample_memory(sample)
         ceiling = ceiling_for(host, config)
         if ceiling is None:
             refusals[host] = 'no_ceiling'
@@ -1306,9 +1444,20 @@ def _pick_host(
             full[host] = '%d/%d' % (workers, cap)
             refusals[host] = 'full(%d/%d,load=%s)' % (workers, cap, load)
             continue
-        if memory_full(mem_free, pending.get(host, 0), mem_per_worker):
+        mem_reason = memory_pressure_reason(
+            mem_free,
+            pending.get(host, 0),
+            mem_per_worker,
+            mempct=mempct,
+            swapused=swapused,
+            min_free_gb=min_free_gb,
+            min_mempct=min_mempct,
+            max_swap_gb=max_swap_gb,
+        )
+        if mem_reason:
+            print('worker-placement: skip %s (%s)' % (host, mem_reason), file=sys.stderr)
             full[host] = 'memory'
-            refusals[host] = 'memory(free=%sGB)' % mem_free
+            refusals[host] = mem_reason
             continue
         if host_over_load(host, load, cores, ceiling, local_host):
             refusals[host] = 'load(%s/%s)' % (load, ceiling)
@@ -1320,13 +1469,29 @@ def _pick_host(
                 print('worker-placement: skip %s (%s)' % (host, refusal), file=sys.stderr)
                 refusals[host] = refusal
                 continue
+        mem_warn = (
+            (1 if (min_mempct > 0 and mempct is not None and mempct < min_mempct + 10.0) else 0)
+            + (1 if (swapused is not None and swapused >= max_swap_gb / 2.0) else 0)
+        )
         share = workers / cap
         small = weight_heavy and cores <= SMALL_HOST_CORES
-        candidates.append((small, share, load5 / cores if cores > 0 else 0.0, index, host, load, ceiling, workers, cap,
-                           cores))
+        candidates.append(_Candidate(
+            small=small,
+            share=share,
+            mem_warn=mem_warn,
+            load_ratio=load5 / cores if cores > 0 else 0.0,
+            mem_rank=memory_rank(mem_free, mempct, swapused),
+            index=index,
+            host=host,
+            load=load,
+            ceiling=ceiling,
+            workers=workers,
+            cap=cap,
+            cores=cores,
+        ))
     light = light_only_hosts(config) if heavy_start(spec_path) else set()
-    held_light = sorted(c[4] for c in candidates if c[4].lower() in light)
-    candidates = [c for c in candidates if c[4].lower() not in light]
+    held_light = sorted(c.host for c in candidates if c.host.lower() in light)
+    candidates = [c for c in candidates if c.host.lower() not in light]
     for name in held_light:
         refusals[name] = 'light_only'
     if held_light and not candidates:
@@ -1335,11 +1500,11 @@ def _pick_host(
         return {'ok': False, 'reason': reason, 'refusals': refusals}
     claude_choice_meta: dict[str, object] = {}
     if (agent or '').lower().split('/', 1)[0] == 'claude' and len(candidates) > 1:
-        allowed_claude: list[tuple[tuple, float | None, str | None]] = []
+        allowed_claude: list[tuple[_Candidate, float | None, str | None]] = []
         blocked_reasons: dict[str, str] = {}
         gate_broken = False
         for candidate in sorted(candidates):
-            name = candidate[4]
+            name = candidate.host
             verdict, headroom_val, org_uuid, gate_reason = claude_gate_status(None if name == local_host else name)
             if verdict is None:
                 gate_broken = True
@@ -1352,8 +1517,8 @@ def _pick_host(
                 print('worker-placement: skip %s (claude usage gate: %s)' % (name, verdict), file=sys.stderr)
         if not gate_broken:
             if allowed_claude:
-                if weight_heavy and any(item[0][9] >= BIG_HOST_CORES for item in allowed_claude):
-                    allowed_claude = [item for item in allowed_claude if not item[0][0]]
+                if weight_heavy and any(item[0].cores >= BIG_HOST_CORES for item in allowed_claude):
+                    allowed_claude = [item for item in allowed_claude if not item[0].small]
                 pool_headroom: dict[str, float] = {}
                 for _cand, hr, org in allowed_claude:
                     if org and hr is not None:
@@ -1381,11 +1546,11 @@ def _pick_host(
     agent_family, _, agent_model_part = (agent or '').strip().partition('/')
     effective_model = model or (agent_model_part.strip() or None)
     if agent_family.lower() in ('antigravity', 'agy') and effective_model and len(candidates) > 1:
-        allowed_agy: list[tuple[tuple, float | None, bool]] = []
-        idle_switch_cands: list[tuple] = []
+        allowed_agy: list[tuple[_Candidate, float | None, bool]] = []
+        idle_switch_cands: list[_Candidate] = []
         gate_broken = False
         for candidate in sorted(candidates):
-            name = candidate[4]
+            name = candidate.host
             verdict, headroom_val, is_blind, running_agy = _antigravity_gate_check(
                 None if name == local_host else name, model=effective_model, allow_switch=False,
             )
@@ -1396,19 +1561,19 @@ def _pick_host(
                 allowed_agy.append((candidate, headroom_val, is_blind))
             else:
                 if name == local_host:
-                    agy_idle = candidate[7] == 0
+                    agy_idle = candidate.workers == 0
                 else:
                     agy_idle = (
                         (running_agy == 0 and pending.get(name, 0) == 0)
                         if running_agy is not None
-                        else candidate[7] == 0
+                        else candidate.workers == 0
                     )
                 if agy_idle:
                     idle_switch_cands.append(candidate)
                 print('worker-placement: skip %s (antigravity usage gate: %s)' % (name, verdict), file=sys.stderr)
         if not gate_broken and not allowed_agy:
             for idle_cand in idle_switch_cands:
-                name = idle_cand[4]
+                name = idle_cand.host
                 verdict, headroom_val, is_blind, _running_agy = _antigravity_gate_check(
                     None if name == local_host else name, model=effective_model, allow_switch=True,
                 )
@@ -1420,8 +1585,8 @@ def _pick_host(
                     break
         if not gate_broken:
             if allowed_agy:
-                if weight_heavy and any(item[0][9] >= BIG_HOST_CORES for item in allowed_agy):
-                    allowed_agy = [item for item in allowed_agy if not item[0][0]]
+                if weight_heavy and any(item[0].cores >= BIG_HOST_CORES for item in allowed_agy):
+                    allowed_agy = [item for item in allowed_agy if not item[0].small]
                 best = min(
                     allowed_agy,
                     key=lambda item: (
@@ -1433,11 +1598,12 @@ def _pick_host(
                 candidates = [best]
             else:
                 print('worker-placement: no eligible host passes the antigravity usage gate; placing by load', file=sys.stderr)
-    if weight_heavy and any(c[9] >= BIG_HOST_CORES for c in candidates):
+    if weight_heavy and any(c.cores >= BIG_HOST_CORES for c in candidates):
         # #2671: a heavy job leaves small hosts to light work while a big host has room.
-        candidates = [c for c in candidates if not c[0]]
+        candidates = [c for c in candidates if not c.small]
     if candidates:
-        _, _, _, _, host, load, ceiling, workers, cap, _ = min(candidates)
+        chosen = min(candidates)
+        host, load, ceiling, workers, cap = chosen.host, chosen.load, chosen.ceiling, chosen.workers, chosen.cap
         is_local = host == local_host
         result: dict = {
             'ok': True,
@@ -1475,6 +1641,17 @@ def _pick_host(
         if all(v in ('heavy-busy', 'heavy-gate-held') for v in full.values()):
             return {'ok': False, 'reason': 'a heavy job already runs on every eligible host', 'workers': full,
                     'refusals': refusals}
+        if all(v == 'memory' for v in full.values()):
+            causes: set[str] = set()
+            for h in full:
+                token = refusals.get(h, '')
+                inner = token[7:-1] if token.startswith('memory(') and token.endswith(')') else ''
+                for part in inner.split(','):
+                    if '=' in part:
+                        causes.add(part.split('=', 1)[0])
+            detail = ','.join(sorted(causes))
+            reason = 'all eligible hosts under memory pressure' + (' (%s)' % detail if detail else '')
+            return {'ok': False, 'reason': reason, 'workers': full, 'refusals': refusals}
         return {'ok': False, 'reason': 'all eligible hosts at worker cap', 'workers': full, 'refusals': refusals}
     if all(refusals.get(h, '').startswith('heavy_slots(') for h in considered):
         return {'ok': False, 'reason': 'heavy_slots: every heavy slot is taken on every eligible host', 'loads': considered,
@@ -1592,8 +1769,22 @@ def judge_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
     if sample is None:
         return accept(host=name, reason='no readable load')
     load, cores, _, _ = sample
+    mem_free, _mem_total, swapused, mempct = sample_memory(sample)
     local_host = config.get('local_host') if isinstance(config.get('local_host'), str) else None
     if not host_over_load(name, load, cores, ceiling, local_host):
+        mem_per_worker = placement_float(config, 'mem_gb_per_worker', DEFAULT_MEM_GB_PER_WORKER)
+        mem_reason = memory_pressure_reason(
+            mem_free,
+            0,
+            mem_per_worker,
+            mempct=mempct,
+            swapused=swapused,
+            min_free_gb=memory_threshold(config, 'min_free_gb', mem_per_worker),
+            min_mempct=memory_threshold(config, 'min_mempct', DEFAULT_MIN_MEMPCT, allow_zero=True),
+            max_swap_gb=memory_threshold(config, 'max_swap_gb', DEFAULT_MAX_SWAP_GB),
+        )
+        if mem_reason:
+            return {'ok': False, 'host': name, 'reason': mem_reason}
         refusal = heavy_weight_refusal(load, cores, name in weight_busy) if weight_heavy else None
         if refusal:
             # #2671: the same heavy weight guard as pick. --force-host lifts it like a load limit.
