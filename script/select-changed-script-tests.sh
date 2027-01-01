@@ -92,6 +92,9 @@ map_agent_team_unit() {
     templates/agent-team/.claude/hooks/*.py)
       add_if_exists "templates/agent-team/.claude/hooks/tests/test_${under}.py"
       ;;
+    templates/agent-team/.claude/bin/*)
+      add_if_exists "templates/agent-team/.claude/bin/${name}.test.py"
+      ;;
   esac
 }
 
@@ -101,6 +104,7 @@ add_full_suite() {
   add_glob_under_root "script/tests/*.test.py"
   add_glob_under_root "script/tests/test_*.py"
   add_if_exists ".agents/skills/orca-team/worker-state.test.sh"
+  add_glob_under_root "templates/agent-team/.claude/bin/*.test.py"
 }
 
 map_tests_referencing() {
@@ -338,6 +342,13 @@ map_file() {
     templates/agent-team/.claude/bin/state-of-play.sh)
       add_if_exists "script/tests/state-of-play.test.sh"
       ;;
+    templates/agent-team/.claude/bin/*.test.py)
+      if [ -f "$ROOT/$path" ]; then
+        add_test "$path"
+      else
+        PATH_MAP_HITS=$((PATH_MAP_HITS + 1))
+      fi
+      ;;
     templates/agent-team/.claude/hooks/tests/test_*.py)
       add_test "$path"
       ;;
@@ -495,7 +506,7 @@ run_one() {
   local test_path=$1 pattern
   case "$test_path" in
     *.test.sh) bash "$ROOT/$test_path" ;;
-    script/tests/*.test.py) python3 "$ROOT/$test_path" ;;
+    script/tests/*.test.py|templates/agent-team/.claude/bin/*.test.py) python3 "$ROOT/$test_path" ;;
     templates/agent-team/.claude/hooks/tests/test_*.py)
       pattern=$(basename "$test_path")
       python3 -m unittest "discover" -s "$ROOT/templates/agent-team/.claude/hooks/tests" -p "$pattern"
