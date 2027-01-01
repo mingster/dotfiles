@@ -580,5 +580,175 @@ assert data["systemd"]["units"] == [] and data["systemd"]["ok"] is True, data["s
 PY
 check "linux non-DB host with no configured units marks postgres disabled and systemd empty" true
 
+# Orca Antigravity account identity: subject present + null subject lowercase email fallback + no secret leak.
+cat >"$tmp/bin/orca-agy-sub" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "account" ] && [ "\${2:-}" = "list" ]; then
+  cat <<JSON
+{
+  "ok": true,
+  "result": {
+    "antigravity": {
+      "activeAccountId": "acct-1",
+      "accounts": [
+        {"id": "acct-1", "email": "Acct.One@Example.Test", "subject": "sub-alpha-001", "accessToken": "ya29.${secret}"},
+        {"id": "acct-2", "email": "Acct.Two@Example.Test", "subject": null}
+      ],
+      "currentAccount": {"email": "Acct.One@Example.Test", "subject": null}
+    }
+  }
+}
+JSON
+  exit 0
+fi
+echo "1.4.323"
+EOF
+
+cat >"$tmp/bin/orca-agy-nullsub" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "account" ] && [ "\${2:-}" = "list" ]; then
+  cat <<JSON
+{
+  "ok": true,
+  "result": {
+    "antigravity": {
+      "activeAccountId": "acct-2",
+      "accounts": [
+        {"id": "acct-2", "email": "Worker.Two@Example.Test", "subject": null}
+      ],
+      "currentAccount": {"email": "Worker.Two@Example.Test", "subject": null}
+    }
+  }
+}
+JSON
+  exit 0
+fi
+echo "1.4.323"
+EOF
+chmod +x "$tmp/bin/orca-agy-sub" "$tmp/bin/orca-agy-nullsub"
+
+agy_sub_out="$tmp/state-agy-sub/host-telemetry.json"
+HOST_TELEMETRY_OS=Darwin \
+  HOST_TELEMETRY_AGY="$tmp/bin/agy" \
+  HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca-agy-sub" \
+  bash "$script" --out "$agy_sub_out"
+check "agy identity telemetry never leaks tokens" bash -c '! grep -Eq "$1|accessToken|ya29\." "$2"' _ "$secret" "$agy_sub_out"
+python3 - "$agy_sub_out" <<'PY'
+import json, sys
+agy = json.load(open(sys.argv[1]))["agy"]
+assert agy["account_subject"] == "sub-alpha-001", agy
+assert agy["account_email"] == "acct.one@example.test", agy
+assert agy["account_key"] == "sub-alpha-001", agy
+assert agy["saved_account_keys"] == ["sub-alpha-001", "acct.two@example.test"], agy
+PY
+check "host-telemetry records Antigravity account_subject, normalized account_email, and saved_account_keys" true
+
+agy_null_out="$tmp/state-agy-null/host-telemetry.json"
+HOST_TELEMETRY_OS=Darwin \
+  HOST_TELEMETRY_AGY="$tmp/bin/agy" \
+  HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca-agy-nullsub" \
+  bash "$script" --out "$agy_null_out"
+python3 - "$agy_null_out" <<'PY'
+import json, sys
+agy = json.load(open(sys.argv[1]))["agy"]
+assert agy["account_subject"] is None, agy
+assert agy["account_email"] == "worker.two@example.test", agy
+assert agy["account_key"] == "worker.two@example.test", agy
+assert agy["saved_account_keys"] == ["worker.two@example.test"], agy
+PY
+check "host-telemetry tolerates null subject with lowercase normalized email fallback" true
+
+# Negative paths: orca account list failure, timeout, bad JSON, and token-like values.
+cat >"$tmp/bin/orca-agy-fail" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "account" ] && [ "${2:-}" = "list" ]; then
+  echo "orca daemon unavailable" >&2
+  exit 1
+fi
+echo "1.4.323"
+EOF
+
+cat >"$tmp/bin/orca-agy-timeout" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "account" ] && [ "${2:-}" = "list" ]; then
+  sleep 3
+  exit 0
+fi
+echo "1.4.323"
+EOF
+
+cat >"$tmp/bin/orca-agy-badjson" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "account" ] && [ "${2:-}" = "list" ]; then
+  echo "{not valid json"
+  exit 0
+fi
+echo "1.4.323"
+EOF
+
+cat >"$tmp/bin/orca-agy-tokens" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "account" ] && [ "\${2:-}" = "list" ]; then
+  cat <<JSON
+{
+  "ok": true,
+  "result": {
+    "antigravity": {
+      "activeAccountId": "acct-tok",
+      "accounts": [
+        {"id": "acct-tok", "email": "ghp_${secret}@example.test", "subject": "ya29.${secret}"},
+        {"id": "acct-clean", "email": "Clean.User@Example.Test", "subject": "eyJhbGciOiJSUzI1NiJ9.${secret}"}
+      ],
+      "currentAccount": {"email": "sk-${secret}@example.test", "subject": "1//${secret}"}
+    }
+  }
+}
+JSON
+  exit 0
+fi
+echo "1.4.323"
+EOF
+chmod +x "$tmp/bin/orca-agy-fail" "$tmp/bin/orca-agy-timeout" "$tmp/bin/orca-agy-badjson" "$tmp/bin/orca-agy-tokens"
+
+for neg_case in fail timeout badjson; do
+  neg_out="$tmp/state-agy-${neg_case}/host-telemetry.json"
+  HOST_TELEMETRY_OS=Darwin \
+    HOST_TELEMETRY_TIMEOUT=1 \
+    HOST_TELEMETRY_AGY="$tmp/bin/agy" \
+    HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" \
+    HOST_TELEMETRY_ORCA="$tmp/bin/orca-agy-${neg_case}" \
+    bash "$script" --out "$neg_out"
+  python3 - "$neg_out" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+agy = data["agy"]
+assert agy["signed_in"] is True and agy["usage_ok"] is True, agy
+assert agy["account_email"] is None, agy
+assert agy["account_subject"] is None, agy
+assert agy["account_key"] is None, agy
+assert "saved_account_keys" not in agy, agy
+PY
+  check "host-telemetry writes null identity and omits saved_account_keys when orca account list ${neg_case}s" true
+done
+
+agy_tok_out="$tmp/state-agy-tokens/host-telemetry.json"
+HOST_TELEMETRY_OS=Darwin \
+  HOST_TELEMETRY_AGY="$tmp/bin/agy" \
+  HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca-agy-tokens" \
+  bash "$script" --out "$agy_tok_out"
+check "host-telemetry drops token-like subject and email values" bash -c '! grep -Eq "$1|ya29\.|ghp_|eyJ|sk-|1//" "$2"' _ "$secret" "$agy_tok_out"
+python3 - "$agy_tok_out" <<'PY'
+import json, sys
+agy = json.load(open(sys.argv[1]))["agy"]
+assert agy["account_subject"] is None, agy
+assert agy["account_email"] is None, agy
+assert agy["account_key"] is None, agy
+assert agy["saved_account_keys"] == ["clean.user@example.test"], agy
+PY
+check "host-telemetry keeps only non-token saved_account_keys" true
+
 echo "PASS: host-telemetry ($pass passed, $fail failed)"
 [ "$fail" -eq 0 ]
