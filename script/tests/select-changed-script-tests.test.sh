@@ -236,7 +236,7 @@ script_tests_count_from_output() {
 }
 
 case11_table_driven_mapped_paths() {
-  local path rel out alone combo count partner other full_suite
+  local path rel out alone combo count partner other full_suite want f
   local -a mapped_paths=()
   local -a candidates=()
   partner='script/agent-team.sh'
@@ -292,7 +292,14 @@ case11_table_driven_mapped_paths() {
   out=$(list_selector_output script/usage-gate.py script/usage-gate-hook.py)
   grep -Fq 'Fallback:' <<<"$out" && fail "case11 usage-gate pair must not fallback"
   count=$(script_tests_count_from_output <<<"$out")
-  [ "${count:-0}" -eq 11 ] || fail "case11 usage-gate pair want Script tests: 11 got ${count:-0}"
+  # Two always-run guards plus every usage-gate test on disk, so a new test file does not break this count.
+  want=2
+  for f in "$root"/script/tests/usage-gate*.test.sh "$root"/script/tests/usage-gate*.test.py "$root"/script/tests/test_usage_gate*.py; do
+    [ -e "$f" ] || continue
+    grep -Fxq "Selected: script/tests/$(basename "$f")" <<<"$out" || fail "case11 usage-gate pair must select $(basename "$f")"
+    want=$((want + 1))
+  done
+  [ "${count:-0}" -eq "$want" ] || fail "case11 usage-gate pair want Script tests: $want got ${count:-0}"
 
   out=$(list_selector_output templates/agent-team/changelog.d/README.md templates/agent-team/bin/changelog-compile.sh)
   grep -Fq 'Fallback:' <<<"$out" && fail "case11 agent-team pair must not fallback"
@@ -1037,3 +1044,53 @@ case43_agent_team_bin_test_py() {
 }
 
 case43_agent_team_bin_test_py
+
+# #3492: pm-skill-wiring.test.sh caps the size of four role files and support-bot-core.md, so a change to one must run it.
+case44_capped_files_select_size_test() {
+  local out role t
+  for role in elon support-csm sales-marketing muggle; do
+    out=$(list_selector_output "templates/agent-team/.claude/agents/$role.md")
+    for t in pm-skill-wiring role-word-budget release-guard-rules template-doc-claims; do
+      grep -Fxq "Selected: script/tests/$t.test.sh" <<<"$out" || fail "case44 $role.md must select $t.test.sh: $out"
+    done
+    grep -Fq 'Fallback:' <<<"$out" && fail "case44 $role.md must not fall back: $out"
+  done
+  out=$(list_selector_output docs/agents/support-bot-core.md)
+  for t in pm-skill-wiring role-word-budget; do
+    grep -Fxq "Selected: script/tests/$t.test.sh" <<<"$out" || fail "case44 support-bot-core.md must select $t.test.sh: $out"
+  done
+  grep -Fq 'Fallback:' <<<"$out" && fail "case44 support-bot-core.md must not fall back: $out"
+
+  out=$(list_selector_output docs/agents/labels.md)
+  t=$(grep '^Selected: ' <<<"$out" | grep -Ev '/(no-project-names|script-docs-coverage)\.test\.sh$' || true)
+  [ -z "$t" ] || fail "case44 a doc with no test must select only the always-run guards, got $t"
+  ok "case44 capped role files and support-bot-core.md select the size test"
+}
+
+case44_capped_files_select_size_test
+
+# #3492: script/foo.py also runs its script/tests/foo-*.test.py files.
+case45_script_py_selects_suffixed_test_py() {
+  local out f fixture seen=0
+  out=$(list_selector_output script/fleet-watch.py)
+  for f in "$root"/script/tests/fleet-watch-*.test.py; do
+    [ -e "$f" ] || continue
+    seen=$((seen + 1))
+    grep -Fxq "Selected: script/tests/$(basename "$f")" <<<"$out" \
+      || fail "case45 fleet-watch.py must select $(basename "$f"): $out"
+  done
+  [ "$seen" -gt 0 ] || fail "case45 found no fleet-watch-*.test.py file"
+  only_fleet_watch_selected "$out" "case45 fleet-watch.py"
+
+  fixture=$tmp/case45
+  mkdir -p "$fixture/script/tests"
+  printf 'print("ok")\n' | tee "$fixture/script/tests/foo.test.py" "$fixture/script/tests/foo-part.test.py" \
+    >"$fixture/script/tests/foobar-part.test.py"
+  out=$(SELECT_SCRIPT_TESTS_ROOT="$fixture" SELECT_SCRIPT_TESTS_SKIP=/dev/null \
+    bash "$root/script/select-changed-script-tests.sh" --list-only script/foo.py 2>&1)
+  grep -Fxq 'Selected: script/tests/foo-part.test.py' <<<"$out" || fail "case45 foo.py must select foo-part.test.py: $out"
+  grep -Fq 'foobar-part.test.py' <<<"$out" && fail "case45 foo.py must not select foobar-part.test.py: $out"
+  ok "case45 a script selects its suffixed .test.py files and no other script's"
+}
+
+case45_script_py_selects_suffixed_test_py
