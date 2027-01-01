@@ -769,5 +769,80 @@ else
   bad "fleet-health-check Linux healthy memory check is ok (rc=$fhc_lin_rc)"
 fi
 
+# Medium tier end-to-end: fleet-health-check.sh runs check-fleet-host.sh (host_readiness).
+# Busy healthy Mac (mempct=42, swap=3.0G) and lazy swap (mempct=85, swap=8.5G) must NOT raise host_readiness memory P1,
+# while genuine pressure (mempct=22) MUST raise host_readiness P1.
+run_fhc_medium_case() {
+  local case_id="$1" host_name="$2" mempct_val="$3" swap_val="$4"
+  local case_home="$tmp/fhc-med-$case_id/home" case_out="$tmp/fhc-med-$case_id/out"
+  local case_ssh="$tmp/fhc-med-$case_id/ssh"
+  mkdir -p "$case_home/.local/state/agent-team" "$case_out"
+  ln -sfn "$root" "$case_home/dotfiles"
+  cat >"$case_ssh" <<EOF
+#!/usr/bin/env bash
+remote=\${*: -1}
+export HOME="$case_home"
+export FLEET_CHECK_OS=Darwin FLEET_CHECK_HOSTNAME="$host_name"
+export FLEET_CHECK_SYSCTL_CMD="$tmp/bin/sysctl"
+export FLEET_CHECK_VM_STAT_CMD="$tmp/bin/vm_stat"
+export FLEET_CHECK_MEMORY_PRESSURE_CMD="$tmp/bin/memory_pressure"
+export FLEET_CHECK_PS_CMD="$tmp/bin/ps"
+export FLEET_CHECK_XCRUN_CMD="$tmp/bin/xcrun"
+export FLEET_CHECK_HEAVY_GATE_DIR="$tmp/hg-none"
+export TEST_MEMPCT="$mempct_val" TEST_SWAP="$swap_val"
+export TEST_PS_FILE="$tmp/ps-linux.txt" TEST_SIM_FILE="$tmp/sims-0.json"
+FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" bash -c "\$remote"
+EOF
+  chmod +x "$case_ssh"
+  FLEET_HEALTH_HOSTS="$host_name" FLEET_HEALTH_LOCAL_HOST=coord FLEET_HEALTH_SSH="$case_ssh" \
+    HOME="$case_home" bash "$root/script/fleet-health-check.sh" --tier medium --json --out-dir "$case_out" \
+    >"$tmp/fhc-med-$case_id.json" 2>"$tmp/fhc-med-$case_id.err" || true
+}
+
+run_fhc_medium_case busy-healthy blueDevil 42 3.00G
+if python3 - "$tmp/fhc-med-busy-healthy.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+checks = {c["name"]: c for c in r["hosts"][0]["checks"]}
+assert "host_readiness" in checks, checks
+assert "memory:" not in checks["host_readiness"]["detail"], checks["host_readiness"]
+PY
+then
+  ok "fleet-health-check --tier medium host_readiness has no memory P1 on busy healthy Mac (mempct=42%)"
+else
+  cat "$tmp/fhc-med-busy-healthy.json" "$tmp/fhc-med-busy-healthy.err" >&2
+  bad "fleet-health-check --tier medium host_readiness has no memory P1 on busy healthy Mac (mempct=42%)"
+fi
+
+run_fhc_medium_case lazy-swap blueDevil 85 8.50G
+if python3 - "$tmp/fhc-med-lazy-swap.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+checks = {c["name"]: c for c in r["hosts"][0]["checks"]}
+assert "host_readiness" in checks, checks
+assert "memory:" not in checks["host_readiness"]["detail"], checks["host_readiness"]
+PY
+then
+  ok "fleet-health-check --tier medium host_readiness has no memory P1 on lazy swap (8.5G at 85%)"
+else
+  cat "$tmp/fhc-med-lazy-swap.json" "$tmp/fhc-med-lazy-swap.err" >&2
+  bad "fleet-health-check --tier medium host_readiness has no memory P1 on lazy swap (8.5G at 85%)"
+fi
+
+run_fhc_medium_case real-pressure mini5 22 1.00G
+if python3 - "$tmp/fhc-med-real-pressure.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+checks = {c["name"]: c for c in r["hosts"][0]["checks"]}
+assert checks["host_readiness"]["level"] == "P1", checks["host_readiness"]
+assert "memory: mempct 22% < 25%" in checks["host_readiness"]["detail"], checks["host_readiness"]
+PY
+then
+  ok "fleet-health-check --tier medium host_readiness raises memory P1 on genuine pressure (mempct=22%)"
+else
+  cat "$tmp/fhc-med-real-pressure.json" "$tmp/fhc-med-real-pressure.err" >&2
+  bad "fleet-health-check --tier medium host_readiness raises memory P1 on genuine pressure (mempct=22%)"
+fi
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
