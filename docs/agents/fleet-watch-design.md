@@ -77,7 +77,7 @@ Parked keys live in `dispatcher.state.json` and are pruned when the PR closes or
 
 ## Who restarts which worker
 
-The dispatcher restarts only workers it started itself. Those are verifiers, rework workers and scanned issue workers, recognised by the dispatch ids it recorded at start. A worker with no terminal output for 30 minutes gets one `worker-stop` then `worker-start --retry-of`. If that restart fails, or the retry is silent for another 30 minutes, the dispatch is parked and reported once.
+The dispatcher restarts only workers it started itself. Those are verifiers, rework workers and scanned issue workers, recognised by the dispatch ids it recorded at start. A worker with no terminal output for 15 minutes (`STALL_IDLE_LIMIT_DEFAULT` in `script/fleet-watch.py`) gets one `worker-stop` then `worker-start --retry-of`. If that restart fails, or the retry is silent for another 15 minutes, the dispatch is parked and reported once. The budgets by size (`STALL_BUDGET_MINUTES`) only send messages and never stop or restart a worker; see the mechanism table in [Fleet watch](fleet-watch.md) for the current steps.
 
 Every other worker belongs to the coordinator. The monitor reports it as stalled once, and the coordinator decides with `worker-watch.sh` as `coordinator-operations.md` describes. The monitor never stops it.
 
