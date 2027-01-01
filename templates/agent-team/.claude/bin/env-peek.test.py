@@ -93,6 +93,33 @@ class EnvPeekIvMaskingTest(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertEqual(got[key], value)
 
+    def test_masks_iv_joined_to_other_letters(self) -> None:
+        names = (
+            "AESIVHEX", "AES_IVHEX", "hashivHex", "IVBASE64", "MERCHANTIV", "DESIV", "ENCRYPTIONIV", "IVS", "ivs",
+            "INIT_VECTOR", "initVector", "INITIALIZATION_VECTOR", "INITVECTOR",
+            "merchantiv", "ivhex", "merchantIvs", "MERCHANTIV2", "IVENCODED", "IVASCII",
+            # Ends in the letters of an ordinary word, but is not that word.
+            "PADDEDIV", "paddedIV", "APIV_HEX", "DIV_IV",
+        )
+        cases = [(name, f"fake-joined-{i:04d}") for i, name in enumerate(names)]
+        got = self.run_peek(cases)
+        for key, value in cases:
+            with self.subTest(key=key):
+                self.assertEqual(got[key], f"<set, {len(value)} chars, fp {fp(value)}>")
+                self.assertNotIn(value, self.last_stdout)
+
+    def test_leaves_ordinary_words_ending_or_starting_in_iv_unmasked(self) -> None:
+        names = (
+            "DIV", "DIVS", "div_id", "headerDiv", "divColor", "SUBDIV_NAME", "UNIV_NAME", "IVR_ENABLED", "ivrEnabled",
+            "IVFFLAT_LISTS", "APIV2_ENABLED", "apiV2", "OPENAPIV3_MODE", "APIVERSION", "IVORYColor", "IVY_THEME",
+            "RECEIVER", "PIVOT", "UNIVERSE", "VECTOR_DB", "INITIAL_STATE",
+        )
+        cases = [(name, "plain") for name in names]
+        got = self.run_peek(cases)
+        for key, value in cases:
+            with self.subTest(key=key):
+                self.assertEqual(got[key], value)
+
     def test_empty_and_missing_iv_keys(self) -> None:
         got = self.run_peek([("HASH_IV", "")], keys=["HASH_IV", "MISSING_IV"])
         self.assertEqual(got["HASH_IV"], "<empty>")
