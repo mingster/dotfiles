@@ -1,0 +1,1 @@
+`usage-gate.py probe-agy` now returns `"restored": false` and exits 1 on every run while `rollback_failed` or `pending_switch` recovery is pending, so `fleet-health-check.sh` keeps reporting the `agy_probe` P2 row until recovery clears the state (#3534).

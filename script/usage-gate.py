@@ -3145,6 +3145,12 @@ def probe_stale_antigravity_accounts(now=None, max_age_min=60.0, host=None, live
     remote = remote_host(host) if host else None
     if remote:
         return _probe_remote_antigravity_accounts(remote, max_age_min, now, live_clock=live_clock)
+    with _agy_switch_lock(exclusive=False) as locked:
+        if not locked:
+            return {"host": this_host(), "probed": [], "skipped": "switch in progress", "restored": True}
+        sw_state = _load_agy_switch_state(now)
+        if sw_state.get("rollback_failed") or sw_state.get("pending_switch"):
+            return {"host": this_host(), "probed": [], "skipped": "switch recovery pending", "restored": False}
     accts = orca_antigravity_accounts(now=now)
     if not accts or not accts.get("active_in_saved") or len(accts.get("accounts") or []) < 2:
         return {"host": this_host(), "probed": [], "skipped": "fewer than 2 saved accounts", "restored": True}
@@ -3168,7 +3174,7 @@ def probe_stale_antigravity_accounts(now=None, max_age_min=60.0, host=None, live
             return {"host": this_host(), "probed": [], "skipped": "switch in progress", "restored": True}
         sw_state = _load_agy_switch_state(now)
         if sw_state.get("rollback_failed") or sw_state.get("pending_switch"):
-            return {"host": this_host(), "probed": [], "skipped": "switch recovery pending", "restored": True}
+            return {"host": this_host(), "probed": [], "skipped": "switch recovery pending", "restored": False}
         ACTIVE_WORKERS.clear()  # the list read before the lock may miss a worker that started since
         live_again = live_workers("antigravity")
         if live_again is None or len(live_again) > 0:
