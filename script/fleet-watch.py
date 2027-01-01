@@ -13573,6 +13573,8 @@ def hardware_fleet_capacity(config, host_loads=None, workers=None):
 
 READY_FLOOR = 12
 BACKLOG_FLOOR = READY_FLOOR
+OPEN_PR_CEILING = 4
+OPEN_PR_AGE_SLA_MIN = 15
 
 
 def _warn_legacy_floor_keys(config):
@@ -13786,6 +13788,455 @@ def backlog_floor_line(config, supply):
         return None
     return ('backlog_floor_low: ready_supply=%d floor=%d across the scanned repos; audit every open issue now '
             '(elon-dispatch.md, Backlog supply floor)' % (supply, floor))
+
+
+_PASS_NOTES_META_RE = re.compile(
+    r'^(?:Command:|Correction:|Tag:|Does not hold:|>|Notes:\s*$|#{1,6}\s+|same-family-different-model\s*$)'
+)
+_PASS_NOTES_HEADING_RE = re.compile(r'^#{1,6}\s+(?:\*\*|__)?(?:notes|non-blocking\s+notes)\b', re.I)
+_PASS_NOTES_HEADER_RE = re.compile(
+    r'^(?:notes(?:,\s*(?:none|not)\s+blocking)?|non-blocking\s+notes):|\*\*(?:notes|non-blocking\s+notes):?\*\*:?',
+    re.I,
+)
+_PASS_NOTES_COVERAGE_RE = re.compile(r'^(?:#{1,6}\s+)?(?:\*\*|__)?coverage\b', re.I)
+_PASS_NOTES_SECTION_END_RE = re.compile(
+    r'^(?:unchecked\s+paths|checked|evidence|commands?|live\s+checks?|coverage)\b.*:\s*$', re.I,
+)
+_PASS_NOTES_SINGLE_RE = re.compile(
+    r'^(?:\*\*|__)?note(?:\s*\(\s*\S[^)\n]*\))?(?:\*\*|__)?:\s*(.*)$', re.I,
+)
+_PASS_NOTES_ADDRESSED_RE = re.compile(r'\bverified safe:\s*\S|(?:^|[\s(,:;\[])#[1-9][0-9]*\b', re.I)
+_PASS_NOTES_RECEIPT_RE = re.compile(r'^(?:Checks:|Review:|Verdict:|Countersign:)')
+_PASS_NOTES_HR_RE = re.compile(r'^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$')
+
+
+def open_pr_ceiling(config):
+    """Maximum open non-draft, non-owner-only PRs before drain-first triggers: work_order.open_pr_ceiling, default 4 (#3459).
+
+    0 turns the count ceiling off. None when the config sets `work_order` to null or false."""
+    block = config.get('work_order', {}) if isinstance(config, dict) else {}
+    if block is None or block is False:
+        return None
+    raw = block.get('open_pr_ceiling', OPEN_PR_CEILING) if isinstance(block, dict) else OPEN_PR_CEILING
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        _work_order_warn('open_pr_ceiling=%r is not zero or a positive integer; ignored' % (raw,))
+        return OPEN_PR_CEILING
+    return raw
+
+
+def open_pr_age_sla_min(config):
+    """Open PR close-time SLA in minutes: work_order.open_pr_age_sla_min, default 15 (#3459).
+
+    0 turns the age SLA off. None when the config sets `work_order` to null or false."""
+    block = config.get('work_order', {}) if isinstance(config, dict) else {}
+    if block is None or block is False:
+        return None
+    raw = block.get('open_pr_age_sla_min', OPEN_PR_AGE_SLA_MIN) if isinstance(block, dict) else OPEN_PR_AGE_SLA_MIN
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        _work_order_warn('open_pr_age_sla_min=%r is not zero or a positive integer; ignored' % (raw,))
+        return OPEN_PR_AGE_SLA_MIN
+    return raw
+
+
+def _is_open_pr_owner_gated(pr_row, repo_root=None, owner_check=None):
+    """True when pr_row touches owner-only or owner-gated paths (docs/intent/*, protected hooks), 'error' on failure (#3459)."""
+    if owner_check is not None:
+        try:
+            res = owner_check(pr_row, repo_root=repo_root)
+        except TypeError:
+            res = owner_check(pr_row)
+        if res == 'error':
+            return 'error'
+        return bool(res)
+    paths = pr_file_paths(pr_row)
+    for path in paths:
+        norm = path[2:] if path.startswith('./') else path
+        if (norm.startswith('docs/intent/') or '/docs/intent/' in norm
+                or norm.startswith('.claude/hooks/') or '/.claude/hooks/' in norm):
+            return True
+    res = pr_owner_only_reason(pr_row, repo_root=repo_root)
+    if res == 'error':
+        return 'error'
+    return bool(res)
+
+
+def _pass_notes_unaddressed_lines(body):
+    """Lines in a Verdict: PASS+NOTES comment that carry unaddressed notes (matching ship.sh R19)."""
+    lines = (body or '').replace('\r', '').split('\n')[1:]
+    in_notes = False
+    in_coverage = False
+    has_notes_section = False
+    section_lines = []
+    single_lines = []
+    fallback_lines = []
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or _PASS_NOTES_HR_RE.match(stripped):
+            continue
+        if _PASS_NOTES_HEADING_RE.match(stripped) or _PASS_NOTES_HEADER_RE.match(stripped):
+            has_notes_section = True
+            in_notes = True
+            in_coverage = False
+            continue
+        if _PASS_NOTES_COVERAGE_RE.match(stripped):
+            in_notes = False
+            in_coverage = True
+            continue
+        if re.match(r'^#{1,6}\s+', stripped) or _PASS_NOTES_SECTION_END_RE.match(stripped):
+            in_notes = False
+            in_coverage = False
+            continue
+        if in_notes:
+            if not _PASS_NOTES_META_RE.match(stripped):
+                section_lines.append(stripped)
+            continue
+        if in_coverage:
+            continue
+        m_single = _PASS_NOTES_SINGLE_RE.match(stripped)
+        if m_single:
+            rest = (m_single.group(1) or '').strip()
+            if rest:
+                single_lines.append(rest)
+            continue
+        if not _PASS_NOTES_META_RE.match(stripped):
+            fallback_lines.append(stripped)
+    candidates = section_lines + single_lines if has_notes_section else (single_lines or fallback_lines)
+    return [line for line in candidates if not _PASS_NOTES_ADDRESSED_RE.search(line)]
+
+
+def pr_has_unaddressed_pass_notes(pr_row):
+    """True when the newest unedited Verdict at head (qa or role lane) is PASS+NOTES with unaddressed notes (#3459)."""
+    head = pr_row.get('headRefOid') or ''
+    if not re.fullmatch(r'[0-9a-f]{40}', head):
+        return False
+    indexed = [(idx, c) for idx, c in enumerate(pr_row.get('comments') or []) if isinstance(c, dict)]
+    newest_by_lane = {}
+    for idx, comment in sorted(
+        indexed,
+        key=lambda pair: (_iso_epoch(pair[1].get('createdAt')) or -1.0, pair[1].get('createdAt') or '', pair[0]),
+    ):
+        if _comment_is_minimized(comment) or comment.get('includesCreatedEdit') or comment.get('edited'):
+            continue
+        first = _receipt_first_line(comment.get('body'))
+        match = _VERDICT_LINE_RE.match(first)
+        if not match or match.group('head') != head:
+            continue
+        role_m = _VERDICT_ROLE_RE.search(first)
+        lane = role_m.group(1) if role_m else ''
+        newest_by_lane[lane] = (idx, comment, match.group('status'))
+    for v_idx, v_comment, status in newest_by_lane.values():
+        if status != 'PASS+NOTES':
+            continue
+        unaddressed = _pass_notes_unaddressed_lines(v_comment.get('body'))
+        if not unaddressed:
+            continue
+        v_created = v_comment.get('createdAt') or ''
+        resolved = False
+        addressed_after = 0
+        for idx, comment in indexed:
+            if _comment_is_minimized(comment) or not _comment_posted_after(comment, idx, v_created, v_idx):
+                continue
+            body = comment.get('body') or ''
+            first = _receipt_first_line(body).lstrip()
+            if first.startswith('Countersign:'):
+                resolved = True
+                break
+            if not _PASS_NOTES_RECEIPT_RE.match(first):
+                addressed_after += len(_PASS_NOTES_ADDRESSED_RE.findall(body))
+                if addressed_after >= len(unaddressed):
+                    resolved = True
+                    break
+        if not resolved:
+            return True
+    return False
+
+
+def _pr_checks_green_for_pileup(pr_row):
+    if pr_checks_all_success(pr_row):
+        return True
+    if head_checks_status(pr_row) != 'SUCCESS':
+        return False
+    required = [
+        c for c in (pr_row.get('statusCheckRollup') or [])
+        if isinstance(c, dict) and c.get('isRequired', True) is not False
+    ]
+    return all(
+        (c.get('status') or 'COMPLETED') == 'COMPLETED'
+        and (c.get('conclusion') or c.get('state') or '') == 'SUCCESS'
+        for c in required
+    )
+
+
+def _detached_verifier_active(state, repo, pr_num, kind=None):
+    if not isinstance(state, dict) or pr_num is None:
+        return False
+    detached = state.get('detached_starts')
+    if not isinstance(detached, dict):
+        return False
+    for rec in detached.values():
+        if not isinstance(rec, dict):
+            continue
+        rec_kind = rec.get('kind')
+        if kind is not None and rec_kind != kind:
+            continue
+        if kind is None and rec_kind not in ('verifier', 'secops'):
+            continue
+        if rec.get('pr') == pr_num and (not repo or not rec.get('repo') or rec.get('repo') == repo):
+            return True
+    return False
+
+
+def _pileup_ready_to_ship(repo, pr_norm, *, repo_root=None, labels_of=None, issue_of=None):
+    """True when pr_norm has all merge gates satisfied without triggering extra gh issue view calls (#3459)."""
+    if (pr_norm.get('mergeable') == 'CONFLICTING'
+            or pr_norm.get('mergeStateStatus') in ('DIRTY', 'CONFLICTING')
+            or pr_has_conflict(pr_norm, repo_root=repo_root)
+            or not _pr_checks_green_for_pileup(pr_norm)
+            or uncovered_verdict_fails(pr_norm)):
+        return False
+    if pr_verdict_valid_for_head(pr_norm, repo_root=repo_root):
+        return True
+    if template_sync_mechanical_ready(pr_norm):
+        return True
+    cold_pass = cold_review_passed_at_head(pr_norm)
+    if pr_tier(pr_norm) == 0 and cold_pass:
+        if issue_of is None or not ui_sweep(repo, pr_norm, issue_of=issue_of):
+            return True
+    if repo and cold_pass and labels_of is not None:
+        if small_lane_no_verifier(repo, pr_norm, labels_of=labels_of, issue_of=issue_of):
+            return True
+    size = pr_budget_size(repo, pr_norm, labels_of=labels_of) if (repo and labels_of is not None) else ''
+    if low_risk_fast_ship(pr_norm, size=size, repo=repo)[0]:
+        return True
+    return False
+
+
+def build_pileup_issue_lookups(issues_by_repo=None, *, allow_live_fetch=False, fallback_issue_fetch=None):
+    """Build (labels_of, issue_of, issue_fetch) lookups backed by in-memory issue rows (#3459).
+
+    Uses in-memory issue rows first (zero extra gh calls). When allow_live_fetch is True, falls back
+    to fleet-watch's cached issue readers; otherwise never triggers live gh issue view calls."""
+    index = {}
+    for repo, rows in (issues_by_repo or {}).items():
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if isinstance(row, dict) and row.get('number') is not None:
+                index[(repo, int(row['number']))] = row
+
+    def _row_labels(row):
+        if not isinstance(row, dict) or not isinstance(row.get('labels'), list):
+            return None
+        return [l.get('name') for l in row['labels'] if isinstance(l, dict) and l.get('name')]
+
+    def _fetch(repo, number):
+        key = (repo, int(number))
+        if key in index:
+            return index[key]
+        if fallback_issue_fetch is not None:
+            fetched = fallback_issue_fetch(repo, int(number))
+            if isinstance(fetched, dict):
+                index[key] = fetched
+                return fetched
+            return {}
+        if allow_live_fetch:
+            fetched = fetch_lint_issue(repo, int(number))
+            if isinstance(fetched, dict):
+                index[key] = fetched
+                return fetched
+            return None
+        return {}
+
+    def _labels_of(repo, number):
+        key = (repo, int(number))
+        row = index.get(key)
+        if row is not None:
+            labels = _row_labels(row)
+            if labels is not None:
+                return labels
+        if fallback_issue_fetch is not None:
+            fetched = fallback_issue_fetch(repo, int(number))
+            if isinstance(fetched, dict):
+                index[key] = fetched
+                labels = _row_labels(fetched)
+                if labels is not None:
+                    return labels
+        if allow_live_fetch:
+            return issue_label_names_or_none(repo, int(number))
+        return None
+
+    def _issue_of(repo, number):
+        key = (repo, int(number))
+        row = index.get(key)
+        if row is not None:
+            labels = _row_labels(row)
+            if labels is not None:
+                return (labels, row.get('body') or '')
+        if fallback_issue_fetch is not None:
+            fetched = fallback_issue_fetch(repo, int(number))
+            if isinstance(fetched, dict):
+                index[key] = fetched
+                labels = _row_labels(fetched)
+                if labels is not None:
+                    return (labels, fetched.get('body') or '')
+        if allow_live_fetch:
+            return issue_labels_and_body_or_none(repo, int(number))
+        return None
+
+    return _labels_of, _issue_of, _fetch
+
+
+def classify_open_pr_pileup_stage(
+    repo, pr_row, *, workers=None, state=None, workflow_watch_prior=None, repo_root=None,
+    issue_fetch=None, labels_of=None, issue_of=None,
+):
+    """Exact blocker stage for an open PR in open_pr_pileup (#3459):
+    needs-ship, needs-verifier, needs-secops, pass-notes-refused, needs-rework, checks-pending, or verifying."""
+    pr_norm = pr_row if pr_row.get('state') else dict(pr_row, state='OPEN')
+    if (rework_needed_at_head(pr_norm, workflow_watch_prior, repo, repo_root=repo_root)
+            or head_checks_status(pr_norm) == 'FAILURE'
+            or bool(uncovered_verdict_fails(pr_norm))):
+        return 'needs-rework'
+    if pr_has_unaddressed_pass_notes(pr_norm):
+        return 'pass-notes-refused'
+    if not _pr_checks_green_for_pileup(pr_norm):
+        return 'checks-pending'
+    all_paths = []
+    for item in pr_norm.get('files') or []:
+        names = [item] if isinstance(item, str) else [
+            item.get(key) for key in ('path', 'filename', 'previous_filename', 'previousPath')
+        ] if isinstance(item, dict) else []
+        all_paths.extend(p for p in names if isinstance(p, str) and p)
+    money_hit = secops_money_path_hit(all_paths)
+    # Fail closed when lib/money-paths.sh is unreadable, matching secops_required_reason.
+    secops_needed = (money_hit is None) or bool(money_hit)
+    if not secops_needed and issue_fetch is not None:
+        secops_reason = secops_required_reason(repo, pr_norm, issue_fetch=issue_fetch)
+        secops_needed = bool(secops_reason)
+    if secops_needed and not secops_verdict_at_head(pr_norm):
+        if not review_passed_at_head(pr_norm) and not pr_verdict_valid_for_head(pr_norm, repo_root=repo_root):
+            return 'checks-pending'
+        if (live_secops_worker(pr_norm, workers, state=state, repo=repo) is not None
+                or _detached_verifier_active(state, repo, pr_norm.get('number'), kind='secops')):
+            return 'verifying'
+        return 'needs-secops'
+    if _pileup_ready_to_ship(repo, pr_norm, repo_root=repo_root, labels_of=labels_of, issue_of=issue_of):
+        return 'needs-ship'
+    if not review_passed_at_head(pr_norm):
+        return 'checks-pending'
+    if (live_verifier_for_pr(pr_norm, workers, state=state, repo=repo)
+            or _detached_verifier_active(state, repo, pr_norm.get('number'), kind='verifier')):
+        return 'verifying'
+    return 'needs-verifier'
+
+
+def evaluate_open_pr_pileup(
+    listed, config, now, *, workers=None, state=None, workflow_watch_prior=None,
+    merged_prs=(), owner_check=None, issue_fetch=None, labels_of=None, issue_of=None,
+):
+    """Evaluate active open non-draft, non-owner-only PRs against open_pr_ceiling and open_pr_age_sla_min (#3459).
+
+    Returns None when disabled or when any repo's PR list or owner-only check is unreadable (fail safe)."""
+    ceiling = open_pr_ceiling(config)
+    sla_min = open_pr_age_sla_min(config)
+    if (ceiling is None or ceiling == 0) and (sla_min is None or sla_min == 0):
+        return None
+    if not isinstance(listed, dict) or not listed:
+        return None
+    if any(not isinstance(prs, list) for prs in listed.values()):
+        return None
+    merged = set(merged_prs or ())
+    active_items = []
+    for repo in sorted(listed):
+        root = _issue_scan_repo_root(config, repo)
+        repo_root = root if root and os.path.isdir(root) else None
+        for pr_row in listed[repo]:
+            if not isinstance(pr_row, dict):
+                continue
+            state_str = str(pr_row.get('state') or 'OPEN').upper()
+            if state_str != 'OPEN' or pr_row.get('mergedAt') or pr_row.get('closedAt'):
+                continue
+            if pr_row.get('isDraft'):
+                continue
+            pr_num = pr_row.get('number')
+            if (repo, pr_num) in merged:
+                continue
+            owner_gated = _is_open_pr_owner_gated(pr_row, repo_root=repo_root, owner_check=owner_check)
+            if owner_gated == 'error':
+                return None
+            if owner_gated:
+                continue
+            created_epoch = _iso_epoch(pr_row.get('createdAt'))
+            age_min = None if created_epoch is None else max(0, int((now - created_epoch) // 60))
+            overdue = bool(sla_min and sla_min > 0 and age_min is not None and age_min >= sla_min)
+            stage = classify_open_pr_pileup_stage(
+                repo, pr_row, workers=workers, state=state,
+                workflow_watch_prior=workflow_watch_prior, repo_root=repo_root,
+                issue_fetch=issue_fetch, labels_of=labels_of, issue_of=issue_of,
+            )
+            active_items.append({
+                'repo': repo,
+                'number': pr_num,
+                'age_min': age_min,
+                'overdue': overdue,
+                'stage': stage,
+            })
+    active_items.sort(
+        key=lambda it: (0 if it['overdue'] else 1, -(it['age_min'] if it['age_min'] is not None else -1), it['repo'], it['number'] or 0)
+    )
+    overdue_items = [it for it in active_items if it['overdue']]
+    open_count = len(active_items)
+    overdue_count = len(overdue_items)
+    ceiling_breached = bool(ceiling and ceiling > 0 and open_count > ceiling)
+    sla_breached = overdue_count > 0
+    breached = ceiling_breached or sla_breached
+    reported_items = active_items if ceiling_breached else overdue_items
+    return {
+        'breached': breached,
+        'ceiling_breached': ceiling_breached,
+        'sla_breached': sla_breached,
+        'open_count': open_count,
+        'overdue_count': overdue_count,
+        'ceiling': ceiling if ceiling is not None else 0,
+        'sla_min': sla_min if sla_min is not None else 0,
+        'items': active_items,
+        'reported_items': reported_items,
+    }
+
+
+def format_open_pr_pileup_line(pileup):
+    """Format the shared `open_pr_pileup:` line for fleet-watch and elon-tick (#3459)."""
+    if not pileup or not pileup.get('breached'):
+        return None
+    sla = pileup['sla_min'] if pileup['sla_min'] > 0 else OPEN_PR_AGE_SLA_MIN
+    details = ', '.join(
+        '%s#%s %s %s' % (
+            item['repo'],
+            item['number'],
+            '%dm' % item['age_min'] if item['age_min'] is not None else '?m',
+            item['stage'],
+        )
+        for item in pileup['reported_items']
+    )
+    return (
+        'open_pr_pileup: open=%d ceiling=%d overdue_%dm=%d (%s); '
+        'drain open PRs before starting new builders (elon-dispatch.md, Open-PR ceiling)'
+        % (pileup['open_count'], pileup['ceiling'], sla, pileup['overdue_count'], details)
+    )
+
+
+def open_pr_pileup_line(
+    config, listed, now, *, workers=None, state=None, workflow_watch_prior=None,
+    merged_prs=(), owner_check=None, issue_fetch=None, labels_of=None, issue_of=None,
+):
+    """The `open_pr_pileup` line when open PRs exceed ceiling or SLA, else None. elon-tick prints the same line (#3459)."""
+    pileup = evaluate_open_pr_pileup(
+        listed, config, now, workers=workers, state=state,
+        workflow_watch_prior=workflow_watch_prior, merged_prs=merged_prs,
+        owner_check=owner_check, issue_fetch=issue_fetch,
+        labels_of=labels_of, issue_of=issue_of,
+    )
+    return format_open_pr_pileup_line(pileup)
 
 
 def work_order_keeps_target(config, now):
@@ -21876,7 +22327,7 @@ def _issue_scan_pass(
     records_dir=None, detached_starts=None, pid_alive_fn=None, actions_runs_fetch=None,
     fetch_comments=None,
     ship_drain_done=False, ships_done=0, pr_drain_deferred=False, prior_pr_log_bits=None,
-    merged_prs=None,
+    merged_prs=None, owner_check=None,
 ):
     """Start every eligible ready issue the host caps and the usage gate allow, and one rework worker per new failing review head."""
     notices = []
@@ -22994,26 +23445,7 @@ def _issue_scan_pass(
         log_bits.append('issue_scan_off')
         return notices, log_bits
 
-    # PR-drain WIP backpressure (#3458): pause net-new builders when open non-draft, non-owner-only PRs
-    # were deferred for ship_budget/start_deadline/max_workers or >=4 open PRs await verification/merge.
-    pr_drain_bp_reason = ''
-    if isinstance(pr_drain_deferred, str) and pr_drain_deferred:
-        pr_drain_bp_reason = pr_drain_deferred
-    elif pr_drain_deferred:
-        pr_drain_bp_reason = 'pr_deferred'
-    if not pr_drain_bp_reason:
-        pr_drain_bp_reason = pr_drain_deferred_from_logs(prior_pr_log_bits)
-    if not pr_drain_bp_reason:
-        pr_drain_bp_reason = pr_drain_deferred_from_logs(log_bits)
-    if not pr_drain_bp_reason:
-        awaiting_close = count_open_prs_awaiting_close(
-            listed, config, workflow_watch_prior=workflow_watch_prior, merged_prs=merged_this_pass,
-        )
-        if awaiting_close >= PR_DRAIN_BACKPRESSURE_THRESHOLD:
-            pr_drain_bp_reason = 'open_prs:%d' % awaiting_close
-    if pr_drain_bp_reason:
-        log_bits.append('pr_drain_backpressure=%s' % pr_drain_bp_reason)
-
+    injected_issue_list = list_issues is not None
     if list_claimed is None:
         # A caller that injects the ready list (tests) gets no claimed list unless it injects one too.
         list_claimed = fetch_claimed_issues if list_issues is None else (lambda _repo: [])
@@ -23356,6 +23788,67 @@ def _issue_scan_pass(
                 '(refill and low-supply alarm paused)'
                 % (degraded_reason, floor_str)
             )
+
+    # Open-PR Ceiling (<=4) and 15-minute Close SLA (#3459): evaluate using in-memory open/claimed/ready issues
+    # so small-lane fast-ship PRs and linked `Secops: required` issues classify identically to elon-tick and ship.sh.
+    pileup_issues_by_repo = {}
+    for src_map in (open_rows_by_repo, claimed_by_repo):
+        for src_repo, src_rows in (src_map or {}).items():
+            if isinstance(src_rows, list):
+                pileup_issues_by_repo.setdefault(src_repo, []).extend(src_rows)
+    for src_repo, src_row in ready_rows:
+        if isinstance(src_row, dict):
+            pileup_issues_by_repo.setdefault(src_repo, []).append(src_row)
+    pileup_labels_of, pileup_issue_of, pileup_issue_fetch = build_pileup_issue_lookups(
+        pileup_issues_by_repo,
+        allow_live_fetch=not injected_issue_list,
+        fallback_issue_fetch=fetch_issue,
+    )
+    open_pr_pileup = None
+    if pr_repos and all(isinstance(listed.get(r), list) for r in pr_repos):
+        open_pr_pileup = evaluate_open_pr_pileup(
+            {r: listed[r] for r in pr_repos},
+            config,
+            now,
+            workers=workers,
+            state=state,
+            workflow_watch_prior=workflow_watch_prior,
+            merged_prs=merged_this_pass,
+            owner_check=owner_check,
+            issue_fetch=pileup_issue_fetch,
+            labels_of=pileup_labels_of,
+            issue_of=pileup_issue_of,
+        )
+    if open_pr_pileup and open_pr_pileup['breached']:
+        pileup_line = format_open_pr_pileup_line(open_pr_pileup)
+        if pileup_line:
+            notices.append(pileup_line)
+        log_bits.append('open_pr_pileup=%d:%d' % (open_pr_pileup['open_count'], open_pr_pileup['overdue_count']))
+
+    # PR-drain WIP backpressure (#3458) and Open-PR Ceiling drain-first mode (#3459): pause net-new builders
+    # when open non-draft, non-owner-only PRs were deferred, >=4 await verification/merge, or open_pr_pileup fires.
+    pr_drain_bp_reason = ''
+    if isinstance(pr_drain_deferred, str) and pr_drain_deferred:
+        pr_drain_bp_reason = pr_drain_deferred
+    elif pr_drain_deferred:
+        pr_drain_bp_reason = 'pr_deferred'
+    if not pr_drain_bp_reason:
+        pr_drain_bp_reason = pr_drain_deferred_from_logs(prior_pr_log_bits)
+    if not pr_drain_bp_reason:
+        pr_drain_bp_reason = pr_drain_deferred_from_logs(log_bits)
+    if not pr_drain_bp_reason and open_pr_pileup and open_pr_pileup['breached']:
+        pr_drain_bp_reason = 'open_pr_pileup:%d:%d' % (
+            open_pr_pileup['open_count'], open_pr_pileup['overdue_count'],
+        )
+    if not pr_drain_bp_reason:
+        awaiting_close = count_open_prs_awaiting_close(
+            listed, config, workflow_watch_prior=workflow_watch_prior, merged_prs=merged_this_pass,
+            owner_check=owner_check,
+        )
+        if awaiting_close >= PR_DRAIN_BACKPRESSURE_THRESHOLD:
+            pr_drain_bp_reason = 'open_prs:%d' % awaiting_close
+    if pr_drain_bp_reason:
+        log_bits.append('pr_drain_backpressure=%s' % pr_drain_bp_reason)
 
     if refused and not remote_hosts:
         if supply_degraded and 'backlog_sweep_list_failed' not in log_bits:

@@ -562,7 +562,7 @@ orphan
 expect 'M1 orphan PR detail is read' '[M1] ORPHAN PR o/proj#50'
 [[ $(grep -c '^gh pr view 50 -R o/proj --json files,isDraft,createdAt,headRefOid,comments,statusCheckRollup$' "$FX/calls") -eq 1 ]] \
   || fail "M1 view once per orphan PR: $(grep '^gh pr view' "$FX/calls")"
-grep -q '^gh pr list -R o/proj --state open --limit 200 --json number,title,body,headRefName,headRefOid,labels,comments$' "$FX/calls" \
+grep -q '^gh pr list -R o/proj --state open --limit 200 --json number,title,body,headRefName,headRefOid,labels,comments,isDraft,createdAt,files,statusCheckRollup,mergeable,mergeStateStatus,state$' "$FX/calls" \
   || fail "M1 pr list fields changed: $(grep '^gh pr list' "$FX/calls")"
 
 orphan; view 50 '{"files":[{"path":"docs/intent/x/spec.md"}],"isDraft":true,"createdAt":"2026-12-02T01:00:00Z",'"$detail_rest"'}'
@@ -836,6 +836,227 @@ expect 'cleanup fails closed on paired host RPC error' '[cleanup] NOT CHECKED: h
 sweep_out=$(PATH="$work/bin:$PATH" python3 "$root/script/elon-tick.py" --run run_t --sweep-plan)
 [[ $sweep_out == *'unread'$'\t''h1'$'\t'* ]] || fail "sweep-plan missing unread for h1 RPC failure: $sweep_out"
 [[ $sweep_out != *'release'$'\t''h1'$'\t''ctx_far'* ]] || fail "sweep-plan released h1 worker despite RPC failure: $sweep_out"
+tests=$((tests + 1))
+
+# Open-PR Ceiling (<=4) and 15-minute close SLA (#3459).
+iso_ago() {
+  python3 -c 'import datetime, sys, time; print(datetime.datetime.fromtimestamp(time.time() - int(sys.argv[1]) * 60, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$1"
+}
+
+# Clean: 4 fresh PRs (<15m) emit no open_pr_pileup.
+reset
+fresh_ts=$(iso_ago 5)
+python3 - "$fresh_ts" <<'PY' > "$FX/gh-pr-o_proj.json"
+import json, sys
+ts = sys.argv[1]
+head = 'a' * 40
+print(json.dumps([
+    {
+        'number': 50 + i,
+        'title': 'fresh %d' % i,
+        'body': 'Closes #%d' % (40 + i),
+        'headRefName': 'mingster/issue-%d' % (40 + i),
+        'headRefOid': head,
+        'state': 'OPEN',
+        'isDraft': False,
+        'createdAt': ts,
+        'files': [{'path': 'src/f%d.py' % i}],
+        'labels': [],
+        'comments': [{'body': 'Review: PASS head=%s model=claude' % head, 'createdAt': ts}],
+        'statusCheckRollup': [{'name': 'head-checks', 'status': 'COMPLETED', 'conclusion': 'SUCCESS', 'isRequired': True}],
+    }
+    for i in range(4)
+]))
+PY
+workers "ctx_a t1 in_progress /x/workspaces/proj/issue-40" "ctx_b t2 in_progress /x/workspaces/proj/issue-41" \
+        "ctx_c t3 in_progress /x/workspaces/proj/issue-42" "ctx_d t4 in_progress /x/workspaces/proj/issue-43" > "$FX/workers-local-active.json"
+echo '{"ok":true,"result":{"tasks":[{"id":"t1","title":"#40|fullstack-dev"},{"id":"t2","title":"#41|fullstack-dev"},{"id":"t3","title":"#42|fullstack-dev"},{"id":"t4","title":"#43|fullstack-dev"}]}}' > "$FX/tasks.json"
+echo '{"ok":true,"result":{"tasks":[]}}' > "$FX/tasks-full.json"
+echo 4 > "$FX/real"
+tick
+[[ $out != *open_pr_pileup* ]] || fail "W3 four fresh PRs must not emit open_pr_pileup: $out"
+tests=$((tests + 1))
+
+# Ceiling breached: 5 fresh PRs emit [W3] open_pr_pileup: open=5 ceiling=4 overdue_15m=0.
+reset
+fresh_ts=$(iso_ago 5)
+python3 - "$fresh_ts" <<'PY' > "$FX/gh-pr-o_proj.json"
+import json, sys
+ts = sys.argv[1]
+head = 'a' * 40
+print(json.dumps([
+    {
+        'number': 50 + i,
+        'title': 'fresh %d' % i,
+        'body': 'Closes #%d' % (40 + i),
+        'headRefName': 'mingster/issue-%d' % (40 + i),
+        'headRefOid': head,
+        'state': 'OPEN',
+        'isDraft': False,
+        'createdAt': ts,
+        'files': [{'path': 'src/f%d.py' % i}],
+        'labels': [],
+        'comments': [{'body': 'Review: PASS head=%s model=claude' % head, 'createdAt': ts}],
+        'statusCheckRollup': [{'name': 'head-checks', 'status': 'COMPLETED', 'conclusion': 'SUCCESS', 'isRequired': True}],
+    }
+    for i in range(5)
+]))
+PY
+expect 'W3 five open PRs breach ceiling' '[W3] open_pr_pileup: open=5 ceiling=4 overdue_15m=0'
+[[ $out == *'drain open PRs before starting new builders (elon-dispatch.md, Open-PR ceiling)'* ]] || fail "W3 missing ceiling guidance: $out"
+tests=$((tests + 1))
+
+# SLA breached: 1 PR aged >= 15m emits open_pr_pileup with stage tag.
+reset
+old_ts=$(iso_ago 20)
+python3 - "$old_ts" <<'PY' > "$FX/gh-pr-o_proj.json"
+import json, sys
+ts = sys.argv[1]
+head = 'a' * 40
+print(json.dumps([
+    {
+        'number': 50,
+        'title': 'old 50',
+        'body': 'Closes #40',
+        'headRefName': 'mingster/issue-40',
+        'headRefOid': head,
+        'state': 'OPEN',
+        'isDraft': False,
+        'createdAt': ts,
+        'files': [{'path': 'src/app.py'}],
+        'labels': [],
+        'comments': [
+            {'body': 'Review: PASS head=%s model=claude' % head, 'createdAt': ts},
+            {'body': 'Verdict: PASS head=%s verifier=qa author=dev' % head, 'createdAt': ts},
+        ],
+        'statusCheckRollup': [{'name': 'head-checks', 'status': 'COMPLETED', 'conclusion': 'SUCCESS', 'isRequired': True}],
+    }
+]))
+PY
+expect 'W3 one PR aged >=15m breaches SLA' '[W3] open_pr_pileup: open=1 ceiling=4 overdue_15m=1 (o/proj#50 20m needs-ship); drain open PRs before starting new builders (elon-dispatch.md, Open-PR ceiling)'
+
+# Draft and owner-only PRs are excluded from both count and 15m SLA.
+reset
+old_ts=$(iso_ago 45)
+python3 - "$old_ts" <<'PY' > "$FX/gh-pr-o_proj.json"
+import json, sys
+ts = sys.argv[1]
+head = 'a' * 40
+print(json.dumps([
+    {
+        'number': 50,
+        'title': 'draft 50',
+        'body': 'Closes #40',
+        'headRefName': 'mingster/issue-40',
+        'headRefOid': head,
+        'state': 'OPEN',
+        'isDraft': True,
+        'createdAt': ts,
+        'files': [{'path': 'src/app.py'}],
+        'labels': [],
+        'comments': [],
+        'statusCheckRollup': [],
+    },
+    {
+        'number': 51,
+        'title': 'intent 51',
+        'body': 'Closes #41',
+        'headRefName': 'mingster/issue-41',
+        'headRefOid': head,
+        'state': 'OPEN',
+        'isDraft': False,
+        'createdAt': ts,
+        'files': [{'path': 'docs/intent/foo/intent.md'}],
+        'labels': [],
+        'comments': [],
+        'statusCheckRollup': [],
+    },
+    {
+        'number': 52,
+        'title': 'hook 52',
+        'body': 'Closes #42',
+        'headRefName': 'mingster/issue-42',
+        'headRefOid': head,
+        'state': 'OPEN',
+        'isDraft': False,
+        'createdAt': ts,
+        'files': [{'path': '.claude/hooks/guard.sh'}],
+        'labels': [],
+        'comments': [],
+        'statusCheckRollup': [],
+    },
+]))
+PY
+workers "ctx_a t1 in_progress /x/workspaces/proj/issue-40" "ctx_b t2 in_progress /x/workspaces/proj/issue-41" \
+        "ctx_c t3 in_progress /x/workspaces/proj/issue-42" > "$FX/workers-local-active.json"
+echo '{"ok":true,"result":{"tasks":[{"id":"t1","title":"#40|fullstack-dev"},{"id":"t2","title":"#41|fullstack-dev"},{"id":"t3","title":"#42|fullstack-dev"}]}}' > "$FX/tasks.json"
+echo '{"ok":true,"result":{"tasks":[]}}' > "$FX/tasks-full.json"
+echo 3 > "$FX/real"
+tick
+[[ $out != *open_pr_pileup* ]] || fail "W3 draft and owner-only PRs must not emit open_pr_pileup: $out"
+tests=$((tests + 1))
+
+# Negative path: unreadable PR list emits NOT CHECKED, never a false open_pr_pileup.
+reset; touch "$FX/gh-pr-o_proj.json.fail"
+expect 'W3 unreadable PR list fails safe' '[W3] NOT CHECKED: open PR ceiling: o/proj PR list unreadable'
+[[ $out != *open_pr_pileup* ]] || fail "W3 unreadable PR list emitted false open_pr_pileup: $out"
+tests=$((tests + 1))
+
+# Small-lane size:S PR -> needs-ship, and non-money PR with linked issue `Secops: required` -> needs-secops (zero extra gh calls).
+reset
+old_ts=$(iso_ago 22)
+python3 - "$old_ts" <<'PY' > "$FX/gh-pr-o_proj.json"
+import json, sys
+ts = sys.argv[1]
+head = 'a' * 40
+print(json.dumps([
+    {
+        'number': 50,
+        'title': 'small 50',
+        'body': 'Closes #40',
+        'headRefName': 'mingster/issue-40',
+        'headRefOid': head,
+        'state': 'OPEN',
+        'isDraft': False,
+        'createdAt': ts,
+        'files': [{'path': 'src/helper.py'}],
+        'labels': [],
+        'comments': [
+            {'body': 'Review: PASS head=%s model=claude' % head, 'createdAt': ts},
+        ],
+        'statusCheckRollup': [{'name': 'head-checks', 'status': 'COMPLETED', 'conclusion': 'SUCCESS', 'isRequired': True}],
+    },
+    {
+        'number': 51,
+        'title': 'secops 51',
+        'body': 'Closes #41',
+        'headRefName': 'mingster/issue-41',
+        'headRefOid': head,
+        'state': 'OPEN',
+        'isDraft': False,
+        'createdAt': ts,
+        'files': [{'path': 'src/normal.py'}],
+        'labels': [],
+        'comments': [
+            {'body': 'Review: PASS head=%s model=claude' % head, 'createdAt': ts},
+            {'body': 'Verdict: PASS head=%s verifier=qa author=dev' % head, 'createdAt': ts},
+        ],
+        'statusCheckRollup': [{'name': 'head-checks', 'status': 'COMPLETED', 'conclusion': 'SUCCESS', 'isRequired': True}],
+    },
+]))
+PY
+cat > "$FX/gh-issue-o_proj.json" <<'EOF'
+[
+  {"number":40,"title":"small","body":"## Acceptance\n- [ ] ok","labels":[{"name":"size:S"}]},
+  {"number":41,"title":"secops","body":"Secops: required\n## Acceptance\n- [ ] ok","labels":[{"name":"size:M"}]}
+]
+EOF
+workers "ctx_a t1 in_progress /x/workspaces/proj/issue-40" "ctx_b t2 in_progress /x/workspaces/proj/issue-41" > "$FX/workers-local-active.json"
+echo '{"ok":true,"result":{"tasks":[{"id":"t1","title":"#40|fullstack-dev"},{"id":"t2","title":"#41|fullstack-dev"}]}}' > "$FX/tasks.json"
+echo '{"ok":true,"result":{"tasks":[]}}' > "$FX/tasks-full.json"
+echo 2 > "$FX/real"
+expect 'W3 small-lane needs-ship and linked Secops: required needs-secops' '[W3] open_pr_pileup: open=2 ceiling=4 overdue_15m=2 (o/proj#50 22m needs-ship, o/proj#51 22m needs-secops)'
+[[ $(grep -c '^gh ' "$FX/calls") -eq 4 ]] || fail "W3 stage lookup made extra gh calls: $(grep '^gh ' "$FX/calls")"
 tests=$((tests + 1))
 
 echo "elon-tick: $tests tests passed"

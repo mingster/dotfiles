@@ -181,7 +181,11 @@ def gather(args, config, rate_limit_fn=None):
         for repo in repos:
             entry = {}
             try:
-                entry['prs'] = gh_list('pr', repo, 'number,title,body,headRefName,headRefOid,labels,comments', PR_LIMIT)
+                entry['prs'] = gh_list(
+                    'pr', repo,
+                    'number,title,body,headRefName,headRefOid,labels,comments,isDraft,createdAt,files,statusCheckRollup,mergeable,mergeStateStatus,state',
+                    PR_LIMIT,
+                )
             except Unreadable as e:
                 entry['prs'] = e
             try:
@@ -1019,6 +1023,66 @@ def check_hand_dispatch(snap):
     return out
 
 
+def check_open_pr_pileup(snap):
+    """W3: active non-draft, non-owner-only open PRs over work_order.open_pr_ceiling or open_pr_age_sla_min (#3459)."""
+    try:
+        fw = fleet_watch()
+    except Unreadable as e:
+        return not_checked('W3', e)
+    ceiling = fw.open_pr_ceiling(snap['config'])
+    sla_min = fw.open_pr_age_sla_min(snap['config'])
+    if (ceiling is None or ceiling == 0) and (sla_min is None or sla_min == 0):
+        return []
+    pr_repos = (
+        (snap['config'].get('issue_scan') or {}).get('pr_repos')
+        or (snap['config'].get('pr_watch') or {}).get('repos')
+        or (snap['config'].get('issue_scan') or {}).get('repos')
+        or list(snap['repos'])
+    )
+    if not pr_repos:
+        return []
+    unread = [
+        repo for repo in pr_repos
+        if repo not in snap['repos'] or isinstance(snap['repos'][repo].get('prs'), Unreadable)
+    ]
+    if unread:
+        return not_checked('W3', 'open PR ceiling: %s PR list unreadable' % ', '.join(unread))
+    listed = {repo: snap['repos'][repo]['prs'] for repo in pr_repos}
+    workers_rows = None
+    if not isinstance(snap.get('workers'), Unreadable):
+        task_map = {} if isinstance(snap.get('tasks'), Unreadable) else (snap.get('tasks') or {})
+        workers_rows = []
+        for w in snap['workers']:
+            if '_unreadable_host' in w:
+                continue
+            row = dict(w)
+            if not row.get('title') and row.get('taskId') in task_map:
+                row['title'] = (task_map[row['taskId']] or {}).get('title') or ''
+            workers_rows.append(row)
+    issues_by_repo = {
+        repo: snap['repos'][repo].get('issues')
+        for repo in pr_repos
+        if isinstance(snap['repos'][repo].get('issues'), list)
+    }
+    labels_of, issue_of, issue_fetch = fw.build_pileup_issue_lookups(issues_by_repo, allow_live_fetch=False)
+
+    state = None if isinstance(snap.get('state'), Unreadable) else snap.get('state')
+    pileup = fw.evaluate_open_pr_pileup(
+        listed,
+        snap['config'],
+        snap['now'],
+        workers=workers_rows,
+        state=state,
+        issue_fetch=issue_fetch,
+        issue_of=issue_of,
+        labels_of=labels_of,
+    )
+    if pileup is None:
+        return not_checked('W3', 'open PR ceiling: PR owner-only gate unreadable')
+    line = fw.format_open_pr_pileup_line(pileup)
+    return ['[W3] ' + line] if line else []
+
+
 def check_backlog_floor(snap):
     """W3: fewer unblocked ready issues than work_order.backlog_floor, by fleet-watch's own count and line (#2920)."""
     try:
@@ -1221,7 +1285,7 @@ def check_github_budget(snap):
 
 
 CHECKS = (check_github_budget, check_fleet_watch, check_m6, check_watch, check_asks, check_m1, check_m2, check_cleanup, check_m7, check_m5,
-          check_m4, check_m8, check_m3, check_heavy, check_supply, check_backlog_floor, check_queues, check_tracking,
+          check_m4, check_m8, check_m3, check_heavy, check_supply, check_open_pr_pileup, check_backlog_floor, check_queues, check_tracking,
           check_hand_dispatch)
 
 
