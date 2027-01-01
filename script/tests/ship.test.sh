@@ -1021,6 +1021,62 @@ sw_case 29711 "$sw_ui" PASS ship "a UI sweep with a cross-family Verdict ships"
 mech_case 29790 refuse "mechanical cannot land a UI sweep" "cannot land a UI sweep" "$SUBST" web/src/view.tsx "" "Closes #29710"
 mech_case 29791 ship "mechanical lands a sweep with no UI path" "" "$SUBST" "" "" "Closes #29710"
 
+# #3537: a code block opened on a bullet line hides only its own lines, so the notes after it still need an answer.
+bullet_fence_case() { # <pr> <note count> <name> <verdict body>; one answer short refuses, the last answer ships
+  local n=$1 want=$2 name=$3 h i answers=""
+  mf_pr_add "$n" "feat-bullet-fence-$n" "Body"
+  h=$(jq -r .headRefOid "$MF_GH_DIR/pr-$n.json")
+  mf_self_review "$n" "$h"
+  set_checks "$n" "$green_checks"
+  gh pr comment "$n" --repo example/repo \
+    --body "Verdict: PASS+NOTES head=$h verifier=ctx_verifier author=ctx_author agent=claude model=opus"$'\n\n'"$4" >/dev/null
+  for ((i = 1; i < want; i++)); do answers+="verified safe: answer $i"$'\n'; done
+  [ -z "$answers" ] || gh pr comment "$n" --repo example/repo --body "$answers" >/dev/null
+  : > "$MF_GH_LOG"
+  run_ship --repo example/repo --pr "$n"
+  if [ "$SHIP_RC" -ne 0 ] && grep -Fq "PASS+NOTES has $want note(s), only $((want - 1)) addressed" <<<"$SHIP_OUT" && ! grep -q "pr merge" "$MF_GH_LOG"; then
+    ok "$name: one answer short refuses"
+  else
+    bad "$name: one answer short refuses" "rc=$SHIP_RC out=$SHIP_OUT"
+  fi
+  gh pr comment "$n" --repo example/repo --body "verified safe: last answer" >/dev/null
+  run_ship --repo example/repo --pr "$n"
+  if [ "$SHIP_RC" -eq 0 ] && grep -q "pr merge $n " "$MF_GH_LOG"; then ok "$name: the last answer ships"
+  else bad "$name: the last answer ships" "rc=$SHIP_RC out=$SHIP_OUT"; fi
+}
+bullet_fence_case 35371 3 "a note between a bullet code block and a second block counts" \
+  $'Notes:\n- ```sh\n  echo one\n  ```\n\nPlain note\n\n- Last note\n  ```sh\n  echo two\n  ```'
+bullet_fence_case 35372 3 "a note after a bullet code block closed at the line start counts" \
+  $'Notes:\n1. ```sh\necho one\n```\n\nPlain note\n\n2. Last note\n```sh\necho two\n```'
+bullet_fence_case 35373 2 "text inside a closed bullet code block is not a note" \
+  $'Notes:\n- ```sh\n  echo one\n\n  - echo two\n\n  echo three\n  ```\n- Plain note'
+bullet_fence_case 35374 3 "a bullet that starts with inline code opens no block" \
+  $'Notes:\n- ```x``` is unused\n- Plain note\n- Last note\n  ```sh\n  echo two\n  ```'
+bullet_fence_case 35375 3 "an unclosed bullet code block ends at the next bullet" \
+  $'Notes:\n- ```sh\n  echo one\n- Plain note\n- Last note\n  ```sh\n  echo two\n  ```'
+bullet_fence_case 35376 2 "a bullet code block under a bare Note: keeps the next bullet" \
+  $'Summary.\n\nNote:\n- ```sh\n  echo one\n  ```\n- Plain note'
+bullet_fence_case 35377 3 "a # comment in an unindented bullet code block is not a heading" \
+  $'Notes:\n1. ```sh\n# check build\necho one\n```\n\nPlain note\n\n2. Last note\n```sh\necho two\n```'
+bullet_fence_case 35378 3 "a dash line in an unindented bullet code block is not a note" \
+  $'Notes:\n1. ```diff\n- old_call()\n```\n\nPlain note\n\n2. Last note\n```sh\necho two\n```'
+bullet_fence_case 35379 3 "an issue number in a bullet code block answers nothing" \
+  $'Notes:\n1. ```sh\necho "fix #123"\n```\n\nPlain note\n\n2. Last note\n```sh\necho two\n```'
+bullet_fence_case 35380 2 "a Note: line in a bullet code block is not a note" \
+  $'Notes:\n1. ```sh\nNote: output\n```\n- Plain note'
+bullet_fence_case 35381 3 "a shorter fence inside a bullet code block does not end it" \
+  $'Notes:\n- ````md\n```sh\necho one\n```\n````\n\nPlain note\n\n- Last note\n````md\necho two\n````'
+bullet_fence_case 35382 3 "a plain note after an unclosed bullet code block counts" \
+  $'Notes:\n- ```sh\n  echo one\n\nPlain note\n\n- Last note\n  ```sh\n  echo two\n  ```'
+bullet_fence_case 35383 3 "a plain note between an unclosed bullet code block and a bare fence counts" \
+  $'Notes:\n- ```sh\n  echo one\n\nPlain note\n\n- Last note\n  ```\n  echo two\n  ```'
+bullet_fence_case 35384 1 "text after an unclosed bullet code block does not answer a bare Note:" \
+  $'Summary.\n\nNote:\n- ```sh\n  echo one\n\nFixed #123 in an earlier change.\n\n```sh\necho two\n```'
+bullet_fence_case 35385 1 "a Checked: label after an unclosed bullet code block ends the notes" \
+  $'Notes:\n- ```sh\n  echo one\n\nChecked:\n- ran unit tests\n- ran lint\n```sh\necho ok\n```'
+bullet_fence_case 35386 3 "a bullet that starts with inline tildes opens no block" \
+  $'Notes:\n- ~~~x~~~ is unused\n\nPlain note\n\n- Last note\n  ~~~\n  echo two\n  ~~~'
+
 # #1325: an unreachable dotfiles remote adds nothing to ship output.
 run_ship --repo example/repo --pr 1
 if grep -q 'session-sync:' <<<"$SHIP_OUT"; then bad "ship output is free of session-sync notices" "$SHIP_OUT"; else ok "ship output is free of session-sync notices"; fi
