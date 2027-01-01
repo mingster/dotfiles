@@ -189,10 +189,33 @@ git init -q --bare "$df_origin"; git clone -q "$df_origin" "$df" 2>/dev/null
 mkdir -p "$df/script"; printf '#!/usr/bin/env bash\necho fleet-pull >> "%s"\n' "$ship_log" > "$df/script/fleet-pull.sh"
 git -C "$df" add -A >/dev/null; git -C "$df" -c user.email=t@t -c user.name=t commit -qm init
 git -C "$df" push -q origin HEAD:main 2>/dev/null; git -C "$df" branch -u origin/main >/dev/null 2>&1
+# Move origin/main ahead of $df so a stray git pull advances HEAD, and symlink $HOME/dotfiles to $df too.
+echo ahead > "$df/ahead.txt"
+git -C "$df" add ahead.txt >/dev/null; git -C "$df" -c user.email=t@t -c user.name=t commit -qm ahead
+git -C "$df" push -q origin HEAD:main 2>/dev/null
+git -C "$df" reset -q --hard HEAD~1
+df_head_before=$(git -C "$df" rev-parse HEAD)
+ln -s "$df" "$HOME/dotfiles"
+real_git=$(command -v git)
+git_spy_dir="$MF_DIR/git-spy"; mkdir -p "$git_spy_dir"
+pull_log="$MF_DIR/git-pull.log"; : > "$pull_log"
+cat > "$git_spy_dir/git" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [ "\$arg" = pull ]; then
+    echo "git \$*" >> "$pull_log"
+    break
+  fi
+done
+exec "$real_git" "\$@"
+EOF
+chmod +x "$git_spy_dir/git"
 export POST_VERDICT_SHIP_SH="$fake_ship" POST_VERDICT_DOTFILES="$df"
 h=$(new_pr 60)
 out=$(verdict 60 --result PASS --head "$h" --verifier ctx_verify --author ctx_author --agent claude --model opus --ship); code=$?
-[ "$code" -eq 0 ] && grep -qx 'ship --repo example/repo --pr 60' "$ship_log" && ! grep -q fleet-pull "$ship_log" && ok "--ship: PASS at head runs ship.sh with only --repo and --pr, no fleet-pull for another repo" || bad "--ship PASS: $out / $(cat "$ship_log")"
+[ "$code" -eq 0 ] && grep -qx 'ship --repo example/repo --pr 60' "$ship_log" && ! grep -q fleet-pull "$ship_log" \
+  && [[ "$out" != *"fleet-pull-after-ship.log"* ]] && [[ "$out" != *"dotfiles sync"* ]] \
+  && ok "--ship: PASS at head runs ship.sh with only --repo and --pr, no fleet-pull or sync log for another repo" || bad "--ship PASS: $out / $(cat "$ship_log")"
 : > "$ship_log"; h=$(new_pr 61)
 out=$(FAKE_SHIP_REFUSE="Checks on main is red" verdict 61 --result PASS --head "$h" --verifier ctx_verify --author ctx_author --agent claude --model opus --ship); code=$?
 [ "$code" -eq 0 ] && [[ "$out" == *"SHIP REFUSED"*"Checks on main is red"* ]] && [ "$(grep -c '^ship ' "$ship_log")" = 1 ] && ok "--ship: a refusal is printed with ship.sh's reason, once, verdict stays posted" || bad "--ship refusal: $code $out"
@@ -201,10 +224,29 @@ out=$(verdict 62 --result PASS --head "$old" --verifier ctx_verify --author ctx_
 [ "$code" -ne 0 ] && [ ! -s "$ship_log" ] && ok "--ship: PASS at an old head posts nothing and ships nothing" || bad "--ship old head: $code $out"
 out=$(verdict 62 --result FAIL --head "$h" --verifier ctx_verify --author ctx_author --command c --notes "- [ ] x" --ship); code=$?
 [ "$code" -ne 0 ] && [ ! -s "$ship_log" ] && ok "--ship: a FAIL Verdict never ships" || bad "--ship FAIL: $code $out"
-# dotfiles repo: pull and fleet-pull follow a successful ship
-: > "$ship_log"; h=$(new_pr 63)
-out=$(bash "$here/post-verdict.sh" --repo example/dotfiles --pr 63 --result PASS --head "$h" --verifier ctx_verify --author ctx_author --agent claude --model opus --ship 2>&1); code=$?
-grep -qx 'fleet-pull' "$ship_log" && ok "--ship: dotfiles runs git pull then fleet-pull.sh" || bad "--ship dotfiles ($code): $out / $(cat "$ship_log")"
+# #3483: dotfiles repo runs no second git pull or fleet-pull.sh; it names the sync log ship.sh writes to.
+: > "$ship_log"; : > "$pull_log"; h=$(new_pr 63)
+out=$(env -u SHIP_FLEET_PULL_LOG PATH="$git_spy_dir:$PATH" bash "$here/post-verdict.sh" --repo example/dotfiles --pr 63 --result PASS --head "$h" --verifier ctx_verify --author ctx_author --agent claude --model opus --ship 2>&1); code=$?
+[ "$code" -eq 0 ] && grep -qx 'ship --repo example/dotfiles --pr 63' "$ship_log" \
+  && ! grep -q fleet-pull "$ship_log" && [ ! -s "$pull_log" ] \
+  && [ "$(git -C "$df" rev-parse HEAD)" = "$df_head_before" ] \
+  && [[ "$out" == *"post-verdict: shipped PR 63"* ]] \
+  && [[ "$out" == *"$HOME/.claude/state/fleet-pull-after-ship.log"* ]] \
+  && ok "--ship: dotfiles runs no git pull or fleet-pull.sh and prints the default sync log" \
+  || bad "--ship dotfiles default ($code): $out / ship=$(cat "$ship_log") / pull=$(cat "$pull_log")"
+: > "$ship_log"; : > "$pull_log"; h=$(new_pr 68)
+out=$(SHIP_FLEET_PULL_LOG="$MF_DIR/custom-sync.log" PATH="$git_spy_dir:$PATH" bash "$here/post-verdict.sh" --repo example/dotfiles --pr 68 --result PASS --head "$h" --verifier ctx_verify --author ctx_author --agent claude --model opus --ship 2>&1); code=$?
+[ "$code" -eq 0 ] && ! grep -q fleet-pull "$ship_log" && [ ! -s "$pull_log" ] \
+  && [[ "$out" == *"$MF_DIR/custom-sync.log"* ]] && [[ "$out" != *"$HOME/.claude/state/fleet-pull-after-ship.log"* ]] \
+  && ok "--ship: dotfiles prints SHIP_FLEET_PULL_LOG when set" \
+  || bad "--ship dotfiles custom log ($code): $out / ship=$(cat "$ship_log") / pull=$(cat "$pull_log")"
+: > "$ship_log"; : > "$pull_log"; h=$(new_pr 69)
+out=$(FAKE_SHIP_REFUSE="Checks on main is red" SHIP_FLEET_PULL_LOG="$MF_DIR/custom-sync.log" PATH="$git_spy_dir:$PATH" bash "$here/post-verdict.sh" --repo example/dotfiles --pr 69 --result PASS --head "$h" --verifier ctx_verify --author ctx_author --agent claude --model opus --ship 2>&1); code=$?
+[ "$code" -eq 0 ] && [[ "$out" == *"post-verdict: SHIP REFUSED: ship: refused: Checks on main is red"* ]] \
+  && [[ "$out" != *"$MF_DIR/custom-sync.log"* ]] && [[ "$out" != *"fleet-pull-after-ship.log"* ]] \
+  && [[ "$out" != *"dotfiles sync"* ]] && ! grep -q fleet-pull "$ship_log" && [ ! -s "$pull_log" ] \
+  && ok "--ship: dotfiles refusal prints SHIP REFUSED with exit 0 and no sync log" \
+  || bad "--ship dotfiles refusal ($code): $out / ship=$(cat "$ship_log") / pull=$(cat "$pull_log")"
 unset POST_VERDICT_SHIP_SH POST_VERDICT_DOTFILES
 
 # Issue 1836: run from a dotfiles checkout, --ship runs ship.sh in the example/repo checkout, not in cwd.
