@@ -17,12 +17,18 @@
 #   FLEET_CHECK_REQUIRED_CLIS  Override space-separated CLI list
 #   FLEET_CHECK_TCP_PROBE_CMD  Override TCP probe helper (called with host:port)
 #   FLEET_CHECK_TCP_TIMEOUT    TCP probe timeout in seconds (default: 3)
-#   FLEET_CHECK_PS_CMD         Override ps for the Orca daemon check
+#   FLEET_CHECK_PS_CMD         Override ps for the Orca daemon and memory checks
 #   FLEET_CHECK_LAUNCHCTL_CMD  Override launchctl for the Orca daemon check
+#   FLEET_CHECK_MEMORY_PRESSURE_CMD  Override memory_pressure command (default: memory_pressure)
+#   FLEET_CHECK_VM_STAT_CMD    Override vm_stat command (default: vm_stat)
+#   FLEET_CHECK_MEMINFO_PATH   Override /proc/meminfo path on Linux
+#   FLEET_CHECK_XCRUN_CMD      Override xcrun command (default: xcrun)
+#   FLEET_CHECK_HEAVY_GATE_DIR Override heavy-gate state dir (default: ~/.cache/heavy-gate)
+#   FLEET_CHECK_HOSTNAME       Override host name for fseventsd manual command hint
 set -euo pipefail
 
 usage() {
-  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '/^# Read-only/,/^set -/{ /^set -/d; p; }' "$0" | sed 's/^# \{0,1\}//'
 }
 
 probes=()
@@ -225,6 +231,211 @@ check_orca_daemon() {
   fi
 }
 
+check_memory() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    return 0
+  fi
+  local host_hint report line rc=0
+  host_hint="${FLEET_CHECK_HOSTNAME:-$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo localhost)}"
+  report="$(
+    MEM_OS="$os_name" \
+    MEM_HOST="$host_hint" \
+    MEM_SYSCTL="$sysctl_cmd" \
+    MEM_MP="${FLEET_CHECK_MEMORY_PRESSURE_CMD:-memory_pressure}" \
+    MEM_VM="${FLEET_CHECK_VM_STAT_CMD:-vm_stat}" \
+    MEM_MEMINFO="${FLEET_CHECK_MEMINFO_PATH:-/proc/meminfo}" \
+    MEM_PS="${FLEET_CHECK_PS_CMD:-${FLEET_PROBE_PS_CMD:-ps}}" \
+    MEM_XCRUN="${FLEET_CHECK_XCRUN_CMD:-xcrun}" \
+    MEM_HG_DIR="${FLEET_CHECK_HEAVY_GATE_DIR:-${HEAVY_GATE_STATE_DIR:-$HOME/.cache/heavy-gate}}" \
+    python3 - <<'PY' 2>/dev/null
+import json, os, re, shutil, subprocess
+
+os_name = os.environ.get("MEM_OS", "")
+host = (os.environ.get("MEM_HOST") or "localhost").split(".")[0]
+
+def find_cmd(raw):
+    if not raw:
+        return None
+    if os.path.sep in raw:
+        return raw if (os.path.isfile(raw) and os.access(raw, os.X_OK)) else None
+    return shutil.which(raw)
+
+def run_cmd(cmd, timeout=5):
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", timeout=timeout)
+        return proc.returncode, proc.stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return 127, ""
+
+def parse_swap_gb(text):
+    m = re.search(r"\bused\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?)", text or "", re.I)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = (m.group(2) or "M").upper()
+    scale = {"K": 1 / (1024 * 1024), "M": 1 / 1024, "G": 1.0, "T": 1024.0, "P": 1024.0 * 1024.0}
+    return round(val * scale.get(unit, 1 / 1024), 1)
+
+def pid_alive(pid):
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
+
+memfree_gb = memtotal_gb = mempct = swapused_gb = None
+if os_name == "Darwin":
+    sysctl_bin = find_cmd(os.environ.get("MEM_SYSCTL"))
+    if sysctl_bin:
+        rc, out = run_cmd([sysctl_bin, "-n", "hw.memsize"])
+        if rc == 0 and out.strip().isdigit():
+            memtotal_gb = round(int(out.strip()) / (1024 ** 3), 1)
+        rc, out = run_cmd([sysctl_bin, "vm.swapusage"])
+        if rc == 0:
+            swapused_gb = parse_swap_gb(out)
+    vm_bin = find_cmd(os.environ.get("MEM_VM"))
+    if vm_bin:
+        rc, out = run_cmd([vm_bin])
+        if rc == 0:
+            pm = re.search(r"page size of (\d+) bytes", out)
+            if pm:
+                page_size = int(pm.group(1))
+                pages = sum(int(m.group(1)) for lbl in ("Pages free", "Pages inactive", "Pages speculative") if (m := re.search(r"^" + lbl + r":\s+(\d+)", out, re.M)))
+                memfree_gb = round((pages * page_size) / (1024 ** 3), 1)
+    mp_bin = find_cmd(os.environ.get("MEM_MP"))
+    if mp_bin:
+        rc, out = run_cmd([mp_bin, "-Q"])
+        if rc == 0:
+            m = re.search(r"free percentage:\s*([0-9]+(?:\.[0-9]+)?)%", out, re.I)
+            if m:
+                val = float(m.group(1))
+                mempct = int(val) if val.is_integer() else round(val, 1)
+else:
+    try:
+        with open(os.environ.get("MEM_MEMINFO") or "/proc/meminfo", encoding="utf-8") as fh:
+            kv = {m.group(1): int(m.group(2)) for m in re.finditer(r"^([A-Za-z_]+):\s+(\d+)", fh.read(), re.M)}
+        if kv.get("MemTotal", 0) > 0:
+            memtotal_gb = round(kv["MemTotal"] / 1048576, 1)
+            if "MemAvailable" in kv:
+                memfree_gb = round(kv["MemAvailable"] / 1048576, 1)
+                val = round((kv["MemAvailable"] * 100.0) / kv["MemTotal"], 1)
+                mempct = int(val) if val.is_integer() else val
+        if "SwapTotal" in kv and "SwapFree" in kv:
+            swapused_gb = round(max(0, kv["SwapTotal"] - kv["SwapFree"]) / 1048576, 1)
+    except OSError:
+        pass
+
+fseventsd_kb = 0
+jvm_daemons = 0
+gradle_active = False
+xcode_active = False
+ps_bin = find_cmd(os.environ.get("MEM_PS"))
+if ps_bin:
+    rc, out = run_cmd([ps_bin, "-axo", "pid=,rss=,args="])
+    if rc == 0:
+        self_pid = os.getpid()
+        inspectors = {"grep", "egrep", "fgrep", "rg", "awk", "sed", "vim", "less", "cat"}
+        non_jvm = inspectors | {"sh", "bash", "zsh", "python", "python3"}
+        for ln in out.splitlines():
+            parts = ln.split(None, 2)
+            if len(parts) < 3 or not parts[0].isdigit() or int(parts[0]) == self_pid:
+                continue
+            rss_kb = int(parts[1]) if parts[1].isdigit() else 0
+            args = parts[2].strip()
+            if not args:
+                continue
+            exe_base = os.path.basename(args.split()[0])
+            if exe_base in inspectors:
+                continue
+            if exe_base == "fseventsd":
+                fseventsd_kb += rss_kb
+            if re.search(r"(?:^|[\s/.])GradleWrapperMain(?:\s|$)", args):
+                gradle_active = True
+            if exe_base not in non_jvm and re.search(r"(?:^|[\s/.])(?:GradleDaemon|KotlinCompileDaemon)(?:\s|$)", args):
+                jvm_daemons += 1
+            if (
+                exe_base in {"xcodebuild", "xctest", "build-and-test.sh"}
+                or re.search(r"(?:^|[\s/])build-and-test\.sh(?:\s|$)", args)
+                or re.search(r"(?:^|[\s/])xcodebuild(?:\s|$)", args)
+                or re.search(r"(?:^|[\s/])simctl\s+(?:boot|install|launch|spawn|io|erase)\b", args)
+            ):
+                xcode_active = True
+
+fseventsd_mb = fseventsd_kb // 1024
+idle_jvm = 0 if gradle_active else jvm_daemons
+
+booted_sims = 0
+if os_name == "Darwin":
+    xcrun_bin = find_cmd(os.environ.get("MEM_XCRUN"))
+    if xcrun_bin:
+        rc, out = run_cmd([xcrun_bin, "simctl", "list", "devices", "booted", "-j"])
+        if rc == 0 and out.strip():
+            try:
+                devices = json.loads(out).get("devices") or {}
+                for grp in devices.values():
+                    if isinstance(grp, list):
+                        booted_sims += sum(1 for d in grp if isinstance(d, dict) and str(d.get("state") or "").lower() == "booted")
+            except (ValueError, AttributeError):
+                pass
+idle_sims = 0 if xcode_active else booted_sims
+
+dead_slots = 0
+hg_dir = os.environ.get("MEM_HG_DIR") or ""
+if hg_dir and os.path.isdir(hg_dir):
+    try:
+        for entry in os.scandir(hg_dir):
+            if not entry.name.startswith("slot-") or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+            pid_file = os.path.join(entry.path, "pid")
+            if not os.path.isfile(pid_file):
+                continue
+            try:
+                raw = open(pid_file, encoding="utf-8").read(32).strip()
+            except OSError:
+                continue
+            if raw.isdigit() and int(raw) > 0 and not pid_alive(int(raw)):
+                dead_slots += 1
+    except OSError:
+        pass
+
+summary = (
+    f"memfree_gb={memfree_gb if memfree_gb is not None else 'na'} "
+    f"memtotal_gb={memtotal_gb if memtotal_gb is not None else 'na'} "
+    f"mempct={f'{mempct}%' if mempct is not None else 'na'} "
+    f"swapused_gb={swapused_gb if swapused_gb is not None else 'na'} "
+    f"fseventsd_mb={fseventsd_mb} "
+    f"idle_jvm_daemons={idle_jvm} "
+    f"idle_simulators={idle_sims} "
+    f"dead_heavy_gate_slots={dead_slots}"
+)
+fails = []
+if mempct is not None and mempct < 50:
+    fails.append(f"mempct {mempct}% < 50%")
+if swapused_gb is not None and swapused_gb >= 8:
+    fails.append(f"swapused_gb {swapused_gb} >= 8")
+if fseventsd_mb > 4096:
+    fails.append(f"fseventsd_mb {fseventsd_mb} > 4096 (run: ssh -t {host} 'sudo killall fseventsd')")
+
+if fails:
+    print(f"FAIL\t{'; '.join(fails)} ({summary})")
+else:
+    print(f"PASS\t{summary}")
+PY
+  )" || rc=$?
+  [ "$rc" = 0 ] && [ -n "$report" ] || return 0
+  line="$report"
+  case "$line" in
+    PASS$'\t'*) record_pass "memory" "${line#PASS$'\t'}" ;;
+    FAIL$'\t'*) record_fail "memory" "${line#FAIL$'\t'}" ;;
+  esac
+}
+
 probe_tcp_target() {
   local target="$1"
   local host="${target%:*}"
@@ -282,6 +493,7 @@ esac
 check_clis
 check_slots_conf
 check_orca_daemon
+check_memory
 
 if [ "${#probes[@]}" -gt 0 ]; then
   for target in "${probes[@]}"; do

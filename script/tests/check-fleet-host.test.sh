@@ -25,8 +25,13 @@ export FLEET_CHECK_PS_CMD="$TMP/safe-bin/ps" FLEET_CHECK_LAUNCHCTL_CMD="$TMP/saf
 # A headless desktop model, so no result depends on the Mac that runs the tests.
 printf '#!/usr/bin/env bash\necho "Mac17,4"\n' >"$TMP/safe-bin/sysctl"
 printf '#!/usr/bin/env bash\necho "      Model Name: Mac mini"\n' >"$TMP/safe-bin/system_profiler"
+printf '#!/usr/bin/env bash\necho "System-wide memory free percentage: 90%%"\n' >"$TMP/safe-bin/memory_pressure"
+printf '#!/usr/bin/env bash\necho "Mach Virtual Memory Statistics: (page size of 4096 bytes)"\necho "Pages free: 8000000."\necho "Pages inactive: 2000000."\necho "Pages speculative: 0."\n' >"$TMP/safe-bin/vm_stat"
+printf '#!/usr/bin/env bash\necho "{\"devices\":{}}"\n' >"$TMP/safe-bin/xcrun"
 chmod +x "$TMP/safe-bin"/*
 export FLEET_CHECK_SYSCTL_CMD="$TMP/safe-bin/sysctl" FLEET_CHECK_SYSTEM_PROFILER_CMD="$TMP/safe-bin/system_profiler"
+export FLEET_CHECK_MEMORY_PRESSURE_CMD="$TMP/safe-bin/memory_pressure" FLEET_CHECK_VM_STAT_CMD="$TMP/safe-bin/vm_stat"
+export FLEET_CHECK_XCRUN_CMD="$TMP/safe-bin/xcrun"
 export FLEET_ORCA_SUPPORT_DIR="$TMP/orca-support" FLEET_ORCA_REMOTE_DIR="$TMP/orca-remote"
 
 if [ ! -x "$SCRIPT" ]; then
@@ -46,7 +51,7 @@ make_stub_env() {
   local cli
   for cli in git gh jq bun node python3 orca; do
     if [ "$cli" = "python3" ]; then
-      ln -sf "$(command -v python3)" "$dir/bin/python3"
+      ln -sf "$(python3 -c 'import sys; print(sys.executable)')" "$dir/bin/python3"
     else
       printf '#!/usr/bin/env bash\nexit 0\n' >"$dir/bin/$cli"
       chmod +x "$dir/bin/$cli"
@@ -452,6 +457,153 @@ if [ -s "$T_ORCA/launchctl.log" ] && ! grep -qvx list "$T_ORCA/launchctl.log"; t
   ok "K12 only launchctl list is called"
 else
   bad "K12 only launchctl list is called ($(cat "$T_ORCA/launchctl.log"))"
+fi
+
+# 11. Memory health checks (thresholds, process detection, heavy-gate slots, Linux compatibility)
+T_MEM="$TMP/mem-test"
+make_stub_env "$T_MEM"
+cp "$T_MAC/bin/pmset" "$T_MEM/bin/pmset"
+cat >"$T_MEM/bin/sysctl-mem" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  -n)
+    if [ "${2:-}" = "hw.model" ]; then echo "Mac17,4"; else echo "68719476736"; fi
+    ;;
+  vm.swapusage)
+    echo "vm.swapusage: total = 16384.00M  used = ${FAKE_SWAP:-512.00M}  free = 15872.00M  (encrypted)"
+    ;;
+esac
+EOF
+cat >"$T_MEM/bin/mp-mem" <<'EOF'
+#!/usr/bin/env bash
+echo "System-wide memory free percentage: ${FAKE_MEMPCT:-85}%"
+EOF
+cat >"$T_MEM/bin/ps-mem" <<'EOF'
+#!/usr/bin/env bash
+cat "$FAKE_PS_FILE"
+EOF
+cat >"$T_MEM/bin/xcrun-mem" <<'EOF'
+#!/usr/bin/env bash
+cat "$FAKE_SIM_FILE"
+EOF
+cat >"$T_MEM/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "is-enabled" ]; then echo "masked"; exit 0; fi
+exit 1
+EOF
+chmod +x "$T_MEM/bin/sysctl-mem" "$T_MEM/bin/mp-mem" "$T_MEM/bin/ps-mem" "$T_MEM/bin/xcrun-mem" "$T_MEM/bin/systemctl"
+
+mkdir -p "$T_MEM/hg/slot-dead" "$T_MEM/hg/slot-live"
+echo "999999" >"$T_MEM/hg/slot-dead/pid"
+echo "$$" >"$T_MEM/hg/slot-live/pid"
+echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18-0":[{"udid":"SIM-1","state":"Booted"}]}}' >"$T_MEM/sims-booted.json"
+printf '%s\n' \
+  '    1     0 /sbin/launchd' \
+  '  100 20480 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd' \
+  '  200 1024000 /usr/bin/java -cp gradle.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10' \
+  >"$T_MEM/ps-idle.txt"
+
+out="$(HOME="$T_MEM/home" PATH="$T_MEM/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin FLEET_CHECK_HOSTNAME=mac-b \
+  FLEET_CHECK_SYSCTL_CMD="$T_MEM/bin/sysctl-mem" FLEET_CHECK_MEMORY_PRESSURE_CMD="$T_MEM/bin/mp-mem" \
+  FLEET_CHECK_PS_CMD="$T_MEM/bin/ps-mem" FLEET_CHECK_XCRUN_CMD="$T_MEM/bin/xcrun-mem" \
+  FLEET_CHECK_HEAVY_GATE_DIR="$T_MEM/hg" FAKE_PS_FILE="$T_MEM/ps-idle.txt" FAKE_SIM_FILE="$T_MEM/sims-booted.json" \
+  FAKE_MEMPCT=85 FAKE_SWAP=512.00M bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -q '^PASS memory: .*memfree_gb=.*memtotal_gb=64.0.*mempct=85%.*swapused_gb=0.5.*fseventsd_mb=20.*idle_jvm_daemons=1.*idle_simulators=1.*dead_heavy_gate_slots=1' <<<"$out"; then
+  ok "macOS healthy memory reports all 8 metrics and passes"
+else
+  bad "macOS healthy memory reports all 8 metrics and passes (rc=$rc, out=$out)"
+fi
+
+printf '%s\n' \
+  '    1     0 /sbin/launchd' \
+  '  200 1024000 /usr/bin/java -cp gradle.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10' \
+  '  201 512000 /usr/bin/java -cp gradle.jar org.gradle.wrapper.GradleWrapperMain assembleDebug' \
+  '  300 200000 /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test -scheme App' \
+  >"$T_MEM/ps-active.txt"
+out="$(HOME="$T_MEM/home" PATH="$T_MEM/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin FLEET_CHECK_HOSTNAME=mac-b \
+  FLEET_CHECK_SYSCTL_CMD="$T_MEM/bin/sysctl-mem" FLEET_CHECK_MEMORY_PRESSURE_CMD="$T_MEM/bin/mp-mem" \
+  FLEET_CHECK_PS_CMD="$T_MEM/bin/ps-mem" FLEET_CHECK_XCRUN_CMD="$T_MEM/bin/xcrun-mem" \
+  FLEET_CHECK_HEAVY_GATE_DIR="$T_MEM/hg" FAKE_PS_FILE="$T_MEM/ps-active.txt" FAKE_SIM_FILE="$T_MEM/sims-booted.json" \
+  FAKE_MEMPCT=85 FAKE_SWAP=512.00M bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -q 'idle_jvm_daemons=0 idle_simulators=0' <<<"$out"; then
+  ok "active GradleWrapperMain and xcodebuild report zero idle daemons and simulators"
+else
+  bad "active GradleWrapperMain and xcodebuild report zero idle daemons and simulators (rc=$rc, out=$out)"
+fi
+
+out="$(HOME="$T_MEM/home" PATH="$T_MEM/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin FLEET_CHECK_HOSTNAME=mac-a \
+  FLEET_CHECK_SYSCTL_CMD="$T_MEM/bin/sysctl-mem" FLEET_CHECK_MEMORY_PRESSURE_CMD="$T_MEM/bin/mp-mem" \
+  FLEET_CHECK_PS_CMD="$T_MEM/bin/ps-mem" FLEET_CHECK_XCRUN_CMD="$T_MEM/bin/xcrun-mem" \
+  FLEET_CHECK_HEAVY_GATE_DIR="$T_MEM/hg" FAKE_PS_FILE="$T_MEM/ps-idle.txt" FAKE_SIM_FILE="$T_MEM/sims-booted.json" \
+  FAKE_MEMPCT=46 FAKE_SWAP=512.00M bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q '^FAIL memory: .*mempct 46% < 50%' <<<"$out"; then
+  ok "macOS mempct < 50% fails memory check"
+else
+  bad "macOS mempct < 50% fails memory check (rc=$rc, out=$out)"
+fi
+
+out="$(HOME="$T_MEM/home" PATH="$T_MEM/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin FLEET_CHECK_HOSTNAME=mac-a \
+  FLEET_CHECK_SYSCTL_CMD="$T_MEM/bin/sysctl-mem" FLEET_CHECK_MEMORY_PRESSURE_CMD="$T_MEM/bin/mp-mem" \
+  FLEET_CHECK_PS_CMD="$T_MEM/bin/ps-mem" FLEET_CHECK_XCRUN_CMD="$T_MEM/bin/xcrun-mem" \
+  FLEET_CHECK_HEAVY_GATE_DIR="$T_MEM/hg" FAKE_PS_FILE="$T_MEM/ps-idle.txt" FAKE_SIM_FILE="$T_MEM/sims-booted.json" \
+  FAKE_MEMPCT=80 FAKE_SWAP=8.00G bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q '^FAIL memory: .*swapused_gb 8.0 >= 8' <<<"$out"; then
+  ok "macOS swapused_gb >= 8 fails memory check"
+else
+  bad "macOS swapused_gb >= 8 fails memory check (rc=$rc, out=$out)"
+fi
+
+printf '%s\n' \
+  '    1     0 /sbin/launchd' \
+  '  100 16588800 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd' \
+  >"$T_MEM/ps-fseventsd.txt"
+out="$(HOME="$T_MEM/home" PATH="$T_MEM/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin FLEET_CHECK_HOSTNAME=mac-c \
+  FLEET_CHECK_SYSCTL_CMD="$T_MEM/bin/sysctl-mem" FLEET_CHECK_MEMORY_PRESSURE_CMD="$T_MEM/bin/mp-mem" \
+  FLEET_CHECK_PS_CMD="$T_MEM/bin/ps-mem" FLEET_CHECK_XCRUN_CMD="$T_MEM/bin/xcrun-mem" \
+  FLEET_CHECK_HEAVY_GATE_DIR="$T_MEM/hg" FAKE_PS_FILE="$T_MEM/ps-fseventsd.txt" FAKE_SIM_FILE="$T_MEM/sims-booted.json" \
+  FAKE_MEMPCT=80 FAKE_SWAP=0.00M bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q "^FAIL memory: .*fseventsd_mb 16200 > 4096 (run: ssh -t mac-c 'sudo killall fseventsd')" <<<"$out"; then
+  ok "macOS fseventsd_mb > 4096 fails with actionable ssh -t hint"
+else
+  bad "macOS fseventsd_mb > 4096 fails with actionable ssh -t hint (rc=$rc, out=$out)"
+fi
+
+cat >"$T_MEM/meminfo-ok" <<'EOF'
+MemTotal:       33554432 kB
+MemAvailable:   25165824 kB
+SwapTotal:       8388608 kB
+SwapFree:        8388608 kB
+EOF
+printf '%s\n' '    1     0 /sbin/init' >"$T_MEM/ps-linux.txt"
+out="$(HOME="$T_MEM/home" PATH="$T_MEM/bin:/usr/bin:/bin" FLEET_CHECK_OS=Linux FLEET_CHECK_HOSTNAME=linux-a \
+  FLEET_CHECK_MEMINFO_PATH="$T_MEM/meminfo-ok" FLEET_CHECK_PS_CMD="$T_MEM/bin/ps-mem" \
+  FLEET_CHECK_HEAVY_GATE_DIR="$T_MEM/hg-empty" FAKE_PS_FILE="$T_MEM/ps-linux.txt" bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -q '^PASS memory: memfree_gb=24.0 memtotal_gb=32.0 mempct=75% swapused_gb=0.0 fseventsd_mb=0 idle_jvm_daemons=0 idle_simulators=0 dead_heavy_gate_slots=0' <<<"$out"; then
+  ok "Linux healthy memory passes with fseventsd_mb=0"
+else
+  bad "Linux healthy memory passes with fseventsd_mb=0 (rc=$rc, out=$out)"
+fi
+
+cat >"$T_MEM/meminfo-low" <<'EOF'
+MemTotal:       33554432 kB
+MemAvailable:   10485760 kB
+SwapTotal:      16777216 kB
+SwapFree:        6291456 kB
+EOF
+out="$(HOME="$T_MEM/home" PATH="$T_MEM/bin:/usr/bin:/bin" FLEET_CHECK_OS=Linux FLEET_CHECK_HOSTNAME=linux-a \
+  FLEET_CHECK_MEMINFO_PATH="$T_MEM/meminfo-low" FLEET_CHECK_PS_CMD="$T_MEM/bin/ps-mem" \
+  FLEET_CHECK_HEAVY_GATE_DIR="$T_MEM/hg-empty" FAKE_PS_FILE="$T_MEM/ps-linux.txt" bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q '^FAIL memory: .*mempct 31.2% < 50%; swapused_gb 10.0 >= 8' <<<"$out"; then
+  ok "Linux low MemAvailable and high swap fail memory check"
+else
+  bad "Linux low MemAvailable and high swap fail memory check (rc=$rc, out=$out)"
 fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

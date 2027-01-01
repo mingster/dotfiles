@@ -5,7 +5,7 @@
 # Usage: fleet-health-heal.sh [option]... <check>...
 #        fleet-health-heal.sh --active-org
 #        fleet-health-heal.sh --clear-fp <fp>...
-#   <check>               claude, runners, orca_daemon, toolchain, disk, worktrees, wrap_up, support_bots or ai_quota
+#   <check>               claude, runners, orca_daemon, toolchain, memory, disk, worktrees, wrap_up, support_bots or ai_quota
 #   --active-org          print the organization UUID of the Claude account active on this host, then exit
 #   --clear-fp <fp>       remove a cleared fault fingerprint from the persistent heal_attempts ledger (repeatable)
 #   --claimed-fp <fp>     fingerprint already atomically claimed by fleet-health-check.sh on this same state file (repeatable)
@@ -347,6 +347,236 @@ heal_orca_daemon() {
   say_rec orca_daemon "$fp" orca_daemon "$code" healed "$action" "$killed and Orca answers again"
 }
 
+# --- memory: safe non-root remediation for idle JVM daemons, idle Simulators, and dead heavy-gate slots.
+# Never invokes sudo; root-owned fseventsd > 4096 MB emits an actionable ssh -t escalation line.
+
+heal_memory() {
+  local action="clean non-root memory leaks" fp out line status act detail had_action=0 had_fail=0
+  fp=$(fp_for memory memory_pressure)
+  attempt_allowed memory "$fp" memory memory_pressure "$action" || return 0
+  out=$(
+    MEM_OS="$os" \
+    MEM_HOST="$host_name" \
+    MEM_PS="${FLEET_PROBE_PS_CMD:-ps}" \
+    MEM_KILL="${FLEET_PROBE_KILL_CMD:-kill}" \
+    MEM_XCRUN="${FLEET_PROBE_XCRUN_CMD:-xcrun}" \
+    MEM_HG_DIR="${FLEET_HEALTH_HEAVY_GATE_DIR:-${HEAVY_GATE_STATE_DIR:-$HOME/.cache/heavy-gate}}" \
+    MEM_FSEVENTSD_MAX="${FLEET_HEALTH_FSEVENTSD_MB_MAX:-4096}" \
+    python3 - <<'PY' 2>/dev/null
+import fcntl, json, os, re, shutil, subprocess
+
+os_name = os.environ.get("MEM_OS", "")
+host = os.environ.get("MEM_HOST") or "localhost"
+fseventsd_max = int(os.environ.get("MEM_FSEVENTSD_MAX") or "4096")
+
+def find_cmd(raw):
+    if not raw:
+        return None
+    if os.path.sep in raw:
+        return raw if (os.path.isfile(raw) and os.access(raw, os.X_OK)) else None
+    return shutil.which(raw)
+
+def run_cmd(cmd, timeout=20):
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", timeout=timeout)
+        return proc.returncode, proc.stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return 127, ""
+
+def pid_alive(pid):
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
+
+ps_bin = find_cmd(os.environ.get("MEM_PS"))
+kill_bin = find_cmd(os.environ.get("MEM_KILL")) or "kill"
+xcrun_bin = find_cmd(os.environ.get("MEM_XCRUN"))
+hg_dir = os.environ.get("MEM_HG_DIR") or ""
+
+fseventsd_kb = 0
+jvm_pids = []
+gradle_active = False
+xcode_active = False
+if ps_bin:
+    rc, out = run_cmd([ps_bin, "-axo", "pid=,rss=,args="], timeout=10)
+    if rc == 0:
+        self_pid = os.getpid()
+        inspectors = {"grep", "egrep", "fgrep", "rg", "awk", "sed", "vim", "less", "cat"}
+        non_jvm = inspectors | {"sh", "bash", "zsh", "python", "python3"}
+        for ln in out.splitlines():
+            parts = ln.split(None, 2)
+            if len(parts) < 3 or not parts[0].isdigit():
+                continue
+            pid = int(parts[0])
+            if pid == self_pid:
+                continue
+            rss_kb = int(parts[1]) if parts[1].isdigit() else 0
+            args = parts[2].strip()
+            if not args:
+                continue
+            exe_base = os.path.basename(args.split()[0])
+            if exe_base in inspectors:
+                continue
+            if exe_base == "fseventsd":
+                fseventsd_kb += rss_kb
+            if re.search(r"(?:^|[\s/.])GradleWrapperMain(?:\s|$)", args):
+                gradle_active = True
+            if exe_base not in non_jvm and re.search(r"(?:^|[\s/.])(?:GradleDaemon|KotlinCompileDaemon)(?:\s|$)", args):
+                jvm_pids.append(pid)
+            if (
+                exe_base in {"xcodebuild", "xctest", "build-and-test.sh"}
+                or re.search(r"(?:^|[\s/])build-and-test\.sh(?:\s|$)", args)
+                or re.search(r"(?:^|[\s/])xcodebuild(?:\s|$)", args)
+                or re.search(r"(?:^|[\s/])simctl\s+(?:boot|install|launch|spawn|io|erase)\b", args)
+            ):
+                xcode_active = True
+
+fseventsd_mb = fseventsd_kb // 1024
+notes = []
+healed = 0
+failed = 0
+
+# 1. Idle JVM build daemons (only when no GradleWrapperMain is active).
+if gradle_active:
+    if jvm_pids:
+        notes.append(f"skipped {len(jvm_pids)} JVM daemon(s) because GradleWrapperMain is active")
+elif jvm_pids:
+    stopped = 0
+    for pid in jvm_pids:
+        rc, _ = run_cmd([kill_bin, str(pid)], timeout=5)
+        if rc == 0:
+            stopped += 1
+        else:
+            failed += 1
+    if stopped:
+        healed += stopped
+        notes.append(f"stopped {stopped} idle JVM daemon(s)")
+    if failed:
+        notes.append(f"failed to stop {failed} idle JVM daemon(s)")
+
+# 2. Idle booted Simulators (macOS only, only when no Xcode build / simulator worker is active).
+if os_name == "Darwin" and xcrun_bin:
+    booted = 0
+    rc, out = run_cmd([xcrun_bin, "simctl", "list", "devices", "booted", "-j"], timeout=10)
+    if rc == 0 and out.strip():
+        try:
+            devices = json.loads(out).get("devices") or {}
+            for grp in devices.values():
+                if isinstance(grp, list):
+                    booted += sum(1 for d in grp if isinstance(d, dict) and str(d.get("state") or "").lower() == "booted")
+        except (ValueError, AttributeError):
+            booted = 0
+    if xcode_active:
+        if booted:
+            notes.append(f"skipped {booted} booted simulator(s) because Xcode build or simulator worker is active")
+    elif booted:
+        rc, _ = run_cmd([xcrun_bin, "simctl", "shutdown", "all"], timeout=30)
+        if rc == 0:
+            healed += booted
+            notes.append(f"shut down {booted} idle simulator(s)")
+        else:
+            failed += 1
+            notes.append(f"failed to shut down {booted} idle simulator(s)")
+
+# 3. Dead heavy-gate slot directories (only when recorded PID is not alive).
+if hg_dir and os.path.isdir(hg_dir):
+    lock_fh = None
+    lock_busy = False
+    alloc_path = os.path.join(hg_dir, ".allocator")
+    if os.path.exists(alloc_path):
+        try:
+            lock_fh = open(alloc_path, "a+")
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock_busy = True
+        except OSError:
+            lock_fh = None
+    try:
+        if lock_busy:
+            notes.append("skipped heavy-gate slots because allocator lock is held")
+        else:
+            removed = 0
+            skipped_live = 0
+            for entry in sorted(os.scandir(hg_dir), key=lambda e: e.name):
+                if not entry.name.startswith("slot-") or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+                pid_file = os.path.join(entry.path, "pid")
+                if not os.path.isfile(pid_file):
+                    continue
+                try:
+                    raw = open(pid_file, encoding="utf-8").read(32).strip()
+                except OSError:
+                    continue
+                if not raw.isdigit():
+                    continue
+                pid = int(raw)
+                if pid <= 0:
+                    continue
+                if pid_alive(pid):
+                    skipped_live += 1
+                    continue
+                try:
+                    shutil.rmtree(entry.path)
+                    removed += 1
+                except OSError:
+                    failed += 1
+            if removed:
+                healed += removed
+                notes.append(f"removed {removed} dead heavy-gate slot(s)")
+            if skipped_live:
+                notes.append(f"kept {skipped_live} active heavy-gate slot(s)")
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+                lock_fh.close()
+            except OSError:
+                pass
+
+# 4. Root-owned fseventsd leak: never attempt sudo, emit actionable ssh -t alert.
+if fseventsd_mb > fseventsd_max:
+    print(f"result\tescalate\tmanual fseventsd restart required\tfseventsd at {fseventsd_mb} MB (> {fseventsd_max} MB); run: ssh -t {host} 'sudo killall fseventsd'")
+
+if failed:
+    print(f"result\tfailed\tclean non-root memory leaks\t{'; '.join(notes) or 'non-root cleanup failed'}")
+elif healed:
+    print(f"result\thealed\tclean non-root memory leaks\t{'; '.join(notes)}")
+else:
+    detail = "; ".join(notes) if notes else "no recoverable memory leaks found"
+    print(f"result\tdeferred\tclean non-root memory leaks\t{detail}")
+PY
+  ) || { say_rec memory "$fp" memory memory_pressure failed "$action" "memory heal helper failed"; return; }
+  while IFS=$'\t' read -r tag status act detail; do
+    [ "$tag" = "result" ] || continue
+    case "$status" in
+      healed)
+        had_action=1
+        say_rec memory "$fp" memory memory_pressure healed "$act" "$detail"
+        ;;
+      failed)
+        had_fail=1
+        say_rec memory "$fp" memory memory_pressure failed "$act" "$detail"
+        ;;
+      escalate)
+        say memory escalate "$act" "$detail"
+        ;;
+      deferred)
+        if [ "$had_action" = 0 ] && [ "$had_fail" = 0 ]; then
+          say_rec memory "$fp" memory memory_pressure deferred "$act" "$detail"
+        fi
+        ;;
+    esac
+  done <<< "$out"
+}
+
 # --- disk, worktrees, wrap_up: one shared cleanup. Every delete goes through the tools that own the rules.
 
 flagged() { case " $checks " in *" $1 "*) return 0 ;; esac; return 1; }
@@ -565,7 +795,7 @@ main() {
         esac
         shift 2 ;;
       -h | --help) usage; exit 0 ;;
-      claude | runners | orca_daemon | toolchain | disk | worktrees | wrap_up | support_bots | ai_quota) checks="$checks $1"; shift ;;
+      claude | runners | orca_daemon | toolchain | memory | disk | worktrees | wrap_up | support_bots | ai_quota) checks="$checks $1"; shift ;;
       *) echo "fleet-health-heal: unknown argument" >&2; usage >&2; exit 2 ;;
     esac
   done
@@ -601,6 +831,7 @@ main() {
   fi
   if flagged orca_daemon; then heal_orca_daemon; fi
   if flagged toolchain; then heal_toolchain; fi
+  if flagged memory; then heal_memory; fi
   if flagged support_bots; then heal_support_bots; fi
   if flagged ai_quota; then heal_ai_quota; fi
   if flagged disk || flagged worktrees || flagged wrap_up; then heal_cleanup; fi

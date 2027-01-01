@@ -301,6 +301,191 @@ probe_resources() {
   echo "disk_free_kb $(df -Pk / | awk 'NR == 2 { print $4 }')"
 }
 
+probe_memory() { # <uname -s>
+  bounded 20 env \
+    "MEM_OS=$1" \
+    "MEM_SYSCTL=${FLEET_HEALTH_SYSCTL:-sysctl}" \
+    "MEM_MP=${FLEET_HEALTH_MEMORY_PRESSURE:-memory_pressure}" \
+    "MEM_VM=${FLEET_HEALTH_VM_STAT:-vm_stat}" \
+    "MEM_MEMINFO=${FLEET_HEALTH_MEMINFO:-/proc/meminfo}" \
+    "MEM_PS=${FLEET_HEALTH_PS:-${FLEET_PROBE_PS_CMD:-ps}}" \
+    "MEM_XCRUN=${FLEET_HEALTH_XCRUN:-xcrun}" \
+    "MEM_HG_DIR=${FLEET_HEALTH_HEAVY_GATE_DIR:-${HEAVY_GATE_STATE_DIR:-$HOME/.cache/heavy-gate}}" \
+    python3 - <<'PY' 2>/dev/null
+import json, os, re, shutil, subprocess
+
+os_name = os.environ.get("MEM_OS", "")
+
+def find_cmd(raw):
+    if not raw:
+        return None
+    if os.path.sep in raw:
+        return raw if (os.path.isfile(raw) and os.access(raw, os.X_OK)) else None
+    return shutil.which(raw)
+
+def run_cmd(cmd, timeout=5):
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", timeout=timeout)
+        return proc.returncode, proc.stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return 127, ""
+
+def parse_swap_gb(text):
+    m = re.search(r"\bused\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?)", text or "", re.I)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = (m.group(2) or "M").upper()
+    scale = {"K": 1 / (1024 * 1024), "M": 1 / 1024, "G": 1.0, "T": 1024.0, "P": 1024.0 * 1024.0}
+    return round(val * scale.get(unit, 1 / 1024), 1)
+
+def pid_alive(pid):
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
+
+memfree_gb = memtotal_gb = mempct = swapused_gb = None
+if os_name == "Darwin":
+    sysctl_bin = find_cmd(os.environ.get("MEM_SYSCTL"))
+    if sysctl_bin:
+        rc, out = run_cmd([sysctl_bin, "-n", "hw.memsize"])
+        if rc == 0 and out.strip().isdigit():
+            memtotal_gb = round(int(out.strip()) / (1024 ** 3), 1)
+        rc, out = run_cmd([sysctl_bin, "vm.swapusage"])
+        if rc == 0:
+            swapused_gb = parse_swap_gb(out)
+    vm_bin = find_cmd(os.environ.get("MEM_VM"))
+    if vm_bin:
+        rc, out = run_cmd([vm_bin])
+        if rc == 0:
+            pm = re.search(r"page size of (\d+) bytes", out)
+            if pm:
+                page_size = int(pm.group(1))
+                pages = sum(int(m.group(1)) for lbl in ("Pages free", "Pages inactive", "Pages speculative") if (m := re.search(r"^" + lbl + r":\s+(\d+)", out, re.M)))
+                memfree_gb = round((pages * page_size) / (1024 ** 3), 1)
+    mp_bin = find_cmd(os.environ.get("MEM_MP"))
+    if mp_bin:
+        rc, out = run_cmd([mp_bin, "-Q"])
+        if rc == 0:
+            m = re.search(r"free percentage:\s*([0-9]+(?:\.[0-9]+)?)%", out, re.I)
+            if m:
+                val = float(m.group(1))
+                mempct = int(val) if val.is_integer() else round(val, 1)
+else:
+    try:
+        with open(os.environ.get("MEM_MEMINFO") or "/proc/meminfo", encoding="utf-8") as fh:
+            kv = {m.group(1): int(m.group(2)) for m in re.finditer(r"^([A-Za-z_]+):\s+(\d+)", fh.read(), re.M)}
+        if kv.get("MemTotal", 0) > 0:
+            memtotal_gb = round(kv["MemTotal"] / 1048576, 1)
+            if "MemAvailable" in kv:
+                memfree_gb = round(kv["MemAvailable"] / 1048576, 1)
+                val = round((kv["MemAvailable"] * 100.0) / kv["MemTotal"], 1)
+                mempct = int(val) if val.is_integer() else val
+        if "SwapTotal" in kv and "SwapFree" in kv:
+            swapused_gb = round(max(0, kv["SwapTotal"] - kv["SwapFree"]) / 1048576, 1)
+    except OSError:
+        pass
+
+fseventsd_kb = 0
+jvm_daemons = 0
+gradle_active = False
+xcode_active = False
+ps_bin = find_cmd(os.environ.get("MEM_PS"))
+if ps_bin:
+    rc, out = run_cmd([ps_bin, "-axo", "pid=,rss=,args="])
+    if rc == 0:
+        self_pid = os.getpid()
+        inspectors = {"grep", "egrep", "fgrep", "rg", "awk", "sed", "vim", "less", "cat"}
+        non_jvm = inspectors | {"sh", "bash", "zsh", "python", "python3"}
+        for ln in out.splitlines():
+            parts = ln.split(None, 2)
+            if len(parts) < 3 or not parts[0].isdigit() or int(parts[0]) == self_pid:
+                continue
+            rss_kb = int(parts[1]) if parts[1].isdigit() else 0
+            args = parts[2].strip()
+            if not args:
+                continue
+            exe_base = os.path.basename(args.split()[0])
+            if exe_base in inspectors:
+                continue
+            if exe_base == "fseventsd":
+                fseventsd_kb += rss_kb
+            if re.search(r"(?:^|[\s/.])GradleWrapperMain(?:\s|$)", args):
+                gradle_active = True
+            if exe_base not in non_jvm and re.search(r"(?:^|[\s/.])(?:GradleDaemon|KotlinCompileDaemon)(?:\s|$)", args):
+                jvm_daemons += 1
+            if (
+                exe_base in {"xcodebuild", "xctest", "build-and-test.sh"}
+                or re.search(r"(?:^|[\s/])build-and-test\.sh(?:\s|$)", args)
+                or re.search(r"(?:^|[\s/])xcodebuild(?:\s|$)", args)
+                or re.search(r"(?:^|[\s/])simctl\s+(?:boot|install|launch|spawn|io|erase)\b", args)
+            ):
+                xcode_active = True
+
+fseventsd_mb = fseventsd_kb // 1024
+idle_jvm = 0 if gradle_active else jvm_daemons
+
+booted_sims = 0
+if os_name == "Darwin":
+    xcrun_bin = find_cmd(os.environ.get("MEM_XCRUN"))
+    if xcrun_bin:
+        rc, out = run_cmd([xcrun_bin, "simctl", "list", "devices", "booted", "-j"])
+        if rc == 0 and out.strip():
+            try:
+                devices = json.loads(out).get("devices") or {}
+                for grp in devices.values():
+                    if isinstance(grp, list):
+                        booted_sims += sum(1 for d in grp if isinstance(d, dict) and str(d.get("state") or "").lower() == "booted")
+            except (ValueError, AttributeError):
+                pass
+idle_sims = 0 if xcode_active else booted_sims
+
+dead_slots = 0
+hg_dir = os.environ.get("MEM_HG_DIR") or ""
+if hg_dir and os.path.isdir(hg_dir):
+    try:
+        for entry in os.scandir(hg_dir):
+            if not entry.name.startswith("slot-") or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+            pid_file = os.path.join(entry.path, "pid")
+            if not os.path.isfile(pid_file):
+                continue
+            try:
+                raw = open(pid_file, encoding="utf-8").read(32).strip()
+            except OSError:
+                continue
+            if raw.isdigit() and int(raw) > 0 and not pid_alive(int(raw)):
+                dead_slots += 1
+    except OSError:
+        pass
+
+if memfree_gb is not None:
+    print(f"memfree_gb {memfree_gb:g}")
+if memtotal_gb is not None:
+    print(f"memtotal_gb {memtotal_gb:g}")
+if mempct is not None:
+    print(f"mempct {mempct:g}")
+if swapused_gb is not None:
+    print(f"swapused_gb {swapused_gb:g}")
+print(f"fseventsd_mb {fseventsd_mb}")
+print(f"idle_jvm_daemons {idle_jvm}")
+print(f"gradle_wrapper_active {1 if gradle_active else 0}")
+print(f"booted_simulators {booted_sims}")
+print(f"idle_simulators {idle_sims}")
+print(f"xcode_build_active {1 if xcode_active else 0}")
+print(f"dead_heavy_gate_slots {dead_slots}")
+print("memory_read 1")
+PY
+}
+
 probe_wrap_up() {
   local log="$HOME/.orca/logs/wrap-up-daily.log"
   # The log moves to .1 when it grows, so the last round may be there. A Mac's scheduled run closes with a phase=end line;
@@ -1011,6 +1196,21 @@ try:
             print(f"telemetry_systemd_ok {'0' if bad else '1'}")
             for item in bad:
                 print(f"telemetry_systemd_bad {item}")
+    mem = data.get("memory")
+    if isinstance(mem, dict):
+        for k in ("memfree_gb", "memtotal_gb", "mempct", "swapused_gb"):
+            v = mem.get(k)
+            if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)):
+                print(f"telemetry_{k} {float(v):g}")
+        for k in ("fseventsd_mb", "idle_jvm_daemons", "booted_simulators", "idle_simulators", "dead_heavy_gate_slots"):
+            v = mem.get(k)
+            if not isinstance(v, bool) and isinstance(v, int) and v >= 0:
+                print(f"telemetry_{k} {v}")
+        for k in ("gradle_wrapper_active", "xcode_build_active"):
+            v = mem.get(k)
+            if isinstance(v, bool):
+                print(f"telemetry_{k} {1 if v else 0}")
+        print("telemetry_memory_read 1")
 except (OSError, ValueError, TypeError, AttributeError):
     print("telemetry_status corrupt")
 PY
@@ -1216,7 +1416,7 @@ probe_main() { # [--tier fast|medium|deep] <db targets> <repo>...
     { work=$(probe_repo_hygiene "$@"); [ -z "$work" ] || printf '%s\n' "$work"; } &
     { work=$(probe_host_check "$dotfiles" "$db"); [ -z "$work" ] || printf '%s\n' "$work"; } &
   else
-    for part in "probe_resources $os" probe_wrap_up probe_browsers probe_runners probe_versions probe_node_pin \
+    for part in "probe_resources $os" "probe_memory $os" probe_wrap_up probe_browsers probe_runners probe_versions probe_node_pin \
       "probe_launchagents $os" probe_telemetry \
       "${login_parts[@]}"; do
       # shellcheck disable=SC2086 # the parts above are fixed words
@@ -1287,6 +1487,7 @@ DISK_P0_GB, DISK_P1_GB, WRAP_UP_MAX_HOURS = 50, 100, 16
 CLAUDE_CEILING, PUBLISH_TIMEOUT = 99, 35
 CLAUDE_AUTH_EXPIRY_WARN_DAYS, LOW_HEADROOM_PCT = 7, 10
 LOAD_PER_CORE, RAM_MIN_GB = 2, 1
+MEM_FREE_PCT_MIN, SWAP_USED_GB_MAX, FSEVENTSD_MB_MAX = 50, 8, 4096
 TELEMETRY_MAX_AGE_S = 900
 SSH_DEBOUNCE_TICKS = 3
 HISTORY_WINDOW_S = 7 * 86400
@@ -1693,6 +1894,59 @@ def check_resources(got, facts, host=None):
     level = "P0" if free < p0_gb else "P1" if free < p1_gb else "ok"
     limit = p0_gb if level == "P0" else p1_gb
     yield "disk", level, f"{free:.1f} GB free" + ("" if level == "ok" else f", LOW_DISK under {limit} GB")
+
+
+def check_memory(got, facts, host=None):
+    """Evaluate per-host memory, swap, fseventsd, idle daemons/simulators, and dead heavy-gate slots."""
+    prefix = "" if "memory_read" in got else "telemetry_"
+    if f"{prefix}memory_read" not in got:
+        return "skip", "memory probe did not finish"
+    memfree_gb = number(got, f"{prefix}memfree_gb")
+    memtotal_gb = number(got, f"{prefix}memtotal_gb")
+    mempct = number(got, f"{prefix}mempct")
+    swapused_gb = number(got, f"{prefix}swapused_gb")
+    fseventsd_mb = int(number(got, f"{prefix}fseventsd_mb") or 0)
+    idle_jvm = int(number(got, f"{prefix}idle_jvm_daemons") or 0)
+    gradle_active = got.get(f"{prefix}gradle_wrapper_active", ["0"])[0] == "1"
+    booted_sims = int(number(got, f"{prefix}booted_simulators") or 0)
+    idle_sims = int(number(got, f"{prefix}idle_simulators") or 0)
+    xcode_active = got.get(f"{prefix}xcode_build_active", ["0"])[0] == "1"
+    dead_slots = int(number(got, f"{prefix}dead_heavy_gate_slots") or 0)
+
+    facts["memory"] = {
+        "memfree_gb": memfree_gb,
+        "memtotal_gb": memtotal_gb,
+        "mempct": mempct,
+        "swapused_gb": swapused_gb,
+        "fseventsd_mb": fseventsd_mb,
+        "idle_jvm_daemons": idle_jvm,
+        "gradle_wrapper_active": gradle_active,
+        "booted_simulators": booted_sims,
+        "idle_simulators": idle_sims,
+        "xcode_build_active": xcode_active,
+        "dead_heavy_gate_slots": dead_slots,
+    }
+    issues = []
+    if mempct is not None and mempct < MEM_FREE_PCT_MIN:
+        issues.append(f"mempct {mempct:g}% < {MEM_FREE_PCT_MIN}%")
+    if swapused_gb is not None and swapused_gb >= SWAP_USED_GB_MAX:
+        issues.append(f"swapused_gb {swapused_gb:g} >= {SWAP_USED_GB_MAX}")
+    if fseventsd_mb > FSEVENTSD_MB_MAX:
+        target = host or "localhost"
+        issues.append(f"fseventsd_mb {fseventsd_mb} > {FSEVENTSD_MB_MAX} (run: ssh -t {target} 'sudo killall fseventsd')")
+    summary = (
+        f"memfree_gb={memfree_gb if memfree_gb is not None else 'na'} "
+        f"memtotal_gb={memtotal_gb if memtotal_gb is not None else 'na'} "
+        f"mempct={f'{mempct:g}%' if mempct is not None else 'na'} "
+        f"swapused_gb={swapused_gb if swapused_gb is not None else 'na'} "
+        f"fseventsd_mb={fseventsd_mb} "
+        f"idle_jvm_daemons={idle_jvm} "
+        f"idle_simulators={idle_sims} "
+        f"dead_heavy_gate_slots={dead_slots}"
+    )
+    if issues:
+        return "P1", f"{'; '.join(issues)} ({summary})"
+    return "ok", summary
 
 
 def check_wrap_up(got, facts):
@@ -2579,6 +2833,8 @@ def check_all(host):
         AGY_SYNC[host] = ((got.get("telemetry_status") or ["missing"])[0], (got.get("telemetry_agy") or ["unknown"])[0])
         rows.append(("ssh", "ok", "reachable"))
         rows += [r for r in check_resources(got, facts, host) if r[0] == "disk"]
+        if "telemetry_memory_read" in got:
+            rows.append(("memory", *check_memory(got, facts, host)))
         rows.append(("orca_liveness", *check_orca_liveness(got)))
         rows.append(("telemetry", *check_telemetry(got, facts, host)))
         rows.append(("postgres", *check_postgres(got, facts, host)))
@@ -2598,6 +2854,7 @@ def check_all(host):
             AGY_SAVED_ACCOUNTS[host] = set(got.get("telemetry_agy_saved_account", []))
         rows.append(("ssh", "ok", "reachable"))
         rows += check_resources(got, facts, host)
+        rows.append(("memory", *check_memory(got, facts, host)))
         rows.append(("wrap_up", *check_wrap_up(got, facts)))
         rows.append(("worktrees", *check_worktrees(got, facts)))
         rows.append(("repo_hygiene", *check_repo_hygiene(got, facts)))
@@ -2663,6 +2920,8 @@ def recoverable(got, agents, facts, checks):
         found["toolchain"] = []
     if alert("disk") and "disk_free_gb" in facts:
         found["disk"] = []
+    if alert("memory"):
+        found["memory"] = []
     if facts.get("dead_worktrees"):
         found["worktrees"] = []
     if "repo_hygiene" in row and has_dirty_main(facts):
@@ -2694,6 +2953,8 @@ def heal_fingerprints_for(host, check, extra):
         return [(check, "node_pin", ha.fingerprint(host, "fleet", check, "node_pin"))]
     if check == "disk":
         return [(check, "low_disk", ha.fingerprint(host, "fleet", check, "low_disk"))]
+    if check == "memory":
+        return [(check, "memory_pressure", ha.fingerprint(host, "fleet", check, "memory_pressure"))]
     if check == "worktrees":
         return [(check, "dead_worktrees", ha.fingerprint(host, "fleet", check, "dead_worktrees"))]
     if check == "repo_hygiene":
