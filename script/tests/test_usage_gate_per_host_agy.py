@@ -3479,6 +3479,86 @@ class RemoteAntigravitySwitchTest(unittest.TestCase):
         self.assertEqual(res_busy["verdict"], "blocked")
         self.assertEqual([c["host"] for c in self._ssh_calls()], ["remote-beta"])
 
+    def test_post_switch_fleet_pause_blocks_newly_selected_account(self):
+        # Account A is exhausted (unpaused), while coordinator's fleet pause file pauses Account B.
+        # After remote-alpha switches to B, coordinator MUST re-check fleet pauses against B and block.
+        self._seed_host_quota("remote-alpha", gemini_wk=0, claude_wk=40)
+        _write_json(self.coord_fl, {"pauses": [
+            {"provider": "antigravity/gemini-pro", "account_key": "sub-b",
+             "until": self.fut_ts, "reason": "fleet pause on B"},
+        ]})
+
+        rc, res, stderr = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc, 3, stderr)
+        self.assertEqual(res["verdict"], "blocked")
+        self.assertTrue(res.get("paused"))
+        self.assertTrue(res.get("fleet_pause"))
+        self.assertEqual(res.get("host"), "remote-alpha")
+        self._assert_zero_agy_calls()
+
+    def test_remote_cache_refuses_carried_and_backdates_reading_age(self):
+        # 1. Carried remote reading MUST NOT overwrite host cache.
+        rstate_path = self.coord_state / "hosts" / "remote-alpha" / "antigravity-remote-state.json"
+        _write_json(rstate_path, {"status": "ssh_failed", "recorded_at": self.now - 60, "reason": "prior ssh fail"})
+        stale_obs = self.now - 45 * 60
+        rhome = self.hosts_root / "remote-alpha"
+        rstate = rhome / ".claude" / "state" / "usage-gate"
+        _write_json(rstate / "antigravity-accounts.last-good.json", {
+            "sub-a": {
+                "gemini-pro": {
+                    "pct": 10.0, "resets_at": self.fut_ts, "observed_at": stale_obs,
+                    "resets_at_iso": self.fut_iso, "source": "orca-rate-limits",
+                },
+            },
+        })
+        st = self._default_orca_state()
+        st["hosts"]["remote-alpha"]["account_configs"]["acct-a"]["rate_limits"] = {"status": "not-read"}
+        st["hosts"]["remote-alpha"]["account_configs"]["acct-b"]["inactive_rate_limits"] = None
+        self._write_orca_state(st)
+
+        rc, res, stderr = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc, 0, stderr)
+        self.assertTrue(res.get("carried"), res)
+        self.assertFalse((self.coord_state / "hosts" / "remote-alpha" / "antigravity-quota.json").exists())
+
+        # 2. Fresh non-carried reading aged 10 minutes MUST be backdated in cache, not stamped with now.
+        ten_min_ago = self.now - 600
+        st2 = self._default_orca_state()
+        st2["hosts"]["remote-alpha"]["account_configs"]["acct-b"]["rate_limits"]["updatedAt"] = _iso(ten_min_ago)
+        st2["hosts"]["remote-alpha"]["account_configs"]["acct-b"]["inactive_rate_limits"]["updatedAt"] = _iso(ten_min_ago)
+        self._write_orca_state(st2)
+        self._seed_host_quota("remote-alpha", gemini_wk=0, claude_wk=40)
+
+        rc2, res2, stderr2 = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc2, 0, stderr2)
+        self.assertEqual(res2["account_key"], "sub-b")
+        cached = json.loads((self.coord_state / "hosts" / "remote-alpha" / "antigravity-quota.json").read_text(encoding="utf-8"))
+        self.assertLessEqual(cached["generated_at_epoch"], int(ten_min_ago) + 5)
+        self.assertGreaterEqual(cached["generated_at_epoch"], int(ten_min_ago) - 5)
+
+    def test_blind_remote_answer_does_not_clear_sticky_remote_state(self):
+        # When remote has no reading at all (blind: true), coordinator MUST keep dirty remote state and block.
+        rstate_path = self.coord_state / "hosts" / "remote-alpha" / "antigravity-remote-state.json"
+        _write_json(rstate_path, {"status": "ssh_failed", "recorded_at": self.now - 30, "reason": "prior ssh fail"})
+        st = self._default_orca_state()
+        st["hosts"]["remote-alpha"]["account_configs"]["acct-a"]["rate_limits"] = {"status": "not-read"}
+        st["hosts"]["remote-alpha"]["account_configs"]["acct-b"]["inactive_rate_limits"] = None
+        self._write_orca_state(st)
+
+        rc, res, stderr = self._run_coord([
+            "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "remote-alpha",
+        ])
+        self.assertEqual(rc, 3, stderr)
+        self.assertEqual(res["verdict"], "blocked")
+        self.assertTrue(res.get("blind"))
+        self.assertTrue(rstate_path.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

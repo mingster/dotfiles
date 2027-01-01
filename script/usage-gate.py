@@ -4214,10 +4214,20 @@ def _sanitize_remote_agy_identity(value, lowercase=False):
 
 
 def _save_remote_agy_quota_from_result(host, payload, target_pool, now):
-    """Update STATE/hosts/<host>/antigravity-quota.json with every pool from a verified remote reading."""
+    """Update STATE/hosts/<host>/antigravity-quota.json with every fresh pool from a verified remote reading.
+    Refuses carried/stale readings and backdates observed_at by reading_age_min."""
     path = remote_agy_path(host)
-    if not path or not isinstance(payload, dict) or payload.get("blind") or payload.get("signed_out"):
+    if (not path or not isinstance(payload, dict) or payload.get("blind")
+            or payload.get("signed_out") or payload.get("carried")):
         return False
+    age_min = payload.get("reading_age_min")
+    age_sec = 0.0
+    if age_min is not None:
+        if isinstance(age_min, bool) or not isinstance(age_min, (int, float)) or not math.isfinite(float(age_min)):
+            return False
+        age_sec = float(age_min) * 60.0
+        if age_sec < -5.0 or age_sec > MAX_AGE:
+            return False
     clean_pools = {}
     raw_pools = payload.get("pools")
     if isinstance(raw_pools, dict):
@@ -4254,7 +4264,13 @@ def _save_remote_agy_quota_from_result(host, payload, target_pool, now):
                 clean_pools[target_pool] = {"weekly_remaining_pct": rem_val, "weekly_resets_at": resets_iso}
     if not clean_pools:
         return False
-    obs_ts = int(now)
+    obs_ts = int(now - max(age_sec, 0.0))
+    raw_pools_obs = payload.get("pools_observed_at")
+    if raw_pools_obs is not None:
+        p_obs = epoch(raw_pools_obs)
+        if p_obs is None or not math.isfinite(p_obs) or not (-5.0 <= now - p_obs <= MAX_AGE):
+            return False
+        obs_ts = min(obs_ts, int(p_obs))
     iso_now = _iso_utc(obs_ts)
     email = _sanitize_remote_agy_identity(payload.get("account_email"), lowercase=True)
     subject = _sanitize_remote_agy_identity(payload.get("account_subject"))
@@ -4373,6 +4389,7 @@ def _remote_antigravity_switch(remote, ceiling, now, live_clock, model=None, rol
         return {**remote_res, "provider": "antigravity", "host": remote, "verdict": "blocked",
                 "rollback_failed": True, "source": source}
     if (remote_res.get("switch_in_progress") or remote_res.get("pending_switch")
+            or remote_res.get("blind")
             or remote_res.get("verdict") not in ("allowed", "blocked")):
         dirty_state = {
             "status": "in_flight",
@@ -4383,18 +4400,21 @@ def _remote_antigravity_switch(remote, ceiling, now, live_clock, model=None, rol
         return {**remote_res, "provider": "antigravity", "host": remote, "verdict": "blocked", "source": source}
     _clear_remote_agy_state(remote)
     _save_remote_agy_quota_from_result(remote, remote_res, selected_pool, done_now)
-    if remote_res.get("verdict") == "allowed" and deferred_pause:
+    if remote_res.get("verdict") == "allowed":
         new_aliases = _agy_key_aliases(
             subject=remote_res.get("account_subject"),
             email=remote_res.get("account_email"),
             account_key=remote_res.get("account_key"),
         )
-        def_key = _pause_agy_account_key(deferred_pause)
-        if not new_aliases or (def_key and _agy_keys_match(def_key, new_aliases)):
-            return paused_result("antigravity", deferred_pause)
-        post_pause = _active_agy_pause("antigravity", model, done_now, include_runtime=False, account_key=new_aliases)
+        if deferred_pause:
+            def_key = _pause_agy_account_key(deferred_pause)
+            if not new_aliases or (def_key and _agy_keys_match(def_key, new_aliases)):
+                return {**paused_result("antigravity", deferred_pause), "host": remote}
+        post_pause = _active_agy_pause(
+            "antigravity", model, done_now, include_runtime=False, account_key=(new_aliases or None),
+        )
         if post_pause:
-            return paused_result("antigravity", post_pause)
+            return {**paused_result("antigravity", post_pause), "host": remote}
     return {**remote_res, "provider": "antigravity", "host": remote, "source": source}
 
 
@@ -4757,7 +4777,12 @@ def _run_antigravity(ceiling, now, live_clock, per_worker=None, model=None, host
                 deferred_pause = pause
                 pause = None
         if pause:
-            return paused_result("antigravity", pause)
+            paused_out = paused_result("antigravity", pause)
+            if remote and not pause.get("_corrupt"):
+                running_p = running_workers("antigravity", host=remote)
+                if running_p is not None:
+                    paused_out["running"] = running_p
+            return paused_out
 
     if remote and READERS["antigravity"] is antigravity_reading:
         remote_state = _load_remote_agy_state(remote, now)
@@ -4848,10 +4873,15 @@ def _run_antigravity(ceiling, now, live_clock, per_worker=None, model=None, host
         result["account_subject"] = active_subject
     if switched:
         result["switched_from"] = switched["switched_from"]
-    if not remote and pools and not result.get("blind"):
-        pools_doc = _agy_pools_to_telemetry(pools)
+    if not remote and pools and not result.get("blind") and not result.get("carried"):
+        fresh_pools = {p: r for p, r in pools.items() if isinstance(r, dict) and not r.get("carried") and fresh(r, now)}
+        pools_doc = _agy_pools_to_telemetry(fresh_pools)
         if pools_doc:
             result["pools"] = pools_doc
+            obs_times = [epoch(r.get("observed_at")) for r in fresh_pools.values()]
+            obs_times = [t for t in obs_times if t is not None and math.isfinite(t)]
+            if obs_times:
+                result["pools_observed_at"] = min(obs_times)
     if not remote and agy_accts and selected_pool and not result.get("blind"):
         combined = antigravity_combined(selected_pool, ceiling, points, now, accounts=agy_accts)
         if combined:

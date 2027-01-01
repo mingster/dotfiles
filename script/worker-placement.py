@@ -1395,11 +1395,14 @@ def _pick_host(
             if verdict == 'allowed':
                 allowed_agy.append((candidate, headroom_val, is_blind))
             else:
-                agy_idle = (
-                    (running_agy == 0 and pending.get(name, 0) == 0)
-                    if running_agy is not None
-                    else candidate[7] == 0
-                )
+                if name == local_host:
+                    agy_idle = candidate[7] == 0
+                else:
+                    agy_idle = (
+                        (running_agy == 0 and pending.get(name, 0) == 0)
+                        if running_agy is not None
+                        else candidate[7] == 0
+                    )
                 if agy_idle:
                     idle_switch_cands.append(candidate)
                 print('worker-placement: skip %s (antigravity usage gate: %s)' % (name, verdict), file=sys.stderr)
