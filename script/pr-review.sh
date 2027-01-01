@@ -1317,10 +1317,6 @@ if [ -n "$nv_kind" ] || [ "$qa_verdict_pass" -eq 1 ]; then
   echo "head already reviewed"
   exit 0
 fi
-# Nothing settles the head, so any FAIL at it, edited or minimized ones included, keeps a docs only PR off the
-# model=none PASS below.
-verdict_fail_at_head=$(jq -r --arg h "$head" "$fail_class_def"'if any(.[]; is_fail
-    and (.body | split("\n")[0] | ascii_downcase | contains("head=" + ($h | ascii_downcase)))) then 1 else 0 end' <<<"$all_comments_json")
 
 # #2559 / #3460 / P0 express lane: Redesign due stops every later review on this PR, before anything is posted. There is no bypass.
 # Counts deduplicated head rounds (missing-head FAILs stay distinct) and only Class: design or Class: repeat failures
@@ -1395,32 +1391,6 @@ if [ "$carry_same_patch" -eq 1 ]; then
   review_f=$(mktemp)
   {
     echo "Review: PASS head=$head model=carried patch=$current_patch_id"
-  } >"$review_f"
-  gh pr comment "$pr" --repo "$repo" --body-file "$review_f"
-  kick_verifier_pass
-  exit 0
-fi
-
-
-skill_md='(^|/)(skills/[^/]+/SKILL\.md|.agents/skills/[^/]+/SKILL\.md)$'
-# A model=none PASS already at this head means this is a rerun asking for the cold review (#2066).
-none_at_head=0
-if [ "$docs_only" -eq 1 ] && jq -e --arg login "$review_me" --arg h "$head" --argjson before "${head_reviews_before:-0}" "$cold_review_def"'
-    [.[] | select(.user.login == $login) | select(.created_at == .updated_at) | select(not_cold)
-      | select(.body | split("\n")[0] | ascii_downcase | contains("head=" + ($h | ascii_downcase)))]
-    | length > 0' <<<"$comments_raw" >/dev/null; then
-  none_at_head=1
-fi
-if [ "$docs_only" -eq 1 ] && [ "$none_at_head" -eq 0 ] && [ "$verdict_fail_at_head" -eq 0 ] && [ -n "$names" ] && ! grep -qE "$skill_md" <<<"$names" && [ "$has_review_strong" -eq 0 ]; then
-  post_review_status success
-  review_f=$(mktemp)
-  docs_patch=$(git patch-id --verbatim <"$pr_diff_file" | awk 'NF { print $1; exit }')
-  {
-    if [ -n "$docs_patch" ]; then
-      echo "Review: PASS head=$head model=none patch=$docs_patch"
-    else
-      echo "Review: PASS head=$head model=none"
-    fi
   } >"$review_f"
   gh pr comment "$pr" --repo "$repo" --body-file "$review_f"
   kick_verifier_pass

@@ -1575,16 +1575,38 @@ printf 'Review: PASS\nok\n' > "$tmp/answer"
 REVIEW_POST_STATUS=0 run
 [ ! -e "$tmp/status-calls" ] || fail "REVIEW_POST_STATUS=0 skips status API"
 
-# docs/changelog only: no claude, auto PASS model=none, status before comment when REVIEW_POST_STATUS is on
+# docs/changelog only: first run does a cold review with a real model, status before comment when REVIEW_POST_STATUS is on (#3464)
 issue_comments_set
 printf '%s\n%s\n' docs/a.md changelog.d/z.md > "$tmp/files"
+printf 'Review: PASS\nok\n' > "$tmp/answer"
 REVIEW_POST_STATUS=1 run
-[ ! -e "$tmp/claude-args" ] || fail "docs-only change does not call claude"
-grep -qE "^Review: PASS head=$sha model=none( patch=[^ ]+)?\$" "$tmp/posted" || fail "docs-only posts PASS and model=none"
+[ -e "$tmp/claude-args" ] || fail "docs-only first run calls claude"
+grep -qE "^Review: PASS head=$sha model=sonnet( patch=[^ ]+)?\$" "$tmp/posted" || fail "docs-only first run posts PASS with real model"
+! grep -q 'model=none' "$tmp/posted" || fail "docs-only first run never posts model=none"
 grep -qi -- "-f state=success" "$tmp/status-calls" || fail "docs-only with status on posts success"
 awk '/statuses\/aaaaaaaa/{s=NR} /pr comment/{c=NR} END{exit !(s && c && s<c)}' "$tmp/calls" || fail "docs-only posts status before comment"
 
-# docs-only with review-strong: must run agent with fable, not docs shortcut
+# docs/changelog only: Review FAIL on first run posts FAIL with real model and failure status
+issue_comments_set
+printf '%s\n%s\n' docs/a.md changelog.d/z.md > "$tmp/files"
+printf 'Review: FAIL\nClass: mechanical\nbroken link\n' > "$tmp/answer"
+REVIEW_POST_STATUS=1 run
+[ -e "$tmp/claude-args" ] || fail "docs-only FAIL run calls claude"
+grep -qE "^Review: FAIL head=$sha model=sonnet( patch=[^ ]+)?\$" "$tmp/posted" || fail "docs-only FAIL run posts FAIL with real model"
+! grep -q 'model=none' "$tmp/posted" || fail "docs-only FAIL run never posts model=none"
+grep -qi -- "-f state=failure" "$tmp/status-calls" || fail "docs-only FAIL run posts failure status"
+
+# Negative path (#3464): when no reviewer is available, a docs-only PR gets no Review: PASS and no success status
+issue_comments_set
+printf '%s\n%s\n' docs/a.md changelog.d/z.md > "$tmp/files"
+printf 'Review: PASS\nok\n' > "$tmp/answer"
+if FAKE_GATE_CROSS_EMPTY=1 REVIEW_POST_STATUS=1 run 2>/dev/null; then
+  fail "docs-only PR with no available reviewer must exit non-zero"
+fi
+[ ! -e "$tmp/posted" ] || fail "docs-only PR with no available reviewer posts no Review comment"
+[ ! -e "$tmp/status-calls" ] || fail "docs-only PR with no available reviewer posts no status"
+
+# docs-only with review-strong: runs agent with fable
 issue_comments_set
 printf '%s\n%s\n' docs/a.md changelog.d/z.md > "$tmp/files"
 printf 'Review: PASS\nok\n' > "$tmp/answer"
@@ -1821,8 +1843,10 @@ fi
 rm -rf "$tmp/err-grep" "$tmp/diff-patch" "$tmp/unreadable.patch" "$tmp/diff-helper.sh" "$tmp/pr-body"
 one_file docs/a.md
 run
-[ ! -e "$tmp/claude-args" ] || fail "an ordinary 1-file docs PR stays docs_only"
-grep -q 'model=none' "$tmp/posted" || fail "an ordinary 1-file docs PR posts the model=none docs PASS"
+[ -e "$tmp/claude-args" ] || fail "an ordinary 1-file docs PR gets a cold review"
+grep -qE "^Review: PASS head=$sha model=sonnet( patch=[^ ]+)?\$" "$tmp/posted" || fail "an ordinary 1-file docs PR posts a real model PASS"
+! grep -q 'model=none' "$tmp/posted" || fail "an ordinary 1-file docs PR never posts model=none"
+used_sparse || fail "an ordinary 1-file docs PR keeps the sparse checkout"
 rm -f "$tmp/files-json"
 
 # Rename into docs: PR files API `previous_filename` is required (`gh pr diff --name-only` is new path only)
@@ -1833,15 +1857,11 @@ printf 'Review: PASS\n.\n' > "$tmp/answer"
 run
 [ -e "$tmp/claude-args" ] || fail "rename from outside docs to docs still gets a review"
 
-# #2066: a head whose only Review is PASS model=none gets a cold review on rerun, as ship.sh requires
+# #2066 / #3464: a head whose only Review is an old PASS model=none still gets a cold review, as ship.sh requires
 rm -f "$tmp/diff-patch" "$tmp/files-api-lines"
-issue_comments_set
 printf '%s\n%s\n' docs/a.md changelog.d/z.md > "$tmp/files"
-REVIEW_POST_STATUS=1 run
-mv "$tmp/posted" "$tmp/posted-first"
-grep -q 'model=none' "$tmp/posted-first" || fail "first docs-only run posts model=none"
 printf 'Review: PASS\nok\n' > "$tmp/answer"
-issue_comments_set "$(cat "$tmp/posted-first")"
+issue_comments_set "Review: PASS head=$sha model=none"
 cp "$tmp/issue-comments.json" "$tmp/race-comments.json"
 FAKE_RACE_COMMENTS="$tmp/race-comments.json" run # the race check ignores it too
 [ -e "$tmp/claude-args" ] || fail "a model=none PASS head gets a cold review"
@@ -1849,13 +1869,17 @@ grep -qE "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "the cold 
 issue_comments_set "Review: PASS head=$sha"
 run
 [ -e "$tmp/claude-args" ] || fail "a PASS with no model is not a cold review"
-# a model=none PASS is never carried as a cold review
+# an old model=none PASS is never carried as a cold review (neither on code nor on docs-only PRs)
 pid=dddddddddddddddddddddddddddddddddddddddd
+for carry_file in web/src/a.ts docs/a.md; do
+  echo "$carry_file" > "$tmp/files"
+  issue_comments_set "Review: PASS head=0000000000000000000000000000000000000000 model=none patch=$pid"
+  FAKE_PATCH_ID=$pid run
+  [ -e "$tmp/claude-args" ] || fail "model=none PASS does not carry ($carry_file)"
+  ! grep -q 'model=carried' "$tmp/posted" || fail "model=none PASS is never posted as carried ($carry_file)"
+  ! grep -q 'model=none' "$tmp/posted" || fail "old model=none PASS never produces model=none ($carry_file)"
+done
 echo web/src/a.ts > "$tmp/files"
-issue_comments_set "Review: PASS head=0000000000000000000000000000000000000000 model=none patch=$pid"
-FAKE_PATCH_ID=$pid run
-[ -e "$tmp/claude-args" ] || fail "model=none PASS does not carry"
-! grep -q 'model=carried' "$tmp/posted" || fail "model=none PASS is never posted as carried"
 # it also does not hide an earlier real FAIL at the head
 issue_comments_set "Review: FAIL head=$sha model=sonnet" "Review: PASS head=$sha model=none"
 run
@@ -1968,15 +1992,26 @@ run
 issue_comments_set "Review: PASS head=$sha model=sonnet" "Verdict: FAIL head=$sha $who"
 run
 [ ! -e "$tmp/posted" ] || fail "a Review PASS at the head still settles it after a Verdict FAIL"
-# A docs only PR with a Verdict FAIL at the head gets a real review, not the model=none PASS.
+# A docs only PR with a Review FAIL or Verdict FAIL at the head is never turned into a PASS without a reviewer.
 printf '%s\n' docs/a.md > "$tmp/files"
+issue_comments_set "Review: FAIL head=$sha model=sonnet"
+run
+[ ! -e "$tmp/posted" ] && [ ! -e "$tmp/claude-args" ] || fail "a docs only head with a Review FAIL is settled and never turned into PASS"
 issue_comments_set "Verdict: FAIL head=$sha $who"
+if FAKE_GATE_CROSS_EMPTY=1 REVIEW_POST_STATUS=1 run 2>/dev/null; then
+  fail "a docs only head with a Verdict FAIL and no reviewer must exit non-zero"
+fi
+[ ! -e "$tmp/posted" ] && [ ! -e "$tmp/status-calls" ] || fail "a docs only head with a Verdict FAIL never turns into PASS without a reviewer"
 run
 grep -q "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "a docs only head with a Verdict FAIL gets a cold review"
-# An edited FAIL (Verdict or Review) still keeps it off the model=none PASS.
+# An edited FAIL (Verdict or Review) still requires a real reviewer and never auto-PASSes.
 for v in "Verdict: FAIL head=$sha $who" "Review: FAIL head=$sha model=sonnet"; do
   issue_comments_set "$v"
   ic_edit '.[0].updated_at = "2026-01-02T00:00:00Z"'
+  if FAKE_GATE_CROSS_EMPTY=1 REVIEW_POST_STATUS=1 run 2>/dev/null; then
+    fail "a docs only head with an edited '$v' and no reviewer must exit non-zero"
+  fi
+  [ ! -e "$tmp/posted" ] && [ ! -e "$tmp/status-calls" ] || fail "an edited '$v' never turns into PASS without a reviewer"
   run
   grep -q "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "a docs only head with an edited '$v' gets a cold review"
 done
