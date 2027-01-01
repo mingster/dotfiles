@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Collect local host auth and quota telemetry inside the GUI session (unlocked keychain)
 # and atomically write sanitized JSON to ~/.local/state/agent-team/host-telemetry.json.
-# Never writes tokens, passwords, raw credential strings, or email addresses.
+# Never writes tokens, passwords, or raw credential strings. Antigravity account fields
+# (account_email, account_subject, account_key, saved_account_keys) are read only from
+# `orca account list --json`.
 #
 # Usage: host-telemetry.sh [--out <path>] [--print-launchagent]
 #        host-telemetry.sh [--print-systemd-service | --print-systemd-timer]
@@ -185,9 +187,10 @@ EMAIL_RE = re.compile(r"[^\s@<>()]+@[^\s@<>()]+")
 VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+)+")
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
 SAFE_METHOD_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+SAFE_SUBJECT_RE = re.compile(r"^[A-Za-z0-9._:@|/+-]{1,128}$")
 SAFE_UNIT_RE = re.compile(r"^[A-Za-z0-9@._:-]{1,128}$")
 SAFE_STATE_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
-SECRET_LIKE_RE = re.compile(r"(?:gh[a-z]_|github_pat_|sk-|xox[a-z]-|AKIA|ya29\.|eyJ|bearer\s+)", re.I)
+SECRET_LIKE_RE = re.compile(r"(?:gh[a-z]_|github_pat_|sk-|xox[a-z]-|AKIA|AIza|ya29\.|1//|eyJ|bearer\s+)", re.I)
 
 
 def iso_utc(dt=None):
@@ -312,17 +315,107 @@ def parse_agy_usage_tsv(text):
     return {k: v for k, v in pools.items() if v["weekly_remaining_pct"] is not None or v["five_hour_remaining_pct"] is not None}
 
 
+def sanitize_agy_email(raw):
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip().lower()
+    if not text or len(text) > 254 or SECRET_LIKE_RE.search(text) or not EMAIL_RE.fullmatch(text):
+        return None
+    return text
+
+
+def sanitize_agy_subject(raw):
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or SECRET_LIKE_RE.search(text) or not SAFE_SUBJECT_RE.fullmatch(text):
+        return None
+    return text
+
+
+def collect_orca_agy_identity():
+    empty = {
+        "account_email": None,
+        "account_subject": None,
+        "account_key": None,
+        "saved_account_keys": [],
+        "saved_accounts_known": False,
+    }
+    orca_bin = resolve_bin("HOST_TELEMETRY_ORCA", "orca")
+    if not orca_bin:
+        return empty
+    rc, out, _ = run_cmd([orca_bin, "account", "list", "--json"], unset_ssh=False)
+    if rc != 0 or not out.strip():
+        return empty
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return empty
+    if not isinstance(data, dict) or data.get("ok") is False:
+        return empty
+    result = data.get("result")
+    agy = result.get("antigravity") if isinstance(result, dict) else None
+    if not isinstance(agy, dict):
+        return empty
+    raw_accounts = agy.get("accounts")
+    saved_accounts_known = isinstance(raw_accounts, list)
+    accounts = raw_accounts if saved_accounts_known else []
+    by_id = {}
+    by_email = {}
+    saved_keys = []
+    seen_keys = set()
+    for acct in accounts:
+        if not isinstance(acct, dict):
+            continue
+        sub = sanitize_agy_subject(acct.get("subject"))
+        em = sanitize_agy_email(acct.get("email"))
+        key = sub or em
+        entry = {"subject": sub, "email": em, "key": key}
+        acct_id = acct.get("id")
+        if isinstance(acct_id, str) and acct_id.strip():
+            by_id[acct_id.strip()] = entry
+        if em and em not in by_email:
+            by_email[em] = entry
+        if key and key not in seen_keys:
+            seen_keys.add(key)
+            saved_keys.append(key)
+    current = agy.get("currentAccount") if isinstance(agy.get("currentAccount"), dict) else {}
+    cur_sub = sanitize_agy_subject(current.get("subject"))
+    cur_em = sanitize_agy_email(current.get("email"))
+    active_id = agy.get("activeAccountId") or agy.get("selectedAccountId")
+    matched = by_id.get(active_id.strip()) if isinstance(active_id, str) and active_id.strip() else None
+    if matched is None and cur_em:
+        matched = by_email.get(cur_em)
+    account_subject = (matched["subject"] if matched else None) or cur_sub
+    account_email = (matched["email"] if matched else None) or cur_em
+    account_key = account_subject or account_email
+    return {
+        "account_email": account_email,
+        "account_subject": account_subject,
+        "account_key": account_key,
+        "saved_account_keys": saved_keys,
+        "saved_accounts_known": saved_accounts_known,
+    }
+
+
 def collect_agy():
+    identity = collect_orca_agy_identity()
     agy_wrapper = os.path.join(DOTFILES, "bin", "agy") if DOTFILES else None
     agy_bin = resolve_bin("HOST_TELEMETRY_AGY", "agy", fallback_wrapper=agy_wrapper)
     if not agy_bin:
-        return {
+        out = {
             "installed": False,
             "signed_in": False,
             "account_id_hash": None,
+            "account_email": identity["account_email"],
+            "account_subject": identity["account_subject"],
+            "account_key": identity["account_key"],
             "pools": {},
             "usage_ok": False,
         }
+        if identity["saved_accounts_known"]:
+            out["saved_account_keys"] = identity["saved_account_keys"]
+        return out
     rc_status, out_status, err_status = run_cmd([agy_bin, "login", "--status"], unset_ssh=True)
     combined = clean_text(out_status + "\n" + err_status)
     lower = combined.lower()
@@ -334,6 +427,8 @@ def collect_agy():
         match = EMAIL_RE.search(combined)
         if match:
             account_hash = hashlib.sha256(match.group(0).strip().lower().encode("utf-8")).hexdigest()[:12]
+        elif identity["account_email"]:
+            account_hash = hashlib.sha256(identity["account_email"].encode("utf-8")).hexdigest()[:12]
         else:
             account_hash = None
     else:
@@ -348,13 +443,19 @@ def collect_agy():
             pools = parse_agy_usage_tsv(out_usage)
             usage_ok = bool(pools)
 
-    return {
+    out = {
         "installed": True,
         "signed_in": signed_in,
         "account_id_hash": account_hash,
+        "account_email": identity["account_email"],
+        "account_subject": identity["account_subject"],
+        "account_key": identity["account_key"],
         "pools": pools,
         "usage_ok": usage_ok,
     }
+    if identity["saved_accounts_known"]:
+        out["saved_account_keys"] = identity["saved_account_keys"]
+    return out
 
 
 def sanitize_auth_method(raw):

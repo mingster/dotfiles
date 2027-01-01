@@ -2061,6 +2061,142 @@ said "com.dotfiles.fleet-health-medium: exit 2"
 said "com.dotfiles.fleet-health-deep: signal Terminated: 15"
 no_agent_mutate lafh_p2
 
+# --- Issue #3454 (telemetry slice of #3449): publish_agy_quota preserves account identity and warns P2 when a host is missing saved accounts.
+p3449_state="$tmp/p3449-ug-state"
+mkdir -p "$p3449_state"
+healthy agyid_a
+healthy agyid_b
+healthy agyid_unknown
+healthy agyid_tok
+write_p3449_tel() { # <host> <email_json> <subject_json> <key_json> <saved_json_or_omit>
+  local dir="$FAKE_HOSTS/$1/.local/state/agent-team"
+  mkdir -p "$dir"
+  python3 - "$dir/host-telemetry.json" "$p3225_now" "$p3225_iso" "$p3225_fut" "$2" "$3" "$4" "$5" <<'PY'
+import json, sys
+path, now_s, iso, fut, em_json, sub_json, key_json, saved_json = sys.argv[1:]
+agy = {
+    "installed": True,
+    "signed_in": True,
+    "account_email": json.loads(em_json),
+    "account_subject": json.loads(sub_json),
+    "account_key": json.loads(key_json),
+    "pools": {"gemini-pro": {"weekly_remaining_pct": 85, "weekly_resets_at": fut}},
+    "usage_ok": True,
+}
+if saved_json != "OMIT":
+    agy["saved_account_keys"] = json.loads(saved_json)
+json.dump({
+    "schema": 1,
+    "generated_at": iso,
+    "generated_at_epoch": int(float(now_s) - 30),
+    "agy": agy,
+    "claude": {"installed": True, "logged_in": True, "auth_method": "claude.ai", "expires_at": None},
+    "orca": {"alive": True, "version": "1.0.0", "checked_at": iso},
+}, open(path, "w"))
+PY
+}
+write_p3449_tel agyid_a '"acct-a@example.test"' '"sub-acct-a"' '"sub-acct-a"' '["sub-acct-a","acct-b@example.test"]'
+write_p3449_tel agyid_b '"acct-b@example.test"' 'null' '"acct-b@example.test"' '["acct-b@example.test"]'
+write_p3449_tel agyid_unknown 'null' 'null' 'null' 'OMIT'
+
+USAGE_GATE_STATE="$p3449_state" USAGE_GATE_FLEET_PAUSES="" USAGE_GATE_RUNTIME_PAUSES="" \
+  FLEET_HEALTH_HOSTS="agyid_a agyid_b agyid_unknown" FLEET_HEALTH_NOW="$p3225_now" run
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3454 agy identity check exited $rc (P2 must stay exit 0)"; }
+python3 - "$p3449_state" "$tmp/out/fleet-health-daily.json" <<'PY' || fail "3454 quota identity or missing-account P2 mismatch"
+import hashlib, json, os, sys
+st, rep_path = sys.argv[1:3]
+qa = json.load(open(os.path.join(st, "hosts", "agyid_a", "antigravity-quota.json")))
+qb = json.load(open(os.path.join(st, "hosts", "agyid_b", "antigravity-quota.json")))
+qu = json.load(open(os.path.join(st, "hosts", "agyid_unknown", "antigravity-quota.json")))
+assert qa["agy"]["account_email"] == "acct-a@example.test", qa
+assert qa["agy"]["account_subject"] == "sub-acct-a", qa
+assert qa["agy"]["account_key"] == "sub-acct-a", qa
+assert qb["agy"]["account_email"] == "acct-b@example.test", qb
+assert qb["agy"]["account_subject"] is None, qb
+assert qb["agy"]["account_key"] == "acct-b@example.test", qb
+assert "account_key" not in qu["agy"], qu
+
+rep = json.load(open(rep_path))
+agy_alerts = [a for a in rep["alerts"] if a["check"] == "agy_accounts"]
+assert len(agy_alerts) == 1, agy_alerts
+assert agy_alerts[0]["level"] == "P2" and agy_alerts[0]["host"] == "agyid_b", agy_alerts[0]
+expected_hash = "acct:" + hashlib.sha256(b"sub-acct-a").hexdigest()[:8]
+assert expected_hash in agy_alerts[0]["detail"], agy_alerts[0]
+by_host = {h["host"]: h for h in rep["hosts"]}
+assert by_host["agyid_b"]["facts"]["agy_accounts"] == {"saved": 1, "fleet_total": 2, "missing": 1}
+assert by_host["agyid_a"]["facts"]["agy_accounts"] == {"saved": 2, "fleet_total": 2, "missing": 0}
+assert "agy_accounts" not in by_host["agyid_unknown"]["facts"], by_host["agyid_unknown"]["facts"]
+PY
+if grep -rqE "acct-a@example\.test|acct-b@example\.test" "$tmp/stdout" "$tmp/stderr" "$tmp/out"; then
+  fail "3454 raw Antigravity email leaked into fleet-health output or reports"
+fi
+if grep -Eq ' --? |–|—' "$tmp/out/fleet-health-daily.md"; then fail "3454 used dash as punctuation"; fi
+
+# Negative path: token-like values in host-telemetry.json are never published to antigravity-quota.json or reports.
+write_p3449_tel agyid_tok "\"ghp_${secret}@example.test\"" "\"ya29.${secret}\"" "\"eyJ${secret}\"" "[\"ya29.${secret}\",\"1//${secret}\"]"
+USAGE_GATE_STATE="$p3449_state" USAGE_GATE_FLEET_PAUSES="" USAGE_GATE_RUNTIME_PAUSES="" \
+  FLEET_HEALTH_HOSTS="agyid_tok" FLEET_HEALTH_NOW="$p3225_now" run
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3454 token-sanitization check exited $rc"; }
+if grep -rqE "${secret}|ya29\.|ghp_|eyJ|1//" "$p3449_state/hosts/agyid_tok/antigravity-quota.json" "$tmp/stdout" "$tmp/stderr" "$tmp/out"; then
+  fail "3454 token-like value leaked into antigravity-quota.json or fleet-health output"
+fi
+python3 - "$p3449_state/hosts/agyid_tok/antigravity-quota.json" <<'PY' || fail "3454 token fields were not stripped from quota file"
+import json, sys
+q = json.load(open(sys.argv[1]))
+assert "account_email" not in q["agy"] and "account_subject" not in q["agy"] and "account_key" not in q["agy"], q
+PY
+
+# Account-scoped Antigravity pause marks paused_handled ONLY for matching account_key, never for another or unknown account.
+# Untagged pause still counts for every host (with or without account_key).
+p3449_acct_pause="$tmp/p3449-acct-pause.json"
+p3449_untagged_pause="$tmp/p3449-untagged-pause.json"
+printf '{"schema":1,"pauses":[{"provider":"antigravity/claude","account_key":"sub-acct-a","until":"%s","reason":"acct-a claude pool exhausted"}]}\n' "$p3225_fut" > "$p3449_acct_pause"
+printf '{"schema":1,"pauses":[{"provider":"antigravity/claude","until":"%s","reason":"all claude pools exhausted"}]}\n' "$p3225_fut" > "$p3449_untagged_pause"
+healthy agypause_acct_a
+healthy agypause_acct_b
+healthy agypause_acct_none
+for h_spec in "agypause_acct_a:sub-acct-a" "agypause_acct_b:sub-acct-b" "agypause_acct_none:"; do
+  h_name=${h_spec%%:*}
+  h_sub=${h_spec#*:}
+  mkdir -p "$FAKE_HOSTS/$h_name/.local/state/agent-team"
+  python3 - "$FAKE_HOSTS/$h_name/.local/state/agent-team/host-telemetry.json" "$p3225_now" "$p3225_iso" "$p3225_fut" "$h_sub" <<'PY'
+import json, sys
+path, now_s, iso, fut, sub = sys.argv[1:]
+agy = {
+    "installed": True,
+    "signed_in": True,
+    "account_subject": sub or None,
+    "account_key": sub or None,
+    "pools": {
+        "gemini": {"weekly_remaining_pct": 80, "weekly_resets_at": fut},
+        "claude": {"weekly_remaining_pct": 0, "weekly_resets_at": fut},
+    },
+    "usage_ok": True,
+}
+json.dump({
+    "schema": 1,
+    "generated_at": iso,
+    "generated_at_epoch": int(float(now_s) - 30),
+    "agy": agy,
+    "claude": {"installed": True, "logged_in": True, "auth_method": "claude.ai", "expires_at": None},
+    "orca": {"alive": True, "version": "1.0.0", "checked_at": iso},
+}, open(path, "w"))
+PY
+done
+USAGE_GATE_FLEET_PAUSES="$p3449_acct_pause" USAGE_GATE_RUNTIME_PAUSES="" \
+  FLEET_HEALTH_HOSTS="agypause_acct_a agypause_acct_b agypause_acct_none" FLEET_HEALTH_NOW="$p3225_now" run --check
+[ "$rc" = 1 ] || fail "3454 mismatched or unknown account pause should still alert P1 (got $rc)"
+alerts | grep -Fxq "P1 agypause_acct_b agy_auth" || { alerts >&2; fail "3454 agypause_acct_b must raise P1 agy_auth"; }
+alerts | grep -Fxq "P1 agypause_acct_none agy_auth" || { alerts >&2; fail "3454 agypause_acct_none must raise P1 agy_auth for tagged pause"; }
+if alerts | grep -Fq "agypause_acct_a agy_auth"; then fail "3454 matching account pause should suppress agypause_acct_a P1"; fi
+said "paused_handled: claude wk"
+
+USAGE_GATE_FLEET_PAUSES="$p3449_untagged_pause" USAGE_GATE_RUNTIME_PAUSES="" \
+  FLEET_HEALTH_HOSTS="agypause_acct_a agypause_acct_b agypause_acct_none" FLEET_HEALTH_NOW="$p3225_now" run --check
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3454 untagged pause should suppress all hosts (got $rc)"; }
+[ -z "$(alerts)" ] || fail "3454 untagged pause left alerts: $(alerts)"
+said "paused_handled: claude wk"
+
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
   [ "$rc" = 2 ] || fail "$1 exits $rc, expected 2"
