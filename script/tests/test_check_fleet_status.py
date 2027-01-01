@@ -148,6 +148,63 @@ class CheckFleetStatus(unittest.TestCase):
             self.assertIn("Usage: check-fleet-status.py", err.getvalue(), args)
             self.assertEqual(out.getvalue(), "", args)
 
+    def test_memory_flags_match_health_check_limits(self):
+        # Busy healthy Mac (42% free, 3 GB swap) and lazy macOS swap (85% free, 8.5 GB swap): no flags.
+        self.assertEqual(cfs.memory_flags(42.0, 3.0, 6.8), [])
+        self.assertEqual(cfs.memory_flags(85.0, 8.5, 21.1), [])
+        # Under 35% without swap >= 6 GB or free < 4 GB: no flag.
+        self.assertEqual(cfs.memory_flags(32.0, 5.9, 4.0), [])
+        # Swap >= 8 GB at 50% free: no flag.
+        self.assertEqual(cfs.memory_flags(50.0, 8.5, 10.0), [])
+        # Under 25% free: LOW_MEM.
+        self.assertEqual(cfs.memory_flags(22.0, 1.0, 8.0), ["LOW_MEM"])
+        # Under 35% with swap >= 6 GB or free < 4 GB: LOW_MEM.
+        self.assertEqual(cfs.memory_flags(32.0, 6.0, 8.0), ["LOW_MEM"])
+        self.assertEqual(cfs.memory_flags(32.0, 2.0, 3.5), ["LOW_MEM"])
+        # Swap >= 12 GB regardless of mempct: HIGH_SWAP.
+        self.assertEqual(cfs.memory_flags(85.0, 12.0, 20.0), ["HIGH_SWAP"])
+        self.assertEqual(cfs.memory_flags(None, 12.5, None), ["HIGH_SWAP"])
+        # Swap >= 8 GB with under 50% free: HIGH_SWAP.
+        self.assertEqual(cfs.memory_flags(46.0, 8.0, 10.0), ["HIGH_SWAP"])
+        # Both LOW_MEM and HIGH_SWAP.
+        self.assertEqual(cfs.memory_flags(22.0, 12.5, 8.0), ["LOW_MEM", "HIGH_SWAP"])
+        self.assertEqual(cfs.memory_flags(32.0, 8.5, 8.0), ["LOW_MEM", "HIGH_SWAP"])
+
+    def test_busy_and_lazy_swap_hosts_have_no_flags_in_output(self):
+        busy = f"{self.host} cores=10 load=2.0 2.0 1.8 memfree=6.8 memtotal=24.0 swapused=3.0 mempct=42\n"
+        code, out = run_main(Fleet({"local": []}, {}, sensor=busy))
+        self.assertEqual(code, 0, out)
+        self.assertIn("mem=6.8/24.0GB free (42%) swap=3.0GB", out)
+        self.assertNotIn("LOW_MEM", out)
+        self.assertNotIn("HIGH_SWAP", out)
+
+        lazy = f"{self.host} cores=10 load=1.0 1.0 1.0 memfree=21.1 memtotal=24.0 swapused=8.5 mempct=85\n"
+        code, out = run_main(Fleet({"local": []}, {}, sensor=lazy))
+        self.assertEqual(code, 0, out)
+        self.assertIn("mem=21.1/24.0GB free (85%) swap=8.5GB", out)
+        self.assertNotIn("LOW_MEM", out)
+        self.assertNotIn("HIGH_SWAP", out)
+
+        combined_free = f"{self.host} cores=10 load=1.0 1.0 1.0 memfree=3.5 memtotal=24.0 swapused=1.0 mempct=32\n"
+        code, out = run_main(Fleet({"local": []}, {}, sensor=combined_free))
+        self.assertEqual(code, 0, out)
+        self.assertIn("[LOW_MEM]", out)
+
+    def test_malformed_dotted_readings_count_as_missing_without_crashing(self):
+        sensor = (
+            f"{self.host} cores=8 load=1.0 1.0 1.0 memfree=1.2.3 memtotal=1.2.3 swapused=1.2.3 mempct=1.2.3%\n"
+            "badload cores=8 load=1.2.3 1.0 1.0 memfree=8.0\n"
+        )
+        code, out = run_main(Fleet({"local": []}, {}, sensor=sensor), "--json")
+        self.assertEqual(code, 0, out)
+        row = json.loads(out)[0]
+        self.assertIsNone(row["memfree"])
+        self.assertIsNone(row["memtotal"])
+        self.assertIsNone(row["swapused"])
+        self.assertIsNone(row["mempct"])
+        self.assertEqual(row["mem_flags"], [])
+        self.assertIsNone(cfs._opt_float(cfs.re.compile(r"x=(?P<v>[0-9.]+)"), "x=1.2.3", "v"))
+
 
 if __name__ == "__main__":
     unittest.main()

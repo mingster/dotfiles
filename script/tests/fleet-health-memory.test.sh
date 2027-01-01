@@ -154,14 +154,66 @@ import json, sys
 m = json.load(open(sys.argv[1]))["memory"]
 assert m["status"] == "fail"
 joined = "\n".join(m["alerts"])
-assert "low_mempct" in joined
-assert "high_swap" in joined
-assert "ssh -t mac-a 'sudo killall fseventsd'" in joined
+assert "low_mempct" not in joined, joined
+assert "high_swap" in joined, joined
+assert "ssh -t mac-a 'sudo killall fseventsd'" in joined, joined
 PY
 then
-  ok "host-telemetry macOS flags mempct, swap, and fseventsd leak with ssh -t hint"
+  ok "host-telemetry macOS flags hard swap and fseventsd leak without false low_mempct at 46%"
 else
-  bad "host-telemetry macOS flags mempct, swap, and fseventsd leak with ssh -t hint"
+  bad "host-telemetry macOS flags hard swap and fseventsd leak without false low_mempct at 46%"
+fi
+
+tel_low22="$tmp/tel-low22.json"
+HOST_TELEMETRY_OS=Darwin HOST_TELEMETRY_HOSTNAME=mac-a \
+  HOST_TELEMETRY_AGY="$tmp/bin/agy" HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
+  HOST_TELEMETRY_SYSCTL="$tmp/bin/sysctl" HOST_TELEMETRY_VM_STAT="$tmp/bin/vm_stat" \
+  HOST_TELEMETRY_MEMORY_PRESSURE="$tmp/bin/memory_pressure" HOST_TELEMETRY_PS="$tmp/bin/ps" \
+  HOST_TELEMETRY_XCRUN="$tmp/bin/xcrun" HOST_TELEMETRY_HEAVY_GATE_DIR="$tmp/hg-tel" \
+  TEST_MEMPCT=22 TEST_SWAP=1.00G TEST_PS_FILE="$tmp/ps-idle.txt" TEST_SIM_FILE="$tmp/sims-0.json" \
+  bash "$root/script/host-telemetry.sh" --out "$tel_low22"
+
+if python3 - "$tel_low22" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))["memory"]
+assert m["status"] == "fail", m
+joined = "\n".join(m["alerts"])
+assert "low_mempct" in joined and "high_swap" not in joined, joined
+PY
+then
+  ok "host-telemetry macOS flags low_mempct below 25%"
+else
+  bad "host-telemetry macOS flags low_mempct below 25%"
+fi
+
+tel_busy_ok="$tmp/tel-busy-ok.json"
+HOST_TELEMETRY_OS=Darwin HOST_TELEMETRY_HOSTNAME=mac-b \
+  HOST_TELEMETRY_AGY="$tmp/bin/agy" HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
+  HOST_TELEMETRY_SYSCTL="$tmp/bin/sysctl" HOST_TELEMETRY_VM_STAT="$tmp/bin/vm_stat" \
+  HOST_TELEMETRY_MEMORY_PRESSURE="$tmp/bin/memory_pressure" HOST_TELEMETRY_PS="$tmp/bin/ps" \
+  HOST_TELEMETRY_XCRUN="$tmp/bin/xcrun" HOST_TELEMETRY_HEAVY_GATE_DIR="$tmp/hg-tel" \
+  TEST_MEMPCT=42 TEST_SWAP=3.00G TEST_PS_FILE="$tmp/ps-idle.txt" TEST_SIM_FILE="$tmp/sims-0.json" \
+  bash "$root/script/host-telemetry.sh" --out "$tel_busy_ok"
+
+tel_lazy_ok="$tmp/tel-lazy-ok.json"
+HOST_TELEMETRY_OS=Darwin HOST_TELEMETRY_HOSTNAME=mac-b \
+  HOST_TELEMETRY_AGY="$tmp/bin/agy" HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
+  HOST_TELEMETRY_SYSCTL="$tmp/bin/sysctl" HOST_TELEMETRY_VM_STAT="$tmp/bin/vm_stat" \
+  HOST_TELEMETRY_MEMORY_PRESSURE="$tmp/bin/memory_pressure" HOST_TELEMETRY_PS="$tmp/bin/ps" \
+  HOST_TELEMETRY_XCRUN="$tmp/bin/xcrun" HOST_TELEMETRY_HEAVY_GATE_DIR="$tmp/hg-tel" \
+  TEST_MEMPCT=85 TEST_SWAP=8.50G TEST_PS_FILE="$tmp/ps-idle.txt" TEST_SIM_FILE="$tmp/sims-0.json" \
+  bash "$root/script/host-telemetry.sh" --out "$tel_lazy_ok"
+
+if python3 - "$tel_busy_ok" "$tel_lazy_ok" <<'PY'
+import json, sys
+for path in sys.argv[1:]:
+    m = json.load(open(path))["memory"]
+    assert m["status"] == "ok" and m["alerts"] == [], (path, m)
+PY
+then
+  ok "host-telemetry macOS keeps busy healthy (42%, 3G) and lazy swap (85%, 8.5G) ok"
+else
+  bad "host-telemetry macOS keeps busy healthy (42%, 3G) and lazy swap (85%, 8.5G) ok"
 fi
 
 tel_active="$tmp/tel-active.json"

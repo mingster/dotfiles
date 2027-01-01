@@ -750,5 +750,95 @@ assert agy["saved_account_keys"] == ["clean.user@example.test"], agy
 PY
 check "host-telemetry keeps only non-token saved_account_keys" true
 
+# Memory alert thresholds match check_memory in fleet-health-check.sh and malformed readings do not crash.
+cat >"$tmp/bin/sysctl-mem" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  -n) echo "25769803776" ;;
+  vm.swapusage) echo "vm.swapusage: total = 32768.00M  used = ${TEST_SWAP:-0.00M}  free = 32768.00M  (encrypted)" ;;
+esac
+EOF
+cat >"$tmp/bin/vm_stat-mem" <<'EOF'
+#!/usr/bin/env bash
+echo "Mach Virtual Memory Statistics: (page size of 16384 bytes)"
+echo "Pages free: ${TEST_FREE_PAGES:-500000}."
+echo "Pages inactive: 0."
+echo "Pages speculative: 0."
+EOF
+cat >"$tmp/bin/memory_pressure-mem" <<'EOF'
+#!/usr/bin/env bash
+echo "System-wide memory free percentage: ${TEST_MEMPCT:-85}%"
+EOF
+cat >"$tmp/bin/ps-mem" <<'EOF'
+#!/usr/bin/env bash
+echo "    1     0 /sbin/launchd"
+EOF
+cat >"$tmp/bin/xcrun-mem" <<'EOF'
+#!/usr/bin/env bash
+echo '{"devices":{}}'
+EOF
+chmod +x "$tmp/bin/sysctl-mem" "$tmp/bin/vm_stat-mem" "$tmp/bin/memory_pressure-mem" "$tmp/bin/ps-mem" "$tmp/bin/xcrun-mem"
+
+run_mem_telemetry() {
+  local out_path=$1 mempct=$2 swap=$3 pages=$4
+  HOST_TELEMETRY_OS=Darwin HOST_TELEMETRY_HOSTNAME=mac-test \
+    HOST_TELEMETRY_AGY="$tmp/bin/agy" HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
+    HOST_TELEMETRY_SYSCTL="$tmp/bin/sysctl-mem" HOST_TELEMETRY_VM_STAT="$tmp/bin/vm_stat-mem" \
+    HOST_TELEMETRY_MEMORY_PRESSURE="$tmp/bin/memory_pressure-mem" HOST_TELEMETRY_PS="$tmp/bin/ps-mem" \
+    HOST_TELEMETRY_XCRUN="$tmp/bin/xcrun-mem" HOST_TELEMETRY_HEAVY_GATE_DIR="$tmp/hg-none" \
+    TEST_MEMPCT="$mempct" TEST_SWAP="$swap" TEST_FREE_PAGES="$pages" \
+    bash "$script" --out "$out_path"
+}
+
+run_mem_telemetry "$tmp/mem-busy.json" 42 3.00G 445645
+run_mem_telemetry "$tmp/mem-lazy.json" 85 8.50G 1382810
+run_mem_telemetry "$tmp/mem-low22.json" 22 1.00G 500000
+run_mem_telemetry "$tmp/mem-combo-swap.json" 32 6.00G 500000
+run_mem_telemetry "$tmp/mem-combo-free.json" 32 2.00G 200000
+run_mem_telemetry "$tmp/mem-combo-ok.json" 32 5.50G 500000
+run_mem_telemetry "$tmp/mem-swap12.json" 85 12.00G 1382810
+run_mem_telemetry "$tmp/mem-swap8-active.json" 46 8.00G 500000
+run_mem_telemetry "$tmp/mem-malformed.json" 1.2.3 1.2.3G 500000
+
+python3 - "$tmp" <<'PY'
+import json, os, sys
+tmp = sys.argv[1]
+def load(name):
+    return json.load(open(os.path.join(tmp, name)))["memory"]
+
+busy = load("mem-busy.json")
+assert busy["status"] == "ok" and busy["alerts"] == [], busy
+
+lazy = load("mem-lazy.json")
+assert lazy["status"] == "ok" and lazy["alerts"] == [], lazy
+
+combo_ok = load("mem-combo-ok.json")
+assert combo_ok["status"] == "ok" and combo_ok["alerts"] == [], combo_ok
+
+low22 = load("mem-low22.json")
+assert low22["status"] == "fail" and any(a.startswith("low_mempct:") for a in low22["alerts"]), low22
+assert not any(a.startswith("high_swap:") for a in low22["alerts"]), low22
+
+combo_swap = load("mem-combo-swap.json")
+assert combo_swap["status"] == "fail" and any(a.startswith("low_mempct:") for a in combo_swap["alerts"]), combo_swap
+assert not any(a.startswith("high_swap:") for a in combo_swap["alerts"]), combo_swap
+
+combo_free = load("mem-combo-free.json")
+assert combo_free["status"] == "fail" and any(a.startswith("low_mempct:") for a in combo_free["alerts"]), combo_free
+
+swap12 = load("mem-swap12.json")
+assert swap12["status"] == "fail" and any(a.startswith("high_swap:") for a in swap12["alerts"]), swap12
+assert not any(a.startswith("low_mempct:") for a in swap12["alerts"]), swap12
+
+swap8 = load("mem-swap8-active.json")
+assert swap8["status"] == "fail" and any(a.startswith("high_swap:") for a in swap8["alerts"]), swap8
+assert not any(a.startswith("low_mempct:") for a in swap8["alerts"]), swap8
+
+malformed = load("mem-malformed.json")
+assert malformed["mempct"] is None and malformed["swapused_gb"] is None, malformed
+assert malformed["status"] == "ok" and malformed["alerts"] == [], malformed
+PY
+check "host-telemetry memory alerts match check_memory limits and tolerate malformed readings" true
+
 echo "PASS: host-telemetry ($pass passed, $fail failed)"
 [ "$fail" -eq 0 ]
