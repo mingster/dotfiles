@@ -49,8 +49,6 @@ MAX_SWAP_GB = 8.0
 class SensorRow(tuple):
     """3-tuple (cores, load, memfree_gb) with optional memory telemetry attributes."""
 
-    __slots__ = ("memtotal", "swapused", "mempct")
-
     def __new__(cls, cores, load, memfree=None, memtotal=None, swapused=None, mempct=None):
         obj = super().__new__(cls, (cores, load, memfree))
         obj.memtotal = memtotal
