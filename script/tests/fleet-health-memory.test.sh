@@ -524,8 +524,8 @@ checks = {c["name"]: c for c in r["hosts"][0]["checks"]}
 assert "memory" in checks
 assert checks["memory"]["level"] == "P1"
 d = checks["memory"]["detail"]
-assert "mempct 46% < 50%" in d
-assert "swapused_gb 22.1 >= 8" in d
+assert "mempct 46% < 50%" not in d
+assert "swapused_gb 22.1 >= 12" in d
 assert "fseventsd_mb 16200 > 4096" in d
 assert "ssh -t mac-a 'sudo killall fseventsd'" in d
 PY
@@ -534,6 +534,199 @@ then
 else
   cat "$tmp/fhc-bad.json" "$tmp/fhc-bad.err" >&2
   bad "fleet-health-check flags P1 memory breach with ssh -t hint from telemetry (rc=$fhc_rc)"
+fi
+
+# Helper to run fleet-health-check.sh --tier fast against a synthetic telemetry memory payload.
+run_fhc_memory_case() {
+  local case_id="$1" host_name="$2" mem_json="$3"
+  local case_home="$tmp/fhc-case-$case_id/home" case_out="$tmp/fhc-case-$case_id/out"
+  local case_ssh="$tmp/fhc-case-$case_id/ssh"
+  mkdir -p "$case_home/.local/state/agent-team" "$case_out"
+  python3 - "$tel_out" "$case_home/.local/state/agent-team/host-telemetry.json" "$host_name" "$mem_json" <<'PY'
+import json, sys, time
+from datetime import datetime, timezone
+base = json.load(open(sys.argv[1]))
+now = int(time.time())
+base["host"] = sys.argv[3]
+base["generated_at_epoch"] = now
+base["generated_at"] = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+base["memory"] = json.loads(sys.argv[4])
+json.dump(base, open(sys.argv[2], "w"))
+PY
+  cat >"$case_ssh" <<EOF
+#!/usr/bin/env bash
+remote=\${*: -1}
+export HOME="$case_home"
+FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" bash -c "\$remote"
+EOF
+  chmod +x "$case_ssh"
+  fhc_case_rc=0
+  FLEET_HEALTH_HOSTS="$host_name" FLEET_HEALTH_LOCAL_HOST=coord FLEET_HEALTH_SSH="$case_ssh" \
+    HOME="$case_home" bash "$root/script/fleet-health-check.sh" --tier fast --json --out-dir "$case_out" \
+    >"$tmp/fhc-case-$case_id.json" 2>"$tmp/fhc-case-$case_id.err" || fhc_case_rc=$?
+}
+
+# Busy healthy Mac (mempct=42%, memfree_gb=6.8, swapused_gb=3.0, fseventsd_mb=6) -> ok (no P1 alert)
+run_fhc_memory_case busy-healthy blueDevil \
+  '{"memfree_gb":6.8,"memtotal_gb":24.0,"mempct":42,"swapused_gb":3.0,"fseventsd_mb":6,"idle_jvm_daemons":0,"gradle_wrapper_active":false,"booted_simulators":0,"idle_simulators":0,"xcode_build_active":false,"dead_heavy_gate_slots":0}'
+if python3 - "$tmp/fhc-case-busy-healthy.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+checks = {c["name"]: c for c in r["hosts"][0]["checks"]}
+assert checks["memory"]["level"] == "ok", checks["memory"]
+d = checks["memory"]["detail"]
+for token in ("memfree_gb=6.8", "memtotal_gb=24.0", "mempct=42%", "swapused_gb=3.0", "fseventsd_mb=6"):
+    assert token in d, (token, d)
+PY
+then
+  ok "fleet-health-check treats busy healthy Mac (mempct=42%, swap=3.0) as ok with full telemetry"
+else
+  cat "$tmp/fhc-case-busy-healthy.json" "$tmp/fhc-case-busy-healthy.err" >&2
+  bad "fleet-health-check treats busy healthy Mac (mempct=42%, swap=3.0) as ok with full telemetry"
+fi
+
+# Lazy macOS swap after recovery (mempct=85%, memfree_gb=21.1, swapused_gb=8.5) -> ok (no P1 alert)
+run_fhc_memory_case lazy-swap blueDevil \
+  '{"memfree_gb":21.1,"memtotal_gb":24.0,"mempct":85,"swapused_gb":8.5,"fseventsd_mb":6,"idle_jvm_daemons":0,"gradle_wrapper_active":false,"booted_simulators":0,"idle_simulators":0,"xcode_build_active":false,"dead_heavy_gate_slots":0}'
+if python3 - "$tmp/fhc-case-lazy-swap.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+checks = {c["name"]: c for c in r["hosts"][0]["checks"]}
+assert checks["memory"]["level"] == "ok", checks["memory"]
+d = checks["memory"]["detail"]
+for token in ("memfree_gb=21.1", "mempct=85%", "swapused_gb=8.5", "fseventsd_mb=6"):
+    assert token in d, (token, d)
+PY
+then
+  ok "fleet-health-check treats lazy macOS swap (8.5 GB at 85% free) as ok"
+else
+  cat "$tmp/fhc-case-lazy-swap.json" "$tmp/fhc-case-lazy-swap.err" >&2
+  bad "fleet-health-check treats lazy macOS swap (8.5 GB at 85% free) as ok"
+fi
+
+# Genuine pressure: mempct=22% (< 25%) -> P1 alert
+run_fhc_memory_case low-mempct mini5 \
+  '{"memfree_gb":6.0,"memtotal_gb":32.0,"mempct":22,"swapused_gb":2.0,"fseventsd_mb":6,"idle_jvm_daemons":0,"gradle_wrapper_active":false,"booted_simulators":0,"idle_simulators":0,"xcode_build_active":false,"dead_heavy_gate_slots":0}'
+if [ "$fhc_case_rc" -eq 1 ] && python3 - "$tmp/fhc-case-low-mempct.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+checks = {c["name"]: c for c in r["hosts"][0]["checks"]}
+assert checks["memory"]["level"] == "P1", checks["memory"]
+assert "mempct 22% < 25%" in checks["memory"]["detail"], checks["memory"]
+PY
+then
+  ok "fleet-health-check raises P1 when mempct < 25%"
+else
+  cat "$tmp/fhc-case-low-mempct.json" "$tmp/fhc-case-low-mempct.err" >&2
+  bad "fleet-health-check raises P1 when mempct < 25%"
+fi
+
+# Genuine pressure: mempct=32% (< 35%) + swapused_gb=6.5 (>= 6) -> P1 alert
+run_fhc_memory_case combined-swap mini5 \
+  '{"memfree_gb":6.0,"memtotal_gb":32.0,"mempct":32,"swapused_gb":6.5,"fseventsd_mb":6,"idle_jvm_daemons":0,"gradle_wrapper_active":false,"booted_simulators":0,"idle_simulators":0,"xcode_build_active":false,"dead_heavy_gate_slots":0}'
+if [ "$fhc_case_rc" -eq 1 ] && python3 - "$tmp/fhc-case-combined-swap.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+checks = {c["name"]: c for c in r["hosts"][0]["checks"]}
+assert checks["memory"]["level"] == "P1", checks["memory"]
+d = checks["memory"]["detail"]
+assert "mempct 32% < 35%" in d and "swapused_gb 6.5 >= 6" in d, d
+PY
+then
+  ok "fleet-health-check raises P1 when mempct < 35% with swapused_gb >= 6"
+else
+  cat "$tmp/fhc-case-combined-swap.json" "$tmp/fhc-case-combined-swap.err" >&2
+  bad "fleet-health-check raises P1 when mempct < 35% with swapused_gb >= 6"
+fi
+
+# Genuine pressure: mempct=32% (< 35%) + memfree_gb=3.5 (< 4) -> P1 alert
+run_fhc_memory_case combined-free mini5 \
+  '{"memfree_gb":3.5,"memtotal_gb":32.0,"mempct":32,"swapused_gb":2.0,"fseventsd_mb":6,"idle_jvm_daemons":0,"gradle_wrapper_active":false,"booted_simulators":0,"idle_simulators":0,"xcode_build_active":false,"dead_heavy_gate_slots":0}'
+if [ "$fhc_case_rc" -eq 1 ] && python3 - "$tmp/fhc-case-combined-free.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+checks = {c["name"]: c for c in r["hosts"][0]["checks"]}
+assert checks["memory"]["level"] == "P1", checks["memory"]
+d = checks["memory"]["detail"]
+assert "mempct 32% < 35%" in d and "memfree_gb 3.5 < 4" in d, d
+PY
+then
+  ok "fleet-health-check raises P1 when mempct < 35% with memfree_gb < 4"
+else
+  cat "$tmp/fhc-case-combined-free.json" "$tmp/fhc-case-combined-free.err" >&2
+  bad "fleet-health-check raises P1 when mempct < 35% with memfree_gb < 4"
+fi
+
+# Genuine pressure: active swap >= 8 when mempct < 50% -> P1 alert
+run_fhc_memory_case active-swap mini5 \
+  '{"memfree_gb":10.0,"memtotal_gb":32.0,"mempct":46,"swapused_gb":8.5,"fseventsd_mb":6,"idle_jvm_daemons":0,"gradle_wrapper_active":false,"booted_simulators":0,"idle_simulators":0,"xcode_build_active":false,"dead_heavy_gate_slots":0}'
+if [ "$fhc_case_rc" -eq 1 ] && python3 - "$tmp/fhc-case-active-swap.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+checks = {c["name"]: c for c in r["hosts"][0]["checks"]}
+assert checks["memory"]["level"] == "P1", checks["memory"]
+d = checks["memory"]["detail"]
+assert "swapused_gb 8.5 >= 8 with mempct 46% < 50%" in d and "mempct 46% < 50%;" not in d, d
+PY
+then
+  ok "fleet-health-check raises P1 when swapused_gb >= 8 with mempct < 50%"
+else
+  cat "$tmp/fhc-case-active-swap.json" "$tmp/fhc-case-active-swap.err" >&2
+  bad "fleet-health-check raises P1 when swapused_gb >= 8 with mempct < 50%"
+fi
+
+# Genuine pressure: swapused_gb >= 12 even with high mempct -> P1 alert
+run_fhc_memory_case hard-swap mini5 \
+  '{"memfree_gb":20.0,"memtotal_gb":32.0,"mempct":85,"swapused_gb":12.5,"fseventsd_mb":6,"idle_jvm_daemons":0,"gradle_wrapper_active":false,"booted_simulators":0,"idle_simulators":0,"xcode_build_active":false,"dead_heavy_gate_slots":0}'
+if [ "$fhc_case_rc" -eq 1 ] && python3 - "$tmp/fhc-case-hard-swap.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+checks = {c["name"]: c for c in r["hosts"][0]["checks"]}
+assert checks["memory"]["level"] == "P1", checks["memory"]
+assert "swapused_gb 12.5 >= 12" in checks["memory"]["detail"], checks["memory"]
+PY
+then
+  ok "fleet-health-check raises P1 when swapused_gb >= 12 regardless of mempct"
+else
+  cat "$tmp/fhc-case-hard-swap.json" "$tmp/fhc-case-hard-swap.err" >&2
+  bad "fleet-health-check raises P1 when swapused_gb >= 12 regardless of mempct"
+fi
+
+# Genuine leak: fseventsd_mb > 4096 even with healthy RAM/swap -> P1 alert
+run_fhc_memory_case fseventsd-leak mini5 \
+  '{"memfree_gb":20.0,"memtotal_gb":32.0,"mempct":85,"swapused_gb":1.0,"fseventsd_mb":5000,"idle_jvm_daemons":0,"gradle_wrapper_active":false,"booted_simulators":0,"idle_simulators":0,"xcode_build_active":false,"dead_heavy_gate_slots":0}'
+if [ "$fhc_case_rc" -eq 1 ] && python3 - "$tmp/fhc-case-fseventsd-leak.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+checks = {c["name"]: c for c in r["hosts"][0]["checks"]}
+assert checks["memory"]["level"] == "P1", checks["memory"]
+d = checks["memory"]["detail"]
+assert "fseventsd_mb 5000 > 4096" in d and "ssh -t mini5 'sudo killall fseventsd'" in d, d
+PY
+then
+  ok "fleet-health-check raises P1 when fseventsd_mb > 4096"
+else
+  cat "$tmp/fhc-case-fseventsd-leak.json" "$tmp/fhc-case-fseventsd-leak.err" >&2
+  bad "fleet-health-check raises P1 when fseventsd_mb > 4096"
+fi
+
+# Missing/malformed memory telemetry fails safe without crashing
+run_fhc_memory_case malformed mini5 \
+  '{"memfree_gb":"bad","memtotal_gb":null,"mempct":"na","swapused_gb":"unknown","fseventsd_mb":"oops"}'
+if python3 - "$tmp/fhc-case-malformed.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+checks = {c["name"]: c for c in r["hosts"][0]["checks"]}
+assert checks["memory"]["level"] == "ok", checks["memory"]
+d = checks["memory"]["detail"]
+for token in ("memfree_gb=na", "mempct=na", "swapused_gb=na", "fseventsd_mb=0"):
+    assert token in d, (token, d)
+PY
+then
+  ok "fleet-health-check handles missing and malformed memory telemetry without crashing"
+else
+  cat "$tmp/fhc-case-malformed.json" "$tmp/fhc-case-malformed.err" >&2
+  bad "fleet-health-check handles missing and malformed memory telemetry without crashing"
 fi
 
 # Healthy Linux telemetry passes cleanly with zero false alarms
