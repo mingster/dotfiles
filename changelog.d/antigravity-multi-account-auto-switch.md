@@ -1,0 +1,1 @@
+usage-gate.py, support-bot-health.sh, and worker-placement.py now support local Antigravity multi-account auto-switching across saved Orca accounts with Orca-only post-switch verification, non-blocking switch locking, crash-safe pending_switch and rollback_failed recovery, account-scoped pauses and banners, anti-thrash hysteresis, and combined headroom reporting.
