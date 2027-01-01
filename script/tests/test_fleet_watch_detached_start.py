@@ -144,7 +144,8 @@ class DetachedStartsTests(unittest.TestCase):
 
     def test_six_60s_stubbed_starts_launch_all_six_under_120s(self):
         with tempfile.TemporaryDirectory() as tmp:
-            rec_dir = Path(tmp) / 'records'
+            tmp_path = Path(tmp)
+            rec_dir = tmp_path / 'records'
             stub = write_stub_script(tmp, 'slow-startup.sh', 'sleep 60\n')
             self.addCleanup(kill_recorded_pids, rec_dir)
 
@@ -175,14 +176,20 @@ class DetachedStartsTests(unittest.TestCase):
                 wait_for(lambda: all(r.get('pid') for _p, r in rs.list_records(rec_dir))),
                 'all 6 record-start processes should write live pids',
             )
+            pids = []
             for _p, rec in rs.list_records(rec_dir):
                 self.assertIsNone(rec['end_time'])
                 self.assertTrue(rs.pid_is_alive(rec['pid']))
+                pids.append(rec['pid'])
+        self.assertFalse(tmp_path.exists(), 'temp workspace should stay removed after teardown')
+        for pid in pids:
+            self.assertFalse(rs.pid_is_alive(pid), 'detached start pid %d should be killed before tempdir cleanup' % pid)
 
     def test_killed_pass_after_launch_does_not_double_start_on_next_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
-            rec_dir = Path(tmp) / 'records'
-            count_file = Path(tmp) / 'launches.log'
+            tmp_path = Path(tmp)
+            rec_dir = tmp_path / 'records'
+            count_file = tmp_path / 'launches.log'
             stub = write_stub_script(
                 tmp, 'slow-count.sh',
                 'echo 1 >> %s\nsleep 60\n' % json.dumps(str(count_file)),
@@ -221,6 +228,10 @@ class DetachedStartsTests(unittest.TestCase):
             )
             self.assertFalse([b for b in bits2 if b.startswith('issue_launch=')], bits2)
             self.assertEqual(len(count_file.read_text().splitlines()), 1)
+            pids = [rec['pid'] for _p, rec in rs.list_records(rec_dir) if rec.get('pid')]
+        self.assertFalse(tmp_path.exists(), 'temp workspace should stay removed after teardown')
+        for pid in pids:
+            self.assertFalse(rs.pid_is_alive(pid), 'detached start pid %d should be killed before tempdir cleanup' % pid)
 
     def test_nonzero_exit_gives_same_labels_and_notice_one_pass_later(self):
         with tempfile.TemporaryDirectory() as tmp:
