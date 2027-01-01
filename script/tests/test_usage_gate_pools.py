@@ -588,6 +588,24 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
         saved = json.loads((self.state / "antigravity-accounts.last-good.json").read_text(encoding="utf-8"))
         self.assertEqual(saved[self.AGY_2_SUB]["gemini-pro"]["pct"], 15.0)
 
+    def test_replaced_reader_never_reads_live_host_telemetry(self):
+        _write_json(self.local_tele, {
+            "schema": 1,
+            "agy": {
+                "updated_at_epoch": self.now - 30,
+                "signed_in": True,
+                "account_subject": self.AGY_1_SUB,
+                "pools": {"gemini": {"weekly_remaining_pct": 80, "weekly_resets_at": self.fut_iso}},
+            },
+        })
+        os.environ.pop("HOST_TELEMETRY_FILE")  # env_patch restores it
+        with mock.patch.object(self.ug, "antigravity_fetch", return_value=None):
+            self.assertEqual(self.ug.antigravity_reading()["gemini-pro"]["pct"], 20.0)
+            with mock.patch.dict(self.ug.READERS, {"antigravity": lambda: None}):
+                self.assertIsNone(self.ug.antigravity_reading())
+                with mock.patch.dict(os.environ, {"HOST_TELEMETRY_FILE": str(self.local_tele)}):
+                    self.assertEqual(self.ug.antigravity_reading()["gemini-pro"]["pct"], 20.0)
+
     def test_fleet_health_check_triggers_probe_agy_only_when_secondary_stale_or_missing(self):
         # Set up fake ssh and fake hosts (bluedevil local + miniu remote) both having 2 saved AGY accounts,
         # but both currently active on AGY_1 only (AGY_2 missing).
@@ -678,6 +696,8 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
         }
         env.pop("HOST_TELEMETRY_FILE", None)
         env.pop("FLEET_HEALTH_TELEMETRY_PATH", None)
+        env.pop("FLEET_HEALTH_CONFIG", None)
+        env.pop("FLEET_PULL_CONFIG", None)
         proc = subprocess.run(
             ["bash", str(FLEET_HEALTH_PATH), "--tier", "fast", "--out-dir", str(out_dir)],
             capture_output=True, text=True, env=env, timeout=60,

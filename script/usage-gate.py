@@ -2801,9 +2801,7 @@ def _collect_fleet_agy_accounts(now, state=None, include_orca=True, include_loca
             info = _inspect_agy_quota_file(host_file, now, source_tag=f"peer:{name} ({host_file})")
             _ingest_agy_quota_source(entries, name, host_file, info, host_accounts, errors)
     if include_local_telemetry is None:
-        include_local_telemetry = (
-            READERS.get("antigravity") is antigravity_reading or bool(os.environ.get("HOST_TELEMETRY_FILE"))
-        )
+        include_local_telemetry = _reads_local_agy_telemetry()
     if include_local_telemetry:
         tele_path = os.environ.get("HOST_TELEMETRY_FILE") or HOST_TELEMETRY_FILE
         if os.path.isfile(tele_path):
@@ -3698,6 +3696,11 @@ def antigravity_telemetry_pools(path=None, now=None):
     return pools
 
 
+def _reads_local_agy_telemetry():
+    """False when the antigravity reader is replaced, unless HOST_TELEMETRY_FILE names a file to read."""
+    return READERS.get("antigravity") is antigravity_reading or bool(os.environ.get("HOST_TELEMETRY_FILE"))
+
+
 def antigravity_reading(fetch=None, host=None, now=None):
     """One reading per model pool, preferring per-host quota JSON for remote hosts, then local
     host-telemetry.json ahead of GetUserStatus. Banner-blocked pools are forced to exhausted until reset."""
@@ -3709,7 +3712,8 @@ def antigravity_reading(fetch=None, host=None, now=None):
             return data or None
         if status == "signed_out":
             return None
-    pools = (antigravity_telemetry_pools(now=now) if fetch is None else None) or antigravity_pools(fetch) or {}
+    use_telemetry = fetch is None and _reads_local_agy_telemetry()
+    pools = (antigravity_telemetry_pools(now=now) if use_telemetry else None) or antigravity_pools(fetch) or {}
     if not remote:
         pools = dict(pools)
         for pool, resets in read_banners(now).items():
