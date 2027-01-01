@@ -275,7 +275,10 @@ run_pr() {
   rm -f "$tmp/seen-prior-fails" "$tmp/seen-incr" "$tmp/compare-calls" "$tmp/run-err"
   local pr_head=${PR_HEAD:-$sha}
   # Capture stderr synchronously so callers reading $tmp/run-err or redirecting stderr never race an async tee (#2749).
-  FAKE="$tmp" FAKE_HEAD=${FAKE_HEAD:-${HEAD_NOW:-$pr_head}} PATH="$tmp:$PATH" \
+  # Isolate host OAuth credentials so ~/.claude/headless-oauth.env or an exported token never leaks into tests (#3447).
+  env -u CLAUDE_CODE_OAUTH_TOKEN \
+    CLAUDE_HEADLESS_OAUTH_ENV="$tmp/no-headless-oauth.env" \
+    FAKE="$tmp" FAKE_HEAD=${FAKE_HEAD:-${HEAD_NOW:-$pr_head}} PATH="$tmp:$PATH" \
     GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-fake/o}" \
     REVIEW_USAGE_GATE="$tmp/review-usage-gate" \
     AUTHOR_FAMILY="${AUTHOR_FAMILY:-claude}" \
