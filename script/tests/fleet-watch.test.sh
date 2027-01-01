@@ -47,7 +47,7 @@ class KilledStart(unittest.TestCase):
         self.addCleanup(gh.stop)
 
     def run_pass(self, state, now, start_worker, persist=lambda: None):
-        state.setdefault('issue_scan_backlog_sweep_at', now)
+        state['issue_scan_backlog_sweep_at'] = now  # the sweep is never due here (#3401 made it 600s)
         return watch.issue_scan_pass(
             CONFIG, state, now, [], list_issues=lambda _repo: [ROW], pr_fetch=lambda _repo: [],
             gate_check=lambda _cfg: True, admit_fn=lambda *_: {'admitted': True, 'occupied': 0},

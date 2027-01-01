@@ -31,7 +31,7 @@ def row(number, body=None, labels=('ready-for-agent',), **extra):
 def scan(issues, state=None, start=0, prs=(), gate=lambda _c: True, issue_state=None, pick_fn=None, lint=None, fits=True,
          config=None, now=NOW, workers=(), **kwargs):
     """One real _issue_scan_pass. `lint` None runs the real brief-lint.sh."""
-    state = {'issue_scan_backlog_sweep_at': 1} if state is None else state
+    state = {'issue_scan_backlog_sweep_at': now} if state is None else state
     starts = []
     if issue_state is not None:
         kwargs['issue_state'] = issue_state
