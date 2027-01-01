@@ -15990,6 +15990,25 @@ def _remote_fleet_hosts(config):
     return out
 
 
+def _hosts_for_verifier(config, hosts, pr_row, no_ui):
+    """The hosts whose fleet config lets this PR's verifier start there. worker-placement.py judge_host refuses a
+    pinned start on any other host, so a host left out here is never named with --on or --local-only (#3440)."""
+    placement = _sibling('worker_placement', 'worker-placement.py')
+    caps = {host.lower(): cap for host, cap in placement.host_caps_of(config).items()}
+    required = []
+    if pr_touches_ios(pr_row):
+        required.append(placement.ios_hosts(config) or set())
+    if pr_touches_android(pr_row):
+        required.append(placement.android_hosts(config) or set())
+    light = placement.light_only_hosts(config) if required else set()
+    browser = None if no_ui else placement.browser_hosts(config)
+    if browser is not None:
+        required.append(browser)
+    return [host for host in hosts
+            if caps.get(host.lower(), 1) > 0 and host.lower() not in light
+            and all(host.lower() in listed for listed in required)]
+
+
 def _candidate_headroom(picked, agent, model):
     if not isinstance(picked, dict):
         return None
@@ -16053,7 +16072,9 @@ def _local_pick_rules_out_remote_verifier(local_picked, avoid=None, avoid_provid
     return True
 
 
-def _remote_verifier_cache_key(remotes, role, avoid_family, avoid_provider, avoid, avoid_providers, pick_fn):
+def _remote_verifier_cache_key(
+    remotes, role, avoid_family, avoid_provider, avoid, avoid_providers, pick_fn, same_family=False,
+):
     avoid_norm = (avoid[0].lower(), avoid[1].lower()) if avoid and len(avoid) == 2 else None
     provs_norm = tuple(sorted(p.lower() for p in (avoid_providers or ()) if isinstance(p, str) and p))
     try:
@@ -16069,24 +16090,29 @@ def _remote_verifier_cache_key(remotes, role, avoid_family, avoid_provider, avoi
         avoid_norm,
         provs_norm,
         pick_key,
+        same_family,
     )
 
 
 def find_remote_agy_verifier(
     config, role, avoid_family, avoid_provider, no_ui, avoid, avoid_providers, pick_fn,
     local_picked=None, check_live_pauses=None, probe_budget_exceeded=None, remote_cache=None,
+    remotes=None, same_family=False,
 ):
     """Find a remote fleet host with verifier headroom (before same-family fallback).
 
+    remotes limits the hosts asked (default: every remote). same_family also takes a host's tagged
+    same-family-different-model pick, after every other pick (#3440).
     Returns (agent, model, tag, picked, remote_host) or None.
     """
-    remotes = _remote_fleet_hosts(config)
+    remotes = _remote_fleet_hosts(config) if remotes is None else remotes
     if not remotes:
         return None
     cache = remote_cache if remote_cache is not None else (_PASS.remote_verifier_cache if _PASS is not None else None)
     cache_key = None
     if cache is not None:
-        cache_key = _remote_verifier_cache_key(remotes, role, avoid_family, avoid_provider, avoid, avoid_providers, pick_fn)
+        cache_key = _remote_verifier_cache_key(
+            remotes, role, avoid_family, avoid_provider, avoid, avoid_providers, pick_fn, same_family)
         if cache_key in cache:
             cached = cache[cache_key]
             if cached is None:
@@ -16123,7 +16149,7 @@ def find_remote_agy_verifier(
         if not chosen:
             continue
         agent, model, tag = chosen
-        if tag == 'same-family-different-model' or agent in ('grok', 'cursor'):
+        if (tag == 'same-family-different-model' and not same_family) or agent in ('grok', 'cursor'):
             continue
         if agent == 'antigravity' and not agy_usable('antigravity', rhost, config):
             continue
@@ -16131,6 +16157,7 @@ def find_remote_agy_verifier(
         if hr is not None and hr <= 0:
             continue
         rank = (
+            1 if tag else 0,
             0 if agent == 'claude' else 1,
             0 if hr is not None else 1,
             -(hr if hr is not None else 0.0),
@@ -17273,7 +17300,8 @@ def _babysit_command_title(_config, _repo, pr_row, kind, *_a, standing_host=None
 
 
 @_guard_missing_kickoff(_babysit_command_title)
-def build_babysit_command(config, repo, pr_row, kind, agent, model, builder, verdict_tag='', standing_host=None, on_host=None):
+def build_babysit_command(config, repo, pr_row, kind, agent, model, builder, verdict_tag='', standing_host=None, on_host=None,
+                          local_only=False):
     startup, run_id, from_terminal, roots = babysit_settings(config)
     root = roots.get(repo)
     if not startup or not run_id or not from_terminal or not isinstance(root, str) or not root:
@@ -17307,6 +17335,8 @@ def build_babysit_command(config, repo, pr_row, kind, agent, model, builder, ver
     target_host = standing_host or on_host
     if target_host:
         command += ['--on', target_host]
+    elif local_only:
+        command.append('--local-only')
     branch = pr_row.get('headRefName') or ''
     if branch:
         command += ['--base-branch', pr_base_ref(root, branch)]
@@ -18462,6 +18492,7 @@ def babysit_pass(
     probe_budget = babysit_probe_budget(config)
     probe_elapsed = [0.0]
     remote_picks = {}
+    mapped_remotes = {}
 
     def probe_budget_exceeded():
         if probe_elapsed[0] >= probe_budget:
@@ -19115,20 +19146,45 @@ def babysit_pass(
             continue
         picked = cached_pick(role, avoid_fam, avoid_prov, no_ui=no_ui)
         chosen = choose_pick(picked, avoid=avoid, avoid_providers=avoid_providers)
-        if kind == 'verifier' and (not chosen or chosen[2] == 'same-family-different-model'):
-            remote_hit = find_remote_agy_verifier(
-                config, role, avoid_fam, avoid_prov, no_ui, avoid, avoid_providers, cached_pick,
-                local_picked=picked,
-                check_live_pauses=(pick is pick_role),
-                probe_budget_exceeded=probe_budget_exceeded,
-                remote_cache=remote_picks if _PASS is None else _PASS.remote_verifier_cache,
-            )
+        local_only = False
+        local_agy = kind == 'verifier' and bool(chosen) and chosen[0] == 'antigravity' and not chosen[2]
+        ask_remotes = kind == 'verifier' and (local_agy or not chosen or chosen[2] == 'same-family-different-model')
+        if ask_remotes and repo not in mapped_remotes:
+            mapped_remotes[repo] = [h for h in _remote_fleet_hosts(config) if _host_maps_repo(config, h, repo)]
+        if ask_remotes and mapped_remotes[repo]:
+            able_remotes = _hosts_for_verifier(config, mapped_remotes[repo], pr_row, no_ui)
+
+            def remote_verifier(same_family=False):
+                return find_remote_agy_verifier(
+                    config, role, avoid_fam, avoid_prov, no_ui, avoid, avoid_providers, cached_pick,
+                    local_picked=picked,
+                    check_live_pauses=(pick is pick_role),
+                    probe_budget_exceeded=probe_budget_exceeded,
+                    remote_cache=remote_picks if _PASS is None else _PASS.remote_verifier_cache,
+                    remotes=able_remotes,
+                    same_family=same_family,
+                )
+            remote_hit = remote_verifier()
+            if remote_hit is None and probe_budget_exceeded():
+                log_bits.append('babysit_probe_budget=%s' % number)
+            if remote_hit is None and local_agy:
+                # The pick read this host's Antigravity quota, so an unpinned start could land on a host with none (#3440).
+                this_host = _host_start_key('', config)
+                if _hosts_for_verifier(config, [this_host], pr_row, no_ui) \
+                        and _agy_signin().usable('antigravity', this_host, config):
+                    local_only = True
+                    log_bits.append('agy_local_only=%s' % number)
+                else:
+                    remote_hit = remote_verifier(same_family=True)
+                    if remote_hit is None:
+                        lines.append(_babysit_line(repo, number, head, 'skip', 'no-verifier-host'))
+                        log_bits.append('verifier_host_fail=%s' % number)
+                        count_refused('usage_gate')
+                        continue
             if remote_hit is not None:
                 _ra, _rm, _rt, picked, remote_host = remote_hit
                 chosen = (_ra, _rm, _rt)
                 log_bits.append('remote_agy_host=%s:%s' % (number, remote_host))
-            elif probe_budget_exceeded():
-                log_bits.append('babysit_probe_budget=%s' % number)
         if not chosen:
             why = pick_failure_reason(picked, avoid)
             lines.append(_babysit_line(repo, number, head, 'skip', 'no-pick'))
@@ -19164,7 +19220,7 @@ def babysit_pass(
                 continue
         headroom = _pick_headroom(picked)
         if kind == 'verifier' and standing_cfg['enabled'] and agent == 'antigravity' \
-                and not remote_host and (repo, number) not in standing_failed:
+                and (local_agy or not remote_host) and (repo, number) not in standing_failed:
             flush_verifier_wave()
             routed = standing_route(
                 config, state, workers, repo, pr_row, builder, tag, open_prs, standing_io, start_worker,
@@ -19190,7 +19246,8 @@ def babysit_pass(
             log_bits.append('max_workers=%s' % number)
             count_refused(MAX_WORKERS_REASON)
             continue
-        command = build_babysit_command(config, repo, pr_row, kind, agent, model, builder, tag, on_host=remote_host)
+        command = build_babysit_command(config, repo, pr_row, kind, agent, model, builder, tag, on_host=remote_host,
+                                       local_only=local_only)
         if command is None:
             lines.append(_babysit_line(repo, number, head, 'skip', 'no-root'))
             continue
