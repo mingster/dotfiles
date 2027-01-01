@@ -3,10 +3,12 @@ The rest of the tick is tested in elon-tick.test.sh."""
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -245,6 +247,206 @@ class CleanupCheck(unittest.TestCase):
         self.orca.down.add(('orchestration worker-list', 'coordinator'))
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(tick.main(['--run', 'run_t', '--sweep-plan']), 1)
+
+
+FAKE_CLI_SCRIPT = r"""#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+cfg = json.loads(open(os.environ['FAKE_ORCA_CFG'], encoding='utf-8').read())
+flags = {args[i]: args[i + 1] for i in range(len(args) - 1) if args[i].startswith('--')}
+host = flags.get('--on') or flags.get('--environment') or 'coordinator'
+verb = ' '.join(args[:2])
+
+
+def emit_err(spec):
+    if spec.get('stdout'):
+        sys.stdout.write(spec['stdout'])
+    if spec.get('stderr'):
+        sys.stderr.write(spec['stderr'])
+    sys.exit(spec.get('rc', 1))
+
+
+for key in (f'{verb}|{host}|{flags.get("--run", "")}', f'{verb}|{host}'):
+    if key in cfg.get('errors', {}):
+        emit_err(cfg['errors'][key])
+
+if verb == 'environment list':
+    out = {'environments': [{'name': e} for e in cfg.get('envs', [])]}
+elif verb == 'orchestration run-list':
+    runs = cfg.get('runs', {}).get(host, {})
+    out = {'runs': [{'id': r, 'coordinator_handle': c} for r, c in runs.items()]}
+elif verb == 'orchestration worker-list':
+    rows = cfg.get('workers', {}).get(f'{flags.get("--run", "")}|{host}', [])
+    want_state = flags.get('--terminal-state')
+    rows = [r for r in rows if want_state in (None, r['terminalState'])]
+    if '--full' in args:
+        out = {'workers': [{
+            'dispatchId': r['dispatchId'],
+            'workerState': r['state'],
+            'dispatchStatus': r['state'],
+            'resource': {'ownershipState': 'owned', 'retainedReason': 'default', 'terminalHandle': r['terminal']},
+            'projection': {'stage': {'activity': 'unknown'}},
+        } for r in rows]}
+    else:
+        out = {'workers': rows}
+elif verb == 'repo list':
+    out = {'repos': cfg.get('repos', {}).get(host, [])}
+elif verb == 'worktree ps':
+    out = {'worktrees': cfg.get('spaces', {}).get(host, []), 'truncated': False}
+elif verb == 'terminal list':
+    out = {'terminals': [], 'truncated': False}
+else:
+    sys.stderr.write(f'unexpected verb: {verb}\n')
+    sys.exit(9)
+
+print(json.dumps({'ok': True, 'result': out}))
+"""
+
+
+class PairedHostRunNotFound(unittest.TestCase):
+    """End-to-end subprocess checks for paired-host run_not_found handling (#3461)."""
+
+    def _run(self, errors):
+        cfg = {
+            'envs': ['blue'],
+            'runs': {
+                'coordinator': {'run_t': 'term_coord', 'run_old_coord': 'term_coord_old'},
+                'blue': {'run_blue': 'term_coord_blue'},
+            },
+            'workers': {
+                'run_t|coordinator': [{
+                    'dispatchId': 'ctx_here', 'taskId': 't_here', 'state': 'succeeded', 'outcome': 'succeeded',
+                    'liveness': 'exited', 'terminal': 'term_here', 'terminalState': 'retained',
+                    'workspace': 'repo::/w/here',
+                }],
+                'run_t|blue': [{
+                    'dispatchId': 'ctx_far', 'taskId': 't_far', 'state': 'succeeded', 'outcome': 'succeeded',
+                    'liveness': 'exited', 'terminal': 'term_far', 'terminalState': 'retained',
+                    'workspace': 'repo::/w/far',
+                }],
+                'run_old_coord|coordinator': [],
+                'run_blue|blue': [],
+            },
+            'repos': {
+                'coordinator': [],
+                'blue': [{'id': 'f_far', 'path': '/tmp/muggle-far', 'kind': 'folder'}],
+            },
+            'spaces': {
+                'coordinator': [],
+                'blue': [{
+                    'repoId': 'f_far', 'path': '/tmp/muggle-far', 'status': 'inactive',
+                    'liveTerminalCount': 0, 'unverifiableTerminalCount': 0, 'hasAttachedPty': False,
+                }],
+            },
+            'errors': errors,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Path(tmp) / 'fake-orca.py'
+            cli.write_text(FAKE_CLI_SCRIPT, encoding='utf-8')
+            cli.chmod(0o755)
+            cfg_path = Path(tmp) / 'cfg.json'
+            cfg_path.write_text(json.dumps(cfg), encoding='utf-8')
+            env = {
+                'ORCA_CLI_COMMAND': f'{shlex.quote(sys.executable)} {shlex.quote(str(cli))}',
+                'FAKE_ORCA_CFG': str(cfg_path),
+                'ORCA_TERMINAL_HANDLE': 'term_me',
+            }
+            with patch.dict('os.environ', env):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = tick.main(['--run', 'run_t', '--sweep-plan'])
+                rows = tick.workers('run_t')
+                plan = tick.cleanup_plan('run_t', rows)
+                lines = tick.check_cleanup({
+                    'cleanup': plan, 'workers': rows, 'tasks': {},
+                    'repos': {'o/proj': {'prs': (), 'issues': []}},
+                })
+        return rc, buf.getvalue().splitlines(), lines
+
+    def test_inherited_coordinator_run_not_found_still_sweeps_paired_host(self):
+        not_found = {
+            'rc': 1,
+            'stdout': json.dumps({'ok': False, 'error': {'code': 'run_not_found', 'message': 'Run run_old_coord was not found.'}}) + '\n',
+            'stderr': 'error: run_not_found: Run run_old_coord was not found.\n',
+        }
+        rc, plan_lines, check_lines = self._run({'orchestration worker-list|blue|run_old_coord': not_found})
+        self.assertEqual(rc, 0)
+        self.assertIn('release\tblue\tctx_far', plan_lines)
+        self.assertIn('hide\tblue\tf_far\t/tmp/muggle-far', plan_lines)
+        self.assertFalse(any(line.startswith('unread\tblue\t') for line in plan_lines), plan_lines)
+        joined = '\n'.join(check_lines)
+        self.assertNotIn('NOT CHECKED', joined)
+        self.assertIn(RELEASE + 'ctx_far --environment blue', joined)
+        self.assertIn('orca repo hide --repo f_far --environment blue', joined)
+
+    def test_inherited_run_not_found_stderr_only_and_ok_false_exit_zero(self):
+        cases = (
+            ('stderr_only', {'rc': 1, 'stdout': '', 'stderr': 'error: run_not_found: Run run_old_coord was not found.\n'}),
+            ('ok_false_exit_0', {
+                'rc': 0,
+                'stdout': json.dumps({'ok': False, 'error': {'code': 'run_not_found', 'message': 'Run run_old_coord was not found.'}}) + '\n',
+                'stderr': '',
+            }),
+        )
+        for label, err in cases:
+            with self.subTest(label=label):
+                rc, plan_lines, check_lines = self._run({'orchestration worker-list|blue|run_old_coord': err})
+                self.assertEqual(rc, 0)
+                self.assertIn('release\tblue\tctx_far', plan_lines)
+                self.assertFalse(any(line.startswith('unread\tblue\t') for line in plan_lines), plan_lines)
+                self.assertFalse(any('NOT CHECKED' in line for line in check_lines), check_lines)
+
+    def test_local_run_not_found_on_paired_host_fails_closed(self):
+        not_found = {
+            'rc': 1,
+            'stdout': json.dumps({'ok': False, 'error': {'code': 'run_not_found', 'message': 'Run run_blue was not found.'}}) + '\n',
+            'stderr': 'error: run_not_found: Run run_blue was not found.\n',
+        }
+        rc, plan_lines, check_lines = self._run({'orchestration worker-list|blue|run_blue': not_found})
+        self.assertEqual(rc, 0)
+        self.assertTrue(any(line.startswith('unread\tblue\t') for line in plan_lines), plan_lines)
+        self.assertNotIn('release\tblue\tctx_far', plan_lines)
+        self.assertNotIn('hide\tblue\tf_far\t/tmp/muggle-far', plan_lines)
+        self.assertIn('release\tcoordinator\tctx_here', plan_lines)
+        joined = '\n'.join(check_lines)
+        self.assertIn('NOT CHECKED: host blue', joined)
+        self.assertNotIn('ctx_far', joined)
+        self.assertNotIn('f_far', joined)
+        self.assertIn('ctx_here', joined)
+
+    def test_real_rpc_errors_on_paired_host_fail_closed(self):
+        cases = (
+            ('rpc_error_mentioning_run_not_found', 'orchestration worker-list|blue|run_old_coord', {
+                'rc': 1,
+                'stdout': json.dumps({'ok': False, 'error': {'code': 'environment_unreachable', 'message': 'run_not_found'}}) + '\n',
+                'stderr': 'error: environment_unreachable: run_not_found\n',
+            }),
+            ('permission_denied_stderr', 'orchestration worker-list|blue|run_old_coord', {
+                'rc': 1, 'stdout': '', 'stderr': 'error: permission_denied: access refused\n',
+            }),
+            ('timeout_plain_stderr', 'orchestration worker-list|blue|run_old_coord', {
+                'rc': 1, 'stdout': '', 'stderr': 'RPC timeout waiting for host blue\n',
+            }),
+            ('run_list_failed', 'orchestration run-list|blue', {
+                'rc': 1, 'stdout': '', 'stderr': 'error: environment_unreachable: host offline\n',
+            }),
+        )
+        for label, key, err in cases:
+            with self.subTest(label=label):
+                rc, plan_lines, check_lines = self._run({key: err})
+                self.assertEqual(rc, 0)
+                self.assertTrue(any(line.startswith('unread\tblue\t') for line in plan_lines), plan_lines)
+                self.assertNotIn('release\tblue\tctx_far', plan_lines)
+                self.assertNotIn('hide\tblue\tf_far\t/tmp/muggle-far', plan_lines)
+                self.assertIn('release\tcoordinator\tctx_here', plan_lines)
+                joined = '\n'.join(check_lines)
+                self.assertIn('NOT CHECKED: host blue', joined)
+                self.assertNotIn('ctx_far', joined)
+                self.assertNotIn('f_far', joined)
+                self.assertIn('ctx_here', joined)
 
 
 def _issue(number, *labels):

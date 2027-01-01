@@ -34,11 +34,22 @@ case "$1 $2" in
   "repo list") echo '{"ok":true,"result":{"repos":[]}}' ;;
   "orchestration task-list")
     if [[ " $* " == *" --full "* ]]; then cat "$FX/tasks-full.json"; else cat "$FX/tasks.json"; fi ;;
-  "orchestration worker-list")
+  "orchestration run-list")
     host=local
+    [[ " $* " =~ \ --environment\ ([^ ]+) ]] && host=${BASH_REMATCH[1]}
+    [[ -e "$FX/runs-$host.fail" ]] && exit 1
+    if [[ -e "$FX/runs-$host.json" ]]; then cat "$FX/runs-$host.json"; else echo '{"ok":true,"result":{"runs":[]}}'; fi ;;
+  "terminal list")
+    echo '{"ok":true,"result":{"terminals":[],"truncated":false}}' ;;
+  "orchestration worker-list")
+    host=local run='' state=''
     [[ " $* " =~ \ --on\ ([^ ]+) ]] && host=${BASH_REMATCH[1]}
+    [[ " $* " =~ \ --environment\ ([^ ]+) ]] && host=${BASH_REMATCH[1]}
+    [[ " $* " =~ \ --run\ ([^ ]+) ]] && run=${BASH_REMATCH[1]}
     [[ " $* " =~ \ --terminal-state\ ([^ ]+) ]] && state=${BASH_REMATCH[1]}
+    if [[ -n "$run" && -x "$FX/worker-list-$host-$run.sh" ]]; then exec "$FX/worker-list-$host-$run.sh"; fi
     f="$FX/workers-$host-$state.json"
+    [[ " $* " == *" --full "* && -e "$FX/workers-$host-$state-full.json" ]] && f="$FX/workers-$host-$state-full.json"
     [[ " $* " =~ \ --cursor\ ([^ ]+) ]] && f="$FX/workers-$host-$state-${BASH_REMATCH[1]}.json"
     [[ -e "$FX/workers-$host.fail" ]] && exit 1
     if [[ -e "$f" ]]; then cat "$f"; else echo '{"ok":true,"result":{"workers":[]}}'; fi ;;
@@ -783,6 +794,48 @@ cp "$root/templates/agent-team/docs/agents/team-facts.md" "$fake_tpl/docs/agents
 cp "$root/templates/agent-team/docs/agents/deploy-facts.md" "$fake_tpl/docs/agents/deploy-facts.md"
 grep -vFx '* `team {{PROJECT_NAME}}`.' "$root/templates/agent-team/docs/agents/team-facts.md" > "$fake_tpl/docs/agents/team-facts.md"
 ! check_parser_locked_lines "$fake_tpl" >/dev/null 2>&1 || fail 'failure path: missing team shortcut line must fail'
+tests=$((tests + 1))
+
+# Paired-host sweep with coordinator-only run_not_found vs real RPC failure (#3461).
+paired_cleanup_fixture() {
+  reset
+  echo '{"ok":true,"result":{"environments":[{"id":"e1","name":"h1"}]}}' > "$FX/envs.json"
+  echo '{"ok":true,"result":{"runs":[{"id":"run_t","coordinator_handle":"term_coord"},{"id":"run_old_coord","coordinator_handle":"term_coord_old"}]}}' > "$FX/runs-local.json"
+  echo '{"ok":true,"result":{"runs":[{"id":"run_h1","coordinator_handle":"term_coord_h1"}]}}' > "$FX/runs-h1.json"
+  echo '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_far","taskId":"t_far","state":"succeeded","outcome":"succeeded","liveness":"exited","terminal":"term_far","terminalState":"retained","workspace":"repo::/w/far"}]}}' \
+    > "$FX/workers-h1-retained.json"
+  echo '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_far","workerState":"succeeded","dispatchStatus":"succeeded","resource":{"ownershipState":"owned","retainedReason":"default","terminalHandle":"term_far"},"projection":{"stage":{"activity":"unknown"}}}]}}' \
+    > "$FX/workers-h1-retained-full.json"
+}
+
+paired_cleanup_fixture
+cat > "$FX/worker-list-h1-run_old_coord.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '{"ok":false,"error":{"code":"run_not_found","message":"Run run_old_coord was not found."}}\n'
+printf 'error: run_not_found: Run run_old_coord was not found.\n' >&2
+exit 1
+EOF
+chmod +x "$FX/worker-list-h1-run_old_coord.sh"
+expect 'cleanup ignores coordinator-only run_not_found on paired host' '[cleanup] finished worker ctx_far on h1 still holds its terminal'
+[[ $out != *'NOT CHECKED'* ]] || fail 'cleanup coordinator-only run_not_found must not print NOT CHECKED'
+sweep_out=$(PATH="$work/bin:$PATH" python3 "$root/script/elon-tick.py" --run run_t --sweep-plan)
+[[ $sweep_out == *'release'$'\t''h1'$'\t''ctx_far'* ]] || fail "sweep-plan missing release for h1: $sweep_out"
+[[ $sweep_out != *'unread'$'\t''h1'* ]] || fail "sweep-plan marked h1 unread on coordinator-only run_not_found: $sweep_out"
+tests=$((tests + 1))
+
+paired_cleanup_fixture
+cat > "$FX/worker-list-h1-run_old_coord.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '{"ok":false,"error":{"code":"environment_unreachable","message":"connection refused"}}\n'
+printf 'error: environment_unreachable: connection refused\n' >&2
+exit 1
+EOF
+chmod +x "$FX/worker-list-h1-run_old_coord.sh"
+expect 'cleanup fails closed on paired host RPC error' '[cleanup] NOT CHECKED: host h1'
+[[ $out != *'ctx_far'* ]] || fail 'cleanup RPC failure must not release paired host worker'
+sweep_out=$(PATH="$work/bin:$PATH" python3 "$root/script/elon-tick.py" --run run_t --sweep-plan)
+[[ $sweep_out == *'unread'$'\t''h1'$'\t'* ]] || fail "sweep-plan missing unread for h1 RPC failure: $sweep_out"
+[[ $sweep_out != *'release'$'\t''h1'$'\t''ctx_far'* ]] || fail "sweep-plan released h1 worker despite RPC failure: $sweep_out"
 tests=$((tests + 1))
 
 echo "elon-tick: $tests tests passed"
