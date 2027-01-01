@@ -14523,20 +14523,36 @@ def build_pileup_issue_lookups(issues_by_repo=None, *, allow_live_fetch=False, f
 _ACTIVE_OVERDUE_STAGES = frozenset(('verifying', 'reworking'))
 
 
-def _rework_worker_excluded_role(worker):
-    """True when worker is a verifier or secops reviewer rather than a builder or architect-pm."""
+def _worker_is_rework_role(worker):
+    """True when worker is a builder or architect-pm (excludes verifier, secops, release-manager, ux-uat)."""
     if _worker_is_verifier(worker):
-        return True
-    excluded = _NON_BUILDER_ROLES - {'architect-pm'}
+        return False
+    allowed = _BUILDER_ROLES | {'architect-pm'}
     proj = worker.get('projection') or {}
     role = str((proj.get('role') if isinstance(proj, dict) else '') or worker.get('role') or '').strip().lower()
-    if role in excluded:
-        return True
+    if role and role != 'worker':
+        return role in allowed
     for key in ('_task_title', 'title'):
         match = _NEW_TITLE_RE.match(str(worker.get(key) or '').strip())
-        if match and match.group(2).lower() in excluded:
+        if match:
+            return match.group(2).lower() in allowed
+    name = str(worker.get('name') or '').strip().lower()
+    return name.startswith(('issue-', 'rework-', 'fix-', 'fail-pm-', 'rework #', 'fix #'))
+
+
+def _worker_matches_closing_issue(worker, closing_issues):
+    """True when worker's own title or issue branch/worktree names one of closing_issues (never Refs/Issues text)."""
+    name = str(worker.get('name') or '').strip().lower()
+    if not name.startswith(('rework-', 'fix-', 'fail-pm-', 'verify-', 'secops-')):
+        for key in ('_task_title', 'title'):
+            match = _NEW_TITLE_RE.match(str(worker.get(key) or '').strip())
+            if match and int(match.group(1)) in closing_issues:
+                return True
+    for path in (worker_branch_name(worker), worker_checkout_path(worker), worker.get('_host_workspace')):
+        match = _BRANCH_ISSUE_RE.search(str(path or '').rstrip('/'))
+        if match and int(match.group(1)) in closing_issues:
             return True
-    return str(worker.get('name') or '').strip().lower().startswith('verify-')
+    return False
 
 
 def _live_rework_worker_for_pr(repo, pr_norm, workers):
@@ -14557,24 +14573,17 @@ def _live_rework_worker_for_pr(repo, pr_norm, workers):
         }
         if number is not None else set()
     )
-
-    def _is_active(worker):
-        if not isinstance(worker, dict) or not worker_row_is_live(worker):
-            return False
-        if worker_terminal_released(worker) or worker_freed_by_terminal_exit(worker):
-            return False
-        if worker_settled_kind(worker) or worker_inventory_status(worker) in _FINISHED_WORKER_STATES:
-            return False
-        if _rework_worker_excluded_role(worker):
-            return False
-        w_repo = worker.get('_repo')
-        return not (repo_l and w_repo and str(w_repo).lower() != repo_l)
-
-    builder = live_builder_for_pr(workers, pr_norm)
-    if builder is not None and _is_active(builder):
-        return True
     for worker in workers:
-        if not _is_active(worker):
+        if not isinstance(worker, dict) or not worker_row_is_live(worker):
+            continue
+        if worker_terminal_released(worker) or worker_freed_by_terminal_exit(worker):
+            continue
+        if worker_settled_kind(worker) or worker_inventory_status(worker) in _FINISHED_WORKER_STATES:
+            continue
+        if not _worker_is_rework_role(worker):
+            continue
+        w_repo = worker.get('_repo')
+        if repo_l and w_repo and str(w_repo).lower() != repo_l:
             continue
         if number is not None and worker_pr_number(worker) == number:
             return True
@@ -14584,13 +14593,7 @@ def _live_rework_worker_for_pr(repo, pr_norm, workers):
         if any(str(worker.get(k) or (proj.get(k) if isinstance(proj, dict) else '') or '') in names
                for k in ('name', 'title', '_task_title')):
             return True
-        if not closing_issues:
-            continue
-        for key in ('_task_title', 'title'):
-            match = _NEW_TITLE_RE.match(str(worker.get(key) or '').strip())
-            if match and int(match.group(1)) in closing_issues:
-                return True
-        if any(_live_row_names_issue(worker, issue_num) for issue_num in closing_issues):
+        if closing_issues and _worker_matches_closing_issue(worker, closing_issues):
             return True
     return False
 

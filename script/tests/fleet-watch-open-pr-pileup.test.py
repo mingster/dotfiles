@@ -374,6 +374,9 @@ class OpenPrPileupBuilderPauseTests(unittest.TestCase):
             ('completed', [_rework_worker(72, state='completed')]),
             ('exited', [_rework_worker(72, liveness='exited')]),
             ('verifier_only', [_verifier_worker(72)]),
+            ('secops_only', [_rework_worker(72, role='secops-finops', title='#72|secops-finops', name='secops-72')]),
+            ('release_manager', [_rework_worker(72, role='release-manager', title='#72|release-manager', name='rel-72')]),
+            ('ux_uat', [_rework_worker(72, role='ux-uat', title='#72|ux-uat', name='uat-72')]),
             ('other_repo', [_rework_worker(72, repo='other/repo')]),
         ):
             with self.subTest(case=label):
@@ -393,6 +396,32 @@ class OpenPrPileupBuilderPauseTests(unittest.TestCase):
         )
         self.assertEqual(pileup_unrelated['items'][0]['stage'], 'needs-rework')
         self.assertTrue(pileup_unrelated['pause_builders'])
+        # A builder on another issue whose brief mentions #3478 on Refs/Issues lines must not match a PR closing #3478.
+        pr_refs_target = _verdict_fail_pr(99, age_min=25)
+        pr_refs_target['body'] = 'Closes #3478\nBuilder: agent=claude model=opus\n## Verification\nexit 0\n'
+        refs_worker = {
+            'dispatchId': 'ctx_other_3507',
+            '_task_title': '#3507|fullstack-dev',
+            '_task_spec': 'Refs: #3459, #3478\nIssues: #3478\n',
+            'name': 'issue-3507',
+            'state': 'running',
+            'liveness': 'live',
+            'terminalState': 'active',
+        }
+        pileup_refs = fw.evaluate_open_pr_pileup(
+            {REPO: [pr_refs_target]}, {}, NOW, workers=[refs_worker], owner_check=lambda _pr, **_kw: None,
+        )
+        self.assertEqual(pileup_refs['items'][0]['stage'], 'needs-rework')
+        self.assertTrue(pileup_refs['pause_builders'])
+        # A rework worker for PR #500 does not match PR #96 merely because PR #96 closes #500.
+        pr_closes_500 = _verdict_fail_pr(96, age_min=25)
+        pr_closes_500['body'] = 'Closes #500\nBuilder: agent=claude model=opus\n## Verification\nexit 0\n'
+        rework_500 = _rework_worker(500, role='fullstack-dev', title='#500|fullstack-dev', name='rework-500', pr_field=False)
+        pileup_rw500 = fw.evaluate_open_pr_pileup(
+            {REPO: [pr_closes_500]}, {}, NOW, workers=[rework_500], owner_check=lambda _pr, **_kw: None,
+        )
+        self.assertEqual(pileup_rw500['items'][0]['stage'], 'needs-rework')
+        self.assertTrue(pileup_rw500['pause_builders'])
         _n, bits, started = self._run_scan([pr_fail], [_ready_issue(302, priority='P1')], workers=[])
         self.assertIn('pr_drain_backpressure=open_pr_pileup:1:1', bits)
         self.assertIn('issue_start_pr_drain=302', bits)
@@ -473,6 +502,20 @@ class OpenPrPileupBuilderPauseTests(unittest.TestCase):
         )
         self.assertEqual(pileup_linked['items'][0]['stage'], 'reworking')
         self.assertFalse(pileup_linked['pause_builders'])
+
+        branch_worker = {
+            'dispatchId': 'ctx_b500',
+            'name': 'issue-500',
+            'branch': 'mingster/b500',
+            'state': 'running',
+            'liveness': 'live',
+            'terminalState': 'active',
+        }
+        pileup_branch = fw.evaluate_open_pr_pileup(
+            {REPO: [pr_fail_linked]}, {}, NOW, workers=[branch_worker], owner_check=lambda _pr, **_kw: None,
+        )
+        self.assertEqual(pileup_branch['items'][0]['stage'], 'reworking')
+        self.assertFalse(pileup_branch['pause_builders'])
 
 
 class OpenPrInflightWipCapTests(unittest.TestCase):
