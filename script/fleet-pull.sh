@@ -82,27 +82,125 @@ has_cleanable_untracked() {
   return 1
 }
 
-# Fresh lsof check per dirty checkout: 0 = held open, 1 = free, 2 = lsof missing or failed (fail closed).
+proc_error_skippable() {
+  local err_file=$1 mode=$2 line seen=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      *': No such file or directory'|*': No such process') seen=1 ;;
+      *': Permission denied') [ "$mode" = own-uid ] || return 1; seen=1 ;;
+      *) return 1 ;;
+    esac
+  done < "$err_file"
+  [ "$seen" -eq 1 ]
+}
+
+# Linux /proc fallback for checkout_held_open: 0 = held open, 1 = free, 2 = scan failed (fail closed).
+scan_proc_open_files() {
+  local real_d=$1 lock_path=$2 proc_root=$3 err_file=$4 links_file=$5
+  local current_uid owner_uid pid pid_num link dest seen_pid=0
+  local readlink_flags=(--) stat_flags=() pids=()
+  [ -n "$proc_root" ] || return 2
+  case "$proc_root" in /) ;; *) proc_root=${proc_root%/} ;; esac
+  [ -d "$proc_root" ] && [ -r "$proc_root" ] && [ -x "$proc_root" ] || return 2
+  current_uid=$(id -u 2> "$err_file") || return 2
+  case "$current_uid" in ''|*[!0-9]*) return 2 ;; esac
+  [ ! -s "$err_file" ] || return 2
+  if readlink --help >/dev/null 2>&1; then readlink_flags=(-v --); fi
+  if LC_ALL=C stat -c %u -- "$proc_root" >/dev/null 2>&1; then
+    stat_flags=(-c %u --)
+  elif LC_ALL=C stat -f %u "$proc_root" >/dev/null 2>&1; then
+    stat_flags=(-f %u)
+  else
+    return 2
+  fi
+  pids=("$proc_root"/[0-9]*)
+  [ "${#pids[@]}" -gt 0 ] && [ "${pids[0]}" != "$proc_root/[0-9]*" ] || return 2
+  for pid in "${pids[@]}"; do
+    pid_num=${pid##*/}
+    case "$pid_num" in ''|*[!0-9]*) continue ;; esac
+    seen_pid=1
+    if [ "$pid_num" = "$$" ] || { [ -n "$parent_pid" ] && [ "$parent_pid" != 0 ] && [ "$pid_num" = "$parent_pid" ]; }; then
+      continue
+    fi
+    if ! owner_uid=$(LC_ALL=C stat "${stat_flags[@]}" "$pid" 2> "$err_file"); then
+      proc_error_skippable "$err_file" vanished && continue
+      return 2
+    fi
+    case "$owner_uid" in ''|*[!0-9]*) return 2 ;; esac
+    [ ! -s "$err_file" ] || return 2
+    [ "$owner_uid" = "$current_uid" ] || continue
+    printf '%s\0' "$pid/cwd" "$pid/root" > "$links_file"
+    if ! LC_ALL=C find "$pid/fd" -mindepth 1 -maxdepth 1 -print0 >> "$links_file" 2> "$err_file" \
+      || [ -s "$err_file" ]; then
+      proc_error_skippable "$err_file" own-uid && continue
+      return 2
+    fi
+    while IFS= read -r -d '' link; do
+      if ! dest=$(LC_ALL=C readlink "${readlink_flags[@]}" "$link" 2> "$err_file") \
+        || [ -s "$err_file" ]; then
+        if proc_error_skippable "$err_file" own-uid; then
+          [ -d "$pid" ] || continue 2
+          continue
+        fi
+        return 2
+      fi
+      [ -n "$dest" ] || return 2
+      if [ "$dest" = "$lock_path" ]; then
+        continue
+      fi
+      case "$dest" in
+        "$real_d"|"$real_d (deleted)"|"${real_d%/}"/*) return 0 ;;
+      esac
+    done < "$links_file"
+  done
+  [ "$seen_pid" -gt 0 ] || return 2
+  return 1
+}
+
+checkout_held_err=""
+# Fresh open-file check per dirty checkout: 0 = held open, 1 = free, 2 = check unavailable or failed (fail closed).
+# Tries lsof first; falls back to /proc on Linux (or when FLEET_PULL_PROC_ROOT is set).
 checkout_held_open() {
-  local d=$1 real_d lsof_cmd lsof_path out lock_path
-  real_d=$(cd "$d" 2>/dev/null && pwd -P) || return 2
+  local d=$1 real_d lsof_cmd lsof_path out lock_path proc_root proc_tmp proc_rc
+  checkout_held_err=""
+  real_d=$(cd "$d" 2>/dev/null && pwd -P) || { checkout_held_err="cannot resolve checkout path"; return 2; }
+  lock_path="$real_d/.git/fleet-pull.lock"
   lsof_cmd=${FLEET_PULL_LSOF:-lsof}
   lsof_path=$(command -v "$lsof_cmd" 2>/dev/null || true)
-  [ -n "$lsof_path" ] || return 2
-  out=$(cd / && "$lsof_path" -w -nP -Fn 2>/dev/null) || return 2
-  [ -n "$out" ] || return 2
-  lock_path="$real_d/.git/fleet-pull.lock"
-  printf '%s\n' "$out" | awk -v dir="$real_d" -v lock="$lock_path" -v self="$$" -v parent="$parent_pid" '
-    BEGIN { found = 0; pid = ""; dslash = (dir == "/" ? "/" : dir "/") }
-    /^p/ { pid = substr($0, 2); next }
-    /^n/ {
-      if (pid == "" || pid == self || (parent != "" && parent != "0" && pid == parent)) next
-      path = substr($0, 2)
-      if (path == lock) next
-      if (path == dir || index(path, dslash) == 1) { found = 1; exit 0 }
-    }
-    END { exit(found ? 0 : 1) }
-  '
+  if [ -n "$lsof_path" ] && out=$(cd / && "$lsof_path" -w -nP -Fn 2>/dev/null) && [ -n "$out" ]; then
+    printf '%s\n' "$out" | awk -v dir="$real_d" -v lock="$lock_path" -v self="$$" -v parent="$parent_pid" '
+      BEGIN { found = 0; pid = ""; dslash = (dir == "/" ? "/" : dir "/") }
+      /^p/ { pid = substr($0, 2); next }
+      /^n/ {
+        if (pid == "" || pid == self || (parent != "" && parent != "0" && pid == parent)) next
+        path = substr($0, 2)
+        if (path == lock) next
+        if (path == dir || index(path, dslash) == 1) { found = 1; exit 0 }
+      }
+      END { exit(found ? 0 : 1) }
+    '
+    return $?
+  fi
+  if [ -n "${FLEET_PULL_PROC_ROOT+x}" ]; then
+    proc_root=$FLEET_PULL_PROC_ROOT
+  else
+    case "${OSTYPE:-}" in
+      linux*) proc_root=/proc ;;
+      *)
+        checkout_held_err="lsof unavailable or failed"
+        return 2
+        ;;
+    esac
+  fi
+  proc_tmp=$(mktemp -d 2>/dev/null) || { checkout_held_err="lsof unavailable or failed; /proc scan failed"; return 2; }
+  proc_rc=0
+  scan_proc_open_files "$real_d" "$lock_path" "$proc_root" "$proc_tmp/err" "$proc_tmp/links" || proc_rc=$?
+  rm -rf "$proc_tmp"
+  if [ "$proc_rc" -eq 0 ] || [ "$proc_rc" -eq 1 ]; then
+    return "$proc_rc"
+  fi
+  checkout_held_err="lsof unavailable or failed; /proc scan failed"
+  return 2
 }
 
 # Rescue tracked diffs (HEAD and cached) + pre-reset untracked non-ignored files (set A),
@@ -450,7 +548,7 @@ for raw in "$@"; do
         rc=1
         continue
       elif [ "$held_rc" -ne 1 ]; then
-        echo "fail $host_label $raw (open-file check failed: lsof unavailable or failed)"
+        echo "fail $host_label $raw (open-file check failed: ${checkout_held_err:-lsof unavailable or failed})"
         rc=1
         continue
       fi
@@ -526,7 +624,7 @@ for raw in "$@"; do
       rc=1
       continue
     elif [ "$held_rc" -ne 1 ]; then
-      echo "fail $host_label $raw (open-file check failed: lsof unavailable or failed)"
+      echo "fail $host_label $raw (open-file check failed: ${checkout_held_err:-lsof unavailable or failed})"
       rc=1
       continue
     fi

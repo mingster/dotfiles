@@ -1,0 +1,1 @@
+* fleet-pull: fall back to scanning `/proc` for open files on Linux (or `FLEET_PULL_PROC_ROOT` in tests) when `lsof` is missing or fails, keeping self, parent, and `.git/fleet-pull.lock` exclusions and failing closed naming both checks when both fail (#3472).
