@@ -1874,11 +1874,175 @@ weekly_mark_launch() {
   if [ -f "$1" ]; then IFS= read -r now 2>/dev/null < "$1"; fi
   [ -z "$old" ] || [ "$now" != "$old" ]
 }
+# Stale Orca daemon hygiene/prune (#3511). Runs on every host in --daily using lib/orca-daemon.sh.
+# Dry-run calls orca_report (no deletes); apply calls orca_prune. Failures and timeouts log/defer without failing the round.
+daily_orca_daemon_prune() { # [limit_seconds]
+  local lib=${WRAP_UP_ORCA_DAEMON_LIB:-$here/lib/orca-daemon.sh}
+  local limit=${1:-${WRAP_UP_ORCA_DAEMON_LIMIT:-30}}
+  local mode=orca_prune out='' rc=0 line total=0
+  local p_launchd=0 p_file=0 p_folder=0 mismatches=0 failed=0 skipped=0
+  daily_detail=$detail_file
+  orca_daemon_note=''
+  if [ ! -f "$lib" ]; then
+    daily_say "orca-daemon: skipped, missing $lib"
+    round_defer 'orca daemon prune' 'missing orca-daemon.sh'
+    orca_daemon_note='orca_daemon=skipped'
+    return 0
+  fi
+  if [ "$limit" -lt 1 ]; then
+    daily_say 'orca-daemon: skipped, round budget spent'
+    round_defer 'orca daemon prune' 'round budget spent'
+    orca_daemon_note='orca_daemon=deferred'
+    return 0
+  fi
+  [ "${scheduled_dry:-0}" != 1 ] || mode=orca_report
+  # shellcheck disable=SC2016 # $1 and $2 belong to the child
+  out=$(run_limited "$limit" bash -c '. "$1" && "$2"' _ "$lib" "$mode" 2>&1) || rc=$?
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    daily_say "orca-daemon: $line"
+    case "$line" in
+      '__orca_prune__ pruned launchd job '*) p_launchd=$((p_launchd + 1)) ;;
+      '__orca_prune__ pruned daemon file '*) p_file=$((p_file + 1)) ;;
+      '__orca_prune__ pruned folder '*) p_folder=$((p_folder + 1)) ;;
+      '__orca_prune__ prune skipped'*) skipped=$((skipped + 1)) ;;
+      'orca_stale_launchd '*) p_launchd=$((p_launchd + 1)) ;;
+      'orca_stale_daemon_file '*) p_file=$((p_file + 1)) ;;
+      'orca_unused_terminal_host '*|'orca_unused_orcad '*) p_folder=$((p_folder + 1)) ;;
+      'orca_daemon_mismatch '*) mismatches=$((mismatches + 1)) ;;
+      '__apply_failed__ '*|'orca_probe_error '*) failed=$((failed + 1)) ;;
+    esac
+  done <<< "$out"
+  total=$((p_launchd + p_file + p_folder))
+  if [ "$rc" -eq 124 ]; then
+    daily_say "orca-daemon: timed out after ${limit}s"
+    round_log "orca-daemon: timed out after ${limit}s"
+    round_defer 'orca daemon prune' 'timed out'
+    orca_daemon_note='orca_daemon=timeout'
+  elif [ "${scheduled_dry:-0}" = 1 ]; then
+    if [ "$rc" -ne 0 ] || [ "$failed" -gt 0 ]; then
+      round_log "orca-daemon dry-run probe exit $rc (errors=$failed)"
+      round_defer 'orca daemon prune' "probe exit $rc"
+      orca_daemon_note="orca_daemon=error($rc)"
+    else
+      daily_say "orca-daemon: dry-run would_prune=$total (launchd=$p_launchd files=$p_file folders=$p_folder${mismatches:+ mismatches=$mismatches})"
+      [ "$total" -eq 0 ] || round_log "orca-daemon: dry-run would_prune=$total (launchd=$p_launchd files=$p_file folders=$p_folder)"
+      orca_daemon_note="orca_daemon=would_prune($total)"
+    fi
+  elif [ "$rc" -ne 0 ] || [ "$failed" -gt 0 ]; then
+    daily_say "orca-daemon: prune exit $rc (pruned=$total launchd=$p_launchd files=$p_file folders=$p_folder errors=$failed)"
+    round_log "orca-daemon: prune exit $rc (pruned=$total launchd=$p_launchd files=$p_file folders=$p_folder errors=$failed)"
+    round_defer 'orca daemon prune' "exit $rc"
+    orca_daemon_note="orca_daemon=error($rc)"
+  elif [ "$skipped" -gt 0 ]; then
+    orca_daemon_note='orca_daemon=skipped'
+  else
+    daily_say "orca-daemon: pruned=$total (launchd=$p_launchd files=$p_file folders=$p_folder)"
+    [ "$total" -eq 0 ] || round_log "orca-daemon: pruned=$total (launchd=$p_launchd files=$p_file folders=$p_folder)"
+    orca_daemon_note="orca_daemon=pruned($total)"
+  fi
+  return 0
+}
+# Coordinator-only settled worker pane and orchestration task sweep (#3511).
+# Reads active run ids from fleet-watch-elon.json; bounds each call to the remaining precheck budget.
+# Under --dry-run, worker-pane-close.sh --sweep-settled is skipped and task-sweep.sh runs without --apply.
+daily_coordinator_sweep() {
+  local cfg=${WRAP_UP_FLEET_WATCH_CONFIG:-${FLEET_WATCH_CONFIG:-$HOME/.claude/state/fleet-watch-elon.json}}
+  local pane_close=${WORKER_PANE_CLOSE:-$HOME/.claude/skills/orca-team/worker-pane-close.sh}
+  local task_sweep=${WRAP_UP_TASK_SWEEP:-$here/task-sweep.sh}
+  local raw_ids run_id seen=$'\n' ran_count=0 step_limit step_code step_label
+  local -a run_ids=() sweep_args=()
+  daily_detail=$detail_file
+  if [ ! -e "$cfg" ]; then
+    round_log "skip: coordinator sweep (missing $cfg)"
+    round_defer 'coordinator sweep' 'missing fleet-watch-elon.json'
+    return 0
+  fi
+  if [ ! -r "$cfg" ]; then
+    round_log "skip: coordinator sweep (unreadable $cfg)"
+    round_defer 'coordinator sweep' 'unreadable fleet-watch-elon.json'
+    return 0
+  fi
+  if ! jq -e 'type == "object" and (.runs | type == "array")' "$cfg" >/dev/null 2>&1; then
+    round_log "skip: coordinator sweep (invalid JSON or missing runs array in $cfg)"
+    round_defer 'coordinator sweep' 'invalid fleet-watch-elon.json'
+    return 0
+  fi
+  raw_ids=$(jq -r '.runs[] | select(type == "object") | .id | strings | select(length > 0)' "$cfg" 2>/dev/null) || {
+    round_log "skip: coordinator sweep (failed reading run ids from $cfg)"
+    round_defer 'coordinator sweep' 'invalid fleet-watch-elon.json'
+    return 0
+  }
+  while IFS= read -r run_id; do
+    [ -n "$run_id" ] || continue
+    case "$run_id" in
+      -*|*[[:space:]]*)
+        round_log "skip: coordinator sweep run id rejected ($run_id)"
+        continue
+        ;;
+    esac
+    case "$seen" in *$'\n'"$run_id"$'\n'*) continue ;; esac
+    seen+="$run_id"$'\n'
+    run_ids+=("$run_id")
+  done <<< "$raw_ids"
+  if [ "${#run_ids[@]}" -eq 0 ]; then
+    round_log "skip: coordinator sweep (no active run ids in $cfg)"
+    return 0
+  fi
+  for run_id in "${run_ids[@]}"; do
+    step_label="worker-pane-close($run_id)"
+    if [ "${scheduled_dry:-0}" = 1 ]; then
+      daily_say "[dry-run] worker-pane-close --sweep-settled $run_id"
+    elif [ ! -f "$pane_close" ]; then
+      round_log "skip: $step_label (missing $pane_close)"
+      round_defer "$step_label" 'missing script'
+    else
+      step_limit=$((precheck_timeout - kill_grace - (SECONDS - started)))
+      [ "$step_limit" -le "${WRAP_UP_SCHEDULED_BOARD_TIMEOUT:-120}" ] || step_limit=${WRAP_UP_SCHEDULED_BOARD_TIMEOUT:-120}
+      if [ "$step_limit" -lt 10 ]; then
+        round_log "skip: $step_label (round budget spent)"
+        round_defer "$step_label" 'round budget spent'
+      else
+        step_code=0
+        run_limited "$step_limit" bash "$pane_close" --sweep-settled "$run_id" >> "$detail_file" 2>&1 || step_code=$?
+        [ "$step_code" -eq 0 ] || round_log "$step_label exit $step_code"
+        [ "$step_code" -ne 124 ] || { board_note="$board_note, $step_label timed out"; round_defer "$step_label" 'timed out'; }
+        ran_count=$((ran_count + 1))
+      fi
+    fi
+    step_label="task-sweep($run_id)"
+    if [ ! -f "$task_sweep" ]; then
+      round_log "skip: $step_label (missing $task_sweep)"
+      round_defer "$step_label" 'missing script'
+    else
+      step_limit=$((precheck_timeout - kill_grace - (SECONDS - started)))
+      [ "$step_limit" -le "${WRAP_UP_SCHEDULED_BOARD_TIMEOUT:-120}" ] || step_limit=${WRAP_UP_SCHEDULED_BOARD_TIMEOUT:-120}
+      if [ "$step_limit" -lt 10 ]; then
+        round_log "skip: $step_label (round budget spent)"
+        round_defer "$step_label" 'round budget spent'
+      else
+        sweep_args=(--run "$run_id")
+        [ "${scheduled_dry:-0}" = 1 ] || sweep_args+=(--apply)
+        step_code=0
+        run_limited "$step_limit" bash "$task_sweep" "${sweep_args[@]}" >> "$detail_file" 2>&1 || step_code=$?
+        [ "$step_code" -eq 0 ] || round_log "$step_label exit $step_code"
+        [ "$step_code" -ne 124 ] || { board_note="$board_note, $step_label timed out"; round_defer "$step_label" 'timed out'; }
+        ran_count=$((ran_count + 1))
+      fi
+    fi
+  done
+  [ "$ran_count" -eq 0 ] || board_note="$board_note, coordinator_sweep=${#run_ids[@]}run(s)"
+}
 scheduled_round() {
   set +e
   unset ORCA_CLI_COMMAND WRAP_UP_FLEET_CONFIG WRAP_UP_MAIN_SYNCED
   local started=$SECONDS repo_limit=${WRAP_UP_SCHEDULED_REPO_LIMIT:-${WRAP_UP_TOTAL_TIMEOUT:-900}} wrap_up=${WRAP_UP_SCHEDULED_WRAP_UP:-$here/wrap-up.sh}
-  local kill_grace=${WRAP_UP_SCHEDULED_KILL_GRACE:-30} precheck_timeout=${WRAP_UP_PRECHECK_TIMEOUT:-600} round_limit
+  local kill_grace=${WRAP_UP_SCHEDULED_KILL_GRACE:-30} precheck_timeout round_limit
+  if [ "$round_kind" = daily ]; then
+    precheck_timeout=${WRAP_UP_DAILY_PRECHECK_TIMEOUT:-${WRAP_UP_PRECHECK_TIMEOUT:-600}}
+  else
+    precheck_timeout=${WRAP_UP_PRECHECK_TIMEOUT:-600}
+  fi
   local detail_file orca_dir status_json load cores list_json repo_path code count=0 fails="" skipped="" left child_limit kill_limit
   if [ -n "${WRAP_UP_SCHEDULED_ROUND_LIMIT:-}" ]; then
     round_limit=$WRAP_UP_SCHEDULED_ROUND_LIMIT
@@ -1891,7 +2055,7 @@ scheduled_round() {
   fi
   # The coordinator's board steps run last. Hold their time back from the repos and cleaners, so a slow repo cannot leave
   # board-clean the last few seconds of the precheck limit (#1726).
-  local board_reserve=0 board_note='' fail_exit=0
+  local board_reserve=0 board_note='' orca_daemon_note='' fail_exit=0
   # The daily round ends non-zero on a failed round, so the automation's end phase shows it; the legacy scheduled round keeps exit 0.
   [ "$round_kind" != daily ] || fail_exit=1
   if coordinator_runs_board_done; then
@@ -1938,6 +2102,9 @@ scheduled_round() {
     # Here, not only in the weekly cleanup at the end, so a round that stops at Orca or load still frees the store (#2972).
     daily_store_prune
     daily_scratch_prune
+    local daemon_limit=$((precheck_timeout - kill_grace - (SECONDS - started)))
+    [ "$daemon_limit" -le "${WRAP_UP_ORCA_DAEMON_LIMIT:-30}" ] || daemon_limit=${WRAP_UP_ORCA_DAEMON_LIMIT:-30}
+    daily_orca_daemon_prune "$daemon_limit"
   fi
 
   orca_dir=$(find_orca_dir)
@@ -2192,6 +2359,7 @@ scheduled_round() {
       [ "$step_code" -eq 0 ] || round_log "$step exit $step_code"
       [ "$step_code" -ne 124 ] || { board_note="$board_note, $step timed out"; round_defer "$step" 'timed out'; }
     done
+    [ "$round_kind" != daily ] || daily_coordinator_sweep
   fi
   # The warning gets its own line and also leads the result line, which is all the automation summary keeps (240 characters).
   local low=''
@@ -2203,7 +2371,7 @@ scheduled_round() {
   local d_count=${deferred%% *} d_items=''; [ -z "$deferred" ] || d_items=" ${deferred#* }"
   local sync_lead=''; [ "$sync_stuck" = 1 ] || sync_lead=$sync_deferred # a stuck one is already in fails
   if [ -n "$fails" ]; then round_failed "${low:+$low; }${sync_lead:+$sync_lead; }${weekly_note:+$weekly_note; }${fails}${d_count:+; $d_count}${skipped:+; skipped=$skipped}$d_items${sync_kept:+; $sync_kept}"; exit "$fail_exit"; fi
-  round_log "round ok: ${low:+$low }${sync_deferred:+$sync_deferred }repos=$count seconds=$((SECONDS-started))${weekly_note:+ $weekly_note}${d_count:+ $d_count}${skipped:+ skipped=$skipped}$free_note$board_note$d_items${sync_kept:+ $sync_kept}"
+  round_log "round ok: ${low:+$low }${sync_deferred:+$sync_deferred }repos=$count seconds=$((SECONDS-started))${weekly_note:+ $weekly_note}${d_count:+ $d_count}${skipped:+ skipped=$skipped}$free_note${orca_daemon_note:+ $orca_daemon_note}$board_note$d_items${sync_kept:+ $sync_kept}"
   exit 0
 }
 # The short host name. hostname is missing on some Linux hosts, so fall back to uname -n (#1923).
