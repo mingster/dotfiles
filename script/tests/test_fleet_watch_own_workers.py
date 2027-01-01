@@ -415,7 +415,7 @@ class IssueStartBudget(unittest.TestCase):
         self.assertEqual(fw.issue_starts_per_pass(example), 10)
 
     def test_max_workers_stops_the_pass_inside_a_wave(self):
-        run = StartPass([ready_issue(n) for n in range(101, 107)], live=16, max_workers=18, target_workers=18, min_active=12)
+        run = StartPass([ready_issue(n) for n in range(101, 107)], live=16, max_workers=18, target_workers=18, min_active=12, open_pr_ceiling=0)
         self.assertEqual(len(run.commands), 2, run.bits)
         skips = run.state['issue_scan_deferred']['o/r']
         self.assertEqual({n: skips[str(n)]['reason'] for n in range(103, 107)},

@@ -262,17 +262,17 @@ class Refill(unittest.TestCase):
         for refused in ((), ('local',)):
             with self.subTest(refused=refused):
                 self.state = {}
-                starts, log = self.run_pass(ready(11), refused=refused)
+                starts, log = self.run_pass(ready(11), order={'open_pr_ceiling': 0}, refused=refused)
                 self.assertIn('backlog_floor_low=11', log)
                 self.assertEqual(len(starts), 11, log)  # 10 issues (the per pass limit) plus 1 refill
                 self.assertEqual(len(self.refills(starts)), 1, starts)
                 self.state = {}
-                starts, log = self.run_pass(ready(12), refused=refused)
+                starts, log = self.run_pass(ready(12), order={'open_pr_ceiling': 0}, refused=refused)
                 self.assertEqual([b for b in log if 'floor_low' in b], [])
                 self.assertEqual(len(starts), 11, log)  # 10 issues plus 1 refill between floor 12 and target 24
                 self.assertEqual(len(self.refills(starts)), 1, starts)
                 self.state = {}
-                starts, log = self.run_pass(ready(24), refused=refused)
+                starts, log = self.run_pass(ready(24), order={'open_pr_ceiling': 0}, refused=refused)
                 self.assertEqual((self.refills(starts), [b for b in log if 'floor_low' in b]), ([], []))
                 self.assertIn('backlog_sweep_skip_queue', log)
 
@@ -297,13 +297,13 @@ class Refill(unittest.TestCase):
 
         # 10 seats with per_pass=10: ready builders take all 10 seats; refill gets none.
         self.state = {}
-        starts, log = self.run_pass(ready(12), caps={'local': 4, 'host-b': 6})
+        starts, log = self.run_pass(ready(12), order={'open_pr_ceiling': 0}, caps={'local': 4, 'host-b': 6})
         self.assertEqual((len(starts), self.refills(starts)), (10, []), log)
         self.assertIn('backlog_sweep_skip_load', log)
 
         # 11 seats with per_pass=10: ready builders take 10 seats, refill takes the 1 leftover seat.
         self.state = {}
-        starts, log = self.run_pass(ready(12), caps={'local': 4, 'host-b': 7})
+        starts, log = self.run_pass(ready(12), order={'open_pr_ceiling': 0}, caps={'local': 4, 'host-b': 7})
         self.assertEqual((len(starts), len(self.refills(starts))), (11, 1), log)
 
     def test_pending_builder_start_does_not_block_refill_but_counts_as_used_seat(self):
@@ -344,7 +344,7 @@ class Refill(unittest.TestCase):
             stub.chmod(0o755)
             rec_dir = Path(tmp) / 'records'
             cfg = scan_config('/work/app')
-            cfg['work_order'] = {}
+            cfg['work_order'] = {'open_pr_ceiling': 0}
             cfg['host_caps'] = {'local': 12}
             cfg['issue_scan'].update({
                 'repos': [REPO], 'pr_repos': [REPO], 'repo_roots': {REPO: '/work/app'},

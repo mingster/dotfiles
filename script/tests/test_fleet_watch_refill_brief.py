@@ -329,6 +329,35 @@ class BacklogRefillBrief(unittest.TestCase):
         self.assertNotIn('until the board migration retires', refill_text)
         self.assertRegex(refill_text, r'Never answer an owner question')
 
+    def test_priority_accuracy_and_worker_effective_packaging_rules(self):
+        # #3501: keep filing every confirmed real bug, with priority accuracy and worker-effective packaging.
+        text = REFILL_TEMPLATE.read_text(encoding='utf-8')
+        # Positive: strict priority accuracy
+        for snippet in (
+            'Priority accuracy',
+            '`P1` and `P2` for bugs that hurt the active release priority',
+            '`P3` to real bugs in parked batches, secondary markets, internal admin, or minor visual polish',
+            'drain high impact bugs first',
+        ):
+            self.assertIn(snippet, text)
+        # Positive: worker-effective packaging before ready-for-agent
+        for snippet in (
+            'Worker effective packaging',
+            'sharing a file or screen into one ticket',
+            '1 PR, 1 Checks, 1 Verify',
+            'grep the repo and include affected caller and UI test files',
+            'smoke or contract tests asserting changed copy or symbols',
+            'in `Allowed files` upfront',
+            'check sibling platforms (Web, iOS, Android) before marking a bug single platform',
+        ):
+            self.assertIn(snippet, text)
+        # Negative: still forbids dropping real bugs or inventing work
+        self.assertIn('Keep filing every confirmed real bug', text)
+        self.assertIn('Never drop a confirmed real bug', text)
+        self.assertRegex(text, r'[Nn]ever invent work to reach the target')
+        # Style guard: no dashes used as punctuation
+        self.assertIsNone(re.search(r'[\u2013\u2014]|[ \t]-[ \t]', text), 'template must not use dashes as punctuation')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -13741,6 +13741,7 @@ def hardware_fleet_capacity(config, host_loads=None, workers=None):
 READY_FLOOR = 12
 BACKLOG_FLOOR = READY_FLOOR
 OPEN_PR_CEILING = 4
+OPEN_PR_INFLIGHT_HEADROOM = 2
 OPEN_PR_AGE_SLA_MIN = 15
 
 
@@ -13989,6 +13990,31 @@ def open_pr_ceiling(config):
         _work_order_warn('open_pr_ceiling=%r is not zero or a positive integer; ignored' % (raw,))
         return OPEN_PR_CEILING
     return raw
+
+
+def open_pr_inflight_headroom(config):
+    """Extra active builders allowed above open_pr_ceiling: work_order.open_pr_inflight_headroom, default 2 (#3501).
+
+    0 caps open non-draft PRs + active builders at open_pr_ceiling. None when the config sets `work_order` to null or false."""
+    block = config.get('work_order', {}) if isinstance(config, dict) else {}
+    if block is None or block is False:
+        return None
+    raw = block.get('open_pr_inflight_headroom', OPEN_PR_INFLIGHT_HEADROOM) if isinstance(block, dict) else OPEN_PR_INFLIGHT_HEADROOM
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        _work_order_warn('open_pr_inflight_headroom=%r is not zero or a positive integer; ignored' % (raw,))
+        return OPEN_PR_INFLIGHT_HEADROOM
+    return raw
+
+
+def open_pr_inflight_cap(config):
+    """In-flight WIP cap for non-P0 builders: open_pr_ceiling + open_pr_inflight_headroom (#3501).
+
+    Returns None when work_order is disabled or open_pr_ceiling is 0."""
+    ceiling = open_pr_ceiling(config)
+    headroom = open_pr_inflight_headroom(config)
+    if ceiling is None or ceiling == 0 or headroom is None:
+        return None
+    return ceiling + headroom
 
 
 def open_pr_age_sla_min(config):
@@ -14389,6 +14415,84 @@ def open_pr_pileup_pauses_builders(pileup):
         return True
     overdue = [it for it in (pileup.get('items') or ()) if isinstance(it, dict) and it.get('overdue')]
     return any(it.get('stage') != 'verifying' for it in overdue)
+
+
+def count_open_non_draft_prs(repo, prs, config=None, *, merged_prs=(), owner_check=None):
+    """Count open non-draft, non-owner-only PRs for one repo (#3501).
+
+    Returns None when prs is not a list or owner-only check errors (fail safe)."""
+    if not isinstance(prs, list):
+        return None
+    merged = set(merged_prs or ())
+    root = _issue_scan_repo_root(config, repo) if isinstance(config, dict) else None
+    repo_root = root if root and os.path.isdir(root) else None
+    count = 0
+    for pr_row in prs:
+        if not isinstance(pr_row, dict):
+            continue
+        state_str = str(pr_row.get('state') or 'OPEN').upper()
+        if state_str != 'OPEN' or pr_row.get('mergedAt') or pr_row.get('closedAt'):
+            continue
+        if pr_row.get('isDraft'):
+            continue
+        if (repo, pr_row.get('number')) in merged:
+            continue
+        owner_gated = _is_open_pr_owner_gated(pr_row, repo_root=repo_root, owner_check=owner_check)
+        if owner_gated == 'error':
+            return None
+        if owner_gated:
+            continue
+        count += 1
+    return count
+
+
+def _worker_has_builder_identity(worker):
+    """True when worker explicitly identifies as a builder (role or title) rather than an unknown/anonymous row (#3501)."""
+    proj = worker.get('projection') or {}
+    role = str((proj.get('role') if isinstance(proj, dict) else '') or worker.get('role') or '').strip().lower()
+    if role:
+        return role in _BUILDER_ROLES
+    title = str(worker.get('_task_title') or worker.get('title') or '').strip()
+    match = _NEW_TITLE_RE.match(title)
+    if match:
+        return match.group(2).lower() in _BUILDER_ROLES
+    name = str(worker.get('name') or '').strip().lower()
+    return name.startswith(('issue-', 'rework-', 'fix-'))
+
+
+def count_active_repo_builders(
+    repo, workers, config=None, *, single_repo=False, in_flight_issues=(), extra_issue_numbers=(),
+):
+    """Count live active builders in repo, deduplicated by issue number (#3501)."""
+    repo_l = str(repo or '').lower()
+    seen_issues = set()
+    extra_anon = 0
+    for w in workers or ():
+        if not isinstance(w, dict) or not worker_row_is_live(w):
+            continue
+        if _worker_is_non_builder(w) or _is_live_backlog_refill_worker(w, config=config):
+            continue
+        if not _worker_has_builder_identity(w):
+            continue
+        w_repo = w.get('_repo') or (repo_for_worker(w, config) if isinstance(config, dict) else None)
+        if w_repo:
+            if str(w_repo).lower() != repo_l:
+                continue
+        elif not single_repo:
+            continue
+        title = str(w.get('_task_title') or w.get('title') or '').strip()
+        match = _NEW_TITLE_RE.match(title)
+        if match:
+            seen_issues.add(int(match.group(1)))
+        else:
+            extra_anon += 1
+    for r_repo, r_num in in_flight_issues or ():
+        if str(r_repo or '').lower() == repo_l and r_num is not None:
+            seen_issues.add(int(r_num))
+    for num in extra_issue_numbers or ():
+        if num is not None:
+            seen_issues.add(int(num))
+    return len(seen_issues) + extra_anon
 
 
 def format_open_pr_pileup_line(pileup):
@@ -24636,6 +24740,48 @@ def _issue_scan_pass(
             batch = retry_batch
 
     queue = list(candidates)
+    wip_cap = open_pr_inflight_cap(config)
+    open_pr_counts_by_repo = {}
+    if wip_cap is not None:
+        for wip_repo in repos:
+            if wip_repo in listed:
+                open_pr_counts_by_repo[wip_repo] = count_open_non_draft_prs(
+                    wip_repo, listed[wip_repo], config, merged_prs=merged_this_pass, owner_check=owner_check,
+                )
+
+    def _repo_wip_full(target_repo):
+        if wip_cap is None:
+            return False, 0
+        open_cnt = open_pr_counts_by_repo.get(target_repo)
+        if open_cnt is None:
+            return False, 0
+        extra_nums = set()
+        for s_row in started_in_pass.get(target_repo, ()):
+            s_num = s_row.get('number') if isinstance(s_row, dict) else None
+            s_route = issue_scan_route(s_row) if isinstance(s_row, dict) else None
+            if (
+                s_num is not None
+                and (s_route is None or is_builder_scan_role(s_route[0]))
+                and (target_repo, s_num) not in fix_round_prs
+            ):
+                extra_nums.add(int(s_num))
+        for w_item in waiting:
+            if w_item.kind != 'issue' or w_item.repo != target_repo or w_item.fix_pr is not None:
+                continue
+            w_route = issue_scan_route(w_item.row)
+            if w_route is None or is_builder_scan_role(w_route[0]):
+                extra_nums.add(int(w_item.row['number']))
+        active_cnt = count_active_repo_builders(
+            target_repo,
+            workers,
+            config=config,
+            single_repo=len(repos) == 1,
+            in_flight_issues=in_flight_issues,
+            extra_issue_numbers=extra_nums,
+        )
+        total_wip = open_cnt + active_cnt
+        return total_wip >= wip_cap, total_wip
+
     stop_all = False
     while queue and not stop_all:
         next_queue = []
@@ -24712,6 +24858,16 @@ def _issue_scan_pass(
                     hold_for_budget(rest_repo, rest_row)
                 stop_all = True
                 break
+            cand_title = str(row.get('title') or '')
+            cand_wip_exempt = is_p0 or cand_title.startswith((MAIN_RED_TITLE_PREFIX, RED_GATE_TITLE_PREFIX))
+            cand_route = issue_scan_route(row)
+            cand_is_builder = cand_route is None or is_builder_scan_role(cand_route[0])
+            if cand_is_builder and fix_pr is None and not cand_wip_exempt:
+                wip_full, wip_total = _repo_wip_full(repo)
+                if wip_full:
+                    log_bits.append('issue_start_wip_cap=%d' % row['number'])
+                    note_issue_skip(state, now, repo, row['number'], 'inflight_wip_cap:%d/%d' % (wip_total, wip_cap))
+                    continue
             # The local cap is full when local admission passed but this pass's starts and the occupied seats reach it (#2012).
             cand_heavy = _issue_is_heavy(row)
             local_full = local_is_full(starting_heavy=cand_heavy)

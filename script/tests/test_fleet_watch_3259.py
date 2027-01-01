@@ -375,7 +375,7 @@ class MixedLocalRemoteWave(unittest.TestCase):
         self.assertEqual(hosts.count('host-c'), 1, hosts)
 
     def test_wave_and_pass_caps_stay_bounded(self):
-        cfg = fleet_config(work_order={'min_active': 12, 'target_workers': 18, 'max_workers': 18, 'max_starts_per_pass': 8})
+        cfg = fleet_config(work_order={'min_active': 12, 'target_workers': 18, 'max_workers': 18, 'max_starts_per_pass': 8, 'open_pr_ceiling': 0})
         rec = self._run_wave(
             {REPO: [make_issue(n) for n in range(1, 13)]}, config=cfg, elapsed=20.0, start_seconds=40.0,
         )
