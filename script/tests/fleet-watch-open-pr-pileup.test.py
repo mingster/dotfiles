@@ -476,6 +476,35 @@ class OpenPrInflightWipCapTests(unittest.TestCase):
         self.assertIn('issue_start=820', bits2)
         self.assertEqual(len(started2), 1, bits2)
 
+    def test_real_orca_worker_projection_role_worker_counts_by_task_title(self):
+        def orca_row(num, role):
+            return {
+                '_repo': REPO,
+                '_task_title': '#%d|%s' % (num, role),
+                'dispatchStatus': 'dispatched',
+                'terminalState': 'active',
+                'projection': {
+                    'role': 'worker',
+                    'outcome': 'in_progress',
+                    'liveness': {'verdict': 'live'},
+                },
+            }
+
+        builders = [orca_row(n, 'fullstack-dev') for n in range(1, 7)]
+        verifiers = [orca_row(n, 'qa-sdet') for n in range(1, 7)]
+        self.assertEqual(fw.count_active_repo_builders(REPO, builders, {}, single_repo=True), 6)
+        self.assertEqual(fw.count_active_repo_builders(REPO, verifiers, {}, single_repo=True), 0)
+
+        # Negative path: open=0, ceiling=4, headroom=2 with 6 real-shaped live builders holds 7th non-P0 issue.
+        _notices, bits, started = self._run_scan(
+            [], [_ready_issue(901, priority='P1')],
+            workers=builders,
+            cfg_kw={'open_pr_ceiling': 4, 'open_pr_inflight_headroom': 2},
+        )
+        self.assertIn('issue_start_wip_cap=901', bits)
+        self.assertNotIn('issue_start=901', bits)
+        self.assertEqual(started, [], bits)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -14450,7 +14450,7 @@ def _worker_has_builder_identity(worker):
     """True when worker explicitly identifies as a builder (role or title) rather than an unknown/anonymous row (#3501)."""
     proj = worker.get('projection') or {}
     role = str((proj.get('role') if isinstance(proj, dict) else '') or worker.get('role') or '').strip().lower()
-    if role:
+    if role and role != 'worker':
         return role in _BUILDER_ROLES
     title = str(worker.get('_task_title') or worker.get('title') or '').strip()
     match = _NEW_TITLE_RE.match(title)
