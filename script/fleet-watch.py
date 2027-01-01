@@ -18073,15 +18073,41 @@ def issue_provider_refused_clear(state, repo, number):
         book.pop(str(number), None)
 
 
-_REFUSED_PROVIDER_RE = re.compile(r'\bprovider=(grok)\b', re.I)
+_REFUSED_PROVIDER_RE = re.compile(r'\bprovider=(grok)\b|refused by the usage gate \(provider=(antigravity|claude)\)', re.I)
+# The providers automatic picks take (usage-gate.py never offers Grok on its own, #3055).
+AUTO_PICK_PROVIDERS = ('antigravity', 'claude')
+
+
+def avoid_provider_for(refused):
+    """The one provider --avoid-provider can name, a provider automatic picks take first (#3445)."""
+    return next((p for p in AUTO_PICK_PROVIDERS + ('grok',) if p in refused), None)
+
+
+def add_avoid_grok(command):
+    """command with --avoid-provider grok. worker-startup.sh keeps only the last value, so an earlier one stays (#3445)."""
+    return list(command) if '--avoid-provider' in command else list(command) + ['--avoid-provider', 'grok']
+
+
+def provider_fallback_pending(state, repo, number, updated, refused, reason):
+    """Record the provider a start was refused for. True when the next start can take another one (#3445).
+
+    With no provider left the record is dropped, so the issue defers and a later pass asks the gate about all of them again."""
+    if refused:
+        issue_provider_refused_mark(state, repo, number, updated, refused)
+    elif 'no builder provider available' not in str(reason or ''):
+        return False
+    if refused and set(AUTO_PICK_PROVIDERS) - issue_provider_refused_get(state, repo, number, updated):
+        return refused in AUTO_PICK_PROVIDERS
+    issue_provider_refused_clear(state, repo, number)
+    return False
 
 
 def refused_provider_from_start(start_agent, reason):
-    """Return 'grok' when the start or worker-startup's refusal reason names that provider (#2374)."""
+    """The provider the start or worker-startup's usage gate refusal names, or None (#2374, #3445)."""
     if start_agent == 'grok':
         return start_agent
     match = _REFUSED_PROVIDER_RE.search(str(reason or ''))
-    return match.group(1).lower() if match else None
+    return (match.group(1) or match.group(2)).lower() if match else None
 
 
 REVIEW_RETRY_COOLDOWN_SECONDS = 20 * 60
@@ -19931,18 +19957,122 @@ _SCAN_BLIND_BITS = ('issue_scan_off', 'github_budget_read_only', 'issue_scan_inv
                     'issue_scan_list_failed', 'issue_scan_deadline')
 
 
+# Log bits of a pass that must not read GitHub again: paused, over budget, past its deadline, or blind to live workers.
+_OPEN_ROWS_BLIND_BITS = ('issue_scan_off', 'github_budget_read_only', 'issue_scan_inventory_failed', 'issue_scan_deadline')
+ADVANCE_STAGING_COOLDOWN_SECONDS = 60 * 60
+_LIVE_DEPLOY_TITLE_RE = re.compile(r'\bdeploy[-/ ](?:staging|prod)', re.I)
+# The free text forms of a staging wait: a `Blocked by` line that names the staging deploy, or a `Staging deploy lag:` line.
+_STAGING_WAIT_LINE_RE = re.compile(
+    r'^(?:blocked by\b.*\b(?:(?:staging|playground) deploy|deploy:? (?:to )?(?:staging|playground))\b'
+    r'|staging deploy lag:\s*(?!none\b)\S)', re.I)
+
+
+def deploy_waits(issue, repo):
+    """(repo, sha) for each deploy the body waits on. sha is None for a free text staging wait on the issue's own repo."""
+    waits = list(parse_typed_blockers(issue, repo).deploys)
+    if any(_STAGING_WAIT_LINE_RE.match(_normalize_gate_line(line)) for line in _iter_unfenced_lines(issue.get('body'))):
+        waits.append((repo, None))
+    return waits
+
+
+def fetch_staging_lag(repo, run=subprocess.run):
+    """(commits staging is behind main, staging head sha), or None when gh fails or the repo has no staging branch."""
+    path = 'repos/%s/compare/staging...main' % repo
+    try:
+        if _use_gh_rest(run):
+            gh_rest.validate_repo(repo)
+            data = _gh_rest_client().get_json('/' + path, [('per_page', '1')])
+        else:
+            data = json.loads(run(['gh', 'api', path + '?per_page=1'], capture_output=True, text=True, timeout=30, check=True).stdout)
+        return int(data['ahead_by']), str(data['base_commit']['sha'])
+    except (*_GH_REST_ERRORS, subprocess.SubprocessError, KeyError):
+        return None
+
+
+def advance_staging_notices(config, state, now, workers, open_rows, log_bits, staging_lag=None):
+    """One `advance-staging:` line per repo whose staging is behind main while open issues wait on a staging deploy (#3445).
+
+    A live staging or production deploy worker holds every line back. The line repeats after the cooldown or when the
+    waiting issues change, and comes at once after a deploy ended."""
+    if any(worker_row_is_live(w) and _LIVE_DEPLOY_TITLE_RE.search(str(w.get('_task_title') or w.get('title') or ''))
+           for w in workers or () if isinstance(w, dict)):
+        state.pop('advance_staging_reminded', None)
+        return []
+    waiting = {}
+    for repo, rows in open_rows.items():
+        for row in rows:
+            for deploy_repo, sha in deploy_waits(row, repo) if _valid_open_issue(row) else ():
+                waiting.setdefault(deploy_repo, []).append(((repo, row['number']), sha))
+    for repo in set(state.get('advance_staging_reminded') or ()) - set(waiting):
+        _clear_reminded_repo(state, 'advance_staging_reminded', repo)
+    notices = []
+    for repo, waits in sorted(waiting.items()):
+        issues = sorted({_blocker_label(ref, repo) for ref, _sha in waits})
+        if not _should_remind_issue_set(
+                state.get('advance_staging_reminded'), repo, issues, now, ADVANCE_STAGING_COOLDOWN_SECONDS):
+            continue
+        lag = (staging_lag or fetch_staging_lag)(repo)
+        if not lag or lag[0] <= 0:
+            continue
+        # A commit staging already holds waits on production, which advancing staging does not change.
+        shown = sorted({ref for ref, sha in waits
+                        if sha is None or not deploy_sha_is_ancestor(repo, sha, lag[1], config)})
+        if not shown:
+            continue
+        state.setdefault('advance_staging_reminded', {})[repo] = {'at': now, 'issues': issues}
+        log_bits.append('advance_staging=%s:%d' % (repo, lag[0]))
+        notices.append(Relisted(
+            'advance-staging: %s staging is %d commit(s) behind main, no deploy is running and %d open issue(s) wait on a '
+            'staging deploy (%s); dispatch release-manager to advance staging now, do not wait for in-flight PRs'
+            % (repo, lag[0], len(shown), ', '.join(_blocker_label(ref, repo) for ref in shown)),
+            'advance_staging|%s' % repo))
+    return notices
+
+
+_RUNNABLE_TRIAGE_ROLES = frozenset(('role:ops', 'role:qa'))
+_LIVE_WALK_RE = re.compile(r'\b(?:ux-ui-walk|muggle-audit|live walk)\b', re.I)
+_NO_BLOCKER_RE = re.compile(r'^\W*(?:none|n/?a|nothing)?\W*$', re.I)
+
+
+def coordinator_runnable_triage(open_rows, now, issue_state):
+    """(repo, row) of each needs-triage ops, QA or live walk issue the coordinator can dispatch now, by priority (#3445).
+
+    Left out: a wait on a person, a date, a deploy, a ux-uat or sales review, free text, or an open or unreadable issue."""
+    found, states = [], {(repo, row.get('number')): 'OPEN' for repo, rows in open_rows.items() for row in rows}
+    for repo, rows in open_rows.items():
+        for row in rows:
+            labels = _issue_label_names(row) if _valid_open_issue(row) else frozenset()
+            if 'needs-triage' not in labels or labels & _TRIAGE_EXCLUDE_LABELS or issue_scan_blocked(row):
+                continue
+            walk = 'role:ux' in labels and _LIVE_WALK_RE.search(row.get('body') or '')
+            if not walk and (not labels & _RUNNABLE_TRIAGE_ROLES or issue_waiting_on_ux_or_sales(row, ())):
+                continue
+            blockers = parse_typed_blockers(row, repo)
+            if (blockers.human_gate or deploy_waits(row, repo)
+                    or any(day > _taipei_today(now) for day in blockers.until_dates)
+                    or not all(_NO_BLOCKER_RE.match(line) for line in blockers.untyped_lines)
+                    or any(issue_open_blockers(row, repo, issue_state, states))):
+                continue
+            found.append((repo, row))
+    return sorted(found, key=lambda pair: (_issue_priority_rank(pair[1]), pair[1]['number']))
+
+
 IDLE_CAPACITY_MIN_SLOTS = 4
 IDLE_CAPACITY_COOLDOWN_SECONDS = 60 * 60
 
 
-def idle_capacity_notice(config, state, now, log_bits, slots):
-    """One `idle-capacity-unblock:` line an hour while 4 or more seats are free and ready supply is under ready_floor (#3426).
+def idle_capacity_notice(config, state, now, log_bits, slots, runnable=None):
+    """One `idle-capacity-unblock:` line an hour while 4 or more seats are free and either ready supply is under
+    ready_floor (#3426) or runnable() names needs-triage issues the coordinator can dispatch (#3445).
 
     slots is this pass's free-slots line. Live deploy or regression workers never hold the line back. A pass that could
     not read the queue leaves the reminder as it was; any other pass without the condition clears it."""
     supply = next((bit.partition('=')[2] for bit in log_bits if bit.startswith('backlog_floor_low=')), None)
-    if supply is None or slots is None or slots.total < IDLE_CAPACITY_MIN_SLOTS:
-        if not any(bit.startswith(_SCAN_BLIND_BITS + ('ready_supply_partial=',)) for bit in log_bits):
+    blind = supply is None and any(bit.startswith(_SCAN_BLIND_BITS + ('ready_supply_partial=',)) for bit in log_bits)
+    free = slots is not None and slots.total >= IDLE_CAPACITY_MIN_SLOTS
+    rows = runnable() if runnable and free and not blind and ready_floor(config) else []
+    if not free or (supply is None and not rows):
+        if not blind:
             state.pop('idle_capacity_reminded_at', None)
         return None
     last = state.get('idle_capacity_reminded_at')
@@ -19950,10 +20080,18 @@ def idle_capacity_notice(config, state, now, log_bits, slots):
         return None
     state['idle_capacity_reminded_at'] = now
     log_bits.append('idle_capacity_unblock=%d' % slots.total)
-    return Relisted(
-        'idle-capacity-unblock: %d free slots (%s) while ready_supply=%s < floor=%d; dispatch parallel specialist reviews '
-        '(ux-uat/bot:sales-agent), triage and Area Gate work this wake, do not wait for any active release candidate'
-        % (slots.total, slots.detail, supply, ready_floor(config)), 'idle_capacity_unblock')
+    line = 'idle-capacity-unblock: %d free slots (%s)' % (slots.total, slots.detail)
+    if supply is not None:
+        line += (
+            ' while ready_supply=%s < floor=%d; dispatch parallel specialist reviews '
+            '(ux-uat/bot:sales-agent), triage and Area Gate work this wake, do not wait for any active release candidate'
+            % (supply, ready_floor(config)))
+    if rows:
+        log_bits.append('idle_runnable_triage=%d' % len(rows))
+        line += '; dispatch these coordinator-runnable needs-triage walks and ops now: %s%s' % (
+            ', '.join('%s#%d' % (repo, row['number']) for repo, row in rows[:10]),
+            ' (+%d more)' % (len(rows) - 10) if len(rows) > 10 else '')
+    return Relisted(line, 'idle_capacity_unblock')
 
 
 def _starvation_causes(log_bits, prefixes, deferred):
@@ -19994,12 +20132,20 @@ def starvation_notice(config, state, workers, log_bits, deferred, floor, slots, 
 
 def issue_scan_pass(config, state, now, workers, *args, **kwargs):
     """The pass of `_issue_scan_pass`, plus fill-gap, under-floor and free-slot lines when starts fell short (#1778, #2454, #2920),
-    an idle-capacity line when supply is low too (#3426), and an URGENT line when it stays starved (#3273)."""
+    an idle-capacity line when supply is low too (#3426), an advance-staging line (#3445), and an URGENT line when it
+    stays starved (#3273)."""
     deferred = []
     effective_loads = pass_host_loads(kwargs.get('host_loads'))
     if effective_loads is not None:
         kwargs = dict(kwargs, host_loads=effective_loads)
+    staging_lag = kwargs.pop('staging_lag', None)
     notices, log_bits = _issue_scan_pass(config, state, now, workers, *args, deferred=deferred, **kwargs)
+    open_rows = {}
+    if kwargs.get('list_open') and not pass_deadline_reached() and not any(bit.startswith(_OPEN_ROWS_BLIND_BITS) for bit in log_bits):
+        fetched = {repo: kwargs['list_open'](repo) for repo in (config.get('issue_scan') or {}).get('repos') or ()}
+        open_rows = {repo: rows for repo, rows in fetched.items() if isinstance(rows, list)}
+        if len(open_rows) == len(fetched):  # an unread repo may hold a waiting issue, so its reminder stays as it was
+            notices.extend(advance_staging_notices(config, state, now, workers, open_rows, log_bits, staging_lag))
     floor = under_floor_notice(config, workers, log_bits, deferred, now=now, host_loads=effective_loads)
     if floor:
         notices.append(floor)
@@ -20009,7 +20155,9 @@ def issue_scan_pass(config, state, now, workers, *args, **kwargs):
     slots = free_slots_line(config, workers, log_bits, host_loads=effective_loads)
     if slots:
         notices.append(slots)
-    idle = idle_capacity_notice(config, state, now, log_bits, slots)
+    idle = idle_capacity_notice(
+        config, state, now, log_bits, slots,
+        lambda: coordinator_runnable_triage(open_rows, now, kwargs.get('issue_state') or fetch_issue_state))
     if idle:
         notices.append(idle)
     starved = starvation_notice(config, state, workers, log_bits, deferred, floor, slots, host_loads=effective_loads)
@@ -20161,7 +20309,7 @@ def deploy_sha_is_ancestor(deploy_repo, target_sha, live_sha, config, run=None):
             data = _gh_rest_client().get_json('/repos/%s/%s/compare/%s...%s' % (owner, name, target, live))
             status = str((data or {}).get('status') or '').lower() if isinstance(data, dict) else ''
             return status in ('identical', 'ahead')
-        except (_GH_REST_ERRORS, ValueError, TypeError, OSError):
+        except _GH_REST_ERRORS:
             return False
     try:
         proc = runner(
@@ -21434,8 +21582,8 @@ def _issue_scan_pass(
                 refusal_token(res_reason) == 'usage_gate' or start_gate_refusal(res_reason)
                 or transient_overlap_refusal(res_reason))):
             refused_prov = refused_provider_from_start(start_agent, res_reason)
-            if refused_prov and 'consumer_fenced' not in (res_reason or ''):
-                issue_provider_refused_mark(state, repo, number, updated_at, refused_prov)
+            fallback = 'consumer_fenced' not in (res_reason or '') and provider_fallback_pending(
+                state, repo, number, updated_at, refused_prov, res_reason)
             if from_detached and isinstance(fix_pr, dict) and code != 0 and pr_branch_checked_out_refusal(res_reason):
                 refused_host = placement[0] if placement else host
                 pr_branch_excluded_mark(
@@ -21455,6 +21603,9 @@ def _issue_scan_pass(
                     'fp': fp or '', 'passes': 0}
                 if persist_state:
                     persist_state()
+            if fallback:
+                log_bits.append('issue_provider_fallback=%d:%s' % (number, refused_prov))
+                return
             defer_issue(state, now, repo, number, res_reason or 'start_deferred', deferred, notices, log_bits, persist_state)
             return
         if code == 0:
@@ -23058,7 +23209,7 @@ def _issue_scan_pass(
                                 if '--agent' in item.command:
                                     grok_conflict = True
                                     break
-                                updated_waiting.append(item._replace(command=list(item.command) + ['--avoid-provider', 'grok']))
+                                updated_waiting.append(item._replace(command=add_avoid_grok(item.command)))
                             else:
                                 updated_waiting.append(item)
                         if not grok_conflict:
@@ -23393,7 +23544,7 @@ def _issue_scan_pass(
             refused_providers = issue_provider_refused_get(state, repo, row['number'], row.get('updatedAt') or '')
             if not is_builder_issue:
                 picker = pick_fn or pick_role
-                avoid_prov = 'grok' if 'grok' in refused_providers else None
+                avoid_prov = avoid_provider_for(refused_providers)
 
                 def _call_pick(role_name, tier_name=None, avoid_provider=None):
                     kwargs = {'tier': tier_name}
@@ -23421,6 +23572,9 @@ def _issue_scan_pass(
                 if not chosen:
                     log_bits.append('issue_route_blocked=%d:%s' % (row['number'], labelled[1]))
                     note_issue_skip(state, now, repo, row['number'], 'no_route %s' % labelled[1])
+                    if refused_providers:  # no other provider has room: defer, and a later pass asks about all of them again
+                        issue_provider_refused_clear(state, repo, row['number'])
+                        defer_issue(state, now, repo, row['number'], 'usage_gate', deferred, notices, log_bits, persist_state)
                     continue
                 route = (labelled[0], chosen[0], chosen[1], chosen[2])
             start_agent = route[1] if route else None
@@ -23494,9 +23648,7 @@ def _issue_scan_pass(
                     defer_rest('host_cap')
                     stop_all = True
                     break
-            builder_avoid_prov = None
-            if is_builder_issue:
-                builder_avoid_prov = 'grok' if 'grok' in refused_providers else None
+            builder_avoid_prov = avoid_provider_for(refused_providers) if is_builder_issue else None
             try:
                 command = build_issue_start_command(
                     config, repo, row, placement, route,
@@ -23509,7 +23661,7 @@ def _issue_scan_pass(
                 defer_issue(state, now, repo, row['number'], 'missing_kickoff', deferred, notices, log_bits, persist_state)
                 continue
             if command and any(start_may_take_grok(item.command) for item in waiting) and start_may_take_grok(command):
-                command += ['--avoid-provider', 'grok']  # two overlapping picks could both take the last Grok slot
+                command = add_avoid_grok(command)  # two overlapping picks could both take the last Grok slot
             if command is None:
                 log_bits.append('issue_scan_skip')
                 note_issue_skip(state, now, repo, row['number'], 'no_checkout')

@@ -1,0 +1,1 @@
+- `fleet-watch` no longer leaves free seats idle behind a deploy or one refused provider (#3445). It prints `advance-staging:` when staging is behind `main` and open issues wait on a staging deploy, starts a ready issue on the other provider after a usage gate refusal, and names coordinator-runnable `needs-triage` walks and ops in `idle-capacity-unblock:`.
