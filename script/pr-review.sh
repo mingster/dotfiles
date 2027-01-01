@@ -734,6 +734,13 @@ review_run_invoke() {
     fi
     return 0
   }
+  # One short line that says why a claude call failed: the first line about a limit or a login, else the first line.
+  _pr_review_claude_reason() {
+    local line
+    line=$(grep -m1 -iE 'limit|quota|log ?in|auth|credit|keychain' <<<"$1" || grep -m1 '[^[:space:]]' <<<"$1" || echo "no output")
+    line=$(sed -E 's/sk-ant-[A-Za-z0-9_-]+/[redacted]/g' <<<"$line")
+    printf '%s' "${line:0:200}"
+  }
   # #2534: REVIEW_RUN_ARGS is the pick's cli_args, the model and effort flags this provider's CLI takes, passed as is.
   local args=("${REVIEW_RUN_ARGS[@]}")
   if [ -n "${REVIEW_RUN_HOST:-}" ]; then
@@ -778,35 +785,55 @@ review_run_invoke() {
   fi
   case "$REVIEW_RUN_AGENT" in
     claude)
-      local _pr_review_oauth_tok="" _has_tok=0 _local_os cout cerrf cstatus=0 cerr_text=""
+      local _pr_review_oauth_tok="" _has_tok=0 _tok_from_file=0 _local_os cout cerrf cstatus cerr_text has_verdict auth_failed reason
       if [ -n "${CLAUDE_HEADLESS_OAUTH_ENV:-}" ]; then
         if _pr_review_load_oauth_token "$CLAUDE_HEADLESS_OAUTH_ENV"; then
-          _has_tok=1
+          _has_tok=1 _tok_from_file=1
         fi
       elif [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
         _pr_review_oauth_tok=$CLAUDE_CODE_OAUTH_TOKEN
         _has_tok=1
       elif _pr_review_load_oauth_token "$HOME/.claude/headless-oauth.env"; then
-        _has_tok=1
+        _has_tok=1 _tok_from_file=1
       fi
       _local_os=${PR_REVIEW_LOCAL_OS:-$(uname -s)}
-      if [ "$_has_tok" -eq 0 ] && [ "$_local_os" = "Darwin" ]; then
-        _pr_review_claude_preflight || return $?
-      fi
-      cerrf=$(mktemp)
-      if [ "$_has_tok" -eq 1 ]; then
-        cout=$(cd "$REVIEW_RUN_WORKDIR" && CLAUDE_CODE_OAUTH_TOKEN="$_pr_review_oauth_tok" claude -p "$REVIEW_RUN_PROMPT" "${args[@]}" \
-          --allowedTools "Read,Grep,Glob" --disallowedTools "Bash,Edit,Write,WebFetch,WebSearch" </dev/null 2>"$cerrf") || cstatus=$?
-      else
-        cout=$(cd "$REVIEW_RUN_WORKDIR" && claude -p "$REVIEW_RUN_PROMPT" "${args[@]}" \
-          --allowedTools "Read,Grep,Glob" --disallowedTools "Bash,Edit,Write,WebFetch,WebSearch" </dev/null 2>"$cerrf") || cstatus=$?
-      fi
-      cerr_text=$(<"$cerrf")
-      rm -f "$cerrf"
+      while :; do
+        if [ "$_has_tok" -eq 0 ] && [ "$_local_os" = "Darwin" ]; then
+          _pr_review_claude_preflight || return $?
+        fi
+        cstatus=0 has_verdict=0 auth_failed=0 reason=""
+        cerrf=$(mktemp)
+        if [ "$_has_tok" -eq 1 ]; then
+          cout=$(cd "$REVIEW_RUN_WORKDIR" && CLAUDE_CODE_OAUTH_TOKEN="$_pr_review_oauth_tok" claude -p "$REVIEW_RUN_PROMPT" "${args[@]}" \
+            --allowedTools "Read,Grep,Glob" --disallowedTools "Bash,Edit,Write,WebFetch,WebSearch" </dev/null 2>"$cerrf") || cstatus=$?
+        else
+          cout=$(cd "$REVIEW_RUN_WORKDIR" && claude -p "$REVIEW_RUN_PROMPT" "${args[@]}" \
+            --allowedTools "Read,Grep,Glob" --disallowedTools "Bash,Edit,Write,WebFetch,WebSearch" </dev/null 2>"$cerrf") || cstatus=$?
+        fi
+        cerr_text=$(<"$cerrf")
+        rm -f "$cerrf"
+        if [ -n "$_pr_review_oauth_tok" ]; then
+          cout=${cout//"$_pr_review_oauth_tok"/[redacted]}
+          cerr_text=${cerr_text//"$_pr_review_oauth_tok"/[redacted]}
+        fi
+        if grep -qE '^[[:space:]]*(>|#+)?[[:space:]]*[*_`]*Review:[*_`]*[[:space:]]*[*_`]*(PASS|FAIL)[*_`]*[[:space:]]*$' <<<"$cout"; then
+          has_verdict=1
+        elif grep -qiE 'not logged in|please run /login|user interaction is not allowed|seckeychain' <<<"$cout"$'\n'"$cerr_text"; then
+          auth_failed=1
+        fi
+        [ "$has_verdict" -eq 0 ] && { [ "$cstatus" -ne 0 ] || [ "$auth_failed" -eq 1 ]; } || break
+        reason=$(_pr_review_claude_reason "$cout"$'\n'"$cerr_text")
+        [ "$_tok_from_file" -eq 1 ] || break
+        # #3447: the account behind headless-oauth.env can be out of quota while the default login has room. Retry once
+        # without any token. The only caller runs this function in a subshell, so the unset stays here.
+        echo "pr-review: local claude with headless-oauth.env failed (exit $cstatus): $reason; retrying once with the default login" >&2
+        unset CLAUDE_CODE_OAUTH_TOKEN
+        _has_tok=0 _tok_from_file=0
+      done
       [ -z "$cout" ] || printf '%s\n' "$cout"
       [ -z "$cerr_text" ] || printf '%s\n' "$cerr_text" >&2
-      if ! grep -qE '^[[:space:]]*(>|#+)?[[:space:]]*[*_`]*Review:[*_`]*[[:space:]]*[*_`]*(PASS|FAIL)[*_`]*[[:space:]]*$' <<<"$cout" \
-        && grep -qiE 'not logged in|please run /login|user interaction is not allowed|seckeychain' <<<"$cout"$'\n'"$cerr_text"; then
+      [ -z "$reason" ] || echo "pr-review: local claude failed (exit $cstatus): $reason" >&2
+      if [ "$auth_failed" -eq 1 ]; then
         echo "pr-review: local claude failed auth (Not logged in or macOS Keychain unavailable); falling back to next healthy host" >&2
         return 76
       fi
