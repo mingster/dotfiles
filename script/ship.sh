@@ -764,7 +764,7 @@ single_note_re = re.compile(
 item_re = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])\s+\S")
 hr_re = re.compile(r"^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$")
 fence_re = re.compile(r"^(`{3,}|~{3,})")
-bullet_fence_re = re.compile(r"^(?:[-*+]|\d+[.)])\s+(`{3,}(?=[^`]*$)|~{3,})")
+bullet_fence_re = re.compile(r"^(?:[-*+]|\d+[.)])\s+(`{3,}(?=[^`]*$)|~{3,}(?=[^~]*$))")
 receipt_re = re.compile(r"^(Checks:|Review:|Verdict:|Countersign:)")
 verified_re = re.compile(r"\bverified safe:\s*\S", re.I)
 issue_re = re.compile(r"(?:^|[\s(,:;\[])#[1-9][0-9]*\b")
@@ -792,31 +792,49 @@ def indent_of(raw):
     return len(lead) - len(lead.lstrip())
 
 
-# A block opened on a bullet line (#3537): the bullet stays "text", so it is still a note, and its code is "bullet_body".
-# A line not indented past the bullet has left the block, so it stays "text" even when the closing fence comes later.
-# The next bullet, heading or opening fence there ends a block that was never closed.
+# True when a code block opened on a bullet line (#3537) really closes, judged before any of its lines are hidden.
+# Another opening fence first means it never closed. So does a line back at the bullet indent when the code began
+# indented. Code that began at the bullet indent runs to its closing fence.
+def bullet_block_closes(seq, start, bullet, ch, width):
+    fence = rf"{re.escape(ch)}{{{width},}}"
+    close_re = re.compile(rf"^{fence}\s*$")
+    open_re = re.compile(rf"^(?:(?:[-*+]|\d+[.)])\s+)?{fence}[^{ch}]*$")
+    indented = None
+    for raw in seq[start:]:
+        s = raw.strip()
+        if not s:
+            continue
+        if close_re.match(s):
+            return True
+        past = indent_of(raw) > bullet
+        if indented is None:
+            indented = past
+        if open_re.match(s) or (indented and not past):
+            return False
+    return False
+
+
 def iter_with_fences(seq):
     fence = None
-    bullet = None
+    body = None
     for i, raw in enumerate(seq):
         s = raw.strip()
         if fence is not None:
-            closes = re.match(rf"^{re.escape(fence[0])}{{{fence[1]},}}\s*$", s)
-            left = bullet is not None and s and not closes and indent_of(raw) <= bullet
-            if not (left and (item_re.match(raw) or heading_re.match(s) or fence_re.match(s))):
-                yield raw, "text" if left else "body" if bullet is None else "bullet_body"
-                if closes:
-                    fence = None
-                continue
-            fence = None
-        mf = fence_re.match(s)
-        mb = bullet_fence_re.match(s)
-        m = mf or mb
-        if m and has_closing_fence(seq, i + 1, m.group(1)[0], len(m.group(1))):
-            fence = (m.group(1)[0], len(m.group(1)))
-            bullet = indent_of(raw) if mb else None
-            yield raw, "text" if mb else "open"
+            yield raw, body
+            if re.match(rf"^{re.escape(fence[0])}{{{fence[1]},}}\s*$", s):
+                fence = None
             continue
+        mf = fence_re.match(s)
+        if mf and has_closing_fence(seq, i + 1, mf.group(1)[0], len(mf.group(1))):
+            fence = (mf.group(1)[0], len(mf.group(1)))
+            body = "body"
+            yield raw, "open"
+            continue
+        mb = bullet_fence_re.match(s)
+        if mb and bullet_block_closes(seq, i + 1, indent_of(raw), mb.group(1)[0], len(mb.group(1))):
+            fence = (mb.group(1)[0], len(mb.group(1)))
+            body = "bullet_body"
+        # The bullet line stays "text", so it is still a note.
         yield raw, "text"
 
 

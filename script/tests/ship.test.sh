@@ -1056,6 +1056,26 @@ bullet_fence_case 35375 3 "an unclosed bullet code block ends at the next bullet
   $'Notes:\n- ```sh\n  echo one\n- Plain note\n- Last note\n  ```sh\n  echo two\n  ```'
 bullet_fence_case 35376 2 "a bullet code block under a bare Note: keeps the next bullet" \
   $'Summary.\n\nNote:\n- ```sh\n  echo one\n  ```\n- Plain note'
+bullet_fence_case 35377 3 "a # comment in an unindented bullet code block is not a heading" \
+  $'Notes:\n1. ```sh\n# check build\necho one\n```\n\nPlain note\n\n2. Last note\n```sh\necho two\n```'
+bullet_fence_case 35378 3 "a dash line in an unindented bullet code block is not a note" \
+  $'Notes:\n1. ```diff\n- old_call()\n```\n\nPlain note\n\n2. Last note\n```sh\necho two\n```'
+bullet_fence_case 35379 3 "an issue number in a bullet code block answers nothing" \
+  $'Notes:\n1. ```sh\necho "fix #123"\n```\n\nPlain note\n\n2. Last note\n```sh\necho two\n```'
+bullet_fence_case 35380 2 "a Note: line in a bullet code block is not a note" \
+  $'Notes:\n1. ```sh\nNote: output\n```\n- Plain note'
+bullet_fence_case 35381 3 "a shorter fence inside a bullet code block does not end it" \
+  $'Notes:\n- ````md\n```sh\necho one\n```\n````\n\nPlain note\n\n- Last note\n````md\necho two\n````'
+bullet_fence_case 35382 3 "a plain note after an unclosed bullet code block counts" \
+  $'Notes:\n- ```sh\n  echo one\n\nPlain note\n\n- Last note\n  ```sh\n  echo two\n  ```'
+bullet_fence_case 35383 3 "a plain note between an unclosed bullet code block and a bare fence counts" \
+  $'Notes:\n- ```sh\n  echo one\n\nPlain note\n\n- Last note\n  ```\n  echo two\n  ```'
+bullet_fence_case 35384 1 "text after an unclosed bullet code block does not answer a bare Note:" \
+  $'Summary.\n\nNote:\n- ```sh\n  echo one\n\nFixed #123 in an earlier change.\n\n```sh\necho two\n```'
+bullet_fence_case 35385 1 "a Checked: label after an unclosed bullet code block ends the notes" \
+  $'Notes:\n- ```sh\n  echo one\n\nChecked:\n- ran unit tests\n- ran lint\n```sh\necho ok\n```'
+bullet_fence_case 35386 3 "a bullet that starts with inline tildes opens no block" \
+  $'Notes:\n- ~~~x~~~ is unused\n\nPlain note\n\n- Last note\n  ~~~\n  echo two\n  ~~~'
 
 # #1325: an unreachable dotfiles remote adds nothing to ship output.
 run_ship --repo example/repo --pr 1
