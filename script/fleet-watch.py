@@ -20552,30 +20552,36 @@ def _starvation_causes(log_bits, prefixes, deferred):
     return _deferred_reasons(bits + list(deferred)) or 'no start was tried'
 
 
+_REAL_REFILL_FAULT_BITS = ('backlog_sweep_fail=', 'backlog_sweep_gate', 'backlog_sweep_list_failed')
+
+
 def starvation_notice(config, state, workers, log_bits, deferred, floor, slots, host_loads=None):
     """One URGENT line from the second starved pass in a row on, naming what blocks the fleet, else None (#3273).
 
     floor and slots are the under-floor and free-slots lines of this pass. Starved means ready issues wait while the
     fleet is under min_active with free slots, or ready supply is under backlog_floor, a repo still has work to refill
-    from, and no architect-pm is live. A fleet at target_workers has no seat for a refill and is not starved."""
+    from, and no architect-pm is live. A fleet at target_workers has no seat for a refill and is not starved.
+    An intended PR-drain hold (`pr_drain_backpressure=`) does not count as starvation unless a real refill fault occurs (#3458)."""
+    pr_drain_held = any(bit.startswith('pr_drain_backpressure=') for bit in log_bits)
     faults = []
-    if floor and slots and (deferred or any(bit.startswith(_READY_LEFT_BITS) for bit in log_bits)):
+    if not pr_drain_held and floor and slots and (deferred or any(bit.startswith(_READY_LEFT_BITS) for bit in log_bits)):
         faults.append('%s with free slots and ready issues waiting, blocked by: %s' % (
             floor, _starvation_causes(log_bits, _READY_LEFT_BITS, deferred)))
     supply = next((bit.partition('=')[2] for bit in log_bits if bit.startswith('backlog_floor_low=')), None)
     exhausted = state.get('issue_scan_backlog_sweep_exhausted') or {}
     refillable = any(_issue_scan_repo_root(config, repo) and repo not in exhausted
                      for repo in (config.get('issue_scan') or {}).get('repos') or ())
-    pm_working = any(bit.startswith(('backlog_sweep_start=', 'triage_start=')) for bit in log_bits) or any(
+    pm_working = any(bit.startswith(('backlog_sweep_start=', 'backlog_sweep_launch=', 'triage_start=')) for bit in log_bits) or any(
         _is_live_backlog_refill_worker(w, state) for w in workers or ())
     order = work_order_settings(config, host_loads=host_loads, workers=workers)
     full = order is not None and fleet_live_count(workers) >= order[1]
     if supply is not None and refillable and not pm_working and not full:
-        faults.append('ready supply %s of %d and no architect-pm live, refill blocked by: %s' % (
-            supply, backlog_floor(config), _starvation_causes(log_bits, ('backlog_sweep_',), ())))
+        if not pr_drain_held or any(bit.startswith(_REAL_REFILL_FAULT_BITS) for bit in log_bits):
+            faults.append('ready supply %s of %d and no architect-pm live, refill blocked by: %s' % (
+                supply, backlog_floor(config), _starvation_causes(log_bits, ('backlog_sweep_',), ())))
     if faults:
         state['issue_scan_starved_passes'] = int(state.get('issue_scan_starved_passes') or 0) + 1
-    elif not any(bit.startswith(_SCAN_BLIND_BITS) for bit in log_bits):
+    elif not pr_drain_held and not any(bit.startswith(_SCAN_BLIND_BITS) for bit in log_bits):
         state.pop('issue_scan_starved_passes', None)
     if not faults or state['issue_scan_starved_passes'] < 2:
         return None
@@ -23456,6 +23462,10 @@ def _issue_scan_pass(
             note_scan_stop(state, now, 'pr_drain_backpressure:%s' % pr_drain_bp_reason)
         candidates = kept_fix
         if not candidates:
+            # Keep due backlog refills running when ready supply is below floor even while new builders are held (#3458).
+            if (backlog_floor(config) is not None
+                    and not any(bit.startswith(('issue_scan_gate=', 'backlog_sweep_gate')) for bit in log_bits)):
+                try_refill()
             return notices, log_bits
 
     unblock_sources = {}

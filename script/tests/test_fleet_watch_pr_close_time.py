@@ -1281,6 +1281,91 @@ class FastPrDrain3458Tests(unittest.TestCase):
         self.assertIn('issue_start_pr_drain=301', bits_fx)
         self.assertEqual(len(starts_fx), 1, bits_fx)
 
+    def test_pr_drain_hold_with_work_order_keeps_due_refill_running_and_emits_no_false_starvation_alarm(self):
+        # #3458 Verdict fix: work_order enabled (min_active 12, target 18, max 18), 7 live workers,
+        # 5 ready issues (under floor 12), 4 waiting PRs across 3 passes on shared state:
+        # builders stay held, due backlog refill (#0|architect-pm) still runs, and no URGENT fleet starved fires.
+        ready_issues = [_ready_issue(800 + n, files=['src/supply_%d.py' % n]) for n in range(1, 6)]
+        four_waiting_prs = [tier_pr(900 + n, BIG_CODE) for n in range(1, 5)]
+        live_workers = [
+            {
+                'dispatchId': 'd_live_%d' % i,
+                'dispatchStatus': 'ready',
+                'terminalState': 'active',
+                '_task_title': '#%d|fullstack-dev' % (700 + i),
+                'projection': {'liveness': {'verdict': 'live'}, 'host': {'id': 'local'}},
+            }
+            for i in range(7)
+        ]
+
+        def run_three_passes(prs, start_rc=0, interval=60):
+            state = {}
+            all_starts = []
+            all_notices = []
+            all_bits = []
+            with tempfile.TemporaryDirectory() as root, \
+                    patch.object(fw, 'run_gh', return_value=0), \
+                    patch.object(fw, 'lint_issue_body', return_value=('clean', [])), \
+                    patch.object(fw, 'brief_lint_missing', return_value=[]), \
+                    patch.object(fw, 'local_repo_selector', return_value='id:loc'), \
+                    patch.object(fw, 'admit', return_value={'admitted': True, 'occupied': 7, 'cap': 18}):
+                cfg = tier_config(root)
+                cfg['host_caps'] = {'local': 18}
+                cfg['work_order'] = {'min_active': 12, 'target_workers': 18, 'max_workers': 18}
+                cfg['issue_scan']['backlog_sweep_interval_seconds'] = interval
+                for pass_idx in range(3):
+                    fw.begin_pass_counts()
+                    pass_starts = []
+                    notices, bits = fw.issue_scan_pass(
+                        cfg, state, NOW + pass_idx * 300, live_workers,
+                        list_issues=lambda _r: list(ready_issues),
+                        pr_fetch=lambda _r: list(prs),
+                        list_claimed=lambda _r: [],
+                        list_needs_triage=lambda _r: [{'number': 950}],
+                        list_backlog=lambda _r: 2,
+                        gate_check=lambda _c: True,
+                        admit_fn=lambda *_a: {'admitted': True, 'occupied': 7, 'cap': 18},
+                        pick_fn=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                        start_worker=lambda cmd: (pass_starts.append(cmd), start_rc)[1],
+                        act=lambda _c: 0,
+                    )
+                    all_starts.append(pass_starts)
+                    all_notices.append([str(n) for n in notices])
+                    all_bits.append(bits)
+            return all_starts, all_notices, all_bits, state
+
+        # Case 1: 4 waiting PRs, due refill runs every pass, 0 builders start, 0 URGENT starvation alarms across 3 passes.
+        starts_4, notices_4, bits_4, state_4 = run_three_passes(four_waiting_prs, start_rc=0, interval=60)
+        for i in range(3):
+            titles = [cmd[cmd.index('--title') + 1] for cmd in starts_4[i] if '--title' in cmd]
+            self.assertEqual(titles, ['#0|architect-pm'], (i, titles, bits_4[i]))
+            self.assertIn('pr_drain_backpressure=open_prs:4', bits_4[i])
+            self.assertFalse(any(b.startswith('issue_start=') for b in bits_4[i]), bits_4[i])
+            self.assertFalse(any('URGENT fleet starved' in n for n in notices_4[i]), (i, notices_4[i]))
+        self.assertNotIn('issue_scan_starved_passes', state_4)
+
+        # Case 2: 4 waiting PRs with refill on cooldown after pass 1 still emits zero URGENT alarms on passes 2 and 3.
+        starts_cd, notices_cd, bits_cd, _state_cd = run_three_passes(four_waiting_prs, start_rc=0, interval=3600)
+        self.assertEqual([cmd[cmd.index('--title') + 1] for cmd in starts_cd[0] if '--title' in cmd], ['#0|architect-pm'])
+        self.assertEqual(starts_cd[1], [], bits_cd[1])
+        self.assertEqual(starts_cd[2], [], bits_cd[2])
+        for i in range(3):
+            self.assertFalse(any('URGENT fleet starved' in n for n in notices_cd[i]), (i, notices_cd[i]))
+
+        # Case 3 (negative): a real refill failure (backlog_sweep_fail) on 2 passes in a row STILL triggers URGENT alarm.
+        _starts_f, notices_f, bits_f, _state_f = run_three_passes(four_waiting_prs, start_rc=1, interval=60)
+        self.assertTrue(any(b.startswith('backlog_sweep_fail=') for b in bits_f[0]), bits_f[0])
+        self.assertTrue(any(b.startswith('backlog_sweep_fail=') for b in bits_f[1]), bits_f[1])
+        self.assertFalse(any('URGENT fleet starved' in n for n in notices_f[0]), notices_f[0])
+        self.assertTrue(any('URGENT fleet starved' in n for n in notices_f[1]), notices_f[1])
+
+        # Case 4 (control): with only 3 waiting PRs, builders and refill run normally as on base.
+        starts_3, _notices_3, bits_3, _state_3 = run_three_passes(four_waiting_prs[:3], start_rc=0, interval=60)
+        self.assertFalse(any(b.startswith('pr_drain_backpressure=') for b in bits_3[0]), bits_3[0])
+        self.assertEqual(len([b for b in bits_3[0] if b.startswith('issue_start=')]), 5, bits_3[0])
+        titles_3 = [cmd[cmd.index('--title') + 1] for cmd in starts_3[0] if '--title' in cmd]
+        self.assertIn('#0|architect-pm', titles_3)
+
     def test_secops_ignores_test_and_locale_only_money_paths_but_gates_production_renames_and_required_issues(self):
         lib_out = subprocess.run(
             ['bash', '-c', '. "$1"; printf %s "$SECOPS_MONEY_IGNORE"', 'x', str(SCRIPT_DIR / 'lib' / 'money-paths.sh')],
