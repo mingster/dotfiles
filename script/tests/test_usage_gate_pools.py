@@ -175,6 +175,11 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
         )
         self.env_patch.start()
         self.addCleanup(self.env_patch.stop)
+        # The machine running the tests may hold a live agy session or an Orca terminal.
+        self.real_agy_session = getattr(self.ug, "local_antigravity_session", None)
+        session_patch = mock.patch.object(self.ug, "local_antigravity_session", return_value=None, create=True)
+        session_patch.start()
+        self.addCleanup(session_patch.stop)
 
     def _orca_two_agy(self, active_id="acct-1", rl_active=None, rl_inactive=None, active_signed_out=False):
         accounts = [
@@ -615,19 +620,29 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
         self.assertEqual(res["probed"][0]["status"], "unread")
         self.assertFalse((self.state / "antigravity-accounts.last-good.json").exists())
 
-    def _probe_local(self, original_status="ok", restore_works=True, live_workers=None):
+    def _probe_local(self, original_status="ok", restore_works=True, live_workers=None, ps=(0, ""),
+                     now=None, secondary_status="ok"):
+        now = self.now if now is None else now
         active = ["acct-1"]
         selected = []
 
+        def reading(account_id, email, status):
+            if status != "ok":
+                return _orca_agy_rl(status=status)
+            return _orca_agy_rl(
+                status="ok", gemini_used=35.0, claude_used=60.0, updated_ms=int(now * 1000),
+                reset_ms=int(self.fut * 1000), account_id=account_id, email=email)
+
         def fake_orca_list(timeout=5):
             if active[0] == "acct-1":
-                rl = None if original_status == "ok" else _orca_agy_rl(status=original_status)
-                return self._orca_two_agy(active_id="acct-1", rl_active=rl)
-            return self._orca_two_agy(active_id="acct-2", rl_active=_orca_agy_rl(
-                status="ok", gemini_used=35.0, claude_used=60.0, updated_ms=int(self.now * 1000),
-                reset_ms=int(self.fut * 1000), account_id="acct-2", email="beta.owner@example.test"))
+                return self._orca_two_agy(active_id="acct-1", rl_active=reading(
+                    "acct-1", "alpha.owner@example.test", original_status))
+            return self._orca_two_agy(active_id="acct-2", rl_active=reading(
+                "acct-2", "beta.owner@example.test", secondary_status))
 
         def fake_run(args, **kwargs):
+            if args[0] == "ps":
+                return mock.Mock(returncode=ps[0], stdout=ps[1], stderr="")
             self.assertEqual(args[:5], ["orca", "account", "select", "--agent", "antigravity"])
             selected.append(args[-1])
             if args[-1] == "acct-1" and not restore_works:
@@ -641,8 +656,88 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
                 mock.patch.object(self.ug, "AGY_ROLLBACK_VERIFY_TIMEOUT_SEC", 0), \
                 mock.patch.object(self.ug.subprocess, "run", side_effect=fake_run), \
                 mock.patch.object(self.ug, "this_host", return_value="miniu"):
+            res = self.ug.probe_stale_antigravity_accounts(now=now, live_clock=False)
+            return res, selected, self.ug._load_agy_switch_state(now)
+
+    @contextlib.contextmanager
+    def _real_session_check(self, handle=None, coordinator_runs=None):
+        """Run the real session check against a chosen Orca terminal handle and coordinator config."""
+        config = self.tmp / "fleet-watch-elon.json"
+        config.unlink(missing_ok=True)
+        if coordinator_runs is not None:
+            _write_json(config, {"runs": coordinator_runs})
+        with mock.patch.object(self.ug, "local_antigravity_session", self.real_agy_session), \
+                mock.patch.dict(os.environ, {"FLEET_WATCH_COORDINATOR_CONFIG": str(config)}):
+            os.environ.pop("ORCA_TERMINAL_HANDLE", None)
+            if handle:
+                os.environ["ORCA_TERMINAL_HANDLE"] = handle
+            yield
+
+    def test_probe_never_switches_while_a_local_antigravity_session_is_live(self):
+        agy = "  501 /bin/zsh -l\n42230 /Users/o/.local/bin/agy --dangerously-skip-permissions --model gemini-4-neon-high\n"
+        cases = [
+            ("agy session", {"ps": (0, agy)}, {}, "active antigravity process running"),
+            ("antigravity-cli under node", {"ps": (0, "77 node /opt/x/bin/antigravity-cli chat\n")}, {},
+             "active antigravity process running"),
+            ("process table unreadable", {"ps": (1, "")}, {}, "antigravity process state unreadable"),
+            ("orca terminal", {}, {"handle": "term_abc"}, "coordinator session bound to this host"),
+            ("coordinator run", {}, {"coordinator_runs": [{"id": "run_1", "terminal": "term_abc"}]},
+             "coordinator session bound to this host"),
+        ]
+        for label, probe_kw, session_kw, expected in cases:
+            with self.subTest(case=label):
+                with self._real_session_check(**session_kw):
+                    res, selected, _state = self._probe_local(**probe_kw)
+                self.assertEqual(selected, [])
+                self.assertEqual(res["skipped"], expected)
+                self.assertTrue(res["restored"])
+                self.assertEqual(res["probed"], [])
+
+        # An idle host: this probe, the sign-in helper and a config with no run are not a session.
+        idle = ("1 /sbin/launchd\n88 python3 /Users/o/dotfiles/script/usage-gate.py probe-agy --json\n"
+                "89 /Users/o/dotfiles/bin/agy-signin status\n")
+        with self._real_session_check(coordinator_runs=[]):
+            res, selected, _state = self._probe_local(ps=(0, idle))
+        self.assertEqual(selected, ["acct-2", "acct-1"])
+        self.assertEqual(res["probed"][0]["status"], "ok")
+
+    def test_unread_probe_backs_the_account_off_for_an_hour(self):
+        res, selected, state = self._probe_local(secondary_status="error")
+        self.assertEqual(selected, ["acct-2", "acct-1"])
+        self.assertEqual(res["probed"][0]["status"], "unread")
+        self.assertTrue(res["restored"])
+        self.assertEqual(state["probe_backoff_until"], {self.AGY_2_SUB: self.now + 3600})
+        saved = json.loads((self.state / "antigravity-switch-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["probe_backoff_until"], {self.AGY_2_SUB: self.now + 3600})
+
+        # The next fleet-health-fast run, and the last second of the window, select no account.
+        for later in (300, 3599):
+            with self.subTest(seconds_later=later):
+                res, selected, _state = self._probe_local(now=self.now + later)
+                self.assertEqual(selected, [])
+                self.assertEqual(res["skipped"], "stale accounts in probe back-off")
+                self.assertTrue(res["restored"])
+                self.assertEqual(res["probed"], [])
+
+    def test_probe_runs_again_after_the_back_off_window(self):
+        self._probe_local(secondary_status="error")
+        res, selected, state = self._probe_local(now=self.now + 3601)
+        self.assertEqual(selected, ["acct-2", "acct-1"])
+        self.assertEqual(res["probed"][0]["status"], "ok")
+        self.assertEqual(res["probed"][0]["account_key"], self.AGY_2_SUB)
+        self.assertTrue(res["restored"])
+        self.assertEqual(state["probe_backoff_until"], {})
+
+    def test_a_failed_select_backs_the_account_off_too(self):
+        def fake_run(args, **kwargs):
+            return mock.Mock(returncode=1 if args[-1] == "acct-2" else 0, stdout="", stderr="")
+
+        with mock.patch.object(self.ug, "_orca_list", return_value=self._orca_two_agy()), \
+                mock.patch.object(self.ug, "live_workers", return_value=[]), \
+                mock.patch.object(self.ug.subprocess, "run", side_effect=fake_run):
             res = self.ug.probe_stale_antigravity_accounts(now=self.now, live_clock=False)
-            return res, selected, self.ug._load_agy_switch_state(self.now)
+        self.assertEqual(res["probed"][0]["status"], "unread")
+        self.assertIn(self.AGY_2_SUB, self.ug._load_agy_switch_state(self.now)["probe_backoff_until"])
 
     def test_probe_does_not_block_a_host_whose_original_account_was_already_unhealthy(self):
         for status in ("error", "not-read"):
@@ -798,9 +893,9 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"HOST_TELEMETRY_FILE": str(self.local_tele)}):
                     self.assertEqual(self.ug.antigravity_reading()["gemini-pro"]["pct"], 20.0)
 
-    def test_fleet_health_check_triggers_probe_agy_only_when_secondary_stale_or_missing(self):
-        # Set up fake ssh and fake hosts (bluedevil local + miniu remote) both having 2 saved AGY accounts,
-        # but both currently active on AGY_1 only (AGY_2 missing).
+    def _fleet_health_probe_env(self, hosts=("bluedevil", "miniu")):
+        """Fake ssh and fake hosts (bluedevil local, miniu remote), each with 2 saved AGY accounts and
+        active on AGY_1 only (AGY_2 missing). Returns (env, usage-gate stub, probe log, out dir)."""
         fake_bin = self.tmp / "bin"
         fake_bin.mkdir(parents=True, exist_ok=True)
         probe_log = self.tmp / "probe.log"
@@ -832,7 +927,7 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
         os.chmod(orca_stub, 0o755)
 
         fake_hosts = self.tmp / "fake-hosts"
-        for h in ("bluedevil", "miniu"):
+        for h in hosts:
             od_lib = fake_hosts / h / "dotfiles" / "script" / "lib" / "orca-daemon.sh"
             od_lib.parent.mkdir(parents=True, exist_ok=True)
             od_lib.write_text('orca_liveness_report() { echo "orca_daemon alive"; }\n', encoding="utf-8")
@@ -878,7 +973,7 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
             **os.environ,
             "HOME": str(fake_hosts / "bluedevil"),
             "USAGE_GATE_STATE": str(self.state),
-            "FLEET_HEALTH_HOSTS": "bluedevil miniu",
+            "FLEET_HEALTH_HOSTS": " ".join(hosts),
             "FLEET_HEALTH_LOCAL_HOST": "bluedevil",
             "FLEET_HEALTH_SSH": str(ssh_stub),
             "FLEET_HEALTH_USAGE_GATE": str(ug_stub),
@@ -890,6 +985,35 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
         env.pop("FLEET_HEALTH_TELEMETRY_PATH", None)
         env.pop("FLEET_HEALTH_CONFIG", None)
         env.pop("FLEET_PULL_CONFIG", None)
+        env.pop("FLEET_HEALTH_PROBE_AGY_LOCAL", None)
+        return env, ug_stub, probe_log, out_dir
+
+    def test_fleet_health_check_never_probes_the_local_coordinator_host(self):
+        # A remote probe that refreshes nothing must not fall through to the host running the check.
+        env, ug_stub, probe_log, out_dir = self._fleet_health_probe_env()
+        ug_stub.write_text(
+            ug_stub.read_text(encoding="utf-8").replace('"status":"ok"', '"status":"unread"'), encoding="utf-8")
+        cmd = ["bash", str(FLEET_HEALTH_PATH), "--tier", "fast", "--out-dir", str(out_dir)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+        self.assertIn(proc.returncode, (0, 1), proc.stdout + "\n" + proc.stderr)
+        self.assertEqual(probe_log.read_text(encoding="utf-8").splitlines(),
+                         ["probe-agy --max-age-min 60 --json --host miniu"])
+
+        # With no remote host to ask, the missing account is left unread.
+        probe_log.unlink()
+        env["FLEET_HEALTH_HOSTS"] = "bluedevil"
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+        self.assertIn(proc.returncode, (0, 1), proc.stdout + "\n" + proc.stderr)
+        self.assertFalse(probe_log.exists(), "the local coordinator host must not be probed")
+
+        # The owner can still opt the local host in.
+        env["FLEET_HEALTH_PROBE_AGY_LOCAL"] = "1"
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+        self.assertIn(proc.returncode, (0, 1), proc.stdout + "\n" + proc.stderr)
+        self.assertEqual(probe_log.read_text(encoding="utf-8").splitlines(), ["probe-agy --max-age-min 60 --json"])
+
+    def test_fleet_health_check_triggers_probe_agy_only_when_secondary_stale_or_missing(self):
+        env, ug_stub, probe_log, out_dir = self._fleet_health_probe_env()
         proc = subprocess.run(
             ["bash", str(FLEET_HEALTH_PATH), "--tier", "fast", "--out-dir", str(out_dir)],
             capture_output=True, text=True, env=env, timeout=60,
@@ -1022,6 +1146,13 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
         env.pop("FLEET_HEALTH_TELEMETRY_PATH", None)
         env.pop("FLEET_HEALTH_CONFIG", None)
         env.pop("FLEET_PULL_CONFIG", None)
+        # This test drives a probe on the local host: opt it in, on a host with no live session.
+        ps_stub = fake_bin / "ps"
+        ps_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        os.chmod(ps_stub, 0o755)
+        env.update({"FLEET_HEALTH_PROBE_AGY_LOCAL": "1", "USAGE_GATE_PS": str(ps_stub)})
+        env.pop("ORCA_TERMINAL_HANDLE", None)
+        env.pop("FLEET_WATCH_COORDINATOR_CONFIG", None)
 
         run1 = subprocess.run(
             ["bash", str(FLEET_HEALTH_PATH), "--tier", "fast", "--out-dir", str(out_dir)],
