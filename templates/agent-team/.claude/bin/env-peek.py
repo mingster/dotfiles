@@ -29,10 +29,21 @@ GATE = os.environ.get("SECRETS_GATE", "/opt/secrets-gate/secrets-gate")
 
 SECRET_NAME = re.compile(
     r"(?i:SECRET|PASSW|TOKEN|KEY|PRIVATE|CRED|AUTH|SALT|SIGNING|WEBHOOK_ID|DSN)"
-    r"|(?<![A-Za-z])(?i:IV)(?=[0-9]*(?:[^A-Za-z0-9]|$))"
-    r"|(?<![A-Za-z])(?:[Ii]v(?=[0-9]*[A-Z])|IV(?=[0-9]*[A-Z][a-z]))"
-    r"|(?<=[a-z0-9])(?:Iv(?=[0-9]*(?:[^A-Za-z0-9]|[A-Z]|$))|IV(?=[0-9]*(?:[^A-Za-z0-9]|[A-Z][a-z]|$)))"
-    r"|(?i:(?:HASH|AES|CIPHER|CRYPTO|ENC(?:RYPT)?|CBC|GCM|CTR)IV)(?![A-Za-z])"
+    r"|(?i:INIT(?:IAL(?:I[SZ]ATION)?)?[_.]*VEC)"
+)
+# An IV may be joined to any other letters (MERCHANTIV, AESIVHEX), so every "iv" counts as one unless a vowel of
+# the same word follows it, as in LIVE, DRIVER or IVORY. ORDINARY_IV lists the words that rule gets wrong.
+IV_NAME = re.compile(
+    r"[Ii]v(?![aeiouy])|IV(?![AEIOUY](?![a-z]))|(?i:IV(?=ENC|ASCII))"
+    r"|(?i:(?:(?<![A-Z])|HASH|AES|CIPHER|CRYPTO|ENC(?:RYPT)?|CBC|GCM|CTR)IV)(?![A-Za-z])"
+)
+ORDINARY_IV_WORDS = ("DIV", "SUBDIV", "INDIV", "UNIV", "EQUIV", "XIV", "KYIV", "AVIV", "IVR", "IVF", "IVFFLAT", "IVFPQ",
+                     "APIV[0-9]", "OPENAPIV[0-9]", "CLIV[0-9]", "UIV[0-9]", "GUIV[0-9]")
+_UPPER = "|".join(ORDINARY_IV_WORDS)
+_TITLE = "|".join(word.capitalize() for word in ORDINARY_IV_WORDS)
+# Whole words only: PADDEDIV and paddedIV are not DIV, while headerDiv and divColor are.
+ORDINARY_IV = re.compile(
+    rf"(?<![A-Za-z])(?:{_UPPER})S?(?![A-Za-z])|(?:(?<![A-Za-z])(?:{_UPPER.lower()})|(?:{_TITLE}))s?(?![a-z])"
 )
 # A value with none of these characters is plain text; one with any of them may hold credentials.
 PLAIN = re.compile(r"[^@:;?#=&]*")
@@ -46,6 +57,10 @@ def fp(value):
     return hashlib.sha256(value.encode()).hexdigest()[:8]
 
 
+def is_secret_name(key):
+    return bool(SECRET_NAME.search(key) or IV_NAME.search(ORDINARY_IV.sub("_", key)))
+
+
 def show(key, value):
     if value is None:
         return "<missing>"
@@ -56,7 +71,7 @@ def show(key, value):
             return value
         scheme = value.split("://", 1)[0] if "://" in value else ""
         return f"{scheme}://***  (fp {fp(value)})" if scheme in SCHEMES else f"***  (fp {fp(value)})"
-    if SECRET_NAME.search(key) or len(value) > 60:
+    if is_secret_name(key) or len(value) > 60:
         return f"<set, {len(value)} chars, fp {fp(value)}>"
     return value
 

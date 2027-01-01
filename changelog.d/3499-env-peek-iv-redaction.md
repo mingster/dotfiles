@@ -1,0 +1,1 @@
+* `env-peek.py`: mask an IV key joined to any other letters (`AESIVHEX`, `MERCHANTIV`, `IVBASE64`, `IVS`) and `INIT_VECTOR` names. Ordinary words such as `LIVE_MODE`, `DRIVER_NAME` and `DIV1` stay readable (#3499).
