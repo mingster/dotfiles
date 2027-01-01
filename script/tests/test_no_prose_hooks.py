@@ -1183,6 +1183,7 @@ class TestGuardBashLiveAllowedFiles(HookTestBase):
             "gh api https://api.github.com/repos/o/r/issues/77 -X PATCH -f body=x",
             'gh api "repos/$REPO/issues/$N" -X PATCH -f body=x',
             "gh api repos/o/r/issues/77 -f body=x",
+            "gh api -X GET repos/o/r/issues/77 -X PATCH -f body=x",
             "gh api graphql -f query='mutation { updateIssue(input: {id: \"I_1\", body: \"x\"}) { issue { id } } }'",
         ):
             with self.subTest(deny_cmd=cmd):
