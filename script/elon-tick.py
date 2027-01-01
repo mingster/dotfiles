@@ -201,7 +201,11 @@ def gather(args, config, rate_limit_fn=None):
     snap['real_live'] = real_live_count()
     attempt('watch', lambda: worker_watch(args.run, repos))
     snap['mail'] = {}
-    roots = config.get('repo_roots') or {}
+    roots = config.get('repo_roots')
+    if not isinstance(roots, dict) or not roots:
+        scan = config.get('issue_scan')
+        scan_roots = scan.get('repo_roots') if isinstance(scan, dict) else None
+        roots = scan_roots if isinstance(scan_roots, dict) else {}
     for repo, entry in snap['repos'].items():
         if isinstance(entry['issues'], Unreadable):
             continue

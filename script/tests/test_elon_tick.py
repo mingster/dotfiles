@@ -1,5 +1,6 @@
 """elon-tick.py cleanup check (#3004): which finished workers and muggle folders it names, and which it never does.
 The rest of the tick is tested in elon-tick.test.sh."""
+import argparse
 import contextlib
 import importlib.util
 import io
@@ -658,6 +659,78 @@ class OwnerQueueReaders(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
             self.assertEqual(target.read_text(encoding='utf-8'), text)
+
+
+class GatherRepoRoots(unittest.TestCase):
+    """Regression tests for list top-level repo_roots in gather() (#3509)."""
+
+    def _gather(self, config, issues_by_repo):
+        args = argparse.Namespace(run='run_t', state='/nonexistent/state.json')
+        calls = []
+
+        def fake_gh(kind, repo, _fields, _limit):
+            return [] if kind == 'pr' else list(issues_by_repo.get(repo, []))
+
+        def fake_mailbox(root, sender, since):
+            calls.append((root, sender, since))
+            return []
+
+        with (patch.object(tick, 'read_json', return_value={}),
+              patch.object(tick, 'gh_list', side_effect=fake_gh),
+              patch.object(tick, 'tasks', return_value={}),
+              patch.object(tick, 'workers', return_value=[]),
+              patch.object(tick, 'cleanup_plan', return_value=[]),
+              patch.object(tick, 'fleet_watch_status', return_value=None),
+              patch.object(tick, 'waiter_alive', return_value=True),
+              patch.object(tick, 'real_live_count', return_value=0),
+              patch.object(tick, 'worker_watch', return_value=[]),
+              patch.object(tick, 'mailbox', side_effect=fake_mailbox)):
+            snap = tick.gather(args, config, rate_limit_fn=lambda: 5000)
+        return snap, calls
+
+    def test_list_repo_roots_falls_back_to_issue_scan_dict(self):
+        config = {
+            'pr_watch': {'repos': ['o/proj', 'o/other']},
+            'repo_roots': ['/local/proj', '/local/other'],
+            'issue_scan': {'repo_roots': {'o/proj': '/scan/proj'}},
+        }
+        issues = {
+            'o/proj': [_issue(10, body='Waiting on: vendor@example.com since 2026-12-01')],
+            'o/other': [_issue(11, body='Waiting on: other@example.com since 2026-12-02')],
+        }
+        snap, calls = self._gather(config, issues)
+        self.assertEqual(calls, [
+            ('/scan/proj', 'vendor@example.com', '2026-12-01'),
+            (None, 'other@example.com', '2026-12-02'),
+        ])
+        self.assertEqual(snap['mail'], {('o/proj', 10): [], ('o/other', 11): []})
+
+    def test_list_repo_roots_without_issue_scan_dict_passes_none(self):
+        issues = {'o/proj': [_issue(10, body='Waiting on: vendor@example.com since 2026-12-01')]}
+        for label, extra in (
+            ('missing_issue_scan', {}),
+            ('issue_scan_none', {'issue_scan': None}),
+            ('issue_scan_missing_repo_roots', {'issue_scan': {}}),
+            ('issue_scan_list_repo_roots', {'issue_scan': {'repo_roots': ['/scan/proj']}}),
+        ):
+            with self.subTest(label=label):
+                config = dict({'pr_watch': {'repos': ['o/proj']}, 'repo_roots': ['/local/proj']}, **extra)
+                snap, calls = self._gather(config, issues)
+                self.assertEqual(calls, [(None, 'vendor@example.com', '2026-12-01')])
+                self.assertEqual(snap['mail'], {('o/proj', 10): []})
+
+    def test_dict_and_empty_dict_repo_roots(self):
+        issues = {'o/proj': [_issue(10, body='Waiting on: vendor@example.com since 2026-12-01')]}
+        _, calls = self._gather(
+            {'pr_watch': {'repos': ['o/proj']}, 'repo_roots': {'o/proj': '/top/proj'}, 'issue_scan': {'repo_roots': {'o/proj': '/scan/proj'}}},
+            issues,
+        )
+        self.assertEqual(calls, [('/top/proj', 'vendor@example.com', '2026-12-01')])
+        _, calls = self._gather(
+            {'pr_watch': {'repos': ['o/proj']}, 'repo_roots': {}, 'issue_scan': {'repo_roots': {'o/proj': '/scan/proj'}}},
+            issues,
+        )
+        self.assertEqual(calls, [('/scan/proj', 'vendor@example.com', '2026-12-01')])
 
 
 if __name__ == '__main__':
