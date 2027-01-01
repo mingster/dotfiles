@@ -14520,16 +14520,93 @@ def build_pileup_issue_lookups(issues_by_repo=None, *, allow_live_fetch=False, f
     return _labels_of, _issue_of, _fetch
 
 
+_ACTIVE_OVERDUE_STAGES = frozenset(('verifying', 'reworking'))
+
+
+def _rework_worker_excluded_role(worker):
+    """True when worker is a verifier or secops reviewer rather than a builder or architect-pm."""
+    if _worker_is_verifier(worker):
+        return True
+    excluded = _NON_BUILDER_ROLES - {'architect-pm'}
+    proj = worker.get('projection') or {}
+    role = str((proj.get('role') if isinstance(proj, dict) else '') or worker.get('role') or '').strip().lower()
+    if role in excluded:
+        return True
+    for key in ('_task_title', 'title'):
+        match = _NEW_TITLE_RE.match(str(worker.get(key) or '').strip())
+        if match and match.group(2).lower() in excluded:
+            return True
+    return str(worker.get('name') or '').strip().lower().startswith('verify-')
+
+
+def _live_rework_worker_for_pr(repo, pr_norm, workers):
+    """True when a live, unreleased, unsettled builder or architect-pm worker is actively reworking pr_norm (#3507)."""
+    if not workers:
+        return False
+    number = pr_norm.get('number')
+    branch = pr_norm.get('headRefName') or ''
+    repo_l = str(repo or '').lower()
+    closing_issues = {
+        num for ref_repo, num in closing_issue_refs(repo, pr_norm.get('body'))
+        if not repo_l or ref_repo.lower() == repo_l
+    }
+    names = (
+        {
+            'rework-%s' % number, 'fix-%s' % number, 'fail-pm-%s' % number,
+            'rework #%s' % number, 'fix #%s' % number,
+        }
+        if number is not None else set()
+    )
+
+    def _is_active(worker):
+        if not isinstance(worker, dict) or not worker_row_is_live(worker):
+            return False
+        if worker_terminal_released(worker) or worker_freed_by_terminal_exit(worker):
+            return False
+        if worker_settled_kind(worker) or worker_inventory_status(worker) in _FINISHED_WORKER_STATES:
+            return False
+        if _rework_worker_excluded_role(worker):
+            return False
+        w_repo = worker.get('_repo')
+        return not (repo_l and w_repo and str(w_repo).lower() != repo_l)
+
+    builder = live_builder_for_pr(workers, pr_norm)
+    if builder is not None and _is_active(builder):
+        return True
+    for worker in workers:
+        if not _is_active(worker):
+            continue
+        if number is not None and worker_pr_number(worker) == number:
+            return True
+        if branch and worker_branch_name(worker) == branch:
+            return True
+        proj = worker.get('projection') or {}
+        if any(str(worker.get(k) or (proj.get(k) if isinstance(proj, dict) else '') or '') in names
+               for k in ('name', 'title', '_task_title')):
+            return True
+        if not closing_issues:
+            continue
+        for key in ('_task_title', 'title'):
+            match = _NEW_TITLE_RE.match(str(worker.get(key) or '').strip())
+            if match and int(match.group(1)) in closing_issues:
+                return True
+        if any(_live_row_names_issue(worker, issue_num) for issue_num in closing_issues):
+            return True
+    return False
+
+
 def classify_open_pr_pileup_stage(
     repo, pr_row, *, workers=None, state=None, workflow_watch_prior=None, repo_root=None,
     issue_fetch=None, labels_of=None, issue_of=None,
 ):
-    """Exact blocker stage for an open PR in open_pr_pileup (#3459):
-    needs-ship, needs-verifier, needs-secops, pass-notes-refused, needs-rework, checks-pending, or verifying."""
+    """Exact blocker stage for an open PR in open_pr_pileup (#3459, #3507):
+    needs-ship, needs-verifier, needs-secops, pass-notes-refused, needs-rework, reworking, checks-pending, or verifying."""
     pr_norm = pr_row if pr_row.get('state') else dict(pr_row, state='OPEN')
     if (rework_needed_at_head(pr_norm, workflow_watch_prior, repo, repo_root=repo_root)
             or head_checks_status(pr_norm) == 'FAILURE'
             or bool(uncovered_verdict_fails(pr_norm))):
+        if _live_rework_worker_for_pr(repo, pr_norm, workers):
+            return 'reworking'
         return 'needs-rework'
     if pr_has_unaddressed_pass_notes(pr_norm):
         return 'pass-notes-refused'
@@ -14640,7 +14717,7 @@ def evaluate_open_pr_pileup(
     sla_breached = overdue_count > 0
     breached = ceiling_breached or sla_breached
     at_or_over_ceiling = bool(ceiling and ceiling > 0 and open_count >= ceiling)
-    stuck_overdue = any(it['stage'] != 'verifying' for it in overdue_items)
+    stuck_overdue = any(it['stage'] not in _ACTIVE_OVERDUE_STAGES for it in overdue_items)
     pause_builders = bool(breached and (ceiling_breached or at_or_over_ceiling or stuck_overdue))
     reported_items = active_items if ceiling_breached else overdue_items
     return {
@@ -14658,9 +14735,9 @@ def evaluate_open_pr_pileup(
 
 
 def open_pr_pileup_pauses_builders(pileup):
-    """True when an open_pr_pileup breach should pause net-new non-P0 builders (#3478).
+    """True when an open_pr_pileup breach should pause net-new non-P0 builders (#3478, #3507).
 
-    Does not pause when open < open_pr_ceiling and every overdue PR is already actively verifying."""
+    Does not pause when open < open_pr_ceiling and every overdue PR is already actively verifying or reworking."""
     if not isinstance(pileup, dict) or not pileup.get('breached'):
         return False
     if 'pause_builders' in pileup:
@@ -14670,7 +14747,7 @@ def open_pr_pileup_pauses_builders(pileup):
     if pileup.get('ceiling_breached') or (ceiling > 0 and open_count >= ceiling):
         return True
     overdue = [it for it in (pileup.get('items') or ()) if isinstance(it, dict) and it.get('overdue')]
-    return any(it.get('stage') != 'verifying' for it in overdue)
+    return any(it.get('stage') not in _ACTIVE_OVERDUE_STAGES for it in overdue)
 
 
 def count_open_non_draft_prs(repo, prs, config=None, *, merged_prs=(), owner_check=None):
@@ -14770,6 +14847,8 @@ def format_open_pr_pileup_line(pileup):
     )
     if open_pr_pileup_pauses_builders(pileup):
         action = 'drain open PRs before starting new builders (elon-dispatch.md, Open-PR ceiling)'
+    elif any(isinstance(it, dict) and it.get('stage') == 'reworking' for it in (pileup.get('reported_items') or ())):
+        action = 'all overdue PRs are actively verifying or reworking under ceiling (builders not paused)'
     else:
         action = 'all overdue PRs are actively verifying under ceiling (builders not paused)'
     return (

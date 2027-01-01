@@ -1,0 +1,1 @@
+fleet-watch: classify overdue PRs that have a live, unreleased, unsettled builder or `architect-pm` rework worker as `reworking`, and do not pause net-new builders when `open < open_pr_ceiling` and every overdue PR is actively `verifying` or `reworking` (#3507).

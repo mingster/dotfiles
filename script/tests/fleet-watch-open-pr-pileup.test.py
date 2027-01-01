@@ -93,6 +93,46 @@ def _verifier_worker(pr_number):
     }
 
 
+def _rework_worker(
+    pr_number,
+    *,
+    role='fullstack-dev',
+    name=None,
+    title=None,
+    pr_field=True,
+    repo=None,
+    state='running',
+    liveness='live',
+    terminal_state='active',
+    released=False,
+):
+    w = {
+        'dispatchId': 'ctx_rw%d' % pr_number,
+        'title': title or ('#%d|%s' % (pr_number, role)),
+        'name': name if name is not None else ('rework-%d' % pr_number),
+        'state': state,
+        'liveness': liveness,
+        'terminalState': terminal_state,
+    }
+    if pr_field:
+        w['prNumber'] = pr_number
+    if repo is not None:
+        w['_repo'] = repo
+    if released:
+        w['released'] = True
+    return w
+
+
+def _verdict_fail_pr(number, *, age_min=25, body_extra=''):
+    pr_row = _pr(number, age_min=age_min, comments=[
+        {'body': 'Review: PASS head=%s model=claude' % HEAD, 'createdAt': _iso_ago(age_min - 2)},
+        {'body': 'Verdict: FAIL head=%s verifier=qa author=dev\n- defect' % HEAD, 'createdAt': _iso_ago(age_min - 4)},
+    ])
+    if body_extra:
+        pr_row['body'] = pr_row['body'] + body_extra
+    return pr_row
+
+
 def _scan_config(root, *, open_pr_ceiling=4, open_pr_age_sla_min=15, open_pr_inflight_headroom=None, repos=None):
     work_order = {
         'ready_floor': 0,
@@ -306,6 +346,133 @@ class OpenPrPileupBuilderPauseTests(unittest.TestCase):
         self.assertIn('issue_start=202', bits3)
         self.assertIn('issue_start_pr_drain=201', bits3)
         self.assertEqual(len(started3), 1, bits3)
+
+    def test_under_ceiling_overdue_verdict_fail_with_live_rework_builder_does_not_pause(self):
+        pr_fail = _verdict_fail_pr(71, age_min=25)
+        workers = [_rework_worker(71)]
+        pileup = fw.evaluate_open_pr_pileup(
+            {REPO: [pr_fail]}, {}, NOW, workers=workers, owner_check=lambda _pr, **_kw: None,
+        )
+        self.assertTrue(pileup['breached'])
+        self.assertEqual(pileup['items'][0]['stage'], 'reworking')
+        self.assertFalse(pileup['pause_builders'])
+        self.assertFalse(fw.open_pr_pileup_pauses_builders(pileup))
+        self.assertIn(
+            'all overdue PRs are actively verifying or reworking under ceiling (builders not paused)',
+            fw.format_open_pr_pileup_line(pileup),
+        )
+        _n, bits, started = self._run_scan([pr_fail], [_ready_issue(301, priority='P1')], workers=workers)
+        self.assertFalse(any(b.startswith('pr_drain_backpressure=') for b in bits), bits)
+        self.assertIn('issue_start=301', bits)
+        self.assertEqual(len(started), 1, bits)
+
+    def test_under_ceiling_overdue_verdict_fail_without_live_worker_pauses(self):
+        pr_fail = _verdict_fail_pr(72, age_min=25)
+        for label, workers in (
+            ('none', []),
+            ('released', [_rework_worker(72, released=True)]),
+            ('completed', [_rework_worker(72, state='completed')]),
+            ('exited', [_rework_worker(72, liveness='exited')]),
+            ('verifier_only', [_verifier_worker(72)]),
+            ('other_repo', [_rework_worker(72, repo='other/repo')]),
+        ):
+            with self.subTest(case=label):
+                pileup = fw.evaluate_open_pr_pileup(
+                    {REPO: [pr_fail]}, {}, NOW, workers=workers, owner_check=lambda _pr, **_kw: None,
+                )
+                self.assertEqual(pileup['items'][0]['stage'], 'needs-rework')
+                self.assertTrue(pileup['pause_builders'])
+                self.assertTrue(fw.open_pr_pileup_pauses_builders(pileup))
+        # A builder on issue #72 does not match PR #72 when the PR closes a different issue (#999).
+        pr_other_issue = _verdict_fail_pr(72, age_min=25)
+        pr_other_issue['body'] = 'Closes #999\nBuilder: agent=claude model=opus\n## Verification\nexit 0\n'
+        pileup_unrelated = fw.evaluate_open_pr_pileup(
+            {REPO: [pr_other_issue]}, {}, NOW,
+            workers=[_rework_worker(72, name='issue-72', pr_field=False)],
+            owner_check=lambda _pr, **_kw: None,
+        )
+        self.assertEqual(pileup_unrelated['items'][0]['stage'], 'needs-rework')
+        self.assertTrue(pileup_unrelated['pause_builders'])
+        _n, bits, started = self._run_scan([pr_fail], [_ready_issue(302, priority='P1')], workers=[])
+        self.assertIn('pr_drain_backpressure=open_pr_pileup:1:1', bits)
+        self.assertIn('issue_start_pr_drain=302', bits)
+        self.assertEqual(started, [], bits)
+
+    def test_at_or_over_ceiling_overdue_verdict_fail_with_live_rework_builder_pauses(self):
+        prs_at_ceiling = [
+            _pr(81, age_min=5, rollup=_pending_rollup()),
+            _pr(82, age_min=5, rollup=_pending_rollup()),
+            _pr(83, age_min=5, rollup=_pending_rollup()),
+            _verdict_fail_pr(84, age_min=25),
+        ]
+        workers = [_rework_worker(84)]
+        pileup = fw.evaluate_open_pr_pileup(
+            {REPO: prs_at_ceiling}, {}, NOW, workers=workers, owner_check=lambda _pr, **_kw: None,
+        )
+        overdue_item = [it for it in pileup['items'] if it['number'] == 84][0]
+        self.assertEqual(overdue_item['stage'], 'reworking')
+        self.assertTrue(pileup['pause_builders'])
+        _n, bits, started = self._run_scan(prs_at_ceiling, [_ready_issue(303, priority='P1')], workers=workers)
+        self.assertIn('pr_drain_backpressure=open_pr_pileup:4:1', bits)
+        self.assertIn('issue_start_pr_drain=303', bits)
+        self.assertEqual(started, [], bits)
+
+    def test_mixed_verifying_and_reworking_under_ceiling_does_not_pause(self):
+        pr_verifying = _pr(91, age_min=25, comments=[
+            {'body': 'Review: PASS head=%s model=claude' % HEAD, 'createdAt': _iso_ago(22)},
+        ])
+        pr_reworking = _verdict_fail_pr(92, age_min=22)
+        workers = [_verifier_worker(91), _rework_worker(92)]
+        pileup = fw.evaluate_open_pr_pileup(
+            {REPO: [pr_verifying, pr_reworking]}, {}, NOW, workers=workers, owner_check=lambda _pr, **_kw: None,
+        )
+        stages = {it['number']: it['stage'] for it in pileup['items']}
+        self.assertEqual(stages, {91: 'verifying', 92: 'reworking'})
+        self.assertFalse(pileup['pause_builders'])
+        self.assertFalse(fw.open_pr_pileup_pauses_builders(pileup))
+        self.assertIn(
+            'all overdue PRs are actively verifying or reworking under ceiling (builders not paused)',
+            fw.format_open_pr_pileup_line(pileup),
+        )
+        _n, bits, started = self._run_scan([pr_verifying, pr_reworking], [_ready_issue(304, priority='P1')], workers=workers)
+        self.assertFalse(any(b.startswith('pr_drain_backpressure=') for b in bits), bits)
+        self.assertIn('issue_start=304', bits)
+        self.assertEqual(len(started), 1, bits)
+
+    def test_mixed_reworking_and_needs_verifier_under_ceiling_pauses(self):
+        pr_reworking = _verdict_fail_pr(93, age_min=25)
+        pr_needs_verifier = _pr(94, age_min=20, comments=[
+            {'body': 'Review: PASS head=%s model=claude' % HEAD, 'createdAt': _iso_ago(18)},
+        ])
+        workers = [_rework_worker(93)]
+        pileup = fw.evaluate_open_pr_pileup(
+            {REPO: [pr_reworking, pr_needs_verifier]}, {}, NOW, workers=workers, owner_check=lambda _pr, **_kw: None,
+        )
+        stages = {it['number']: it['stage'] for it in pileup['items']}
+        self.assertEqual(stages, {93: 'reworking', 94: 'needs-verifier'})
+        self.assertTrue(pileup['pause_builders'])
+        self.assertTrue(fw.open_pr_pileup_pauses_builders(pileup))
+        _n, bits, started = self._run_scan([pr_reworking, pr_needs_verifier], [_ready_issue(305, priority='P1')], workers=workers)
+        self.assertIn('pr_drain_backpressure=open_pr_pileup:2:2', bits)
+        self.assertIn('issue_start_pr_drain=305', bits)
+        self.assertEqual(started, [], bits)
+
+    def test_linked_issue_architect_pm_rework_worker_marks_reworking(self):
+        pr_fail = _verdict_fail_pr(95, age_min=25)
+        pm_worker = _rework_worker(95, role='architect-pm', title='#95|architect-pm', name='fail-pm-95', pr_field=False)
+        pileup_pm = fw.evaluate_open_pr_pileup(
+            {REPO: [pr_fail]}, {}, NOW, workers=[pm_worker], owner_check=lambda _pr, **_kw: None,
+        )
+        self.assertEqual(pileup_pm['items'][0]['stage'], 'reworking')
+        self.assertFalse(pileup_pm['pause_builders'])
+
+        linked_pm = _rework_worker(95, role='architect-pm', title='#500|architect-pm', name='pm-linked', pr_field=False)
+        pr_fail_linked = _verdict_fail_pr(96, age_min=25, body_extra='Closes #500\n')
+        pileup_linked = fw.evaluate_open_pr_pileup(
+            {REPO: [pr_fail_linked]}, {}, NOW, workers=[linked_pm], owner_check=lambda _pr, **_kw: None,
+        )
+        self.assertEqual(pileup_linked['items'][0]['stage'], 'reworking')
+        self.assertFalse(pileup_linked['pause_builders'])
 
 
 class OpenPrInflightWipCapTests(unittest.TestCase):
