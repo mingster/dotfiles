@@ -1171,11 +1171,23 @@ all_comments_json=$(
   jq --arg login "$review_me" '[.[] | select(.user.login == $login)] | sort_by(.created_at)' <<<"$comments_raw"
 ) || all_comments_json='[]'
 # The class an earlier FAIL recorded: line 2 'Class: <class> agent=<agent>' of a Review FAIL; anything else is design.
+# #3460: deduplicate FAIL comments by lowercase 40-hex head=<sha> from line 1; comments without one stay distinct rounds.
 fail_class_def='def fail_class: (.body // "" | split("\n")) as $ls
   | if ($ls[0] | test("^Review: FAIL")) and (($ls[1] // "") | test("^Class: (mechanical|lazy-test|repeat|design) agent="))
     then ($ls[1] | capture("^Class: (?<c>[a-z-]+)").c) else "design" end;
-  def is_fail: (.body // "" | split("\n")[0]) | test("^Review: FAIL\\s|^Verdict: FAIL\\s");
-  def is_redesign_class: . == "design" or . == "repeat";'
+  def is_fail: (.body // "" | split("\n")[0]) | test("^(Review|Verdict): FAIL(\\s|$)");
+  def is_redesign_class: . == "design" or . == "repeat";
+  def fail_head: (.body // "" | split("\n")[0] | ascii_downcase)
+    | ([capture("\\shead=(?<h>[0-9a-f]{40})(\\s|$)").h] | .[0] // "");
+  def fail_rounds: to_entries
+    | map(select(.value | is_fail) | {
+        key: ((.value | fail_head) as $h
+          | if $h != "" then "head:" + $h
+            else "nohead:" + ((.value.id // "idx") | tostring) + ":" + (.key | tostring) end),
+        redesign: (.value | fail_class | is_redesign_class)
+      })
+    | group_by(.key)
+    | map({key: .[0].key, redesign: any(.[]; .redesign)});'
 comments=$(
   jq -r '.[].body // ""' <<<"$issue_comments_json"
 )
@@ -1310,10 +1322,20 @@ fi
 verdict_fail_at_head=$(jq -r --arg h "$head" "$fail_class_def"'if any(.[]; is_fail
     and (.body | split("\n")[0] | ascii_downcase | contains("head=" + ($h | ascii_downcase)))) then 1 else 0 end' <<<"$all_comments_json")
 
-# #2559 / P0 express lane: Redesign due stops every later review on this PR, before anything is posted. There is no bypass.
-# Counts only Class: design or Class: repeat failures so a mechanical-only fix is never refused before review.
-prior_fail_count=$(jq "$fail_class_def"'[.[] | select(is_fail)] | length' <<<"$all_comments_json")
-prior_redesign_fail_count=$(jq "$fail_class_def"'[.[] | select(is_fail) | fail_class | select(is_redesign_class)] | length' <<<"$all_comments_json")
+# #2559 / #3460 / P0 express lane: Redesign due stops every later review on this PR, before anything is posted. There is no bypass.
+# Counts deduplicated head rounds (missing-head FAILs stay distinct) and only Class: design or Class: repeat failures
+# so parallel Verdict FAILs on one head never double-count and a mechanical-only fix is never refused before review.
+head_lc=$(tr '[:upper:]' '[:lower:]' <<<"$head")
+read -r prior_fail_count prior_redesign_fail_count current_head_has_fail current_head_has_redesign_fail <<<"$(
+  jq -r --arg h "$head_lc" "$fail_class_def"'
+    fail_rounds as $rounds
+    | ($rounds | length) as $total
+    | ($rounds | map(select(.redesign)) | length) as $redesign
+    | (if any($rounds[]; .key == ("head:" + $h)) then 1 else 0 end) as $cur_fail
+    | (if any($rounds[]; .key == ("head:" + $h) and .redesign) then 1 else 0 end) as $cur_redesign
+    | "\($total) \($redesign) \($cur_fail) \($cur_redesign)"
+  ' <<<"$all_comments_json"
+)"
 prior_fail_classes=$(jq -r "$fail_class_def"'[.[] | select(is_fail) | fail_class] | join(", ")' <<<"$all_comments_json")
 refuse_reason=""
 if grep -qx needs-redesign <<<"$pr_labels"; then
@@ -1421,7 +1443,6 @@ cp "$pr_diff_file" "$work/diff.patch"
 # #2559 / #2750: a fix round is when the newest earlier Review or Verdict on another head is a FAIL. The reviewer gets
 # every earlier FAIL (prior-fails.md) and, when the failed head is an ancestor of this one, the change since it
 # (incr.patch). Small incremental diffs (<50 changed lines and <=32 KB) are highlighted inline at the top of the prompt.
-head_lc=$(tr '[:upper:]' '[:lower:]' <<<"$head")
 failed_head=$(jq -r --arg h "$head_lc" '
   [.[] | (.body // "" | split("\n")[0]) as $l | select($l | test("^(Review|Verdict): "))
     | ((try ($l | capture("head=(?<h>[0-9a-fA-F]{40})") | .h | ascii_downcase) catch "") // "") as $fh
@@ -2179,11 +2200,15 @@ if [ "$verdict" = "Review: PASS" ]; then
   post_review_status success
 else
   post_review_status failure
-  # #2559 / P0 express lane: Redesign due counts only Class: design or Class: repeat failures; never trigger it on
+  # #2559 / #3460 / P0 express lane: Redesign due counts only Class: design or Class: repeat failures; never trigger it on
   # Class: mechanical or Class: lazy-test. Redesign due fires if and only if redesign_fail_n >= 2 on a design/repeat FAIL.
-  fail_n=$((prior_fail_count + 1))
+  # Do not double-count if the current head already has an earlier FAIL (or redesign-class FAIL) in all_comments_json.
+  fail_n=$prior_fail_count
+  if [ "${current_head_has_fail:-0}" -eq 0 ]; then
+    fail_n=$((fail_n + 1))
+  fi
   redesign_fail_n=$prior_redesign_fail_count
-  if [ "$fail_class" = design ] || [ "$fail_class" = repeat ]; then
+  if { [ "$fail_class" = design ] || [ "$fail_class" = repeat ]; } && [ "${current_head_has_redesign_fail:-0}" -eq 0 ]; then
     redesign_fail_n=$((redesign_fail_n + 1))
   fi
   redesign_reason=""
