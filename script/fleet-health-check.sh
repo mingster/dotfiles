@@ -3583,6 +3583,124 @@ def warn_missing_saved_agy_accounts(hosts):
         )
         host_row["checks"].append({"name": "agy_accounts", "level": "P2", "detail": detail})
 
+
+def _fresh_agy_account_keys(state_dir, now_ts, max_age_sec):
+    """Return set of Antigravity account keys with a reading <= max_age_sec old in state_dir."""
+    fresh_keys = set()
+    hosts_dir = os.path.join(state_dir, "hosts")
+    if os.path.isdir(hosts_dir):
+        for name in os.listdir(hosts_dir):
+            qpath = os.path.join(hosts_dir, name, "antigravity-quota.json")
+            if not os.path.isfile(qpath):
+                continue
+            try:
+                with open(qpath, encoding="utf-8") as fh:
+                    doc = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict) or doc.get("schema") != 1:
+                continue
+            agy = doc.get("agy")
+            if not isinstance(agy, dict) or agy.get("signed_in") is not True or not agy.get("pools"):
+                continue
+            ts = agy.get("updated_at_epoch") or doc.get("generated_at_epoch")
+            try:
+                ts_val = float(ts)
+            except (TypeError, ValueError):
+                continue
+            if not (-5 <= now_ts - ts_val <= max_age_sec):
+                continue
+            for field in ("account_key", "account_subject", "account_email"):
+                val = agy.get(field)
+                if isinstance(val, str) and val.strip():
+                    tok = val.strip()
+                    fresh_keys.add(tok.lower() if "@" in tok else tok)
+    lg_path = os.path.join(state_dir, "antigravity-accounts.last-good.json")
+    if os.path.isfile(lg_path):
+        try:
+            with open(lg_path, encoding="utf-8") as fh:
+                saved = json.load(fh)
+        except (OSError, ValueError):
+            saved = {}
+        if isinstance(saved, dict):
+            for key, pools in saved.items():
+                if not isinstance(key, str) or not key.strip() or not isinstance(pools, dict):
+                    continue
+                for entry in pools.values():
+                    if not isinstance(entry, dict):
+                        continue
+                    try:
+                        obs = float(entry.get("observed_at"))
+                    except (TypeError, ValueError):
+                        continue
+                    resets = entry.get("resets_at")
+                    if resets is not None:
+                        try:
+                            if float(resets) <= now_ts:
+                                continue
+                        except (TypeError, ValueError):
+                            continue
+                    if 0 <= now_ts - obs <= max_age_sec:
+                        tok = key.strip()
+                        fresh_keys.add(tok.lower() if "@" in tok else tok)
+                        break
+    return fresh_keys
+
+
+def probe_stale_secondary_agy_accounts(hosts, max_age_min=60):
+    """Non-disruptively refresh saved Antigravity accounts whose cached reading is missing or
+    older than max_age_min via an idle host (delegating lock/worker/restore guardrails to
+    usage-gate.py probe-agy). Never leaks emails or fails fleet-health-check."""
+    if TIER not in ("fast", "deep") or ENV.get("FLEET_HEALTH_PROBE_AGY", "1") == "0":
+        return
+    if not AGY_SAVED_ACCOUNTS:
+        return
+    fleet_union = set().union(*AGY_SAVED_ACCOUNTS.values())
+    if len(fleet_union) < 2:
+        return
+    state_dir = ENV.get("USAGE_GATE_STATE") or os.path.expanduser("~/.claude/state/usage-gate")
+    now_ts = now_epoch()
+    fresh_keys = _fresh_agy_account_keys(state_dir, now_ts, float(max_age_min) * 60.0)
+    missing = {k for k in fleet_union if k not in fresh_keys and k.lower() not in fresh_keys}
+    if not missing:
+        return
+    reachable = {h["host"] for h in hosts if h.get("reachable")}
+    candidates = [
+        h for h in reachable
+        if len(AGY_SAVED_ACCOUNTS.get(h, ())) >= 2 and (AGY_SAVED_ACCOUNTS[h] & missing)
+    ]
+    if not candidates:
+        return
+    candidates.sort(key=lambda h: (0 if h.lower() == "miniu" else (2 if is_local(h) else 1), h.lower()))
+    gate = ENV.get("FLEET_HEALTH_USAGE_GATE") or os.path.join(HERE, "usage-gate.py")
+    for h in candidates:
+        if not missing:
+            break
+        args = ["probe-agy", "--max-age-min", str(max_age_min), "--json"]
+        if not is_local(h):
+            args += ["--host", h]
+        out, rc = run_helper(gate, args, 25)
+        try:
+            reply = json.loads(out or "")
+        except ValueError:
+            continue
+        if isinstance(reply, dict) and reply.get("restored") is False:
+            # Stop here: a shared account error would block the next host too.
+            row = next(r for r in hosts if r["host"] == h)
+            row["checks"].append({
+                "name": "agy_probe", "level": "P2",
+                "detail": "the original Antigravity account was not restored after a quota probe; "
+                          "Antigravity starts are blocked until it is selected again",
+            })
+            break
+        if rc != 0:
+            continue
+        for item in (reply.get("probed") if isinstance(reply, dict) else None) or []:
+            if isinstance(item, dict) and item.get("status") == "ok" and isinstance(item.get("account_key"), str):
+                akey = item["account_key"].strip()
+                missing.discard(akey)
+                missing.discard(akey.lower())
+
 with ThreadPoolExecutor(max_workers=len(HOSTS)) as pool:
     hosts = list(pool.map(check_all, HOSTS))
     if TIER == "fast":
@@ -3608,6 +3726,7 @@ with ThreadPoolExecutor(max_workers=len(HOSTS)) as pool:
         escalate_dirty_main_after_repair(hosts, heals)
 
 warn_missing_saved_agy_accounts(hosts)
+probe_stale_secondary_agy_accounts(hosts)
 
 cur_ts = now_epoch()
 cur_iso = ha.now_iso(cur_ts)

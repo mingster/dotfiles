@@ -1,0 +1,833 @@
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timezone
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import asdf_pin  # noqa: E402
+
+asdf_pin.pin()
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+UG_PATH = REPO_ROOT / "script" / "usage-gate.py"
+FLEET_HEALTH_PATH = REPO_ROOT / "script" / "fleet-health-check.sh"
+
+
+def _load_ug():
+    spec = importlib.util.spec_from_file_location("ug_pools_test", str(UG_PATH))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _write_json(path, data):
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _iso_utc(ts):
+    return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _agy_quota_doc(
+    obs_ts,
+    reset_iso,
+    gemini_rem=80,
+    claude_rem=0,
+    signed_in=True,
+    email=None,
+    subject=None,
+    account_key=None,
+    host="hosta",
+):
+    agy = {
+        "signed_in": signed_in,
+        "pools": {
+            "gemini": {
+                "weekly_remaining_pct": gemini_rem,
+                "weekly_resets_at": reset_iso,
+            },
+            "claude": {
+                "weekly_remaining_pct": claude_rem,
+                "weekly_resets_at": reset_iso,
+            },
+        },
+    }
+    if email is not None or subject is not None or account_key is not None:
+        agy["account_email"] = email
+        agy["account_subject"] = subject
+        agy["account_key"] = account_key or subject or (email.lower() if email else None)
+    return {
+        "schema": 1,
+        "host": host,
+        "generated_at": _iso_utc(obs_ts),
+        "generated_at_epoch": int(obs_ts),
+        "agy": agy,
+    }
+
+
+def _claude_doc(obs_ts, reset_ts, pct, org_uuid):
+    return {
+        "_written_at": int(obs_ts),
+        "org_uuid": org_uuid,
+        "seven_day": {
+            "used_percentage": float(pct),
+            "resets_at": float(reset_ts),
+        },
+    }
+
+
+def _orca_agy_rl(status="ok", gemini_used=20.0, claude_used=100.0, updated_ms=None, reset_ms=None,
+                 account_id=None, email=None):
+    buckets = []
+    if status == "ok":
+        buckets = [
+            {
+                "id": "gemini-weekly",
+                "group": "Gemini Models",
+                "windowName": "Weekly Limit Remaining",
+                "usedPercent": gemini_used,
+                "windowMinutes": 10080,
+                "resetsAt": reset_ms,
+            },
+            {
+                "id": "3p-weekly",
+                "group": "Claude and GPT models",
+                "windowName": "Weekly Limit Remaining",
+                "usedPercent": claude_used,
+                "windowMinutes": 10080,
+                "resetsAt": reset_ms,
+            },
+        ]
+    rl = {
+        "provider": "antigravity",
+        "status": status,
+        "updatedAt": updated_ms,
+        "buckets": buckets,
+    }
+    if account_id or email:
+        rl["usageMetadata"] = {
+            "account": {k: v for k, v in (("id", account_id), ("email", email)) if v},
+            "readingAccount": {"accountId": account_id} if account_id else {},
+        }
+    return rl
+
+
+class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
+    CLAUDE_1 = "dcb951e1-0557-4d7d-9d71-ee41c425fac7"
+    CLAUDE_2 = "dea020a6-a014-4785-8a9b-b1b0e52682a9"
+    AGY_1_SUB = "107728379519156035466"
+    AGY_2_SUB = "110208660178194209253"
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="ug-pools-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.state = self.tmp / "state"
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.local_tele = self.tmp / "host-telemetry.json"
+        self.banner = self.tmp / "banner.json"
+        self.config_path = self.tmp / "usage-gate.config.json"
+        with open(REPO_ROOT / "script" / "usage-gate.config.json", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        cfg["pauses"] = []
+        _write_json(self.config_path, cfg)
+        self.now = time.time()
+        self.fut = self.now + 2 * 86400
+        self.fut_iso = _iso_utc(self.fut)
+        self.ug = _load_ug()
+        self.old_state = self.ug.STATE
+        self.ug.STATE = str(self.state)
+        self.addCleanup(setattr, self.ug, "STATE", self.old_state)
+        self.old_banner = self.ug.BANNER_FILE
+        self.ug.BANNER_FILE = str(self.banner)
+        self.addCleanup(setattr, self.ug, "BANNER_FILE", self.old_banner)
+        self.old_tele = self.ug.HOST_TELEMETRY_FILE
+        self.ug.HOST_TELEMETRY_FILE = str(self.local_tele)
+        self.addCleanup(setattr, self.ug, "HOST_TELEMETRY_FILE", self.old_tele)
+        self.old_cfg = self.ug.CONFIG
+        self.ug.CONFIG = str(self.config_path)
+        self.addCleanup(setattr, self.ug, "CONFIG", self.old_cfg)
+        self.old_orca = self.ug.ORCA
+        self.ug.ORCA = "orca"
+        self.addCleanup(setattr, self.ug, "ORCA", self.old_orca)
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "USAGE_GATE_STATE": str(self.state),
+                "USAGE_GATE_CONFIG": str(self.config_path),
+                "USAGE_GATE_FLEET_PAUSES": str(self.tmp / "no-fleet-pauses.json"),
+                "USAGE_GATE_RUNTIME_PAUSES": str(self.tmp / "no-runtime-pauses.json"),
+                "USAGE_GATE_CLAUDE_POOLS": str(self.tmp / "claude-pools.json"),
+                "HOST_TELEMETRY_FILE": str(self.local_tele),
+                "USAGE_GATE_ORCA": "orca",
+            },
+        )
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+
+    def _orca_two_agy(self, active_id="acct-1", rl_active=None, rl_inactive=None, active_signed_out=False):
+        accounts = [
+            {"id": "acct-1", "email": "alpha.owner@example.test", "subject": self.AGY_1_SUB},
+            {"id": "acct-2", "email": "beta.owner@example.test", "subject": self.AGY_2_SUB},
+        ]
+        active_entry = next(a for a in accounts if a["id"] == active_id)
+        inactive_entry = next(a for a in accounts if a["id"] != active_id)
+        rl_act = rl_active if rl_active is not None else _orca_agy_rl(
+            status="ok",
+            gemini_used=80.0,
+            claude_used=100.0,
+            updated_ms=int((self.now - 120) * 1000),
+            reset_ms=int(self.fut * 1000),
+            account_id=active_entry["id"],
+            email=active_entry["email"],
+        )
+        rl_inact = rl_inactive if rl_inactive is not None else _orca_agy_rl(status="not-read")
+        return {
+            "claude": {"accounts": []},
+            "antigravity": {
+                "accounts": accounts,
+                "activeAccountId": active_id,
+                "selectedAccountId": active_id,
+                "currentAccount": {
+                    "email": active_entry["email"],
+                    "subject": active_entry["subject"],
+                },
+                "chatAgySignedOut": active_signed_out,
+            },
+            "rateLimits": {
+                "antigravity": rl_act,
+                "antigravityAccounts": [
+                    {
+                        "accountId": active_entry["id"],
+                        "email": active_entry["email"],
+                        "active": True,
+                        "rateLimits": rl_act,
+                    },
+                    {
+                        "accountId": inactive_entry["id"],
+                        "email": inactive_entry["email"],
+                        "active": False,
+                        "rateLimits": rl_inact,
+                    },
+                ],
+            },
+        }
+
+    def test_pools_cli_and_json_show_all_four_subscriptions(self):
+        # Two Claude pools across hosts.
+        _write_json(
+            self.state / "hosts" / "bluedevil" / "claude-rate-limits.json",
+            _claude_doc(self.now - 180, self.fut, 80.0, self.CLAUDE_1),
+        )
+        _write_json(
+            self.state / "hosts" / "niteking" / "claude-rate-limits.json",
+            _claude_doc(self.now - 90, self.fut, 45.0, self.CLAUDE_2),
+        )
+        # Two AGY accounts across fleet hosts: mini5 has null subject (email-only alias for AGY_1),
+        # miniu is active on AGY_2.
+        _write_json(
+            self.state / "hosts" / "bluedevil" / "antigravity-quota.json",
+            _agy_quota_doc(
+                self.now - 120, self.fut_iso, gemini_rem=20, claude_rem=0,
+                email="alpha.owner@example.test", subject=self.AGY_1_SUB, host="bluedevil",
+            ),
+        )
+        _write_json(
+            self.state / "hosts" / "mini5" / "antigravity-quota.json",
+            _agy_quota_doc(
+                self.now - 240, self.fut_iso, gemini_rem=25, claude_rem=0,
+                email="alpha.owner@example.test", subject=None,
+                account_key="alpha.owner@example.test", host="mini5",
+            ),
+        )
+        _write_json(
+            self.state / "hosts" / "miniu" / "antigravity-quota.json",
+            _agy_quota_doc(
+                self.now - 60, self.fut_iso, gemini_rem=75, claude_rem=50,
+                email="beta.owner@example.test", subject=self.AGY_2_SUB, host="miniu",
+            ),
+        )
+
+        orca_payload = self._orca_two_agy()
+        buf_json = io.StringIO()
+        buf_text = io.StringIO()
+        with mock.patch.object(self.ug, "_orca_list", return_value=orca_payload), \
+                mock.patch.object(self.ug, "read_claude_json", return_value={}), \
+                mock.patch.object(self.ug, "this_host", return_value="bluedevil"):
+            with contextlib.redirect_stdout(buf_json):
+                rc_json = self.ug.main(["pools", "--json"])
+            with contextlib.redirect_stdout(buf_text):
+                rc_text = self.ug.main(["pools"])
+
+        self.assertEqual(rc_json, 0)
+        self.assertEqual(rc_text, 0)
+        payload = json.loads(buf_json.getvalue())
+
+        # Backwards-compatible Claude keys remain intact.
+        self.assertIn(self.CLAUDE_1, payload["pools"])
+        self.assertIn(self.CLAUDE_2, payload["pools"])
+        # New Antigravity pools and unified subscriptions list contain all 4 subscriptions.
+        self.assertIn("antigravity_pools", payload)
+        self.assertIn("subscriptions", payload)
+        self.assertEqual(len(payload["antigravity_pools"]), 2)
+        self.assertEqual(len(payload["subscriptions"]), 4)
+
+        agy1 = payload["antigravity_pools"][self.AGY_1_SUB]
+        agy2 = payload["antigravity_pools"][self.AGY_2_SUB]
+        self.assertEqual(agy1["provider"], "antigravity")
+        self.assertEqual(agy1["verdict"], "allowed")
+        self.assertEqual(agy1["weekly_used"], 80.0)
+        self.assertEqual(agy1["headroom"], 10.0)
+        self.assertEqual(agy1["hosts"], ["bluedevil", "mini5"])
+        self.assertIsNotNone(agy1["resets_local"])
+        self.assertIsNotNone(agy1["reading_age_min"])
+        # Raw email must be masked in display field.
+        self.assertNotIn("alpha.owner@example.test", agy1["account"])
+
+        self.assertEqual(agy2["provider"], "antigravity")
+        self.assertEqual(agy2["verdict"], "allowed")
+        self.assertEqual(agy2["weekly_used"], 25.0)
+        self.assertEqual(agy2["headroom"], 65.0)
+        self.assertEqual(agy2["hosts"], ["miniu"])
+        self.assertIsNotNone(agy2["resets_local"])
+        self.assertIsNotNone(agy2["reading_age_min"])
+
+        # Every unified subscription row has the required schema keys.
+        required_keys = {
+            "provider", "account", "account_key", "verdict", "weekly_used",
+            "headroom", "resets_local", "reading_age_min", "hosts",
+        }
+        for sub in payload["subscriptions"]:
+            self.assertTrue(required_keys.issubset(sub.keys()), sub)
+
+        # Text output lists both Claude and Antigravity rows with usage, headroom, resets, age, hosts.
+        text_out = buf_text.getvalue()
+        self.assertIn(self.CLAUDE_1, text_out)
+        self.assertIn(self.CLAUDE_2, text_out)
+        self.assertIn("antigravity", text_out)
+        self.assertIn(self.AGY_1_SUB[:8], text_out)
+        self.assertIn(self.AGY_2_SUB[:8], text_out)
+        self.assertIn("miniu", text_out)
+        self.assertIn("used=25%", text_out)
+        self.assertIn("headroom=65%", text_out)
+        self.assertIn("resets=", text_out)
+        self.assertIn("age=", text_out)
+
+    def test_pools_reads_last_good_cache_for_inactive_agy_account(self):
+        # Only host bluedevil has a host quota file (AGY_1); AGY_2 comes from antigravity-accounts.last-good.json.
+        _write_json(
+            self.state / "hosts" / "bluedevil" / "antigravity-quota.json",
+            _agy_quota_doc(
+                self.now - 120, self.fut_iso, gemini_rem=20, claude_rem=0,
+                email="alpha.owner@example.test", subject=self.AGY_1_SUB, host="bluedevil",
+            ),
+        )
+        _write_json(
+            self.state / "antigravity-accounts.last-good.json",
+            {
+                self.AGY_2_SUB: {
+                    "gemini-pro": {
+                        "pct": 30.0,
+                        "resets_at": self.fut,
+                        "observed_at": self.now - 1800,
+                        "source": "probe-agy",
+                    },
+                    "gemini-flash": {
+                        "pct": 30.0,
+                        "resets_at": self.fut,
+                        "observed_at": self.now - 1800,
+                        "source": "probe-agy",
+                    },
+                },
+            },
+        )
+        orca_payload = self._orca_two_agy()
+        buf = io.StringIO()
+        with mock.patch.object(self.ug, "_orca_list", return_value=orca_payload), \
+                mock.patch.object(self.ug, "read_claude_json", return_value={}), \
+                mock.patch.object(self.ug, "this_host", return_value="bluedevil"), \
+                contextlib.redirect_stdout(buf):
+            rc = self.ug.main(["pools", "--json"])
+
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        agy2 = payload["antigravity_pools"][self.AGY_2_SUB]
+        self.assertEqual(agy2["verdict"], "allowed")
+        self.assertEqual(agy2["weekly_used"], 30.0)
+        self.assertEqual(agy2["headroom"], 60.0)
+        self.assertTrue(agy2["carried"])
+        self.assertAlmostEqual(agy2["reading_age_min"], 30.0, delta=0.5)
+
+    def test_show_aggregates_two_accounts_across_fleet_hosts_and_last_good(self):
+        # Host bluedevil runs AGY_1 (80% used), host miniu runs AGY_2 (25% used).
+        _write_json(
+            self.state / "hosts" / "bluedevil" / "antigravity-quota.json",
+            _agy_quota_doc(
+                self.now - 120, self.fut_iso, gemini_rem=20, claude_rem=0,
+                email="alpha.owner@example.test", subject=self.AGY_1_SUB, host="bluedevil",
+            ),
+        )
+        _write_json(
+            self.state / "hosts" / "miniu" / "antigravity-quota.json",
+            _agy_quota_doc(
+                self.now - 60, self.fut_iso, gemini_rem=75, claude_rem=60,
+                email="beta.owner@example.test", subject=self.AGY_2_SUB, host="miniu",
+            ),
+        )
+
+        # Case 1: With Orca returning both saved accounts (AGY_2 inactive/not-read locally).
+        orca_payload = self._orca_two_agy()
+        buf_json = io.StringIO()
+        buf_text = io.StringIO()
+        with mock.patch.object(self.ug, "_orca_list", return_value=orca_payload), \
+                mock.patch.object(self.ug, "live_workers", return_value=[]), \
+                mock.patch.object(self.ug, "this_host", return_value="bluedevil"):
+            with contextlib.redirect_stdout(buf_json):
+                rc = self.ug.main(["show", "--provider", "antigravity", "--json"])
+            with contextlib.redirect_stdout(buf_text):
+                self.ug.main(["show", "--provider", "antigravity"])
+        self.assertEqual(rc, 0)
+        rows = {r["provider"]: r for r in json.loads(buf_json.getvalue())}
+        gpro = rows["antigravity/gemini-pro"]
+        self.assertEqual(gpro["accounts"], 2)
+        self.assertEqual(gpro["headroom"], 75.0)  # (90-80) + (90-25) = 75
+        self.assertEqual(gpro["unread"], [])
+        self.assertEqual(len(gpro.get("account_readings") or []), 2)
+        self.assertNotIn("not read yet", buf_text.getvalue())
+        self.assertIn("combined headroom: 75 points across 2 accounts", buf_text.getvalue())
+
+        # Case 2: Even when Orca is unavailable, show still aggregates both accounts from hosts/*/antigravity-quota.json.
+        buf_no_orca = io.StringIO()
+        with mock.patch.object(self.ug, "_orca_list", side_effect=RuntimeError("orca down")), \
+                mock.patch.object(self.ug, "live_workers", return_value=[]), \
+                mock.patch.object(self.ug, "antigravity_fetch", return_value=None), \
+                mock.patch.object(self.ug, "this_host", return_value="bluedevil"), \
+                contextlib.redirect_stdout(buf_no_orca):
+            rc_no_orca = self.ug.main(["show", "--provider", "antigravity", "--json"])
+        self.assertEqual(rc_no_orca, 0)
+        rows2 = {r["provider"]: r for r in json.loads(buf_no_orca.getvalue())}
+        gpro2 = rows2["antigravity/gemini-pro"]
+        self.assertEqual(gpro2["accounts"], 2)
+        self.assertEqual(gpro2["headroom"], 75.0)
+        self.assertEqual(gpro2["unread"], [])
+
+    def test_negative_paths_stale_corrupt_missing_degrade_cleanly(self):
+        # Corrupt host quota file.
+        corrupt = self.state / "hosts" / "badhost" / "antigravity-quota.json"
+        corrupt.parent.mkdir(parents=True, exist_ok=True)
+        corrupt.write_text("{broken json", encoding="utf-8")
+
+        # Stale host quota file (> MAX_AGE, 3 hours old) for AGY_1.
+        _write_json(
+            self.state / "hosts" / "stalehost" / "antigravity-quota.json",
+            _agy_quota_doc(
+                self.now - 3 * 3600, self.fut_iso, gemini_rem=90, claude_rem=90,
+                email="alpha.owner@example.test", subject=self.AGY_1_SUB, host="stalehost",
+            ),
+        )
+        # Corrupt last-good file.
+        (self.state / "antigravity-accounts.last-good.json").write_text("not-json", encoding="utf-8")
+
+        # Orca lists AGY_1 (not-read) and AGY_2 (not-read).
+        orca_payload = self._orca_two_agy(
+            rl_active=_orca_agy_rl(status="not-read"),
+            rl_inactive=_orca_agy_rl(status="not-read"),
+        )
+        buf = io.StringIO()
+        with mock.patch.object(self.ug, "_orca_list", return_value=orca_payload), \
+                mock.patch.object(self.ug, "read_claude_json", return_value={}), \
+                mock.patch.object(self.ug, "this_host", return_value="bluedevil"), \
+                contextlib.redirect_stdout(buf):
+            rc = self.ug.main(["pools", "--json"])
+
+        # No allowed pool -> exit 4 (not crash!).
+        self.assertEqual(rc, 4)
+        payload = json.loads(buf.getvalue())
+        self.assertGreaterEqual(len(payload["errors"]), 2)
+        agy1 = payload["antigravity_pools"][self.AGY_1_SUB]
+        agy2 = payload["antigravity_pools"][self.AGY_2_SUB]
+        self.assertEqual(agy1["verdict"], "stale")
+        self.assertIsNone(agy1["weekly_used"])
+        self.assertIsNone(agy1["headroom"])
+        self.assertIsNotNone(agy1["reading_age_min"])
+        self.assertEqual(agy1["hosts"], ["stalehost"])
+
+        self.assertEqual(agy2["verdict"], "unread")
+        self.assertIsNone(agy2["weekly_used"])
+        self.assertIsNone(agy2["headroom"])
+
+    def test_probe_stale_agy_refreshes_on_idle_host_and_restores_selection(self):
+        # Active account is acct-1 (fresh); acct-2 is unread.
+        active = ["acct-1"]
+        select_calls = []
+
+        def fake_orca_list(timeout=5):
+            if active[0] == "acct-1":
+                return self._orca_two_agy(active_id="acct-1")
+            return self._orca_two_agy(
+                active_id="acct-2",
+                rl_active=_orca_agy_rl(
+                    status="ok",
+                    gemini_used=35.0,
+                    claude_used=60.0,
+                    updated_ms=int(self.now * 1000),
+                    reset_ms=int(self.fut * 1000),
+                    account_id="acct-2",
+                    email="beta.owner@example.test",
+                ),
+            )
+
+        def fake_run(args, **kwargs):
+            if args[:5] == ["orca", "account", "select", "--agent", "antigravity"]:
+                target = args[-1]
+                select_calls.append(target)
+                active[0] = target
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            raise AssertionError(f"unexpected subprocess call: {args}")
+
+        with mock.patch.object(self.ug, "_orca_list", side_effect=fake_orca_list), \
+                mock.patch.object(self.ug, "live_workers", return_value=[]), \
+                mock.patch.object(self.ug.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(self.ug, "this_host", return_value="miniu"):
+            res = self.ug.probe_stale_antigravity_accounts(now=self.now, max_age_min=60.0, live_clock=False)
+
+        self.assertEqual(select_calls, ["acct-2", "acct-1"])
+        self.assertEqual(active[0], "acct-1")
+        self.assertTrue(res["restored"])
+        self.assertEqual(len(res["probed"]), 1)
+        self.assertEqual(res["probed"][0]["account_key"], self.AGY_2_SUB)
+        self.assertEqual(res["probed"][0]["status"], "ok")
+
+        # Persisted in antigravity-accounts.last-good.json so pools immediately sees both accounts live.
+        saved = json.loads((self.state / "antigravity-accounts.last-good.json").read_text(encoding="utf-8"))
+        self.assertIn(self.AGY_2_SUB, saved)
+        self.assertEqual(saved[self.AGY_2_SUB]["gemini-pro"]["pct"], 35.0)
+
+    def test_probe_stale_agy_never_switches_when_worker_active_or_unreadable(self):
+        orca_payload = self._orca_two_agy()
+        for worker_state in ([{"agent": "antigravity", "model": "gemini-4-neon-high"}], None):
+            with self.subTest(worker_state=worker_state):
+                with mock.patch.object(self.ug, "_orca_list", return_value=orca_payload), \
+                        mock.patch.object(self.ug, "live_workers", return_value=worker_state), \
+                        mock.patch.object(self.ug.subprocess, "run") as run_mock:
+                    res = self.ug.probe_stale_antigravity_accounts(now=self.now, max_age_min=60.0, live_clock=False)
+                run_mock.assert_not_called()
+                self.assertEqual(res["probed"], [])
+                self.assertIsNotNone(res["skipped"])
+
+    def test_probe_stale_agy_handles_unreachable_secondary_and_restores_original(self):
+        active = ["acct-1"]
+        select_calls = []
+
+        def fake_orca_list(timeout=5):
+            if active[0] == "acct-1":
+                return self._orca_two_agy(active_id="acct-1")
+            return self._orca_two_agy(
+                active_id="acct-2",
+                active_signed_out=True,
+                rl_active=_orca_agy_rl(status="error"),
+            )
+
+        def fake_run(args, **kwargs):
+            if args[:5] == ["orca", "account", "select", "--agent", "antigravity"]:
+                target = args[-1]
+                select_calls.append(target)
+                active[0] = target
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            raise AssertionError(f"unexpected subprocess call: {args}")
+
+        with mock.patch.object(self.ug, "_orca_list", side_effect=fake_orca_list), \
+                mock.patch.object(self.ug, "live_workers", return_value=[]), \
+                mock.patch.object(self.ug.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(self.ug, "this_host", return_value="miniu"):
+            res = self.ug.probe_stale_antigravity_accounts(now=self.now, max_age_min=60.0, live_clock=False)
+
+        self.assertEqual(select_calls, ["acct-2", "acct-1"])
+        self.assertEqual(active[0], "acct-1")
+        self.assertTrue(res["restored"])
+        self.assertEqual(res["probed"][0]["status"], "unread")
+
+    def test_probe_stale_agy_remote_host_merges_sanitized_pools(self):
+        remote_reply = {
+            "host": "miniu",
+            "probed": [
+                {
+                    "account_key": self.AGY_2_SUB,
+                    "status": "ok",
+                    "pools": {
+                        "gemini-pro": {
+                            "pct": 15.0,
+                            "resets_at": self.fut,
+                            "observed_at": self.now,
+                            "source": "orca-rate-limits",
+                        },
+                    },
+                },
+            ],
+            "skipped": None,
+            "restored": True,
+        }
+        proc_mock = mock.Mock(returncode=0, stdout=json.dumps(remote_reply), stderr="")
+        with mock.patch.object(self.ug, "this_host", return_value="bluedevil"), \
+                mock.patch.object(self.ug.subprocess, "run", return_value=proc_mock):
+            res = self.ug.probe_stale_antigravity_accounts(
+                now=self.now, max_age_min=60.0, host="miniu", live_clock=False,
+            )
+        self.assertTrue(res["restored"])
+        saved = json.loads((self.state / "antigravity-accounts.last-good.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved[self.AGY_2_SUB]["gemini-pro"]["pct"], 15.0)
+
+    def _probe_remote(self, started_at, observed_at):
+        reply = {
+            "host": "miniu",
+            "probed": [{
+                "account_key": self.AGY_2_SUB,
+                "status": "ok",
+                "pools": {"gemini-pro": {"pct": 15.0, "resets_at": self.fut, "observed_at": observed_at}},
+            }],
+            "skipped": None,
+            "restored": True,
+        }
+        proc = mock.Mock(returncode=0, stdout=json.dumps(reply), stderr="")
+        with mock.patch.object(self.ug, "this_host", return_value="bluedevil"), \
+                mock.patch.object(self.ug.subprocess, "run", return_value=proc):
+            return self.ug.probe_stale_antigravity_accounts(now=started_at, host="miniu", live_clock=True)
+
+    def test_remote_probe_keeps_a_reading_stamped_after_a_slow_start(self):
+        res = self._probe_remote(started_at=time.time() - 20, observed_at=time.time())
+        self.assertEqual(res["probed"][0]["status"], "ok")
+        saved = json.loads((self.state / "antigravity-accounts.last-good.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved[self.AGY_2_SUB]["gemini-pro"]["pct"], 15.0)
+
+    def test_remote_probe_never_reports_ok_for_a_reading_it_drops(self):
+        res = self._probe_remote(started_at=time.time(), observed_at=time.time() + 600)
+        self.assertEqual(res["probed"][0]["status"], "unread")
+        self.assertFalse((self.state / "antigravity-accounts.last-good.json").exists())
+
+    def _probe_local(self, original_status="ok", restore_works=True, live_workers=None):
+        active = ["acct-1"]
+        selected = []
+
+        def fake_orca_list(timeout=5):
+            if active[0] == "acct-1":
+                rl = None if original_status == "ok" else _orca_agy_rl(status=original_status)
+                return self._orca_two_agy(active_id="acct-1", rl_active=rl)
+            return self._orca_two_agy(active_id="acct-2", rl_active=_orca_agy_rl(
+                status="ok", gemini_used=35.0, claude_used=60.0, updated_ms=int(self.now * 1000),
+                reset_ms=int(self.fut * 1000), account_id="acct-2", email="beta.owner@example.test"))
+
+        def fake_run(args, **kwargs):
+            self.assertEqual(args[:5], ["orca", "account", "select", "--agent", "antigravity"])
+            selected.append(args[-1])
+            if args[-1] == "acct-1" and not restore_works:
+                return mock.Mock(returncode=1, stdout="", stderr="")
+            active[0] = args[-1]
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        workers = live_workers or mock.Mock(return_value=[])
+        with mock.patch.object(self.ug, "_orca_list", side_effect=fake_orca_list), \
+                mock.patch.object(self.ug, "live_workers", workers), \
+                mock.patch.object(self.ug, "AGY_ROLLBACK_VERIFY_TIMEOUT_SEC", 0), \
+                mock.patch.object(self.ug.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(self.ug, "this_host", return_value="miniu"):
+            res = self.ug.probe_stale_antigravity_accounts(now=self.now, live_clock=False)
+            return res, selected, self.ug._load_agy_switch_state(self.now)
+
+    def test_probe_does_not_block_a_host_whose_original_account_was_already_unhealthy(self):
+        for status in ("error", "not-read"):
+            with self.subTest(status=status):
+                shutil.rmtree(self.state)
+                self.state.mkdir()
+                res, selected, switch_state = self._probe_local(original_status=status)
+                self.assertEqual(selected, ["acct-2", "acct-1"])
+                self.assertTrue(res["restored"])
+                self.assertIsNone(switch_state["rollback_failed"])
+                self.assertIsNone(switch_state["pending_switch"])
+
+    def test_probe_blocks_the_host_when_the_original_account_is_not_selected_again(self):
+        res, _selected, switch_state = self._probe_local(restore_works=False)
+        self.assertFalse(res["restored"])
+        self.assertEqual(switch_state["rollback_failed"]["expected_account_id"], "acct-1")
+
+    def test_probe_rereads_workers_after_taking_the_lock(self):
+        started = [{"agent": "antigravity", "model": "gemini-4-neon-high"}]
+        reads = [[], started]
+        cache = self.ug.ACTIVE_WORKERS
+
+        def cached_workers(provider, host=None):
+            if not cache:
+                cache.append(reads.pop(0))
+            return cache[0]
+
+        self.addCleanup(cache.clear)
+        res, selected, _state = self._probe_local(live_workers=mock.Mock(side_effect=cached_workers))
+        self.assertEqual(selected, [])
+        self.assertEqual(res["skipped"], "active antigravity workers running")
+
+    def test_replaced_reader_never_reads_live_host_telemetry(self):
+        _write_json(self.local_tele, {
+            "schema": 1,
+            "agy": {
+                "updated_at_epoch": self.now - 30,
+                "signed_in": True,
+                "account_subject": self.AGY_1_SUB,
+                "pools": {"gemini": {"weekly_remaining_pct": 80, "weekly_resets_at": self.fut_iso}},
+            },
+        })
+        os.environ.pop("HOST_TELEMETRY_FILE")  # env_patch restores it
+        with mock.patch.object(self.ug, "antigravity_fetch", return_value=None):
+            self.assertEqual(self.ug.antigravity_reading()["gemini-pro"]["pct"], 20.0)
+            with mock.patch.dict(self.ug.READERS, {"antigravity": lambda: None}):
+                self.assertIsNone(self.ug.antigravity_reading())
+                with mock.patch.dict(os.environ, {"HOST_TELEMETRY_FILE": str(self.local_tele)}):
+                    self.assertEqual(self.ug.antigravity_reading()["gemini-pro"]["pct"], 20.0)
+
+    def test_fleet_health_check_triggers_probe_agy_only_when_secondary_stale_or_missing(self):
+        # Set up fake ssh and fake hosts (bluedevil local + miniu remote) both having 2 saved AGY accounts,
+        # but both currently active on AGY_1 only (AGY_2 missing).
+        fake_bin = self.tmp / "bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        probe_log = self.tmp / "probe.log"
+        ug_stub = fake_bin / "usage-gate"
+        ug_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            f'echo "$*" >> "{probe_log}"\n'
+            'if [ "$1" = "probe-agy" ]; then\n'
+            f'  printf \'{{"host":"miniu","probed":[{{"account_key":"{self.AGY_2_SUB}","status":"ok"}}],"skipped":null,"restored":true}}\\n\'\n'
+            "  exit 0\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(ug_stub, 0o755)
+
+        agy_signin_stub = fake_bin / "agy-signin"
+        agy_signin_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        os.chmod(agy_signin_stub, 0o755)
+
+        orca_stub = fake_bin / "orca"
+        orca_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [ "$1" = "--version" ]; then echo "1.0.0"; exit 0; fi\n'
+            'echo \'{"result":[]}\'\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(orca_stub, 0o755)
+
+        fake_hosts = self.tmp / "fake-hosts"
+        for h in ("bluedevil", "miniu"):
+            od_lib = fake_hosts / h / "dotfiles" / "script" / "lib" / "orca-daemon.sh"
+            od_lib.parent.mkdir(parents=True, exist_ok=True)
+            od_lib.write_text('orca_liveness_report() { echo "orca_daemon alive"; }\n', encoding="utf-8")
+            tpath = fake_hosts / h / ".local" / "state" / "agent-team" / "host-telemetry.json"
+            _write_json(
+                tpath,
+                {
+                    "schema": 1,
+                    "generated_at": _iso_utc(self.now - 30),
+                    "generated_at_epoch": int(self.now - 30),
+                    "agy": {
+                        "installed": True,
+                        "signed_in": True,
+                        "account_email": "alpha.owner@example.test",
+                        "account_subject": self.AGY_1_SUB,
+                        "account_key": self.AGY_1_SUB,
+                        "saved_account_keys": [self.AGY_1_SUB, self.AGY_2_SUB],
+                        "pools": {
+                            "gemini": {"weekly_remaining_pct": 80, "weekly_resets_at": self.fut_iso},
+                        },
+                        "usage_ok": True,
+                    },
+                    "claude": {"installed": True, "logged_in": True, "auth_method": "claude.ai"},
+                    "orca": {"alive": True, "version": "1.0.0", "checked_at": _iso_utc(self.now - 30)},
+                },
+            )
+
+        ssh_stub = fake_bin / "ssh"
+        ssh_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  case \"$1\" in -o) shift 2 ;; *) break ;; esac\n"
+            "done\n"
+            "host=$1; shift\n"
+            f'HOME="{fake_hosts}/$host" FLEET_HEALTH_DOTFILES="{fake_hosts}/$host/dotfiles" '
+            f'FLEET_ORCA_CMD="{orca_stub}" exec bash -c "$*"\n',
+            encoding="utf-8",
+        )
+        os.chmod(ssh_stub, 0o755)
+
+        out_dir = self.tmp / "fh-out"
+        env = {
+            **os.environ,
+            "HOME": str(fake_hosts / "bluedevil"),
+            "USAGE_GATE_STATE": str(self.state),
+            "FLEET_HEALTH_HOSTS": "bluedevil miniu",
+            "FLEET_HEALTH_LOCAL_HOST": "bluedevil",
+            "FLEET_HEALTH_SSH": str(ssh_stub),
+            "FLEET_HEALTH_USAGE_GATE": str(ug_stub),
+            "FLEET_HEALTH_AGY_SIGNIN": str(agy_signin_stub),
+            "FLEET_ORCA_CMD": str(orca_stub),
+            "FLEET_HEALTH_NOW": str(int(self.now)),
+        }
+        env.pop("HOST_TELEMETRY_FILE", None)
+        env.pop("FLEET_HEALTH_TELEMETRY_PATH", None)
+        env.pop("FLEET_HEALTH_CONFIG", None)
+        env.pop("FLEET_PULL_CONFIG", None)
+        proc = subprocess.run(
+            ["bash", str(FLEET_HEALTH_PATH), "--tier", "fast", "--out-dir", str(out_dir)],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        self.assertIn(proc.returncode, (0, 1), proc.stdout + "\n" + proc.stderr)
+        logged = probe_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(logged, ["probe-agy --max-age-min 60 --json --host miniu"])
+        # Raw email must never appear in fleet-health output.
+        self.assertNotIn("alpha.owner@example.test", proc.stdout + proc.stderr)
+
+        # Now seed fresh last-good for AGY_2 and re-run: probe-agy must NOT be called again.
+        probe_log.unlink()
+        _write_json(
+            self.state / "antigravity-accounts.last-good.json",
+            {
+                self.AGY_2_SUB: {
+                    "gemini-pro": {"pct": 20.0, "resets_at": self.fut, "observed_at": self.now - 120},
+                },
+            },
+        )
+        proc2 = subprocess.run(
+            ["bash", str(FLEET_HEALTH_PATH), "--tier", "fast", "--out-dir", str(out_dir)],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        self.assertIn(proc2.returncode, (0, 1), proc2.stdout + "\n" + proc2.stderr)
+        self.assertFalse(probe_log.exists(), "probe-agy should not run when all saved accounts are fresh")
+
+        # A host left on the wrong account is reported, and no other host is probed.
+        (self.state / "antigravity-accounts.last-good.json").unlink()
+        ug_stub.write_text(
+            ug_stub.read_text(encoding="utf-8")
+            .replace('"restored":true', '"restored":false').replace("  exit 0\n", "  exit 1\n")
+            .replace('"status":"ok"', '"status":"unread"'),
+            encoding="utf-8",
+        )
+        proc3 = subprocess.run(
+            ["bash", str(FLEET_HEALTH_PATH), "--tier", "fast", "--out-dir", str(out_dir)],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        self.assertEqual(probe_log.read_text(encoding="utf-8").splitlines(),
+                         ["probe-agy --max-age-min 60 --json --host miniu"])
+        self.assertIn("agy_probe", proc3.stdout + proc3.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -122,6 +122,7 @@ class GeminiSameFamilyFallbackTest(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
         with mock.patch.dict(os.environ, env), \
+                mock.patch.object(ug, "ORCA", "false"), \
                 mock.patch.object(ug, "this_host", return_value="coord"), \
                 mock.patch.object(ug, "orca_claude_accounts", return_value=None), \
                 mock.patch.object(ug, "claude_switch", return_value=None), \

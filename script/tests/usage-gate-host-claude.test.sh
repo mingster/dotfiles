@@ -59,6 +59,8 @@ try:
             "USAGE_GATE_SSH": ssh_bin,
             "FLEET_PULL_CONFIG": fleet_cfg,
             "USAGE_GATE_GROK_FILE": os.path.join(state_dir, "grok-exhausted.json"),
+            "USAGE_GATE_FLEET_PAUSES": os.path.join(tmp, "no-fleet-pauses.json"),
+            "USAGE_GATE_RUNTIME_PAUSES": os.path.join(tmp, "no-runtime-pauses.json"),
         }
         ug.STATE = state_dir
         ug.SSH = ssh_bin
@@ -69,6 +71,7 @@ try:
             agy = {**(agy or {}), "gemini-pro": {"pct": agy_gemini_pct, "resets_at": fut, "observed_at": now}}
         with mock.patch.dict(os.environ, env), \
                 mock.patch.dict(ug.READERS, {"antigravity": lambda: agy}), \
+                mock.patch.object(ug, "ORCA", "false"), \
                 mock.patch.object(ug, "this_host", return_value="bluedevil"), \
                 mock.patch.object(ug, "orca_claude_accounts", return_value=None), \
                 mock.patch.object(ug, "claude_switch", return_value=None), \
