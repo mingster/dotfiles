@@ -57,6 +57,9 @@ case "$*" in
     [ -z "${LIVE_MUGGLE:-}" ] || { printf '{"ok":true,"result":{"tasks":[{"id":"task_first","status":"dispatched","task_title":"#1|muggle","spec":"Walk the booking screen."}]}}'; exit 0; }
     printf '{"ok":true,"result":{"tasks":[]}}'; exit 0 ;;
   "repo add"*) printf '{"ok":true,"result":{"repo":{"id":"folder_1","kind":"folder"}}}'; exit "${REPO_ADD_RC:-0}" ;;
+  "repo hide"*)
+    printf '%s' "${REPO_HIDE_JSON:-{\"ok\":true,\"result\":{\"repo\":{\"id\":\"folder_1\",\"hiddenAt\":\"2027-01-01T00:00:00Z\"}}}}"
+    exit "${REPO_HIDE_RC:-0}" ;;
   "terminal create"*disk_preflight_probe*) printf '{"ok":true,"result":{"terminal":{"handle":"term_disk"}}}'; exit 0 ;;
   "terminal read"*term_disk*) printf '{"ok":true,"result":{"terminal":{"handle":"term_disk","status":"running","tail":["DISK_PREFLIGHT_RC=0"]}}}'; exit 0 ;;
   "terminal close"*term_disk*) printf '{"ok":true,"result":{}}'; exit 0 ;;
@@ -132,6 +135,12 @@ check "a Claude muggle passes --effort medium from presets" \
   "$(grep -c '^orchestration worker-start .*--agent claude --model opus --effort medium ' "$tmp/orca.log")" 1
 check "Orca gets the folder as a folder workspace first" \
   "$(grep -n -E '^(repo add --path .*/slot-scratch --kind folder|orchestration worker-start)' "$tmp/orca.log" | cut -d: -f2 | cut -d' ' -f1 | tr '\n' ' ')" "repo orchestration "
+check "3506: local muggle start hides the folder workspace right after repo add" \
+  "$(grep -o -E '^(repo add|repo hide|orchestration worker-start)' "$tmp/orca.log" | tr '\n' ',')" "repo add,repo hide,orchestration worker-start,"
+check "3506: local repo hide targets path:<scratch> with --json" \
+  "$(grep -cxF "repo hide --repo path:$slot_scratch --json" "$tmp/orca.log")" 1
+check "3506: successful repo hide emits no warning" \
+  "$(grep -c 'could not hide muggle folder workspace' "$tmp/out.log" || true)" 0
 check "no git worktree is made" "$(grep -c '^worktree create' "$tmp/orca.log")" 0
 check "the brief is stamped for the hook" "$(head -1 "$tmp/sent.md")" "Worker role: muggle"
 check "the brief names the role file" "$(grep -c "$HOME/.claude/agents/muggle.md" "$tmp/sent.md")" 1
@@ -157,6 +166,17 @@ check "that hook entry allows a device tap" "$(ask Bash '{"command":"orca emulat
 
 start --agent claude --worktree-path "$slot_scratch"
 check "a second start in the same folder still works" "$(started)" 1
+check "3506: already-hidden second start still runs repo hide cleanly" \
+  "$(grep -cxF "repo hide --repo path:$slot_scratch --json" "$tmp/orca.log")" 1
+check "3506: already-hidden second start emits no warning" \
+  "$(grep -c 'could not hide muggle folder workspace' "$tmp/out.log" || true)" 0
+
+REPO_HIDE_RC=1 REPO_HIDE_JSON='{"ok":false,"error":{"code":"unknown_command","message":"unknown command"}}' \
+  start --agent claude --worktree-path "$slot_scratch"
+check "3506: failing repo hide does not block muggle start" "$?" 0
+check "3506: failing repo hide still starts the worker" "$(started)" 1
+check "3506: failing repo hide logs warning to stderr" \
+  "$(grep -c "worker-startup: WARNING: could not hide muggle folder workspace $slot_scratch (orca repo hide exit 1)" "$tmp/out.log")" 1
 
 # The Audit runs two muggles on one issue, a Walk one per platform: a live '#1|muggle' must not refuse the next one.
 mkdir -p "$slot_scratch2"
@@ -220,6 +240,10 @@ check "it starts there in the folder's real path" \
 check "start-remote-worker.sh forwards --effort medium for a remote Claude muggle" \
   "$(grep -c "^orchestration worker-start .*--agent claude --model opus --effort medium --on remote-host --worktree path:$remote_slot_far " "$tmp/orca.log")" 1
 check "that host's Orca gets the folder" "$(grep -c "^repo add --path $remote_slot_far --kind folder --environment remote-host" "$tmp/orca.log")" 1
+check "3506: remote muggle start hides the folder workspace with --environment" \
+  "$(grep -cxF "repo hide --repo path:$remote_slot_far --environment remote-host --json" "$tmp/orca.log")" 1
+check "3506: remote order is ssh, repo add, repo hide, worker-start" \
+  "$(grep -o -E '^(ssh|repo add|repo hide|orchestration worker-start)' "$tmp/orca.log" | tr '\n' ',')" "ssh,ssh,repo add,repo hide,orchestration worker-start,"
 check "ssh, then the folder, then the start" \
   "$(grep -o -E '^(ssh|repo add|orchestration worker-start)' "$tmp/orca.log" | tr '\n' ',')" "ssh,ssh,repo add,orchestration worker-start,"
 check "ssh never asks and names the host" "$(grep -c '^ssh -o BatchMode=yes .* -- remote-host bash -s$' "$tmp/orca.log")" 2
@@ -292,6 +316,8 @@ refused "a brief with a large pasted diff" 'not blind'
 cp "$tmp/blind.md" "$tmp/brief.md"
 REPO_ADD_RC=1 start --agent claude --worktree-path "$slot_scratch"
 refused "a folder Orca will not take" 'Orca did not take'
+check "3506: failed repo add does not call repo hide" \
+  "$(grep -c '^repo hide' "$tmp/orca.log" || true)" 0
 
 # #3154: pre-walk slot clean, brief.md inside walk folder, pre-staged shared-screenshots, and fail-closed stray refusal.
 slot1="$walks_root/slot-1"
