@@ -131,6 +131,14 @@ class AdvanceStaging(ScanCase):
         self.assertIsNone(fw.fetch_staging_lag(REPO, run=gh('', code=1)))
         self.assertIsNone(fw.fetch_staging_lag(REPO, run=gh('{}')))
 
+    def test_a_failed_github_read_does_not_break_the_commit_check(self):
+        class Down:
+            def get_json(self, *_args):
+                raise OSError('offline')
+        with patch.object(fw, '_use_gh_rest', return_value=True), patch.object(fw, '_gh_rest_client', return_value=Down()):
+            self.assertFalse(fw.deploy_sha_is_ancestor(REPO, NEW_SHA, HEAD_SHA, {}))
+            self.assertIsNone(fw.fetch_staging_lag(REPO))
+
 
 class ProviderFallback(ScanCase):
     def avoided(self):
@@ -192,7 +200,7 @@ class ProviderFallback(ScanCase):
         self.assertEqual([c[c.index('--agent') + 1] for c in self.starts], ['antigravity', 'claude'])
 
     def test_all_providers_exhausted_defers_without_an_override_and_asks_again_later(self):
-        for second in (gate_refusal('claude'),
+        for second in (gate_refusal('claude'), gate_refusal('antigravity'),  # the same one twice: no other was usable
                        fw.BabysitStartResult(3, 'worker-startup: no builder provider available on local (pick exit 3)')):
             with self.subTest(second=str(second)):
                 self.state, self.starts = {}, []

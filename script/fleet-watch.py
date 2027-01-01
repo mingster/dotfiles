@@ -18091,12 +18091,14 @@ def add_avoid_grok(command):
 def provider_fallback_pending(state, repo, number, updated, refused, reason):
     """Record the provider a start was refused for. True when the next start can take another one (#3445).
 
-    With no provider left the record is dropped, so the issue defers and a later pass asks the gate about all of them again."""
+    With no provider left, or the same one refused twice (the start could not use another), the record is dropped, so the
+    issue defers and a later pass asks the gate about all of them again."""
+    repeat = refused in AUTO_PICK_PROVIDERS and refused in issue_provider_refused_get(state, repo, number, updated)
     if refused:
         issue_provider_refused_mark(state, repo, number, updated, refused)
     elif 'no builder provider available' not in str(reason or ''):
         return False
-    if refused and set(AUTO_PICK_PROVIDERS) - issue_provider_refused_get(state, repo, number, updated):
+    if refused and not repeat and set(AUTO_PICK_PROVIDERS) - issue_provider_refused_get(state, repo, number, updated):
         return refused in AUTO_PICK_PROVIDERS
     issue_provider_refused_clear(state, repo, number)
     return False
@@ -20066,8 +20068,8 @@ def idle_capacity_notice(config, state, now, log_bits, slots, runnable=None):
     ready_floor (#3426) or runnable() names needs-triage issues the coordinator can dispatch (#3445).
 
     slots is this pass's free-slots line. Live deploy or regression workers never hold the line back. A pass that could
-    not read the queue leaves the reminder as it was; any other pass without the condition clears it. runnable() may read
-    GitHub, so it runs only when a line can print: with the seats still free, the cooldown always runs out."""
+    not read the queue leaves the reminder as it was; so does one inside the cooldown with the seats still free. Any other
+    pass without the condition clears it. runnable() may read GitHub, so it does not run inside the cooldown."""
     supply = next((bit.partition('=')[2] for bit in log_bits if bit.startswith('backlog_floor_low=')), None)
     blind = supply is None and any(bit.startswith(_SCAN_BLIND_BITS + ('ready_supply_partial=',)) for bit in log_bits)
     free = slots is not None and slots.total >= IDLE_CAPACITY_MIN_SLOTS
