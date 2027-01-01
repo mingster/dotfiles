@@ -135,6 +135,40 @@ class PassDeadline(unittest.TestCase):
             self.assertLessEqual(clock.now - T0, fw.PASS_HARD_END)
         self.assertEqual(len(starts), 2)
 
+    def test_detached_babysit_uses_detached_cost_fits_five_verifiers_and_skips_probe_fence(self):
+        # #3458: at 180s elapsed, a synchronous 105s Antigravity start would hit start_deadline (180+105+25=310>250),
+        # while detached mode uses START_COST_DETACHED (5s) + START_COST_DETACHED_SHARED (1s) and drops probe_fence,
+        # launching all 5 verifiers in one wave with zero start_deadline.
+        wave_sizes = []
+        starts = []
+        orig_wave = fw.run_start_wave
+
+        def spy_wave(fn, cmds):
+            wave_sizes.append(len(cmds))
+            return orig_wave(fn, cmds)
+
+        with tempfile.TemporaryDirectory() as root, \
+                patch.dict(os.environ, {'STANDING_VERIFIER_TRIAL_LOG': os.path.join(root, 't.tsv')}), \
+                patch.object(fw.time, 'time', Clock(180.0)), \
+                patch.object(fw, 'run_start_wave', side_effect=spy_wave):
+            fw.begin_pass_clock(now=T0)
+            cfg = tier_config(root)
+            cfg['babysit'].pop('per_pass_cap', None)
+            _n, _lines, bits = fw.babysit_pass(
+                cfg, {}, [],
+                pr_fetch=lambda _r: [tier_pr(n, BIG_CODE) for n in (2, 3, 4, 5, 6)],
+                start_worker=lambda c: starts.append(c) or fw.BabysitStartResult(0, '', 'ctx_%d' % len(starts), 'term_x'),
+                pick=lambda *_a, **_k: {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}},
+                owner_check=lambda _pr, **_kw: None,
+                release_worker=lambda *_a, **_k: None,
+                notify_worker=lambda *_a: None,
+                now=10_000.0, term_times={}, standing_io=FakeIO(),
+                detached_starts=True,
+            )
+        self.assertEqual(len(starts), 5, bits)
+        self.assertEqual(wave_sizes, [5], 'detached mode must drop the serial probe_fence split')
+        self.assertFalse([b for b in bits if b.startswith('start_deadline=')], bits)
+
     def test_issue_scan_stops_at_the_deadline_before_any_pr_row(self):
         starts = []
         head = 'a' * 40

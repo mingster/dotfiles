@@ -1001,5 +1001,517 @@ class CleanupFollowupsTests(unittest.TestCase):
             self.assertFalse(lock_dir.exists(), 'lock dir was not released')
 
 
+class FastPrDrain3458Tests(unittest.TestCase):
+    """#3458: ship-first pass order, 30s fallback, detached babysit, WIP backpressure,
+    test/locale-only secops skip, and verifier ## Coverage guidance."""
+
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+        fw.begin_pass_counts()
+
+    def tearDown(self):
+        fw.end_pass_clock()
+
+    def test_ship_drain_executes_before_babysit_and_issue_scan_and_is_not_starved_by_babysit(self):
+        order = []
+        clock = Clock(5.0)
+        ready_pr = tier_pr(77, TEST_FILES)
+        verify_pr = tier_pr(78, BIG_CODE)
+        babysit_seen_prs = []
+
+        def fake_ship_start(cmd):
+            pr_n = int(cmd[cmd.index('--pr') + 1])
+            order.append(('ship', pr_n))
+            clock.now += 4.0
+            return fw.BabysitStartResult(0)
+
+        def fake_babysit(*args, **kwargs):
+            order.append('babysit')
+            babysit_seen_prs.extend(p['number'] for p in (kwargs['pr_fetch'](REPO) or []))
+            clock.now += 180.0  # slow babysit must not starve ship_drain, which already ran
+            return [], [], []
+
+        def fake_issue_scan(*args, **kwargs):
+            order.append('issue_scan')
+            self.assertTrue(kwargs.get('ship_drain_done'))
+            self.assertEqual(kwargs.get('ships_done'), 1)
+            return [], []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg_path = home / 'config.json'
+            state_path = home / 'state.json'
+            cfg_path.write_text(json.dumps({
+                'runs': [{'id': 'run_1', 'terminal': 'term_1', 'waiter_pattern': 'w1'}],
+                'pr_watch': {'repos': [REPO]},
+                'babysit': {'repos': [REPO]},
+                'issue_scan': {'enabled': True, 'repos': [REPO], 'repo_roots': {REPO: str(home)}},
+                'host_caps': {'local': 4},
+            }))
+
+            def fake_rpc(*args):
+                if args[:2] == ('orchestration', 'inbox'):
+                    return {'messages': []}
+                if args[:2] == ('orchestration', 'worker-list'):
+                    return {'workers': [], 'page': {'hasMore': False}}
+                if args[:2] == ('terminal', 'list'):
+                    return {'terminals': []}
+                return {}
+
+            with contextlib.ExitStack() as stack:
+                for cm in (
+                    fleet_watch_test_env.redirect_main_log_under(str(home)),
+                    patch.dict(os.environ, {
+                        'SHIP_FLEET_PULL_LOG': str(home / 'fleet-pull.log'),
+                        'TEMPLATE_SYNC_STATE': str(home / 'template-sync.json'),
+                    }),
+                    patch('sys.argv', ['fleet-watch', '--config', str(cfg_path), '--state', str(state_path)]),
+                    patch.object(fw.time, 'time', clock),
+                    patch.object(fw, 'bind_pass_config', return_value='ok'),
+                    patch.object(fw, 'coordinator_stage', return_value=([], False)),
+                    patch.object(fw, 'rpc', side_effect=fake_rpc),
+                    patch.object(fw, 'github_rate_limit_remaining', return_value=4500),
+                    patch.object(fw, 'fetch_prs', return_value=[ready_pr, verify_pr]),
+                    patch.object(fw, 'fetch_open_prs', return_value=[verify_pr]),
+                    patch.object(fw, 'default_issue_scan_start', side_effect=fake_ship_start),
+                    patch.object(fw, 'babysit_pass', side_effect=fake_babysit),
+                    patch.object(fw, 'issue_scan_pass', side_effect=fake_issue_scan),
+                    patch.object(fw, 'pr_notices', return_value=[]),
+                    patch.object(fw, 'parked_unread_pass', return_value=[]),
+                    patch.object(fw, 'finished_worktree_sweep', return_value=[]),
+                    patch.object(fw, 'stale_worktree_notices', return_value=[]),
+                    patch.object(fw, 'heavy_jobs_pass', return_value=None),
+                    patch.object(fw, 'usage_notices', return_value=[]),
+                    patch.object(fw, 'cancelled_checks_pass', return_value=([], [])),
+                    patch.object(fw, 'workflow_notices', return_value=[]),
+                    patch.object(fw, 'main_red_notices', return_value=[]),
+                    patch.object(fw, 'stale_board_notices', return_value=[]),
+                    patch.object(fw, 'template_pin_notices', return_value=[]),
+                    patch.object(fw, 'template_sync_reconcile', return_value=[]),
+                    patch.object(fw, 'orphan_reaper_notices', return_value=[]),
+                    patch.object(fw, 'mailbox_alert_pass', return_value=[]),
+                    patch.object(fw, 'tier0_audit_pass', return_value=([], [])),
+                    patch.object(fw, 'deliver_notices'),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    stack.enter_context(cm)
+                rc = fw.main()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(order, [('ship', 77), 'babysit', 'issue_scan'])
+        self.assertEqual(babysit_seen_prs, [78], 'freshly merged PR #77 must not be passed to babysit')
+
+    def test_ship_fallback_after_is_30s_and_negative_owner_or_unreviewed_pr_never_fast_ships(self):
+        self.assertEqual(fw.SHIP_FALLBACK_AFTER, 30)
+        verdict_pr = tier_pr(81, BIG_CODE, verdict=True)
+        verdict_pr['comments'][-1]['createdAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(NOW))
+        owner_pr = tier_pr(82, [{'path': '.claude/hooks/guard-bash.py', 'additions': 5, 'deletions': 1}], verdict=True)
+        owner_pr['comments'][-1]['createdAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(NOW - 120))
+        unreviewed_pr = tier_pr(83, TEST_FILES, review=False, verdict=False)
+
+        starts = []
+        state = {}
+        cfg = tier_config('/tmp/app')
+        _n, bits_15, meta_15 = fw.ship_drain_pass(
+            cfg, state, NOW + 15, [],
+            pr_fetch=lambda _r: [verdict_pr, owner_pr, unreviewed_pr],
+            start_worker=lambda cmd: (starts.append(cmd), 0)[1],
+        )
+        self.assertEqual(starts, [], bits_15)
+        self.assertIn('ship_wait=81', bits_15)
+        self.assertIn('babysit_owner_skip=82', bits_15)
+        self.assertEqual(meta_15['ships_done'], 0)
+
+        _n, bits_31, meta_31 = fw.ship_drain_pass(
+            cfg, state, NOW + 31, [],
+            pr_fetch=lambda _r: [verdict_pr, owner_pr, unreviewed_pr],
+            start_worker=lambda cmd: (starts.append(cmd), 0)[1],
+        )
+        self.assertEqual(len(starts), 1, bits_31)
+        self.assertEqual(int(starts[0][starts[0].index('--pr') + 1]), 81)
+        self.assertIn('babysit_owner_skip=82', bits_31)
+        self.assertEqual(meta_31['merged_prs'], [(REPO, 81)])
+
+    def test_detached_babysit_launches_four_verifiers_via_record_start_and_settles_next_pass(self):
+        import stat as stat_mod
+        rs_spec = importlib.util.spec_from_file_location('record_start_3458', SCRIPT_DIR / 'record-start.py')
+        rs_mod = importlib.util.module_from_spec(rs_spec)
+        rs_spec.loader.exec_module(rs_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rec_dir = root / 'records'
+            stub = root / 'ok-verifier.sh'
+            stub.write_text(
+                '#!/usr/bin/env bash\n'
+                'echo \'{"dispatchId": "ctx_det_v", "terminalId": "term_det_v"}\'\n',
+                encoding='utf-8',
+            )
+            stub.chmod(stub.stat().st_mode | stat_mod.S_IXUSR)
+
+            cfg = tier_config(str(root))
+            cfg['babysit']['startup'] = str(stub)
+            cfg['babysit'].pop('per_pass_cap', None)
+            prs = [tier_pr(n, BIG_CODE) for n in (91, 92, 93, 94)]
+            state = {}
+
+            t0 = time.monotonic()
+            with patch.object(fw.time, 'time', Clock(185.0)):
+                fw.begin_pass_clock(now=T0)
+                _n1, _lines1, bits1 = fw.babysit_pass(
+                    cfg, state, [],
+                    pr_fetch=lambda _r: prs,
+                    pick=lambda *_a, **_k: {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}},
+                    owner_check=lambda _pr, **_kw: None,
+                    now=NOW, term_times={},
+                    records_dir=rec_dir,
+                    detached_starts=True,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 15.0)
+            self.assertEqual(
+                [b for b in bits1 if b.startswith('verifier_launch=')],
+                ['verifier_launch=91', 'verifier_launch=92', 'verifier_launch=93', 'verifier_launch=94'],
+                bits1,
+            )
+            self.assertFalse([b for b in bits1 if b.startswith('start_deadline=')], bits1)
+
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                recs = rs_mod.list_records(rec_dir)
+                if len(recs) == 4 and all(rs_mod.record_is_finished(r) for _p, r in recs):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(len(rs_mod.list_records(rec_dir)), 4)
+
+            # _issue_scan_pass must leave finished verifier records intact for babysit_pass to settle.
+            fw.issue_scan_pass(
+                cfg, state, NOW + 20, [],
+                list_issues=lambda _r: [], pr_fetch=lambda _r: [], list_claimed=lambda _r: [],
+                gate_check=lambda _c: True,
+                admit_fn=lambda *_a: {'admitted': True, 'occupied': 0, 'cap': 4},
+                start_worker=lambda _c: 0, act=lambda _c: 0,
+                records_dir=rec_dir,
+            )
+            self.assertEqual(len(rs_mod.list_records(rec_dir)), 4, 'issue_scan must not unlink verifier records')
+
+            # Pass 2 settles all 4 verifier records, writes babysit marks, and removes record files.
+            _n2, _lines2, bits2 = fw.babysit_pass(
+                cfg, state, [],
+                pr_fetch=lambda _r: prs,
+                pick=lambda *_a, **_k: {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}},
+                owner_check=lambda _pr, **_kw: None,
+                now=NOW + 30, term_times={},
+                records_dir=rec_dir,
+                detached_starts=True,
+            )
+            self.assertEqual(len([b for b in bits2 if b.startswith('verifier=')]), 4, bits2)
+            self.assertEqual(rs_mod.list_records(rec_dir), [])
+            for n in (91, 92, 93, 94):
+                self.assertEqual(state['babysit'][REPO][str(n)]['action'], 'verifier')
+
+    def test_pr_drain_wip_backpressure_pauses_new_builders_but_allows_fix_rounds_and_ignores_owner_only(self):
+        new_issues = [_ready_issue(301, files=['src/new1.py']), _ready_issue(302, files=['src/new2.py'])]
+
+        def run_scan(prs=(), prior_bits=None, extra_issues=()):
+            starts = []
+            state = {'issue_scan_backlog_sweep_at': NOW}
+            with tempfile.TemporaryDirectory() as root, \
+                    patch.object(fw, 'run_gh', return_value=0), \
+                    patch.object(fw, 'lint_issue_body', return_value=('clean', [])), \
+                    patch.object(fw, 'brief_lint_missing', return_value=[]), \
+                    patch.object(fw, 'local_repo_selector', return_value='id:loc'):
+                cfg = tier_config(root)
+                cfg['host_caps'] = {'local': 8}
+                cfg['work_order'] = None
+                _n, bits = fw.issue_scan_pass(
+                    cfg, state, NOW, [],
+                    list_issues=lambda _r: list(new_issues) + list(extra_issues),
+                    pr_fetch=lambda _r: list(prs),
+                    list_claimed=lambda _r: [],
+                    gate_check=lambda _c: True,
+                    admit_fn=lambda *_a: {'admitted': True, 'occupied': 0, 'cap': 8},
+                    start_worker=lambda cmd: (starts.append(cmd), 0)[1],
+                    act=lambda _c: 0,
+                    prior_pr_log_bits=prior_bits,
+                )
+            return starts, bits, state
+
+        # 1. Deferred PR from babysit (start_deadline / max_workers / ship_budget) pauses net-new builders.
+        for bit, want_reason in (
+            ('start_deadline=21', 'start_deadline'),
+            ('max_workers=22', 'max_workers'),
+            ('ship_budget=23', 'ship_budget'),
+        ):
+            with self.subTest(bit=bit):
+                starts, bits, state = run_scan(prior_bits=[bit])
+                self.assertEqual(starts, [], bits)
+                self.assertIn('pr_drain_backpressure=%s' % want_reason, bits)
+                self.assertIn('issue_start_pr_drain=301', bits)
+                self.assertEqual(state.get('issue_scan_deferred') or {}, {}, 'backpressure must not escalate deferrals')
+
+        # 2. Four open non-draft, non-owner-only ready-to-verify PRs trigger backpressure.
+        four_verify = [tier_pr(n, BIG_CODE) for n in (401, 402, 403, 404)]
+        starts4, bits4, _st4 = run_scan(prs=four_verify)
+        self.assertEqual(starts4, [], bits4)
+        self.assertIn('pr_drain_backpressure=open_prs:4', bits4)
+
+        # 3. Drafts and owner-only PRs do NOT count toward backpressure; owner-only deferral does not either.
+        draft_pr = dict(tier_pr(405, BIG_CODE), isDraft=True)
+        owner_pr = tier_pr(406, [{'path': '.claude/hooks/guard-bash.py', 'additions': 3, 'deletions': 1}])
+        starts_ok, bits_ok, _st_ok = run_scan(
+            prs=[tier_pr(401, BIG_CODE), tier_pr(402, BIG_CODE), draft_pr, owner_pr],
+            prior_bits=['owner_only_pr=406', 'start_deadline=406'],
+        )
+        self.assertEqual(len(starts_ok), 2, bits_ok)
+        self.assertFalse([b for b in bits_ok if b.startswith('pr_drain_backpressure=')], bits_ok)
+
+        # 4. Under backpressure, a fix-round issue closing an existing open failing PR still starts.
+        failing_pr = {
+            'number': 500, 'state': 'OPEN', 'isDraft': False, 'headRefOid': '9' * 40,
+            'headRefName': 'dev/issue-501', 'body': 'Closes #501\n',
+            'files': [{'path': 'src/fixme.py'}], 'labels': [],
+            'comments': [{'body': 'Review: FAIL head=%s\nfix it' % ('9' * 40), 'createdAt': '2026-12-30T10:00:00Z'}],
+        }
+        fix_issue = _ready_issue(501, files=['src/fixme.py'], body_extra='\n## Fix round\n- Address review.\n')
+        starts_fx, bits_fx, _st_fx = run_scan(prs=[failing_pr], prior_bits=['start_deadline=21'], extra_issues=[fix_issue])
+        self.assertIn('pr_drain_backpressure=start_deadline', bits_fx)
+        self.assertIn('issue_start=501', bits_fx)
+        self.assertIn('issue_start_pr_drain=301', bits_fx)
+        self.assertEqual(len(starts_fx), 1, bits_fx)
+
+    def test_pr_drain_hold_with_work_order_keeps_due_refill_running_and_emits_no_false_starvation_alarm(self):
+        # #3458 Verdict fix: work_order enabled (min_active 12, target 18, max 18), 7 live workers,
+        # 5 ready issues (under floor 12), 4 waiting PRs across 3 passes on shared state:
+        # builders stay held, due backlog refill (#0|architect-pm) still runs, and no URGENT fleet starved fires.
+        ready_issues = [_ready_issue(800 + n, files=['src/supply_%d.py' % n]) for n in range(1, 6)]
+        four_waiting_prs = [tier_pr(900 + n, BIG_CODE) for n in range(1, 5)]
+        live_workers = [
+            {
+                'dispatchId': 'd_live_%d' % i,
+                'dispatchStatus': 'ready',
+                'terminalState': 'active',
+                '_task_title': '#%d|fullstack-dev' % (700 + i),
+                'projection': {'liveness': {'verdict': 'live'}, 'host': {'id': 'local'}},
+            }
+            for i in range(7)
+        ]
+
+        def run_three_passes(prs, start_rc=0, interval=60):
+            state = {}
+            all_starts = []
+            all_notices = []
+            all_bits = []
+            with tempfile.TemporaryDirectory() as root, \
+                    patch.object(fw, 'run_gh', return_value=0), \
+                    patch.object(fw, 'lint_issue_body', return_value=('clean', [])), \
+                    patch.object(fw, 'brief_lint_missing', return_value=[]), \
+                    patch.object(fw, 'local_repo_selector', return_value='id:loc'), \
+                    patch.object(fw, 'admit', return_value={'admitted': True, 'occupied': 7, 'cap': 18}):
+                cfg = tier_config(root)
+                cfg['host_caps'] = {'local': 18}
+                cfg['work_order'] = {'min_active': 12, 'target_workers': 18, 'max_workers': 18}
+                cfg['issue_scan']['backlog_sweep_interval_seconds'] = interval
+                for pass_idx in range(3):
+                    fw.begin_pass_counts()
+                    pass_starts = []
+                    notices, bits = fw.issue_scan_pass(
+                        cfg, state, NOW + pass_idx * 300, live_workers,
+                        list_issues=lambda _r: list(ready_issues),
+                        pr_fetch=lambda _r: list(prs),
+                        list_claimed=lambda _r: [],
+                        list_needs_triage=lambda _r: [{'number': 950}],
+                        list_backlog=lambda _r: 2,
+                        gate_check=lambda _c: True,
+                        admit_fn=lambda *_a: {'admitted': True, 'occupied': 7, 'cap': 18},
+                        pick_fn=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                        start_worker=lambda cmd: (pass_starts.append(cmd), start_rc)[1],
+                        act=lambda _c: 0,
+                    )
+                    all_starts.append(pass_starts)
+                    all_notices.append([str(n) for n in notices])
+                    all_bits.append(bits)
+            return all_starts, all_notices, all_bits, state
+
+        # Case 1: 4 waiting PRs, due refill runs every pass, 0 builders start, 0 URGENT starvation alarms across 3 passes.
+        starts_4, notices_4, bits_4, state_4 = run_three_passes(four_waiting_prs, start_rc=0, interval=60)
+        for i in range(3):
+            titles = [cmd[cmd.index('--title') + 1] for cmd in starts_4[i] if '--title' in cmd]
+            self.assertEqual(titles, ['#0|architect-pm'], (i, titles, bits_4[i]))
+            self.assertIn('pr_drain_backpressure=open_prs:4', bits_4[i])
+            self.assertFalse(any(b.startswith('issue_start=') for b in bits_4[i]), bits_4[i])
+            self.assertFalse(any('URGENT fleet starved' in n for n in notices_4[i]), (i, notices_4[i]))
+        self.assertNotIn('issue_scan_starved_passes', state_4)
+
+        # Case 2: 4 waiting PRs with refill on cooldown after pass 1 still emits zero URGENT alarms on passes 2 and 3.
+        starts_cd, notices_cd, bits_cd, _state_cd = run_three_passes(four_waiting_prs, start_rc=0, interval=3600)
+        self.assertEqual([cmd[cmd.index('--title') + 1] for cmd in starts_cd[0] if '--title' in cmd], ['#0|architect-pm'])
+        self.assertEqual(starts_cd[1], [], bits_cd[1])
+        self.assertEqual(starts_cd[2], [], bits_cd[2])
+        for i in range(3):
+            self.assertFalse(any('URGENT fleet starved' in n for n in notices_cd[i]), (i, notices_cd[i]))
+
+        # Case 3 (negative): a real refill failure (backlog_sweep_fail) on 2 passes in a row STILL triggers URGENT alarm.
+        _starts_f, notices_f, bits_f, _state_f = run_three_passes(four_waiting_prs, start_rc=1, interval=60)
+        self.assertTrue(any(b.startswith('backlog_sweep_fail=') for b in bits_f[0]), bits_f[0])
+        self.assertTrue(any(b.startswith('backlog_sweep_fail=') for b in bits_f[1]), bits_f[1])
+        self.assertFalse(any('URGENT fleet starved' in n for n in notices_f[0]), notices_f[0])
+        self.assertTrue(any('URGENT fleet starved' in n for n in notices_f[1]), notices_f[1])
+
+        # Case 4 (control): with only 3 waiting PRs, builders and refill run normally as on base.
+        starts_3, _notices_3, bits_3, _state_3 = run_three_passes(four_waiting_prs[:3], start_rc=0, interval=60)
+        self.assertFalse(any(b.startswith('pr_drain_backpressure=') for b in bits_3[0]), bits_3[0])
+        self.assertEqual(len([b for b in bits_3[0] if b.startswith('issue_start=')]), 5, bits_3[0])
+        titles_3 = [cmd[cmd.index('--title') + 1] for cmd in starts_3[0] if '--title' in cmd]
+        self.assertIn('#0|architect-pm', titles_3)
+
+    def test_detached_failing_refill_still_emits_starvation_alarm_with_and_without_pr_drain_hold(self):
+        # Cold-review blocker fix: in detached mode, when a failing refill settles (backlog_sweep_fail=)
+        # and immediately re-launches (backlog_sweep_launch=) in the same pass, the launch bit must NOT
+        # mask the failure; pass 3 (2nd consecutive failure settlement) must still raise URGENT fleet starved.
+        import stat as stat_mod
+        rs_spec = importlib.util.spec_from_file_location('record_start_3458_refill', SCRIPT_DIR / 'record-start.py')
+        rs_mod = importlib.util.module_from_spec(rs_spec)
+        rs_spec.loader.exec_module(rs_mod)
+
+        ready_issues = [_ready_issue(850 + n, files=['src/det_%d.py' % n]) for n in range(1, 6)]
+        four_waiting_prs = [tier_pr(960 + n, BIG_CODE) for n in range(1, 5)]
+        live_workers = [
+            {
+                'dispatchId': 'd_det_%d' % i,
+                'dispatchStatus': 'ready',
+                'terminalState': 'active',
+                '_task_title': '#%d|fullstack-dev' % (750 + i),
+                'projection': {'liveness': {'verdict': 'live'}, 'host': {'id': 'local'}},
+            }
+            for i in range(7)
+        ]
+
+        for label, prs, issues in (
+            ('with_pr_drain_hold', four_waiting_prs, ready_issues),
+            ('without_pr_drain_hold', [], []),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                rec_dir = root / 'records'
+                fail_stub = root / 'fail-refill.sh'
+                fail_stub.write_text('#!/usr/bin/env bash\necho "refill broke" >&2\nexit 1\n', encoding='utf-8')
+                fail_stub.chmod(fail_stub.stat().st_mode | stat_mod.S_IXUSR)
+
+                cfg = tier_config(str(root))
+                cfg['issue_scan']['startup'] = str(fail_stub)
+                cfg['issue_scan']['backlog_sweep_interval_seconds'] = 60
+                cfg['host_caps'] = {'local': 18}
+                cfg['work_order'] = {'min_active': 12, 'target_workers': 18, 'max_workers': 18}
+                state = {}
+                pass_notices = []
+                pass_bits = []
+
+                with patch.object(fw, 'run_gh', return_value=0), \
+                        patch.object(fw, 'lint_issue_body', return_value=('clean', [])), \
+                        patch.object(fw, 'brief_lint_missing', return_value=[]), \
+                        patch.object(fw, 'local_repo_selector', return_value='id:loc'), \
+                        patch.object(fw, 'admit', return_value={'admitted': True, 'occupied': 7, 'cap': 18}):
+                    for pass_idx in range(3):
+                        fw.begin_pass_counts()
+                        notices, bits = fw.issue_scan_pass(
+                            cfg, state, NOW + pass_idx * 300, live_workers,
+                            list_issues=lambda _r, rows=issues: list(rows),
+                            pr_fetch=lambda _r, pr_rows=prs: list(pr_rows),
+                            list_claimed=lambda _r: [],
+                            list_needs_triage=lambda _r: [{'number': 980}],
+                            list_backlog=lambda _r: 2,
+                            gate_check=lambda _c: True,
+                            admit_fn=lambda *_a: {'admitted': True, 'occupied': 7, 'cap': 18},
+                            pick_fn=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus', 'eligible': True}},
+                            act=lambda _c: 0,
+                            records_dir=rec_dir,
+                            detached_starts=True,
+                        )
+                        pass_notices.append([str(n) for n in notices])
+                        pass_bits.append(bits)
+                        deadline = time.monotonic() + 8.0
+                        while time.monotonic() < deadline:
+                            recs = rs_mod.list_records(rec_dir)
+                            if recs and all(rs_mod.record_is_finished(r) for _p, r in recs):
+                                break
+                            time.sleep(0.03)
+
+                # Pass 1 only launches; Pass 2 settles 1st failure and re-launches; Pass 3 settles 2nd failure and alarms.
+                self.assertIn('backlog_sweep_launch=architect-pm', pass_bits[0], (label, pass_bits[0]))
+                self.assertFalse(any('URGENT fleet starved' in n for n in pass_notices[0]), (label, pass_notices[0]))
+                self.assertTrue(any(b.startswith('backlog_sweep_fail=') for b in pass_bits[1]), (label, pass_bits[1]))
+                self.assertIn('backlog_sweep_launch=architect-pm', pass_bits[1], (label, pass_bits[1]))
+                self.assertFalse(any('URGENT fleet starved' in n for n in pass_notices[1]), (label, pass_notices[1]))
+                self.assertTrue(any(b.startswith('backlog_sweep_fail=') for b in pass_bits[2]), (label, pass_bits[2]))
+                self.assertIn('backlog_sweep_launch=architect-pm', pass_bits[2], (label, pass_bits[2]))
+                self.assertTrue(
+                    any('URGENT fleet starved' in n and 'backlog_sweep_fail' in n for n in pass_notices[2]),
+                    (label, pass_notices[2], pass_bits[2]),
+                )
+
+    def test_secops_ignores_test_and_locale_only_money_paths_but_gates_production_renames_and_required_issues(self):
+        lib_out = subprocess.run(
+            ['bash', '-c', '. "$1"; printf %s "$SECOPS_MONEY_IGNORE"', 'x', str(SCRIPT_DIR / 'lib' / 'money-paths.sh')],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertEqual(fw.secops_money_ignore_regex().pattern, lib_out)
+
+        def pr_with(files, body=''):
+            return {'number': 601, 'body': body, 'headRefOid': HEAD, 'files': files}
+
+        # Test-only and locale-only billing/payment paths do NOT require secops-finops.
+        benign = pr_with([
+            {'path': 'web/src/billing/__tests__/plan.test.tsx'},
+            {'path': 'web/src/locales/zh-TW/billing.json'},
+            {'path': 'web/src/payments/checkout.spec.ts'},
+        ])
+        self.assertEqual(fw.secops_required_reason(REPO, benign, issue_fetch=lambda *_: {'body': 'plain'}), '')
+
+        # Production billing/*.ts alongside tests/locales STILL requires secops-finops.
+        prod = pr_with([
+            {'path': 'web/src/billing/__tests__/plan.test.tsx'},
+            {'path': 'web/src/locales/zh-TW/billing.json'},
+            {'path': 'web/src/billing/charge.ts'},
+        ])
+        self.assertEqual(
+            fw.secops_required_reason(REPO, prod, issue_fetch=lambda *_: {'body': 'plain'}),
+            'money path web/src/billing/charge.ts',
+        )
+
+        # Rename away from production billing/*.ts (even into __tests__/) STILL requires secops-finops.
+        renamed = pr_with([
+            {'path': 'web/src/billing/__tests__/charge.test.ts', 'previous_filename': 'web/src/billing/charge.ts'},
+        ])
+        self.assertEqual(
+            fw.secops_required_reason(REPO, renamed, issue_fetch=lambda *_: {'body': 'plain'}),
+            'money path web/src/billing/charge.ts',
+        )
+
+        # Test/locale-only paths on a Secops: required issue STILL require secops-finops.
+        req_issue = pr_with(
+            [{'path': 'web/src/billing/__tests__/plan.test.tsx'}, {'path': 'web/src/locales/en/billing.json'}],
+            body='Closes #900\n',
+        )
+        self.assertEqual(
+            fw.secops_required_reason(REPO, req_issue, issue_fetch=lambda *_: {'body': 'Secops: required\n'}),
+            'issue #900 says Secops: required',
+        )
+
+    def test_verifier_kickoff_prompts_guide_coverage_vs_notes(self):
+        pr = tier_pr(701, BIG_CODE)
+        with tempfile.TemporaryDirectory() as root:
+            qa_text = Path(fw.build_babysit_spec(REPO, pr, 'verifier', ('claude', 'opus'), root)).read_text(encoding='utf-8')
+            sec_text = Path(fw.build_secops_spec(REPO, pr, ('claude', 'opus'), root)).read_text(encoding='utf-8')
+            standing_text = fw.standing_prompt(REPO, pr, ('claude', 'opus'), root, 'ctx_s1', final=False)
+        for label, text in (('qa-sdet', qa_text), ('secops-finops', sec_text), ('standing', standing_text)):
+            self.assertIn('## Coverage', text, label)
+            self.assertIn('Verdict: PASS', text, label)
+            self.assertIn('## Notes', text, label)
+            self.assertIn('Verdict: PASS+NOTES', text, label)
+        self.assertNotIn('\n', standing_text)
+
+
 if __name__ == '__main__':
     unittest.main()
