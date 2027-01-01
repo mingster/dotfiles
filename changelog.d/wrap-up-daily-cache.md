@@ -1,0 +1,1 @@
+Renamed `script/tests/wrap-up.test.sh` to `script/tests/wrap-up-daily-cache.test.sh`. It shared a basename with `script/wrap-up.test.sh`, so `pipeline-wiring.test.sh` failed on `main` and blocked head checks on every open PR (#3443).
