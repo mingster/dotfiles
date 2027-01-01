@@ -124,6 +124,33 @@ class OwnerGrillTrigger(unittest.TestCase):
         self.assertEqual(notices_with_prefix(n5, 'HIGH grill-owner-needed:'), [], n5)
         self.assertNotIn(REPO, state.get('owner_grill_reminded') or {})
 
+    def test_waiting_on_outside_party_owner_issues_excluded_and_silent_when_only_waits(self):
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        ready_rows = [make_ready(1), make_ready(2)]
+        outside_1 = make_open(111, ('owner', 'P0'), 'Waiting on: Apple App Review since 2026-12-01')
+        outside_2 = make_open(112, ('owner', 'P1'), '## Notes\n- **Waiting on:** vendor@example.com\n')
+        answerable = make_open(113, ('owner', 'P1'), 'Pick pricing tier.\n```\nWaiting on: example inside fence\n```')
+
+        # Only outside-wait owner issues -> completely silent.
+        n1, b1 = run_scan(ready_rows, [outside_1, outside_2], state, now=NOW)
+        self.assertEqual(notices_with_prefix(n1, 'HIGH grill-owner-needed:'), [], n1)
+        self.assertFalse(any(b.startswith('grill_owner_needed=') for b in b1), b1)
+        self.assertNotIn('owner_grill_reminded', state)
+
+        # Mix of outside-wait and answerable owner issue (even with fenced Waiting on:) -> alerts only the answerable one.
+        n2, b2 = run_scan(ready_rows, [outside_1, outside_2, answerable], state, now=NOW + 300)
+        grill2 = notices_with_prefix(n2, 'HIGH grill-owner-needed:')
+        self.assertEqual(len(grill2), 1, n2)
+        self.assertIn('1 open owner issue(s) (#113)', grill2[0])
+        self.assertNotIn('#111', grill2[0])
+        self.assertNotIn('#112', grill2[0])
+        self.assertIn('grill_owner_needed=acme/app:1', b2)
+
+        # Answerable issue resolved, only outside waits remain -> silent and clears reminder state.
+        n3, _b3 = run_scan(ready_rows, [outside_1, outside_2], state, now=NOW + 600)
+        self.assertEqual(notices_with_prefix(n3, 'HIGH grill-owner-needed:'), [], n3)
+        self.assertNotIn(REPO, state.get('owner_grill_reminded') or {})
+
 
 class UxSalesUnblockTrigger(unittest.TestCase):
     def setUp(self):

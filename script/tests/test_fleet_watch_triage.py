@@ -441,12 +441,18 @@ class ExhaustedRefillRearms(unittest.TestCase):
             scan_config('/work/app'), state, [self.REPO],
             list_needs_triage=lambda repo: fw.fetch_refill_backlog(repo, run=fake))
 
-    def test_unlabeled_edited_and_reopened_issues_rearm(self):
+    def test_unlabeled_reopened_and_closed_issues_rearm(self):
         for name, after in (('unlabeled', [self.OLD, (2, '2026-01-02T00:00:00Z', [])]),
-                            ('edited', [(1, '2026-01-02T00:00:00Z', ['deferred'])]),
+                            ('closed', []),
                             ('reopened', [self.OLD, (3, '2026-01-02T00:00:00Z', ['bug'])])):
             with self.subTest(name):
                 self.assertEqual(self.eligible(after), [self.REPO])
+
+    def test_comment_or_label_edit_on_already_open_issue_does_not_rearm(self):
+        for name, after in (('timestamp_edited', [(1, '2026-01-02T00:00:00Z', ['deferred'])]),
+                            ('label_moved', [(1, '2026-01-02T00:00:00Z', ['owner'])])):
+            with self.subTest(name):
+                self.assertEqual(self.eligible(after), [])
 
     def test_unchanged_ready_and_in_progress_issues_do_not_rearm(self):
         after = [self.OLD, (4, '2026-01-02T00:00:00Z', ['ready-for-agent']), (5, '2026-01-02T00:00:00Z', ['status:進行中'])]
