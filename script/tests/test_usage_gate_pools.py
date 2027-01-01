@@ -176,8 +176,8 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
         self.env_patch.start()
         self.addCleanup(self.env_patch.stop)
         # The machine running the tests may hold a live agy session or an Orca terminal.
-        self.real_agy_session = getattr(self.ug, "local_antigravity_session", None)
-        session_patch = mock.patch.object(self.ug, "local_antigravity_session", return_value=None, create=True)
+        self.real_agy_session = self.ug.local_antigravity_session
+        session_patch = mock.patch.object(self.ug, "local_antigravity_session", return_value=None)
         session_patch.start()
         self.addCleanup(session_patch.stop)
 
