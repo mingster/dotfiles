@@ -93,5 +93,39 @@ grep -qxF "HISTORY_REV=$Z" "$TMP/out" && ok "child history rev is the pin" || ba
 [ -n "$child" ] && [ "$child" != "$DF" ] && grep -qxF "CHILD_SCRIPT=$child/script/agent-team.sh" "$TMP/out" \
   && ok "child DOTFILES is the extracted copy" || { bad "child DOTFILES is the extracted copy"; cat "$TMP/out"; }
 
+# Pinned checks isolate project PRs from host-level machine copies and links (#3435),
+# while plain check still rejects stale host copies and worktree machine links.
+git_q "$DF" commit -qam "restore agent-team.sh"
+DOTFILES="$DF" bash "$DF/script/agent-team.sh" sync "$PROJ" >"$TMP/out" 2>&1 || { cat "$TMP/out"; bad "resync at restored HEAD"; }
+mkdir -p "$HOME/.claude/agents" "$HOME/.claude/hooks"
+printf 'stale user-level role copy\n' >"$HOME/.claude/agents/elon.md"
+DF_WT="$TMP/df-wt"
+git -C "$DF" worktree add -q -b test-wt "$DF_WT" HEAD
+ln -s "$DF_WT/templates/agent-team/.claude/hooks/guard-bash.py" "$HOME/.claude/hooks/guard-bash.py"
+
+rc=0; check --pinned || rc=$?; expect "pinned check passes despite stale host copy and worktree machine link" 0 "$rc"
+if ! grep -q 'stale copy' "$TMP/out" && ! grep -q 'machine link' "$TMP/out"; then
+  ok "pinned check omits host-level copy and link errors"
+else
+  bad "pinned check omits host-level copy and link errors"
+  cat "$TMP/out"
+fi
+
+rc=0; check || rc=$?; expect "plain check fails on stale host copy and worktree machine link" 1 "$rc"
+grep -q 'stale copy' "$TMP/out" && ok "plain check reports stale host copy" || { bad "plain check reports stale host copy"; cat "$TMP/out"; }
+grep -q 'machine link' "$TMP/out" && ok "plain check reports worktree machine link" || { bad "plain check reports worktree machine link"; cat "$TMP/out"; }
+
+cp "$PROJ/docs/agents/team.md" "$TMP/team-pinned.md"
+printf '\nhand edit with stale host\n' >>"$PROJ/docs/agents/team.md"
+rc=0; check --pinned || rc=$?; expect "pinned check still fails project drift when host is stale" 1 "$rc"
+if grep -q 'template-managed file drifted: docs/agents/team.md' "$TMP/out" && ! grep -q 'stale copy' "$TMP/out"; then
+  ok "pinned check reports only project drift when host is stale"
+else
+  bad "pinned check reports only project drift when host is stale"
+  cat "$TMP/out"
+fi
+cp "$TMP/team-pinned.md" "$PROJ/docs/agents/team.md"
+git -C "$DF" worktree remove --force "$DF_WT" >/dev/null 2>&1 || true
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
