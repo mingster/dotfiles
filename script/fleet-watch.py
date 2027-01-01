@@ -3452,6 +3452,7 @@ class PassCounts:
         self.starts = []
         self.worker_starts = 0
         self.host_starts = {}
+        self.launched_record_keys = set()
         self.restarted_dispatches = set()
         self.pick_cache = {}
         self.remote_verifier_cache = {}
@@ -3540,6 +3541,19 @@ def pass_host_started(host, config=None):
     if _PASS is None:
         return 0
     return _PASS.host_starts.get(_host_start_key(host, config), 0)
+
+
+def note_pass_launched_record(rec_key):
+    """Remember a detached start record launched in this pass so later phases count its seat once (#3471)."""
+    if _PASS is not None and rec_key:
+        _PASS.launched_record_keys.add(str(rec_key))
+
+
+def pass_launched_record_keys():
+    """Start record keys launched in the current pass (#3471)."""
+    if _PASS is None:
+        return frozenset()
+    return _PASS.launched_record_keys
 
 
 def pass_phase(name):
@@ -5257,6 +5271,22 @@ def teardown_worker_resources(rpc_call, row):
     return lines
 
 
+def _is_zero_cap_host(name, config):
+    """True when ``name`` (or its base name without ``_ssh``) has a configured host_caps entry <= 0 (#3462)."""
+    caps = (config or {}).get('host_caps')
+    if not isinstance(caps, dict) or not caps or not isinstance(name, str) or not name:
+        return False
+    folded = {k.lower(): v for k, v in caps.items() if isinstance(k, str)}
+    key = name.strip().lower()
+    if key in folded:
+        val = folded[key]
+    elif key.endswith('_ssh') and key[:-4] in folded:
+        val = folded[key[:-4]]
+    else:
+        return False
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and val <= 0
+
+
 def heavy_job_report(config, now, workers, rpc_call, lister=None, env_names=None):
     """Per host: running heavy jobs and orphans (#2068), for the fleet-watch state and elon-tick.
 
@@ -5277,8 +5307,10 @@ def heavy_job_report(config, now, workers, rpc_call, lister=None, env_names=None
     report = {'at': now, 'hosts': {}, 'unread': []}
     local = (config.get('local_host') or '').strip() or 'local'
     for env in sweep_hosts(config):
-        found = lister(rpc_call, env)
         name = local if not env else host_cap_name(env, config, env_names)
+        if env and _is_zero_cap_host(name, config):
+            continue
+        found = lister(rpc_call, env)
         if found is None:
             report['unread'].append(name)
             continue
@@ -13019,6 +13051,7 @@ def issue_scan_try_backlog_sweep(
             return log_bits
         count_worker_started()
         count_host_started(target_host, config)
+        note_pass_launched_record(rec_key)
         return ['backlog_sweep_launch=architect-pm']
     if persist_state:
         persist_state()
@@ -14334,7 +14367,7 @@ def work_order_no_work_notice(config, state, now, workers, ready_count, host_loa
 def issue_scan_try_triage(
     config, state, now, repos, host, admission, extra_starts, workers,
     start_worker, list_backlog=None, pick_fn=None, persist_state=None, notices=None,
-    host_loads=None, triage_activity=None,
+    host_loads=None, triage_activity=None, in_flight_local=0, in_flight_total=0,
 ):
     """Idle seats and no ready issue: start one architect-pm triage worker per repo for eligible issues (#3217).
 
@@ -14357,10 +14390,11 @@ def issue_scan_try_triage(
         state['issue_scan_triage_at'] = last_starts
     used = 0
     for repo in repos:
-        if not _issue_scan_has_slot(host, config, admission, extra_starts + used):
+        local_used = max(extra_starts + used, pass_host_started(host, config)) + in_flight_local
+        if not _issue_scan_has_slot(host, config, admission, local_used):
             log_bits.append('triage_skip_no_seat')
             break
-        if at_max_workers(config, workers, host_loads=host_loads):
+        if at_max_workers(config, workers, slack=-in_flight_total, host_loads=host_loads):
             log_bits.append('triage_max_workers')
             break
         backlog = (list_backlog or fetch_triage_backlog)(repo)
@@ -19509,6 +19543,7 @@ def babysit_pass(
                     l_code, _l_reason = start_result_parts(res)
                     if l_code == 0:
                         in_flight_keys.add(rec_key)
+                        note_pass_launched_record(rec_key)
                         if item['kind'] == 'secops':
                             in_flight_secops.add((item['repo'].lower(), int(item['number'])))
                             started += 1
@@ -19785,6 +19820,7 @@ def babysit_pass(
             _clear_pending_for_dead_record(state, dead_rec)
             log_bits.append('start_record_dead=%s:%s' % (dead_rec.get('key') or 'start', dead_why))
             babysit_settled_any = True
+        launched_this_pass = pass_launched_record_keys()
         for _rec_path, rec in classified['in_flight']:
             rec_key = str(rec.get('key') or '')
             r_kind, r_repo, r_num, _r_head = _record_identity(rec)
@@ -19792,7 +19828,8 @@ def babysit_pass(
                 continue
             if rec_key:
                 in_flight_keys.add(rec_key)
-            prior_in_flight_babysit += 1
+            if not rec_key or rec_key not in launched_this_pass:
+                prior_in_flight_babysit += 1
             if r_repo and isinstance(r_num, int):
                 if r_kind == 'secops':
                     in_flight_secops.add((r_repo.lower(), r_num))
@@ -22668,12 +22705,14 @@ def _issue_scan_pass(
             _unlink_record(dead_path)
             _clear_pending_for_dead_record(state, dead_rec)
             log_bits.append('start_record_dead=%s:%s' % (dead_rec.get('key') or 'start', dead_why))
+        launched_this_pass = pass_launched_record_keys()
         for _rec_path, rec in classified['in_flight']:
             rec_key = str(rec.get('key') or '')
             if rec_key:
                 in_flight_keys.add(rec_key)
-            rec_host = _host_start_key(rec.get('host') or host, config)
-            in_flight_by_host[rec_host] += 1
+            if not rec_key or rec_key not in launched_this_pass:
+                rec_host = _host_start_key(rec.get('host') or host, config)
+                in_flight_by_host[rec_host] += 1
             r_kind, r_repo, r_num, _r_head = _record_identity(rec)
             if r_kind == 'issue' and r_repo and isinstance(r_num, int):
                 in_flight_issues.add((r_repo.lower(), r_num))
@@ -22958,6 +22997,7 @@ def _issue_scan_pass(
                     l_code, _l_reason = start_result_parts(res)
                     if l_code == 0:
                         in_flight_keys.add(item['_rec_key'])
+                        note_pass_launched_record(item['_rec_key'])
                         in_flight_reworks.add((item['repo'].lower(), item['pr_num']))
                         if item['placement']:
                             pass_starts[item['placement'][0]] = pass_starts.get(item['placement'][0], 0) + 1
@@ -23273,10 +23313,11 @@ def _issue_scan_pass(
                 # refusals leave fail_noted unset so a later pass retries (#3229), while keeping the digest line.
                 # A mailed builder already holds a FAIL no PM was due for (skipped, or no closing issue), so no line then.
                 if not fail_noted.get(head):
-                    local_blocked = refused or not _issue_scan_has_slot(host, config, admission, extra_starts)
+                    local_used = max(extra_starts, pass_host_started(host, config)) + prior_in_flight_local
+                    local_blocked = refused or not _issue_scan_has_slot(host, config, admission, local_used)
                     if explicit_off:
                         can_start = 'issue scan drained'
-                    elif at_max_workers(config, workers, host_loads=effective_loads):
+                    elif at_max_workers(config, workers, slack=-prior_in_flight_total, host_loads=effective_loads):
                         can_start = MAX_WORKERS_REASON
                     elif local_blocked and not _fail_pm_remote_seat(
                         spill_hosts, repo, config, workers, admit_fn, effective_loads,
@@ -23934,6 +23975,7 @@ def _issue_scan_pass(
             config, state, now, repos, host, admission, extra_starts, workers,
             start_worker, list_backlog, pick_fn, persist_state, notices,
             host_loads=effective_loads, triage_activity=triage_activity,
+            in_flight_local=prior_in_flight_local, in_flight_total=prior_in_flight_total,
         )
         log_bits.extend(triage_bits)
         no_work = None if list_failed else work_order_no_work_notice(
@@ -24284,6 +24326,7 @@ def _issue_scan_pass(
                     l_code, _l_reason = start_result_parts(res)
                     if l_code == 0:
                         in_flight_keys.add(rec_key)
+                        note_pass_launched_record(rec_key)
                         if item.placement:
                             pass_starts[item.placement[0]] = pass_starts.get(item.placement[0], 0) + 1
                             count_host_started(item.placement[0], config)

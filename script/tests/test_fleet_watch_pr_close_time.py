@@ -1512,6 +1512,268 @@ class FastPrDrain3458Tests(unittest.TestCase):
             self.assertIn('Verdict: PASS+NOTES', text, label)
         self.assertNotIn('\n', standing_text)
 
+    def test_same_pass_detached_verifier_counts_once_across_target_max_coordinator_and_remote_seats(self):
+        # #3471 / #3462: a detached verifier launched by babysit_pass earlier in the same pass must count
+        # exactly once (never twice and never zero times) in target_workers, max_workers, coordinator cap,
+        # and remote host free seats.
+        def run_same_pass(
+            *,
+            host_caps,
+            work_order,
+            local_host='coord',
+            remote_verifier_host=None,
+            local_admit=None,
+            remote_admit=None,
+            issues=None,
+            scan_prs=None,
+            issue_count=5,
+        ):
+            fw.begin_pass_counts()
+            state = {'issue_scan_backlog_sweep_at': NOW}
+            verify_pr = tier_pr(91, BIG_CODE)
+            ready_list = list(issues) if issues is not None else [
+                _ready_issue(500 + n, files=['src/f_%d.py' % n]) for n in range(1, issue_count + 1)
+            ]
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                rec_dir = root / 'records'
+                cfg = tier_config(str(root))
+                cfg['local_host'] = local_host
+                cfg['host_caps'] = dict(host_caps)
+                cfg['work_order'] = dict(work_order) if work_order is not None else None
+                cfg['babysit'].pop('per_pass_cap', None)
+                picked_obj = {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}}
+                remote_hit = (
+                    ('antigravity', 'gemini-4-neon-high', '', picked_obj, remote_verifier_host)
+                    if remote_verifier_host else None
+                )
+
+                def admit_stub(h, _c, _w):
+                    if h in ('local', local_host):
+                        return dict(local_admit or {'admitted': True, 'occupied': 0, 'cap': host_caps.get(local_host, host_caps.get('local', 8))})
+                    return dict(remote_admit or {'admitted': True, 'occupied': 0, 'cap': host_caps.get(h, 4)})
+
+                real_launch = fw.launch_recorded_start
+
+                def fake_launch(*args, **kwargs):
+                    kwargs['popen'] = lambda *a, **k: None
+                    return real_launch(*args, **kwargs)
+
+                with patch.object(fw, 'launch_recorded_start', side_effect=fake_launch), \
+                        patch.object(fw, 'find_remote_agy_verifier', return_value=remote_hit), \
+                        patch.object(fw, '_host_maps_repo', return_value=True), \
+                        patch.object(fw, 'run_gh', return_value=0), \
+                        patch.object(fw, 'lint_issue_body', return_value=('clean', [])), \
+                        patch.object(fw, 'brief_lint_missing', return_value=[]), \
+                        patch.object(fw, 'local_repo_selector', return_value='id:loc'):
+                    _bn, _bl, b_bits = fw.babysit_pass(
+                        cfg, state, [],
+                        pr_fetch=lambda _r: [verify_pr],
+                        pick=lambda *_a, **_k: picked_obj,
+                        owner_check=lambda _pr, **_kw: None,
+                        now=NOW, term_times={},
+                        records_dir=rec_dir,
+                        detached_starts=True,
+                        pid_alive_fn=lambda _p: True,
+                    )
+                    self.assertIn('verifier_launch=91', b_bits)
+                    _sn, s_bits = fw.issue_scan_pass(
+                        cfg, state, NOW + 5, [],
+                        list_issues=lambda _r: ready_list,
+                        pr_fetch=lambda _r: list(scan_prs) if scan_prs is not None else [],
+                        list_claimed=lambda _r: [],
+                        gate_check=lambda _c: True,
+                        admit_fn=admit_stub,
+                        repo_id_lookup=lambda _h, _r: 'rem-1',
+                        act=lambda _c: 0,
+                        records_dir=rec_dir,
+                        detached_starts=True,
+                        pid_alive_fn=lambda _p: True,
+                    )
+            return s_bits
+
+        # 1. target_workers=4 (max_workers=8, host cap 8): 1 verifier + 3 issues = 4 (N - 1, not N - 2).
+        bits_target = run_same_pass(
+            host_caps={'coord': 8},
+            work_order={'min_active': 2, 'target_workers': 4, 'max_workers': 8},
+        )
+        self.assertEqual(len([b for b in bits_target if b.startswith('issue_launch=')]), 3, bits_target)
+
+        # 2. max_workers=2 with failing-checks PRs needing rework: 1 verifier + 1 rework = 2 (N - 1, not N - 2).
+        rework_prs = [_failing_checks_pr(31, head='1' * 40), _failing_checks_pr(32, head='2' * 40)]
+        bits_max = run_same_pass(
+            host_caps={'coord': 8},
+            work_order={'min_active': 1, 'target_workers': 2, 'max_workers': 2},
+            issues=[],
+            scan_prs=rework_prs,
+        )
+        self.assertEqual(len([b for b in bits_max if b.startswith('rework_launch=')]), 1, bits_max)
+
+        # 3. Coordinator host cap=3 alone (no spill hosts, high target/max): 1 local verifier + 2 issues = 3 (not 1 or 3).
+        bits_coord = run_same_pass(
+            host_caps={'coord': 3},
+            work_order={'min_active': 2, 'target_workers': 10, 'max_workers': 10},
+        )
+        self.assertEqual(len([b for b in bits_coord if b.startswith('issue_launch=')]), 2, bits_coord)
+
+        # 4. Remote host cap=3 (local refused, verifier on host-b): 1 remote verifier + 2 issues on host-b = 3.
+        bits_remote = run_same_pass(
+            host_caps={'coord': 1, 'host-b': 3},
+            work_order={'min_active': 2, 'target_workers': 10, 'max_workers': 10},
+            remote_verifier_host='host-b',
+            local_admit={'admitted': False, 'occupied': 1, 'cap': 1, 'reason': 'host_cap'},
+            remote_admit={'admitted': True, 'occupied': 0, 'cap': 3},
+        )
+        self.assertEqual(len([b for b in bits_remote if b.startswith('issue_launch=')]), 2, bits_remote)
+
+    def test_negative_prior_pass_record_takes_one_seat_failed_launch_takes_zero_and_same_pass_blocks_duplicate(self):
+        rs_spec = importlib.util.spec_from_file_location('record_start_3462', SCRIPT_DIR / 'record-start.py')
+        rs_mod = importlib.util.module_from_spec(rs_spec)
+        rs_spec.loader.exec_module(rs_mod)
+
+        def write_inflight(rec_dir, key, *, host='local', kind='verifier', issue=91):
+            rec_path = rs_mod.record_path(rec_dir, key)
+            rs_mod.write_record_atomic(rec_path, {
+                'key': key, 'issue': issue, 'host': host, 'pid': os.getpid(),
+                'begin_time': NOW - 60, 'end_time': None, 'exit_code': None,
+                'reason': '', 'dispatch_id': '', 'terminal': '', 'kind': kind, 'repo': REPO,
+            })
+
+        def scan_with(rec_dir, *, host_caps, work_order, local_host='coord', local_admit=None, remote_admit=None, issues=None):
+            state = {'issue_scan_backlog_sweep_at': NOW}
+            ready_list = list(issues) if issues is not None else [
+                _ready_issue(600 + n, files=['src/p_%d.py' % n]) for n in range(1, 5)
+            ]
+            with tempfile.TemporaryDirectory() as root:
+                cfg = tier_config(root)
+                cfg['local_host'] = local_host
+                cfg['host_caps'] = dict(host_caps)
+                cfg['work_order'] = dict(work_order) if work_order is not None else None
+
+                def admit_stub(h, _c, _w):
+                    if h in ('local', local_host):
+                        return dict(local_admit or {'admitted': True, 'occupied': 0, 'cap': host_caps.get(local_host, 8)})
+                    return dict(remote_admit or {'admitted': True, 'occupied': 0, 'cap': host_caps.get(h, 4)})
+
+                real_launch = fw.launch_recorded_start
+
+                def fake_launch(*args, **kwargs):
+                    kwargs['popen'] = lambda *a, **k: None
+                    return real_launch(*args, **kwargs)
+
+                with patch.object(fw, 'launch_recorded_start', side_effect=fake_launch), \
+                        patch.object(fw, '_host_maps_repo', return_value=True), \
+                        patch.object(fw, 'run_gh', return_value=0), \
+                        patch.object(fw, 'lint_issue_body', return_value=('clean', [])), \
+                        patch.object(fw, 'brief_lint_missing', return_value=[]), \
+                        patch.object(fw, 'local_repo_selector', return_value='id:loc'):
+                    _n, bits = fw.issue_scan_pass(
+                        cfg, state, NOW, [],
+                        list_issues=lambda _r: ready_list, pr_fetch=lambda _r: [], list_claimed=lambda _r: [],
+                        gate_check=lambda _c: True, admit_fn=admit_stub,
+                        repo_id_lookup=lambda _h, _r: 'rem-1', act=lambda _c: 0,
+                        records_dir=rec_dir, detached_starts=True, pid_alive_fn=lambda _p: True,
+                    )
+            return bits
+
+        # 1. Negative: an in-flight record from an earlier pass still takes one seat in fleet count and on its host.
+        with tempfile.TemporaryDirectory() as d1:
+            rec_dir = Path(d1)
+            write_inflight(rec_dir, fw.start_record_key('verifier', REPO, 80, HEAD), host='local')
+            fw.begin_pass_counts()
+            bits_fleet = scan_with(
+                rec_dir, host_caps={'coord': 8},
+                work_order={'min_active': 2, 'target_workers': 3, 'max_workers': 3},
+            )
+            self.assertEqual(len([b for b in bits_fleet if b.startswith('issue_launch=')]), 2, bits_fleet)
+
+        with tempfile.TemporaryDirectory() as d1b:
+            rec_dir = Path(d1b)
+            write_inflight(rec_dir, fw.start_record_key('verifier', REPO, 80, HEAD), host='local')
+            fw.begin_pass_counts()
+            bits_local = scan_with(
+                rec_dir, host_caps={'coord': 3},
+                work_order={'min_active': 2, 'target_workers': 10, 'max_workers': 10},
+            )
+            self.assertEqual(len([b for b in bits_local if b.startswith('issue_launch=')]), 2, bits_local)
+
+        with tempfile.TemporaryDirectory() as d2:
+            rec_dir = Path(d2)
+            write_inflight(rec_dir, fw.start_record_key('verifier', REPO, 81, HEAD), host='host-b')
+            fw.begin_pass_counts()
+            bits_rem = scan_with(
+                rec_dir, host_caps={'coord': 1, 'host-b': 3},
+                work_order={'min_active': 2, 'target_workers': 10, 'max_workers': 10},
+                local_admit={'admitted': False, 'occupied': 1, 'cap': 1, 'reason': 'host_cap'},
+                remote_admit={'admitted': True, 'occupied': 0, 'cap': 3},
+            )
+            self.assertEqual(len([b for b in bits_rem if b.startswith('issue_launch=')]), 2, bits_rem)
+
+        # 2. Negative: a detached verifier launch that fails takes NO seat in the same pass.
+        with tempfile.TemporaryDirectory() as d3:
+            root = Path(d3)
+            rec_dir = root / 'records'
+            cfg = tier_config(str(root))
+            cfg['local_host'] = 'coord'
+            cfg['host_caps'] = {'coord': 3}
+            cfg['work_order'] = {'min_active': 2, 'target_workers': 3, 'max_workers': 3}
+            fw.begin_pass_counts()
+            real_launch = fw.launch_recorded_start
+
+            def fail_launch(*args, **kwargs):
+                def boom(*_a, **_k):
+                    raise OSError('spawn boom')
+                kwargs['popen'] = boom
+                return real_launch(*args, **kwargs)
+
+            with patch.object(fw, 'launch_recorded_start', side_effect=fail_launch):
+                _bn, _bl, b_bits = fw.babysit_pass(
+                    cfg, {}, [],
+                    pr_fetch=lambda _r: [tier_pr(95, BIG_CODE)],
+                    pick=lambda *_a, **_k: {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}},
+                    owner_check=lambda _pr, **_kw: None,
+                    now=NOW, term_times={},
+                    records_dir=rec_dir, detached_starts=True,
+                )
+            self.assertTrue(any(b.startswith('start_fail=95') for b in b_bits), b_bits)
+            bits_after_fail = scan_with(
+                rec_dir, host_caps={'coord': 3},
+                work_order={'min_active': 2, 'target_workers': 3, 'max_workers': 3},
+            )
+            self.assertEqual(len([b for b in bits_after_fail if b.startswith('issue_launch=')]), 3, bits_after_fail)
+
+        # 3. Negative: a record launched this pass still enters in_flight_keys and blocks a duplicate start of the same item.
+        with tempfile.TemporaryDirectory() as d4:
+            rec_dir = Path(d4)
+            dup_key = fw.start_record_key('issue', REPO, 601)
+            write_inflight(rec_dir, dup_key, host='local', kind='issue', issue=601)
+            fw.begin_pass_counts()
+            fw.count_worker_started()
+            fw.count_host_started('local', {'local_host': 'coord'})
+            fw.note_pass_launched_record(dup_key)
+            bits_dup = scan_with(
+                rec_dir, host_caps={'coord': 4},
+                work_order={'min_active': 2, 'target_workers': 4, 'max_workers': 4},
+                issues=[
+                    _ready_issue(601, files=['src/dup_1.py']),
+                    _ready_issue(602, files=['src/dup_2.py']),
+                    _ready_issue(603, files=['src/dup_3.py']),
+                ],
+            )
+            self.assertNotIn('issue_launch=601', bits_dup)
+            self.assertEqual([b for b in bits_dup if b.startswith('issue_launch=')], ['issue_launch=602', 'issue_launch=603'], bits_dup)
+
+    def test_fleet_watch_doc_records_pr_drain_starvation_exemption_with_no_dash_punctuation(self):
+        doc_text = (SCRIPT_DIR.parent / 'docs' / 'agents' / 'fleet-watch.md').read_text(encoding='utf-8')
+        self.assertIn('pr_drain_backpressure=', doc_text)
+        marker = doc_text.index('pr_drain_backpressure=')
+        snippet = doc_text[max(0, marker - 120):marker + 360]
+        self.assertIn('starvation alarm', snippet)
+        self.assertIn('real refill fault', snippet)
+        self.assertNotIn(' — ', snippet)
+        self.assertNotIn(' – ', snippet)
+        self.assertNotIn(' - ', snippet)
+
 
 if __name__ == '__main__':
     unittest.main()
