@@ -204,6 +204,227 @@ with tempfile.TemporaryDirectory() as temp:
         return problems
     case('queued gated step leaves the queue on KILL of head-checks', ': playwright; echo $$ > PIDFILE; sleep 300',
          [(0, signal.SIGKILL)], ready=queued_gate, kill=True, setup=hold_every_slot, check=left_queue)
+
+    binpath = root/'bin'; binpath.mkdir()
+    gh_bin = binpath/'gh'
+    gh_bin.write_text('''#!/usr/bin/env python3
+import json, os, sys
+if len(sys.argv) >= 3 and sys.argv[1] == "pr" and sys.argv[2] == "view":
+    print(json.dumps({
+        "state": "OPEN",
+        "headRefOid": os.environ["GH_HEAD"],
+        "baseRefOid": os.environ["GH_BASE"],
+        "headRefName": "",
+        "title": "fixture",
+        "comments": [],
+    }))
+elif len(sys.argv) >= 3 and sys.argv[1] == "pr" and sys.argv[2] == "comment":
+    body = open(sys.argv[sys.argv.index("--body-file") + 1]).read()
+    with open(os.environ["GH_COMMENTS"], "a") as fh:
+        fh.write(body)
+        if not body.endswith("\\n"):
+            fh.write("\\n")
+else:
+    sys.exit(1)
+''')
+    gh_bin.chmod(0o755)
+
+    def read_ppid(pid):
+        try:
+            out = subprocess.check_output(['ps', '-o', 'ppid=', '-p', str(pid)], text=True).strip()
+        except subprocess.CalledProcessError:
+            return None
+        return int(out) if out.isdigit() else None
+
+    def waiting_records():
+        waiting = slot_root/'waiting'
+        if not waiting.exists():
+            return []
+        return sorted(p.name for p in waiting.iterdir() if not p.name.startswith('.'))
+
+    def check_worktrees():
+        ws = home/'orca/workspaces/fixture'
+        if not ws.exists():
+            return []
+        return sorted(p.name for p in ws.glob('_checks-run-*'))
+
+    def check_locks():
+        ws = home/'orca/workspaces/fixture'
+        if not ws.exists():
+            return []
+        return sorted(p.name for p in ws.glob('*.lock'))
+
+    def wrapper_case(name, step, sig, queued=False):
+        """Send sig to the CI wrapper shell only, never to head-checks.sh."""
+        global passed, failed
+        slug = name.replace(' ', '-')
+        pidfile = root/(slug + '.pid')
+        outfile = root/(slug + '.out')
+        comments = root/(slug + '.comments')
+        for p in (pidfile, outfile, comments):
+            p.unlink(missing_ok=True)
+        shutil.rmtree(tmpdir, ignore_errors=True); tmpdir.mkdir()
+        conf.write_text(step.replace('PIDFILE', str(pidfile)) + '\n')
+        (repo/'code.txt').write_text(name + '\n'); git('add', '.'); git('commit', '-qm', name)
+        sha = git('rev-parse', 'HEAD')
+        case_env = dict(env, PATH=f'{binpath}:{env["PATH"]}', GH_HEAD=sha, GH_BASE=base,
+                        GH_COMMENTS=str(comments), HEAD_CHECKS_TRIGGER_REVIEW='0', GITHUB_ACTIONS='true')
+        holder = hold_every_slot() if queued else None
+        with open(outfile, 'w') as out_fh:
+            wrapper = subprocess.Popen(
+                ['bash', '-c', 'bash "$1" "${@:2}"; rc=$?; exit "$rc"', '_', runner, '--repo', str(repo), '--pr', '7'],
+                env=case_env, stdout=out_fh, stderr=subprocess.DEVNULL, start_new_session=True)
+        problems = []
+        started = wait_for(queued_gate if queued else (lambda: read_pid(pidfile)), 30)
+        head_lock_pid = home/'orca/workspaces/fixture'/f'_checks-pr7-{sha[:12]}.lock'/'pid'
+        hc_pid = read_pid(head_lock_pid)
+        if not started or not hc_pid:
+            failed += 1; print('FAIL', name, 'step or head-checks never started')
+            for pgid in (wrapper.pid, hc_pid, started if isinstance(started, int) else None, holder.pid if holder else None):
+                if pgid:
+                    try: os.killpg(pgid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError): pass
+                    try: os.kill(pgid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError): pass
+            wrapper.wait(timeout=10)
+            if holder: holder.wait(timeout=10)
+            return
+        if hc_pid == wrapper.pid:
+            problems.append('wrapper exec-replaced itself with head-checks')
+        elif read_ppid(hc_pid) != wrapper.pid:
+            problems.append(f'head-checks ppid is {read_ppid(hc_pid)}, expected wrapper {wrapper.pid}')
+        first = time.time()
+        os.kill(wrapper.pid, sig)
+        wrapper.wait(timeout=10)
+        if not gone_within(hc_pid, 10):
+            problems.append(f'head-checks {hc_pid} survived past 10s (ppid={read_ppid(hc_pid)})')
+            try: os.kill(hc_pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+        took = time.time() - first
+        if not problems and took > 10:
+            problems.append(f'head-checks took {took:.1f}s to exit (limit 10s)')
+        if queued:
+            if not gone_within(started, max(0.5, 10 - (time.time() - first))):
+                problems.append(f'queued gate {started} survived')
+                try: os.kill(started, signal.SIGKILL)
+                except ProcessLookupError: pass
+            if waiting_records():
+                problems.append('queue entry left: ' + ', '.join(waiting_records()))
+            if pidfile.exists():
+                problems.append('gated command ran after wrapper cancel')
+        else:
+            if not gone_within(started, max(0.5, 10 - (time.time() - first))):
+                problems.append(f'step child {started} survived')
+                try: os.kill(started, signal.SIGKILL)
+                except ProcessLookupError: pass
+            if not wait_for(lambda: not claimed_slots(), 3):
+                problems.append('slot still claimed under ~/.cache/heavy-gate: ' + ', '.join(claimed_slots()))
+        if not problems:
+            if check_worktrees():
+                problems.append('worktree left: ' + ', '.join(check_worktrees()))
+            if check_locks():
+                problems.append('lock left: ' + ', '.join(check_locks()))
+            temps = [p.name for p in tmpdir.glob('tmp.*')]
+            if temps:
+                problems.append('temp files left: ' + ', '.join(temps))
+            out_text = outfile.read_text() if outfile.exists() else ''
+            if any(l.startswith('Checks: PASS') for l in out_text.splitlines()):
+                problems.append('printed Checks: PASS after wrapper cancel')
+            if not any(l.startswith('Checks: FAIL head=' + sha) for l in out_text.splitlines()):
+                problems.append('no "Checks: FAIL head=<sha>" line')
+            comment_text = comments.read_text() if comments.exists() else ''
+            if any(l.startswith('Checks: PASS') for l in comment_text.splitlines()):
+                problems.append('posted Checks: PASS after wrapper cancel')
+        if holder:
+            try: os.killpg(holder.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError): pass
+            holder.wait(timeout=10)
+        for path in slot_root.glob('slot-*'):
+            shutil.rmtree(path, ignore_errors=True)
+        for path in (slot_root/'waiting').glob('*'):
+            path.unlink(missing_ok=True)
+        for wt in (home/'orca/workspaces/fixture').glob('_checks-run-*'):
+            shutil.rmtree(wt, ignore_errors=True)
+        for lk in (home/'orca/workspaces/fixture').glob('*.lock'):
+            shutil.rmtree(lk, ignore_errors=True)
+        if problems:
+            failed += 1; print('FAIL', name, '; '.join(problems))
+        else:
+            passed += 1; print('ok  ', name)
+
+    queued_step = ': playwright; echo $$ > PIDFILE; sleep 300'
+    wrapper_case('CI wrapper TERM stops queued gated step', queued_step, signal.SIGTERM, queued=True)
+    wrapper_case('CI wrapper KILL stops queued gated step', queued_step, signal.SIGKILL, queued=True)
+    wrapper_case('CI wrapper TERM stops running gated step', gated, signal.SIGTERM, queued=False)
+    wrapper_case('CI wrapper KILL stops running gated step', gated, signal.SIGKILL, queued=False)
+
+    def detached_case(name, github_actions, start_at_pid1):
+        """A run outside CI whose starter exits, or a CI run already at PPID 1, must finish and post Checks: PASS."""
+        global passed, failed
+        slug = name.replace(' ', '-')
+        hc_pidfile = root/(slug + '.hcpid')
+        start_ppidfile = root/(slug + '.ppid')
+        outfile = root/(slug + '.out')
+        comments = root/(slug + '.comments')
+        for p in (hc_pidfile, start_ppidfile, outfile, comments):
+            p.unlink(missing_ok=True)
+        shutil.rmtree(tmpdir, ignore_errors=True); tmpdir.mkdir()
+        conf.write_text('sleep 2; echo ok\n')
+        (repo/'code.txt').write_text(name + '\n'); git('add', '.'); git('commit', '-qm', name)
+        sha = git('rev-parse', 'HEAD')
+        case_env = dict(env, PATH=f'{binpath}:{env["PATH"]}', GH_HEAD=sha, GH_BASE=base,
+                        GH_COMMENTS=str(comments), HEAD_CHECKS_TRIGGER_REVIEW='0')
+        if github_actions:
+            case_env['GITHUB_ACTIONS'] = 'true'
+        else:
+            case_env.pop('GITHUB_ACTIONS', None)
+        if start_at_pid1:
+            inner = (
+                'for _ in $(seq 1 60); do [ "$(ps -o ppid= -p $$ | tr -d " ")" = 1 ] && break; sleep 0.05; done; '
+                'ps -o ppid= -p $$ | tr -d " " > "$1"; '
+                'exec bash "$2" --repo "$3" --pr 7 </dev/null >"$4" 2>/dev/null'
+            )
+            launcher = 'bash -c "$1" _ "$2" "$3" "$4" "$5" </dev/null >/dev/null 2>&1 & printf "%s\\n" "$!" > "$6"'
+            starter = subprocess.Popen(
+                ['bash', '-c', launcher, '_', inner, str(start_ppidfile), runner, str(repo), str(outfile), str(hc_pidfile)],
+                env=case_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        else:
+            launcher = 'bash "$2" --repo "$3" --pr 7 </dev/null >"$4" 2>/dev/null & printf "%s\\n" "$!" > "$1"'
+            starter = subprocess.Popen(
+                ['bash', '-c', launcher, '_', str(hc_pidfile), runner, str(repo), str(outfile)],
+                env=case_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        starter.wait(timeout=10)
+        problems = []
+        hc_pid = wait_for(lambda: read_pid(hc_pidfile), 10)
+        if not hc_pid:
+            problems.append('head-checks PID never recorded')
+        else:
+            if start_at_pid1:
+                sp = wait_for(lambda: read_pid(start_ppidfile), 10)
+                if sp != 1:
+                    problems.append(f'expected start ppid 1, got {sp}')
+            if not gone_within(hc_pid, 30):
+                problems.append(f'head-checks {hc_pid} did not finish within 30s')
+                try: os.kill(hc_pid, signal.SIGKILL)
+                except ProcessLookupError: pass
+        if not problems:
+            out_text = outfile.read_text() if outfile.exists() else ''
+            comment_text = comments.read_text() if comments.exists() else ''
+            if not any(l.startswith('Checks: PASS head=' + sha) for l in out_text.splitlines()):
+                problems.append('did not print Checks: PASS')
+            if not any(l.startswith('Checks: PASS head=' + sha) for l in comment_text.splitlines()):
+                problems.append('did not post Checks: PASS')
+            if check_worktrees():
+                problems.append('worktree left: ' + ', '.join(check_worktrees()))
+            if check_locks():
+                problems.append('lock left: ' + ', '.join(check_locks()))
+        if problems:
+            failed += 1; print('FAIL', name, '; '.join(problems))
+        else:
+            passed += 1; print('ok  ', name)
+
+    detached_case('non-CI detached start keeps running and posts result', github_actions=False, start_at_pid1=False)
+    detached_case('CI start already at parent PID 1 keeps running and posts result', github_actions=True, start_at_pid1=True)
 print(f'passed {passed}, failed {failed}')
 sys.exit(bool(failed))
 PY

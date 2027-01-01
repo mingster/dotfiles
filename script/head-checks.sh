@@ -504,10 +504,42 @@ nm_cache_save() {
 }
 # A cancelled run must not leave its step running: the next job would start beside it.
 # Each step runs in its own process group, and reap_step signals the whole group.
-step_pid="" watcher_pid=""
+step_pid="" watcher_pid="" parent_watcher_pid=""
 group_live() {
   # A zombie only group holds nothing, so it must not hold the grace loop.
   ps -axo pgid=,stat= | awk -v g="$1" '$1 == g && $2 !~ /^Z/ { live = 1 } END { exit !live }'
+}
+# In GitHub Actions, cancelling a job can stop the step shell without signalling head-checks.sh (#3482).
+# Watch head-checks.sh's own parent PID and signal ourselves with TERM if it changes.
+start_parent_watcher() {
+  [ "${GITHUB_ACTIONS:-}" = "true" ] || return 0
+  [[ "${PPID:-}" =~ ^[0-9]+$ ]] && [ "$PPID" -gt 1 ] || return 0
+  python3 -c '
+import os, signal, subprocess, sys, time
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+self_pid, orig_ppid = int(sys.argv[1]), int(sys.argv[2])
+def read_ppid(pid):
+    try:
+        out = subprocess.check_output(["ps", "-o", "ppid=", "-p", str(pid)], text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return int(out) if out.isdigit() else None
+while os.getppid() == self_pid:
+    cur = read_ppid(self_pid)
+    if cur is not None and cur != orig_ppid:
+        try:
+            os.kill(self_pid, signal.SIGTERM)
+        except OSError:
+            pass
+        break
+    time.sleep(0.5)
+' "$$" "$PPID" </dev/null >/dev/null 2>&1 &
+  parent_watcher_pid=$!
+  disown "$parent_watcher_pid" 2>/dev/null || true
+}
+stop_parent_watcher() {
+  [ -z "$parent_watcher_pid" ] || kill "$parent_watcher_pid" 2>/dev/null || true
+  parent_watcher_pid=""
 }
 # A KILLed head-checks runs no trap. The watcher sees its parent change and stops the step group.
 # It checks the parent pid, not kill -0: a KILLed head-checks can linger as a zombie.
@@ -554,10 +586,11 @@ reap_step() {
   step_pid=""
 }
 # The runner's cancel sends a second signal while this trap runs; it must not cut the cleanup short.
-finish_reaping() { local status=$?; trap '' TERM INT; set +e; reap_step; rm -f "${output:-}"; finish "$status"; }
+finish_reaping() { local status=$?; trap '' TERM INT; set +e; stop_parent_watcher; reap_step; rm -f "${output:-}"; finish "$status"; }
 trap finish_reaping EXIT
 # A killed run must not read as a pass: bash hands the EXIT trap status 0 after SIGTERM.
 trap 'exit 143' TERM; trap 'exit 130' INT
+start_parent_watcher
 if [ -n "$pr" ]; then
   pr_head_wait="${HEAD_CHECKS_PR_HEAD_WAIT_SECONDS:-60}"
   [[ "$pr_head_wait" =~ ^[0-9]+$ ]] || usage "HEAD_CHECKS_PR_HEAD_WAIT_SECONDS must be a whole number"
