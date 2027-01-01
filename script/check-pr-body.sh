@@ -15,6 +15,9 @@
 # Mobile parity (#3308): when the target checkout has bin/check-mobile-parity.ts (or web/bin/check-mobile-parity.ts),
 # bun is installed, and the merge-base..HEAD diff touches ios/, android/, web/src/app/api/mobile/v1/,
 # web/src/app/storeAdmin/, or web/src/actions/storeAdmin/, runs it with --base <merge-base> --head HEAD --body <file>.
+# UX scar (#3463): when the target checkout is a git repo with a merge base, runs script/check-ux-scar.sh
+# with --repo <repo root> --base <merge base> --head HEAD --title <title> (using --title, or the oldest
+# commit subject since the merge base when --title is omitted).
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 usage() { echo "usage: check-pr-body.sh [--issue <n>] [--title <PR title>] [--repo <owner/name>] [--diff <file>] [--asked yes|no] [--repo-dir <dir>] [--branch <name>] <body file>" >&2; exit 2; }
@@ -63,44 +66,62 @@ if [ -n "$title" ]; then
   }
 fi
 
+repo_root=$(git -C "$repo_dir" rev-parse --show-toplevel 2>/dev/null || true)
+merge_base=$base
+if [ -n "$repo_root" ] && [ -z "$merge_base" ]; then
+  merge_base=$(git -C "$repo_root" merge-base HEAD origin/HEAD 2>/dev/null || git -C "$repo_root" merge-base HEAD origin/main 2>/dev/null) || merge_base=""
+fi
+
 # Repo mobile-parity check (#3308): when the target checkout ships bin/check-mobile-parity.ts (or
 # web/bin/check-mobile-parity.ts), bun is installed, and the branch diff touches mobile or Store Admin
 # paths, validate the draft PR body with --base <merge-base> --head HEAD --body <abs_file>.
-parity_root=$(git -C "$repo_dir" rev-parse --show-toplevel 2>/dev/null || true)
 parity_cwd=""
-if [ -n "$parity_root" ]; then
-  if [ -f "$parity_root/bin/check-mobile-parity.ts" ]; then
-    parity_cwd=$parity_root
-  elif [ -f "$parity_root/web/bin/check-mobile-parity.ts" ]; then
-    parity_cwd="$parity_root/web"
+if [ -n "$repo_root" ]; then
+  if [ -f "$repo_root/bin/check-mobile-parity.ts" ]; then
+    parity_cwd=$repo_root
+  elif [ -f "$repo_root/web/bin/check-mobile-parity.ts" ]; then
+    parity_cwd="$repo_root/web"
   fi
 fi
-if [ -n "$parity_cwd" ] && command -v bun >/dev/null 2>&1; then
-  parity_base=$base
-  if [ -z "$parity_base" ]; then
-    parity_base=$(git -C "$parity_root" merge-base HEAD origin/HEAD 2>/dev/null || git -C "$parity_root" merge-base HEAD origin/main 2>/dev/null) || parity_base=""
-  fi
-  if [ -n "$parity_base" ]; then
-    parity_touched=0
-    while IFS= read -r changed_path; do
-      case "$changed_path" in
-        ios/*|android/*|web/src/app/api/mobile/v1/*|web/src/app/storeAdmin/*|web/src/actions/storeAdmin/*)
-          parity_touched=1
-          ;;
-      esac
-    done < <(git -C "$parity_root" diff --name-only "$parity_base" HEAD 2>/dev/null || true)
-    if [ "$parity_touched" -eq 1 ]; then
-      abs_file="$(cd "$(dirname -- "$file")" && pwd)/$(basename -- "$file")"
-      if ! parity_out=$(cd "$parity_cwd" && bun bin/check-mobile-parity.ts --base "$parity_base" --head HEAD --body "$abs_file" 2>&1); then
-        if [ -n "$parity_out" ]; then
-          echo "check-pr-body: refused: mobile parity check failed:" >&2
-          printf '%s\n' "$parity_out" >&2
-        else
-          echo "check-pr-body: refused: mobile parity check failed" >&2
-        fi
-        exit 1
+if [ -n "$parity_cwd" ] && command -v bun >/dev/null 2>&1 && [ -n "$merge_base" ]; then
+  parity_touched=0
+  while IFS= read -r changed_path; do
+    case "$changed_path" in
+      ios/*|android/*|web/src/app/api/mobile/v1/*|web/src/app/storeAdmin/*|web/src/actions/storeAdmin/*)
+        parity_touched=1
+        ;;
+    esac
+  done < <(git -C "$repo_root" diff --name-only "$merge_base" HEAD 2>/dev/null || true)
+  if [ "$parity_touched" -eq 1 ]; then
+    abs_file="$(cd "$(dirname -- "$file")" && pwd)/$(basename -- "$file")"
+    if ! parity_out=$(cd "$parity_cwd" && bun bin/check-mobile-parity.ts --base "$merge_base" --head HEAD --body "$abs_file" 2>&1); then
+      if [ -n "$parity_out" ]; then
+        echo "check-pr-body: refused: mobile parity check failed:" >&2
+        printf '%s\n' "$parity_out" >&2
+      else
+        echo "check-pr-body: refused: mobile parity check failed" >&2
       fi
+      exit 1
     fi
+  fi
+fi
+
+# UX scar check (#3463): run R22 locally before the PR opens so builders see missing scar tests
+# before head-checks.sh runs. Without --title, use the oldest commit subject since the merge base so
+# a later fix: commit on a feat branch does not turn the PR into a bugfix.
+if [ -n "$repo_root" ] && [ -n "$merge_base" ] && [ -f "$here/check-ux-scar.sh" ]; then
+  ux_title=$title
+  if [ -z "$ux_title" ]; then
+    ux_title=$(git -C "$repo_root" log --reverse --format=%s "${merge_base}..HEAD" 2>/dev/null | sed -n '1p') || ux_title=""
+  fi
+  if ! ux_scar_out=$(bash "$here/check-ux-scar.sh" --repo "$repo_root" --base "$merge_base" --head HEAD --title "$ux_title" 2>&1); then
+    if [ -n "$ux_scar_out" ]; then
+      echo "check-pr-body: refused: UX scar check failed:" >&2
+      printf '%s\n' "$ux_scar_out" >&2
+    else
+      echo "check-pr-body: refused: UX scar check failed" >&2
+    fi
+    exit 1
   fi
 fi
 

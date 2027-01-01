@@ -1784,5 +1784,199 @@ else
   bad "#3213: worker-startup.sh verifier Rule 4 (ec=$ws_fn_ec, out=$ws_fn_out)"
 fi
 
+# ---------------------------------------------------------------------------
+# #3463: Run check-ux-scar.sh inside check-pr-body.sh before opening a PR
+# ---------------------------------------------------------------------------
+ux_init_repo() {
+  local dir=$1
+  mkdir -p "$dir/web/src/components" "$dir/script"
+  git -C "$dir" init -q -b main
+  git -C "$dir" config user.name "Test"
+  git -C "$dir" config user.email "test@example.com"
+  git -C "$dir" config commit.gpgsign false
+  printf 'export const CartBanner = () => "v1";\n' >"$dir/web/src/components/CartBanner.tsx"
+  printf '#!/usr/bin/env bash\necho ok\n' >"$dir/script/helper.sh"
+  git -C "$dir" add -A
+  git -C "$dir" commit -q -m "chore: initial commit"
+  git -C "$dir" update-ref refs/remotes/origin/main HEAD
+  git -C "$dir" checkout -q -b feat/test
+}
+
+cat >"$tmp/p3463-ui-body.md" <<'EOF'
+Closes #3463
+Mobile parity: paired #3464
+
+## Readers
+- CartBanner: covered by web/e2e/cart.spec.ts
+
+## Verification
+- `bunx playwright test web/e2e/cart.spec.ts` -> 1 passed (390x844 viewport verified)
+
+Builder: agent=claude model=claude-sonnet-5-5
+EOF
+
+cat >"$tmp/p3463-ui-body-exempt.md" <<'EOF'
+Closes #3463
+Mobile parity: paired #3464
+UX-scar: exempt PR body exemption must not bypass commit-body rule
+
+## Readers
+- CartBanner: covered by web/e2e/cart.spec.ts
+
+## Verification
+- `bunx playwright test web/e2e/cart.spec.ts` -> 1 passed (390x844 viewport verified)
+
+Builder: agent=claude model=claude-sonnet-5-5
+EOF
+
+cat >"$tmp/p3463-script-body.md" <<'EOF'
+Closes #3463
+
+## Verification
+- `bash script/checks-local.sh` -> all checks passed
+
+Builder: agent=claude model=claude-sonnet-5-5
+EOF
+
+# (1) fix(ui) branch touching a UI file with no scar test is refused with exit 1 and check-ux-scar message
+ux_repo1="$tmp/p3463-fix-ui"
+ux_init_repo "$ux_repo1"
+printf 'export const CartBanner = () => "v2";\n' >"$ux_repo1/web/src/components/CartBanner.tsx"
+git -C "$ux_repo1" add web/src/components/CartBanner.tsx
+git -C "$ux_repo1" commit -q -m "fix(ui): fix cart banner alignment"
+
+run_check_pr --repo-dir "$ux_repo1" "$tmp/p3463-ui-body.md"
+if [ "$ec" -eq 1 ] && [[ "$err" == *"check-ux-scar"* ]]; then
+  ok "#3463: fix(ui) branch changing UI without scar test is refused with check-ux-scar message"
+else
+  bad "#3463: fix(ui) branch without scar test (ec=$ec, out=$out, err=$err)"
+fi
+
+# (5) Negative path: UX-scar: exempt only in PR body does not pass
+run_check_pr --repo-dir "$ux_repo1" "$tmp/p3463-ui-body-exempt.md"
+if [ "$ec" -eq 1 ] && [[ "$err" == *"check-ux-scar"* ]]; then
+  ok "#3463: UX-scar: exempt only in PR body does not bypass the check"
+else
+  bad "#3463: UX-scar: exempt only in PR body (ec=$ec, out=$out, err=$err)"
+fi
+
+# (4b) --title wins over commit subject (fix commit overridden by feat --title passes)
+run_check_pr --repo-dir "$ux_repo1" --title "feat(ui): update cart banner (#3463)" "$tmp/p3463-ui-body.md"
+if [ "$ec" -eq 0 ]; then
+  ok "#3463: --title feat(ui) overrides fix(ui) commit subject and passes"
+else
+  bad "#3463: --title feat overrides fix commit (ec=$ec, out=$out, err=$err)"
+fi
+
+# (2a) Same branch passes once a commit body has UX-scar: exempt <reason>
+ux_repo2a="$tmp/p3463-fix-ui-exempt"
+cp -R "$ux_repo1" "$ux_repo2a"
+git -C "$ux_repo2a" commit --allow-empty -q -m "chore: document exemption" -m "UX-scar: exempt visual copy alignment verified manually"
+run_check_pr --repo-dir "$ux_repo2a" "$tmp/p3463-ui-body.md"
+if [ "$ec" -eq 0 ]; then
+  ok "#3463: fix(ui) branch passes with UX-scar: exempt in commit body"
+else
+  bad "#3463: fix(ui) branch with commit UX-scar: exempt (ec=$ec, out=$out, err=$err)"
+fi
+
+# (2b) Same branch passes once it adds a qualifying scar test
+ux_repo2b="$tmp/p3463-fix-ui-scar"
+cp -R "$ux_repo1" "$ux_repo2b"
+mkdir -p "$ux_repo2b/web/e2e/regression/ux-invariants"
+printf 'test("cart banner", () => {});\n' >"$ux_repo2b/web/e2e/regression/ux-invariants/ux-3463-cart-banner.spec.ts"
+git -C "$ux_repo2b" add web/e2e/regression/ux-invariants/ux-3463-cart-banner.spec.ts
+git -C "$ux_repo2b" commit -q -m "test(e2e): add cart banner UX scar test"
+run_check_pr --repo-dir "$ux_repo2b" "$tmp/p3463-ui-body.md"
+if [ "$ec" -eq 0 ]; then
+  ok "#3463: fix(ui) branch passes after adding a qualifying scar test"
+else
+  bad "#3463: fix(ui) branch with qualifying scar test (ec=$ec, out=$out, err=$err)"
+fi
+
+# (3) feat branch whose second commit subject starts with fix: is not refused when --title is absent
+ux_repo3="$tmp/p3463-feat-then-fix"
+ux_init_repo "$ux_repo3"
+printf 'export const CartBanner = () => "v2";\n' >"$ux_repo3/web/src/components/CartBanner.tsx"
+git -C "$ux_repo3" add web/src/components/CartBanner.tsx
+git -C "$ux_repo3" commit -q -m "feat(ui): add cart banner"
+printf 'export const CartBanner = () => "v3";\n' >"$ux_repo3/web/src/components/CartBanner.tsx"
+git -C "$ux_repo3" add web/src/components/CartBanner.tsx
+git -C "$ux_repo3" commit -q -m "fix(ui): tweak banner padding"
+run_check_pr --repo-dir "$ux_repo3" "$tmp/p3463-ui-body.md"
+if [ "$ec" -eq 0 ]; then
+  ok "#3463: feat branch with second fix: commit passes when --title is absent"
+else
+  bad "#3463: feat branch with second fix: commit (ec=$ec, out=$out, err=$err)"
+fi
+
+# (4a) --title wins over commit subject (feat commit overridden by fix --title is refused)
+run_check_pr --repo-dir "$ux_repo3" --title "fix(ui): repair cart banner (#3463)" "$tmp/p3463-ui-body.md"
+if [ "$ec" -eq 1 ] && [[ "$err" == *"check-ux-scar"* ]]; then
+  ok "#3463: --title fix(ui) overrides feat(ui) commit subject and refuses"
+else
+  bad "#3463: --title fix overrides feat commit (ec=$ec, out=$out, err=$err)"
+fi
+
+# (6) Negative path: when check-ux-scar.sh cannot read the diff and exits nonzero, check-pr-body.sh refuses
+ux_failbin="$tmp/p3463-failbin"
+mkdir -p "$ux_failbin"
+real_git=$(command -v git)
+cat >"$ux_failbin/git" <<EOS
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [ "\$arg" = "--no-renames" ]; then
+    echo "fatal: simulated git diff read error" >&2
+    exit 128
+  fi
+done
+exec "$real_git" "\$@"
+EOS
+chmod +x "$ux_failbin/git"
+out=$(cd "$tmp" && PATH="$ux_failbin:$PATH" bash "$check_pr" --repo-dir "$ux_repo1" --diff "$tmp/r18-ui.diff" "$tmp/p3463-ui-body.md" 2>"$tmp/cpr.err"); ec=$?
+err=$(cat "$tmp/cpr.err")
+if [ "$ec" -eq 1 ] && [[ "$err" == *"check-ux-scar"* ]]; then
+  ok "#3463: check-pr-body.sh refuses when check-ux-scar.sh cannot read the diff"
+else
+  bad "#3463: check-ux-scar diff read failure (ec=$ec, out=$out, err=$err)"
+fi
+
+# (7) Non-UI branch, repo without merge base, and run outside a git checkout behave as before
+ux_repo7a="$tmp/p3463-non-ui"
+ux_init_repo "$ux_repo7a"
+printf '#!/usr/bin/env bash\necho updated\n' >"$ux_repo7a/script/helper.sh"
+git -C "$ux_repo7a" add script/helper.sh
+git -C "$ux_repo7a" commit -q -m "fix(script): update helper"
+run_check_pr --repo-dir "$ux_repo7a" "$tmp/p3463-script-body.md"
+if [ "$ec" -eq 0 ]; then
+  ok "#3463: branch with no UI change passes as before"
+else
+  bad "#3463: non-UI branch (ec=$ec, out=$out, err=$err)"
+fi
+
+ux_repo7b="$tmp/p3463-no-base"
+mkdir -p "$ux_repo7b/web/src/components"
+git -C "$ux_repo7b" init -q -b main
+git -C "$ux_repo7b" config user.name "Test"
+git -C "$ux_repo7b" config user.email "test@example.com"
+git -C "$ux_repo7b" config commit.gpgsign false
+printf 'export const CartBanner = () => "v1";\n' >"$ux_repo7b/web/src/components/CartBanner.tsx"
+git -C "$ux_repo7b" add -A
+git -C "$ux_repo7b" commit -q -m "fix(ui): local-only commit with no origin merge base"
+run_check_pr --repo-dir "$ux_repo7b" "$tmp/p3463-ui-body.md"
+if [ "$ec" -eq 0 ]; then
+  ok "#3463: git checkout without merge base skips UX scar check and passes"
+else
+  bad "#3463: git checkout without merge base (ec=$ec, out=$out, err=$err)"
+fi
+
+ux_nongit="$tmp/p3463-not-a-git-repo"
+mkdir -p "$ux_nongit"
+run_check_pr --repo-dir "$ux_nongit" "$tmp/p3463-script-body.md"
+if [ "$ec" -eq 0 ]; then
+  ok "#3463: run outside a git checkout skips UX scar check and passes"
+else
+  bad "#3463: run outside a git checkout (ec=$ec, out=$out, err=$err)"
+fi
+
 echo "no-prose-brief-pr-gates: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
