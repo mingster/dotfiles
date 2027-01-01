@@ -351,24 +351,27 @@ heal_orca_daemon() {
 # Uses non-interactive `sudo -n /usr/bin/killall fseventsd` only when fseventsd_mb > 4096; never hangs for TTY.
 
 heal_memory() {
-  local action="clean memory leaks" fp out line status act detail had_action=0 had_fail=0
+  local action="clean memory leaks" fp out line status act detail had_action=0 had_fail=0 had_escalate=0
   fp=$(fp_for memory memory_pressure)
   attempt_allowed memory "$fp" memory memory_pressure "$action" || return 0
   out=$(
     MEM_OS="$os" \
     MEM_HOST="$host_name" \
+    MEM_DOTFILES="$dotfiles" \
     MEM_PS="${FLEET_PROBE_PS_CMD:-ps}" \
     MEM_KILL="${FLEET_PROBE_KILL_CMD:-kill}" \
     MEM_SUDO="${FLEET_PROBE_SUDO_CMD:-sudo}" \
     MEM_XCRUN="${FLEET_PROBE_XCRUN_CMD:-xcrun}" \
+    MEM_ORCA="${FLEET_PROBE_ORCA_CMD:-orca}" \
     MEM_HG_DIR="${FLEET_HEALTH_HEAVY_GATE_DIR:-${HEAVY_GATE_STATE_DIR:-$HOME/.cache/heavy-gate}}" \
     MEM_FSEVENTSD_MAX="${FLEET_HEALTH_FSEVENTSD_MB_MAX:-4096}" \
     MEM_FSEVENTSD_WAIT_SECS="${FLEET_HEALTH_FSEVENTSD_WAIT_SECS:-1}" \
     python3 - <<'PY' 2>/dev/null
-import fcntl, json, os, re, shutil, subprocess, time
+import fcntl, importlib.util, json, os, pathlib, re, shutil, subprocess, time
 
 os_name = os.environ.get("MEM_OS", "")
 host = os.environ.get("MEM_HOST") or "localhost"
+dotfiles = os.environ.get("MEM_DOTFILES") or ""
 fseventsd_max = int(os.environ.get("MEM_FSEVENTSD_MAX") or "4096")
 fseventsd_wait = max(0.0, float(os.environ.get("MEM_FSEVENTSD_WAIT_SECS") or "1"))
 
@@ -387,14 +390,16 @@ def run_cmd(cmd, timeout=20):
         return 127, ""
 
 def measure_fseventsd_mb(ps_path):
+    """Return fseventsd RSS in MB when at least one live fseventsd process is seen, else None."""
     if not ps_path:
         return None
-    rc, out = run_cmd([ps_path, "-axo", "pid=,rss=,args="], timeout=10)
-    if rc != 0:
+    rc, out = run_cmd([ps_path, "-awwxo", "pid=,rss=,args="], timeout=10)
+    if rc != 0 or not out.strip():
         return None
     self_pid = os.getpid()
     inspectors = {"grep", "egrep", "fgrep", "rg", "awk", "sed", "vim", "less", "cat"}
     total_kb = 0
+    seen = False
     for ln in out.splitlines():
         parts = ln.split(None, 2)
         if len(parts) < 3 or not parts[0].isdigit() or int(parts[0]) == self_pid:
@@ -407,8 +412,9 @@ def measure_fseventsd_mb(ps_path):
         if exe_base in inspectors:
             continue
         if exe_base == "fseventsd":
+            seen = True
             total_kb += rss_kb
-    return total_kb // 1024
+    return (total_kb // 1024) if seen else None
 
 def pid_alive(pid):
     if pid <= 0:
@@ -423,19 +429,73 @@ def pid_alive(pid):
     except OSError:
         return False
 
+def load_heavy_gate():
+    hg_script = os.path.join(dotfiles, "script", "heavy-gate.py") if dotfiles else ""
+    if not hg_script or not os.path.isfile(hg_script):
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("heavy_gate_mod", hg_script)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+def slot_reclaimable(slot_path, hg_mod_box):
+    p = pathlib.Path(slot_path)
+    if (p / "prelaunch").exists():
+        return True
+    if (p / "quarantine").exists() and (p / "running").exists():
+        return False
+    if (p / "groups").exists():
+        if not hg_mod_box:
+            hg_mod_box.append(load_heavy_gate())
+        hg_mod = hg_mod_box[0]
+        if hg_mod is None or not hasattr(hg_mod, "dead_owner_state"):
+            return False
+        return hg_mod.dead_owner_state(p) == "free"
+    if (p / "quarantine").exists() or (p / "running").exists():
+        return False
+    return True
+
+def active_orca_workers_reason(orca_path):
+    """Return None only when Orca worker-list proves 0 active workers; else return skip reason."""
+    if not orca_path:
+        return "orca CLI not found"
+    rc, out = run_cmd([orca_path, "orchestration", "worker-list", "--terminal-state", "active", "--limit", "100", "--json"], timeout=15)
+    if rc != 0 or not out.strip():
+        return "Orca worker list unreadable"
+    try:
+        data = json.loads(out)
+        result = data["result"]
+        workers = result["workers"]
+        if data.get("ok") is not True or result.get("scope", {}).get("source") != "all" or result.get("nextCursor"):
+            return "Orca worker list incomplete"
+        if not isinstance(workers, list):
+            return "Orca worker list invalid"
+        if len(workers) > 0:
+            return f"active Orca workers: {len(workers)}"
+        return None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return "Orca worker list unreadable"
+
 ps_bin = find_cmd(os.environ.get("MEM_PS"))
 kill_bin = find_cmd(os.environ.get("MEM_KILL")) or "kill"
 sudo_bin = find_cmd(os.environ.get("MEM_SUDO"))
 xcrun_bin = find_cmd(os.environ.get("MEM_XCRUN"))
+orca_bin = find_cmd(os.environ.get("MEM_ORCA"))
 hg_dir = os.environ.get("MEM_HG_DIR") or ""
 
+ps_ok = False
 fseventsd_kb = 0
+fseventsd_seen = False
 jvm_pids = []
 gradle_active = False
 xcode_active = False
 if ps_bin:
-    rc, out = run_cmd([ps_bin, "-axo", "pid=,rss=,args="], timeout=10)
-    if rc == 0:
+    rc, out = run_cmd([ps_bin, "-awwxo", "pid=,rss=,args="], timeout=10)
+    if rc == 0 and out.strip():
+        ps_ok = True
         self_pid = os.getpid()
         inspectors = {"grep", "egrep", "fgrep", "rg", "awk", "sed", "vim", "less", "cat"}
         non_jvm = inspectors | {"sh", "bash", "zsh", "python", "python3"}
@@ -454,6 +514,7 @@ if ps_bin:
             if exe_base in inspectors:
                 continue
             if exe_base == "fseventsd":
+                fseventsd_seen = True
                 fseventsd_kb += rss_kb
             if re.search(r"(?:^|[\s/.])GradleWrapperMain(?:\s|$)", args):
                 gradle_active = True
@@ -464,16 +525,20 @@ if ps_bin:
                 or re.search(r"(?:^|[\s/])build-and-test\.sh(?:\s|$)", args)
                 or re.search(r"(?:^|[\s/])xcodebuild(?:\s|$)", args)
                 or re.search(r"(?:^|[\s/])simctl\s+(?:boot|install|launch|spawn|io|erase)\b", args)
+                or re.search(r"(?:^|[\s/])orca\s+emulator\b", args)
             ):
                 xcode_active = True
 
-fseventsd_mb = fseventsd_kb // 1024
+fseventsd_mb = (fseventsd_kb // 1024) if fseventsd_seen else None
 notes = []
 healed = 0
 failed = 0
+escalated = 0
 
-# 1. Idle JVM build daemons (only when no GradleWrapperMain is active).
-if gradle_active:
+# 1. Idle JVM build daemons (only when ps succeeded and no GradleWrapperMain is active).
+if not ps_ok:
+    notes.append("skipped JVM daemons (ps unreadable)")
+elif gradle_active:
     if jvm_pids:
         notes.append(f"skipped {len(jvm_pids)} JVM daemon(s) because GradleWrapperMain is active")
 elif jvm_pids:
@@ -490,31 +555,39 @@ elif jvm_pids:
     if failed:
         notes.append(f"failed to stop {failed} idle JVM daemon(s)")
 
-# 2. Idle booted Simulators (macOS only, only when no Xcode build / simulator worker is active).
+# 2. Idle booted Simulators (macOS only, fail closed when ps or Orca worker list is unreadable,
+# and refuse whenever an Xcode build, simctl command, orca emulator, or active Orca worker is present).
 if os_name == "Darwin" and xcrun_bin:
-    booted = 0
-    rc, out = run_cmd([xcrun_bin, "simctl", "list", "devices", "booted", "-j"], timeout=10)
-    if rc == 0 and out.strip():
-        try:
-            devices = json.loads(out).get("devices") or {}
-            for grp in devices.values():
-                if isinstance(grp, list):
-                    booted += sum(1 for d in grp if isinstance(d, dict) and str(d.get("state") or "").lower() == "booted")
-        except (ValueError, AttributeError):
-            booted = 0
-    if xcode_active:
+    if not ps_ok:
+        notes.append("skipped simulators (ps unreadable)")
+    else:
+        booted = 0
+        rc, out = run_cmd([xcrun_bin, "simctl", "list", "devices", "booted", "-j"], timeout=10)
+        if rc == 0 and out.strip():
+            try:
+                devices = json.loads(out).get("devices") or {}
+                for grp in devices.values():
+                    if isinstance(grp, list):
+                        booted += sum(1 for d in grp if isinstance(d, dict) and str(d.get("state") or "").lower() == "booted")
+            except (ValueError, AttributeError):
+                booted = 0
         if booted:
-            notes.append(f"skipped {booted} booted simulator(s) because Xcode build or simulator worker is active")
-    elif booted:
-        rc, _ = run_cmd([xcrun_bin, "simctl", "shutdown", "all"], timeout=30)
-        if rc == 0:
-            healed += booted
-            notes.append(f"shut down {booted} idle simulator(s)")
-        else:
-            failed += 1
-            notes.append(f"failed to shut down {booted} idle simulator(s)")
+            if xcode_active:
+                notes.append(f"skipped {booted} booted simulator(s) because Xcode build or simulator worker is active")
+            else:
+                busy_reason = active_orca_workers_reason(orca_bin)
+                if busy_reason:
+                    notes.append(f"skipped {booted} booted simulator(s) ({busy_reason})")
+                else:
+                    rc, _ = run_cmd([xcrun_bin, "simctl", "shutdown", "all"], timeout=30)
+                    if rc == 0:
+                        healed += booted
+                        notes.append(f"shut down {booted} idle simulator(s)")
+                    else:
+                        failed += 1
+                        notes.append(f"failed to shut down {booted} idle simulator(s)")
 
-# 3. Dead heavy-gate slot directories (only when recorded PID is not alive).
+# 3. Dead heavy-gate slot directories (must satisfy heavy-gate dead_owner_state == 'free' when groups exist).
 if hg_dir and os.path.isdir(hg_dir):
     lock_fh = None
     lock_busy = False
@@ -533,6 +606,8 @@ if hg_dir and os.path.isdir(hg_dir):
         else:
             removed = 0
             skipped_live = 0
+            skipped_held = 0
+            hg_mod_box = []
             for entry in sorted(os.scandir(hg_dir), key=lambda e: e.name):
                 if not entry.name.startswith("slot-") or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
                     continue
@@ -551,6 +626,9 @@ if hg_dir and os.path.isdir(hg_dir):
                 if pid_alive(pid):
                     skipped_live += 1
                     continue
+                if not slot_reclaimable(entry.path, hg_mod_box):
+                    skipped_held += 1
+                    continue
                 try:
                     shutil.rmtree(entry.path)
                     removed += 1
@@ -561,6 +639,8 @@ if hg_dir and os.path.isdir(hg_dir):
                 notes.append(f"removed {removed} dead heavy-gate slot(s)")
             if skipped_live:
                 notes.append(f"kept {skipped_live} active heavy-gate slot(s)")
+            if skipped_held:
+                notes.append(f"kept {skipped_held} held heavy-gate slot(s)")
     finally:
         if lock_fh is not None:
             try:
@@ -569,37 +649,47 @@ if hg_dir and os.path.isdir(hg_dir):
             except OSError:
                 pass
 
-# 4. macOS fseventsd leak: attempt non-interactive narrow-sudo restart, verify respawn below threshold,
-# and fall back to an actionable alert when sudo -n is missing or refused (never hangs for TTY).
-if os_name == "Darwin" and fseventsd_mb > fseventsd_max:
-    if not sudo_bin:
-        print(f"result\tescalate\tmanual fseventsd restart required\tfseventsd at {fseventsd_mb} MB (> {fseventsd_max} MB); sudo not found; run: ssh -t {host} 'sudo killall fseventsd'")
-    else:
-        rc, _ = run_cmd([sudo_bin, "-n", "/usr/bin/killall", "fseventsd"], timeout=10)
-        if rc != 0:
-            print(f"result\tescalate\tmanual fseventsd restart required\tfseventsd at {fseventsd_mb} MB (> {fseventsd_max} MB); sudo -n refused (exit {rc}); run: ssh -t {host} 'sudo killall fseventsd'")
+# 4. macOS fseventsd leak: attempt non-interactive narrow-sudo restart, verify a live fseventsd PID respawned
+# below threshold, and fall back to an actionable alert when sudo -n is missing or refused (never hangs for TTY).
+if os_name == "Darwin":
+    if not ps_ok:
+        notes.append("skipped fseventsd check (ps unreadable)")
+    elif fseventsd_mb is not None and fseventsd_mb > fseventsd_max:
+        if not sudo_bin:
+            escalated += 1
+            print(f"result\tescalate\tmanual fseventsd restart required\tfseventsd at {fseventsd_mb} MB (> {fseventsd_max} MB); sudo not found; run: ssh -t {host} 'sudo killall fseventsd'")
         else:
-            after_mb = measure_fseventsd_mb(ps_bin)
-            attempts = 0
-            while after_mb is not None and after_mb > fseventsd_max and attempts < 3:
-                if fseventsd_wait > 0:
-                    time.sleep(fseventsd_wait)
-                after_mb = measure_fseventsd_mb(ps_bin)
-                attempts += 1
-            if after_mb is not None and after_mb <= fseventsd_max:
-                healed += 1
-                notes.append(f"restarted fseventsd via sudo -n ({fseventsd_mb} MB -> {after_mb} MB)")
+            rc, _ = run_cmd([sudo_bin, "-n", "/usr/bin/killall", "fseventsd"], timeout=10)
+            if rc != 0:
+                escalated += 1
+                print(f"result\tescalate\tmanual fseventsd restart required\tfseventsd at {fseventsd_mb} MB (> {fseventsd_max} MB); sudo -n refused (exit {rc}); run: ssh -t {host} 'sudo killall fseventsd'")
             else:
-                failed += 1
-                seen = f"{after_mb} MB" if after_mb is not None else "unreadable"
-                notes.append(f"fseventsd restart via sudo -n did not recover ({seen} > {fseventsd_max} MB)")
-                print(f"result\tescalate\tmanual fseventsd restart required\tfseventsd still {seen} after sudo -n restart; run: ssh -t {host} 'sudo killall fseventsd'")
+                after_mb = measure_fseventsd_mb(ps_bin)
+                attempts = 0
+                while (after_mb is None or after_mb > fseventsd_max) and attempts < 3:
+                    if fseventsd_wait > 0:
+                        time.sleep(fseventsd_wait)
+                    after_mb = measure_fseventsd_mb(ps_bin)
+                    attempts += 1
+                if after_mb is not None and after_mb <= fseventsd_max:
+                    healed += 1
+                    notes.append(f"restarted fseventsd via sudo -n ({fseventsd_mb} MB -> {after_mb} MB)")
+                elif after_mb is None:
+                    failed += 1
+                    escalated += 1
+                    notes.append("fseventsd did not respawn after sudo -n restart")
+                    print(f"result\tescalate\tmanual fseventsd restart required\tfseventsd did not respawn after sudo -n restart; run: ssh -t {host} 'sudo killall fseventsd'")
+                else:
+                    failed += 1
+                    escalated += 1
+                    notes.append(f"fseventsd restart via sudo -n did not recover ({after_mb} MB > {fseventsd_max} MB)")
+                    print(f"result\tescalate\tmanual fseventsd restart required\tfseventsd still {after_mb} MB after sudo -n restart; run: ssh -t {host} 'sudo killall fseventsd'")
 
 if failed:
     print(f"result\tfailed\tclean memory leaks\t{'; '.join(notes) or 'memory cleanup failed'}")
 elif healed:
     print(f"result\thealed\tclean memory leaks\t{'; '.join(notes)}")
-else:
+elif not escalated:
     detail = "; ".join(notes) if notes else "no recoverable memory leaks found"
     print(f"result\tdeferred\tclean memory leaks\t{detail}")
 PY
@@ -616,6 +706,7 @@ PY
         say_rec memory "$fp" memory memory_pressure failed "$act" "$detail"
         ;;
       escalate)
+        had_escalate=1
         say memory escalate "$act" "$detail"
         ;;
       deferred)
@@ -625,6 +716,9 @@ PY
         ;;
     esac
   done <<< "$out"
+  if [ "$had_escalate" = 1 ] && [ "$had_action" = 0 ] && [ "$had_fail" = 0 ]; then
+    release_claim "$fp"
+  fi
 }
 
 # --- disk, worktrees, wrap_up: one shared cleanup. Every delete goes through the tools that own the rules.

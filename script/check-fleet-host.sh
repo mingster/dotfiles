@@ -337,7 +337,7 @@ gradle_active = False
 xcode_active = False
 ps_bin = find_cmd(os.environ.get("MEM_PS"))
 if ps_bin:
-    rc, out = run_cmd([ps_bin, "-axo", "pid=,rss=,args="])
+    rc, out = run_cmd([ps_bin, "-awwxo", "pid=,rss=,args="])
     if rc == 0:
         self_pid = os.getpid()
         inspectors = {"grep", "egrep", "fgrep", "rg", "awk", "sed", "vim", "less", "cat"}

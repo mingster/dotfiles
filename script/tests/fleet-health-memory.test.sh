@@ -20,6 +20,7 @@ bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1" >&2; }
 
 mkdir -p "$tmp/bin" "$tmp/dotfiles/script"
 cp -R "$root/script/lib" "$tmp/dotfiles/script/"
+cp "$root/script/heavy-gate.py" "$tmp/dotfiles/script/"
 
 stub() {
   printf '#!/usr/bin/env bash\n%s\n' "$2" >"$tmp/bin/$1"
@@ -28,7 +29,14 @@ stub() {
 
 stub agy 'exit 1'
 stub claude 'exit 1'
-stub orca 'echo "1.0.0"'
+stub orca '
+case "${1:-} ${2:-}" in
+  "orchestration worker-list")
+    if [ -n "${TEST_ORCA_RC:-}" ] && [ "${TEST_ORCA_RC}" != "0" ]; then exit "$TEST_ORCA_RC"; fi
+    if [ -n "${TEST_ORCA_WORKERS_FILE:-}" ]; then cat "$TEST_ORCA_WORKERS_FILE"; else echo "{\"ok\":true,\"result\":{\"workers\":[],\"scope\":{\"source\":\"all\"}}}"; fi
+    ;;
+  *) echo "1.0.0" ;;
+esac'
 stub uname 'cat "$TEST_OS_FILE"'
 stub hostname 'echo "${TEST_HOST:-testhost}"'
 stub sysctl '
@@ -46,7 +54,12 @@ echo "Pages free: 2000000."
 echo "Pages inactive: 1000000."
 echo "Pages speculative: 0."'
 stub memory_pressure 'echo "System-wide memory free percentage: ${TEST_MEMPCT:-85}%"'
-stub ps 'cat "$TEST_PS_FILE"'
+stub ps '
+if [ "${1:-}" = "-axo" ] && [ "${2:-}" = "pgid=,pid=,ppid=,uid=,stat=,comm=" ]; then
+  exec /bin/ps "$@"
+fi
+if [ "${TEST_PS_RC:-0}" != "0" ]; then exit "$TEST_PS_RC"; fi
+cat "$TEST_PS_FILE"'
 stub xcrun '
 if [ "${1:-}" = "simctl" ] && [ "${2:-}" = "list" ]; then
   cat "$TEST_SIM_FILE"
@@ -220,6 +233,7 @@ run_heal() {
   FLEET_PROBE_KILL_CMD="$tmp/bin/fakekill" \
   FLEET_PROBE_SUDO_CMD="$tmp/bin/sudo" \
   FLEET_PROBE_XCRUN_CMD="$tmp/bin/xcrun" \
+  FLEET_PROBE_ORCA_CMD="$tmp/bin/orca" \
   FLEET_HEALTH_FSEVENTSD_WAIT_SECS=0 \
   TEST_OS_FILE="$tmp/os-$(echo "$os_name" | tr '[:upper:]' '[:lower:]')" \
   TEST_HOST="$host_name" \
@@ -291,6 +305,111 @@ if grep -Fxq "sudo -n /usr/bin/killall fseventsd" "$tmp/h-sudo-stuck/log" &&
 else
   cat "$tmp/h-sudo-stuck/out" "$tmp/h-sudo-stuck/log" >&2
   bad "heal_memory reports failed and escalates when fseventsd stays above threshold after sudo -n"
+fi
+
+# Negative path (sudo -n exits 0 but fseventsd is missing / never respawned -> NOT healed)
+cp "$tmp/ps-fseventsd.txt" "$tmp/ps-sudo-gone.txt"
+printf '%s\n' '    1     0 /sbin/launchd' >"$tmp/ps-sudo-missing.txt"
+TEST_SUDO_RC=0 TEST_PS_AFTER_SUDO="$tmp/ps-sudo-missing.txt" \
+  run_heal "$tmp/h-sudo-gone" Darwin mac-a "$tmp/ps-sudo-gone.txt" "$tmp/sims-0.json" "$tmp/hg-none"
+if grep -Fxq "sudo -n /usr/bin/killall fseventsd" "$tmp/h-sudo-gone/log" &&
+  grep -Fq "did not respawn" "$tmp/h-sudo-gone/out" &&
+  grep -Eq '^heal	memory	failed	' "$tmp/h-sudo-gone/out" &&
+  grep -Eq '^heal	memory	escalate	' "$tmp/h-sudo-gone/out" &&
+  ! grep -Eq '^heal	memory	healed	' "$tmp/h-sudo-gone/out"; then
+  ok "heal_memory reports failed and escalates when fseventsd does not respawn after sudo -n"
+else
+  cat "$tmp/h-sudo-gone/out" "$tmp/h-sudo-gone/log" >&2
+  bad "heal_memory reports failed and escalates when fseventsd does not respawn after sudo -n"
+fi
+
+# Regression: sudo -n refused with no other leak emits escalate cleanly (no "no recoverable memory leaks found")
+cp "$tmp/ps-fseventsd.txt" "$tmp/ps-sudo-only.txt"
+TEST_SUDO_RC=1 run_heal "$tmp/h-sudo-only" Darwin mac-a "$tmp/ps-sudo-only.txt" "$tmp/sims-0.json" "$tmp/hg-none"
+if grep -Fq "ssh -t mac-a 'sudo killall fseventsd'" "$tmp/h-sudo-only/out" &&
+  ! grep -Fq "no recoverable memory leaks found" "$tmp/h-sudo-only/out"; then
+  ok "heal_memory emits clean escalate without contradictory deferred line when only sudo -n fails"
+else
+  cat "$tmp/h-sudo-only/out" "$tmp/h-sudo-only/log" >&2
+  bad "heal_memory emits clean escalate without contradictory deferred line when only sudo -n fails"
+fi
+
+# Regression: ps failure must fail closed (no daemon kill, no simctl shutdown, no sudo)
+TEST_PS_RC=1 run_heal "$tmp/h-ps-fail" Darwin mac-a "$tmp/ps-fseventsd.txt" "$tmp/sims-1.json" "$tmp/hg-none"
+if [ ! -s "$tmp/h-ps-fail/log" ] &&
+  grep -Fq "skipped simulators (ps unreadable)" "$tmp/h-ps-fail/out" &&
+  grep -Fq "skipped JVM daemons (ps unreadable)" "$tmp/h-ps-fail/out" &&
+  grep -Eq '^heal	memory	deferred	' "$tmp/h-ps-fail/out"; then
+  ok "heal_memory fails closed when ps fails (no kills, no simctl shutdown, no sudo)"
+else
+  cat "$tmp/h-ps-fail/out" "$tmp/h-ps-fail/log" >&2
+  bad "heal_memory fails closed when ps fails (no kills, no simctl shutdown, no sudo)"
+fi
+
+# Regression: active orca emulator command and active Orca worker both block simulator shutdown
+printf '%s\n' \
+  '    1     0 /sbin/launchd' \
+  '  500 10000 /usr/local/bin/orca emulator tap 100 200' \
+  >"$tmp/ps-orca-emu.txt"
+run_heal "$tmp/h-orca-emu" Darwin mac-b "$tmp/ps-orca-emu.txt" "$tmp/sims-1.json" "$tmp/hg-none"
+if [ ! -s "$tmp/h-orca-emu/log" ] &&
+  grep -Fq "skipped 1 booted simulator(s)" "$tmp/h-orca-emu/out"; then
+  ok "heal_memory skips simulator shutdown when orca emulator process is active"
+else
+  cat "$tmp/h-orca-emu/out" "$tmp/h-orca-emu/log" >&2
+  bad "heal_memory skips simulator shutdown when orca emulator process is active"
+fi
+
+echo '{"ok":true,"result":{"workers":[{"id":"w1"}],"scope":{"source":"all"}}}' >"$tmp/workers-busy.json"
+TEST_ORCA_WORKERS_FILE="$tmp/workers-busy.json" \
+  run_heal "$tmp/h-orca-busy" Darwin mac-b "$tmp/ps-linux.txt" "$tmp/sims-1.json" "$tmp/hg-none"
+if [ ! -s "$tmp/h-orca-busy/log" ] &&
+  grep -Fq "active Orca workers: 1" "$tmp/h-orca-busy/out"; then
+  ok "heal_memory skips simulator shutdown when an Orca worker is active"
+else
+  cat "$tmp/h-orca-busy/out" "$tmp/h-orca-busy/log" >&2
+  bad "heal_memory skips simulator shutdown when an Orca worker is active"
+fi
+
+TEST_ORCA_RC=1 run_heal "$tmp/h-orca-err" Darwin mac-b "$tmp/ps-linux.txt" "$tmp/sims-1.json" "$tmp/hg-none"
+if [ ! -s "$tmp/h-orca-err/log" ] &&
+  grep -Fq "Orca worker list unreadable" "$tmp/h-orca-err/out"; then
+  ok "heal_memory skips simulator shutdown when Orca worker list is unreadable"
+else
+  cat "$tmp/h-orca-err/out" "$tmp/h-orca-err/log" >&2
+  bad "heal_memory skips simulator shutdown when Orca worker list is unreadable"
+fi
+
+# Regression: heavy-gate dead owner slots with live group, missing groups-ready, or quarantine+running MUST stay;
+# dead owner slots with free recorded groups or prelaunch are safely reclaimed.
+hg_groups="$tmp/hg-groups"
+mkdir -p "$hg_groups/slot-livegrp" "$hg_groups/slot-freegrp" "$hg_groups/slot-quar" "$hg_groups/slot-noready" "$hg_groups/slot-prelaunch"
+echo "999999" >"$hg_groups/slot-livegrp/pid"
+live_pgid="$(python3 -c 'import os; print(os.getpgrp())')"
+printf '[%s]\n' "$live_pgid" >"$hg_groups/slot-livegrp/groups"
+: >"$hg_groups/slot-livegrp/groups-ready"
+echo "999999" >"$hg_groups/slot-freegrp/pid"
+echo '[999998]' >"$hg_groups/slot-freegrp/groups"
+: >"$hg_groups/slot-freegrp/groups-ready"
+echo "999999" >"$hg_groups/slot-quar/pid"
+: >"$hg_groups/slot-quar/quarantine"
+: >"$hg_groups/slot-quar/running"
+echo "999999" >"$hg_groups/slot-noready/pid"
+echo '[999998]' >"$hg_groups/slot-noready/groups"
+echo "999999" >"$hg_groups/slot-prelaunch/pid"
+: >"$hg_groups/slot-prelaunch/prelaunch"
+run_heal "$tmp/h-hg-groups" Darwin mac-b "$tmp/ps-linux.txt" "$tmp/sims-0.json" "$hg_groups"
+if [ -d "$hg_groups/slot-livegrp" ] &&
+  [ ! -d "$hg_groups/slot-freegrp" ] &&
+  [ -d "$hg_groups/slot-quar" ] &&
+  [ -d "$hg_groups/slot-noready" ] &&
+  [ ! -d "$hg_groups/slot-prelaunch" ] &&
+  grep -Fq "removed 2 dead heavy-gate slot(s)" "$tmp/h-hg-groups/out" &&
+  grep -Fq "kept 3 held heavy-gate slot(s)" "$tmp/h-hg-groups/out"; then
+  ok "heal_memory enforces heavy-gate dead_owner_state before deleting slots"
+else
+  cat "$tmp/h-hg-groups/out" "$tmp/h-hg-groups/log" >&2
+  bad "heal_memory enforces heavy-gate dead_owner_state before deleting slots"
 fi
 
 # Negative path: active GradleWrapperMain and active xcodebuild must prevent kills and shutdown

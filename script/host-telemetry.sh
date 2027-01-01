@@ -831,7 +831,7 @@ def _inspect_memory_processes(ps_bin):
     xcode_build_active = False
     if not ps_bin:
         return fseventsd_kb // 1024, jvm_daemons, gradle_wrapper_active, xcode_build_active
-    rc, out, _ = run_cmd([ps_bin, "-axo", "pid=,rss=,args="], unset_ssh=False)
+    rc, out, _ = run_cmd([ps_bin, "-awwxo", "pid=,rss=,args="], unset_ssh=False)
     if rc != 0:
         return 0, 0, False, False
     self_pid = os.getpid()
