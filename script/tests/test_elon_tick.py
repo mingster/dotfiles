@@ -329,7 +329,6 @@ class PairedHostRunNotFound(unittest.TestCase):
                 }],
                 'run_old_coord|coordinator': [],
                 'run_blue|blue': [],
-                'run_t|blue_none': [],
             },
             'repos': {
                 'coordinator': [],

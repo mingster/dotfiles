@@ -44,8 +44,32 @@ GITHUB_RATE_LIMIT_FLOOR = 500
 GITHUB_BUDGET_LOG = '[budget] GitHub core rate_limit < 500: pausing non-essential gh scans.'
 
 
+ORCA_ERR_RE = re.compile(r'^error:\s*([a-z0-9_-]+):', re.M)
+
+
 class Unreadable(Exception):
-    pass
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
+
+
+def reply_error_code(data):
+    if isinstance(data, dict) and data.get('ok') is False and isinstance(data.get('error'), dict):
+        code = data['error'].get('code')
+        return code if isinstance(code, str) and code else None
+    return None
+
+
+def error_code(stdout, stderr):
+    """Structured error code from a failed CLI call: JSON error.code first, else a stderr `error: <code>:` line."""
+    try:
+        data = json.loads(stdout or '')
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        return reply_error_code(data)
+    m = ORCA_ERR_RE.search(stderr or '')
+    return m.group(1) if m else None
 
 
 def run_json(cmd):
@@ -54,7 +78,8 @@ def run_json(cmd):
     except (OSError, subprocess.SubprocessError) as e:
         raise Unreadable('%s: %s' % (' '.join(cmd[:3]), e)) from e
     if out.returncode != 0:
-        raise Unreadable('%s exit %d: %s' % (' '.join(cmd[:3]), out.returncode, out.stderr.strip()[:200]))
+        raise Unreadable('%s exit %d: %s' % (' '.join(cmd[:3]), out.returncode, out.stderr.strip()[:200]),
+                         code=error_code(out.stdout, out.stderr))
     try:
         return json.loads(out.stdout)
     except ValueError as e:
@@ -64,7 +89,7 @@ def run_json(cmd):
 def orca(*args):
     reply = run_json(shlex.split(os.environ.get('ORCA_CLI_COMMAND', 'orca')) + list(args) + ['--json'])
     if not isinstance(reply, dict) or reply.get('ok') is False or not isinstance(reply.get('result'), dict):
-        raise Unreadable('orca %s: refused' % ' '.join(args[:2]))
+        raise Unreadable('orca %s: refused' % ' '.join(args[:2]), code=reply_error_code(reply))
     return reply['result']
 
 
@@ -294,17 +319,25 @@ def is_settled_retained(w):
 def in_use(host, rows=(), runs=()):
     """(terminals and workspaces that belong to someone still at work on `host`, the Run ids read). That is every unsettled
     dispatch, every Run's coordinator and the caller. Reads each Run the host lists and each in `runs`, plus `rows`.
-    A Run that cannot be read raises, because its live workers are then unknown."""
+    A Run that cannot be read raises, because its live workers are then unknown; an inherited Run from `runs` not
+    returned by `host`'s own `run-list` is skipped only on `run_not_found`."""
     listed = list_pages(['orchestration', 'run-list', '--full'] + on_host(host), 'runs', 'id')
     used = {os.environ.get('ORCA_TERMINAL_HANDLE')} | {r.get('coordinator_handle') for r in listed}
-    ids = {r['id'] for r in listed} | set(runs)
+    local_ids = {r['id'] for r in listed}
+    read_ids = set(local_ids)
     rows = list(rows)
-    for run in sorted(ids):
-        rows += list_pages(['orchestration', 'worker-list', '--run', run, '--limit', '100'] + on_host(host))
+    for run in sorted(local_ids | set(runs)):
+        try:
+            rows += list_pages(['orchestration', 'worker-list', '--run', run, '--limit', '100'] + on_host(host))
+        except Unreadable as e:
+            if run not in local_ids and e.code == 'run_not_found':
+                continue
+            raise
+        read_ids.add(run)
     for w in rows:
         if not row_states(w) or row_states(w) - SETTLED - {'released', 'stopped'}:
             used |= handles(w) | {w.get('workspace'), (w.get('resource') or {}).get('worktreeId')}
-    return used - {None, ''}, ids
+    return used - {None, ''}, read_ids
 
 
 def handles(w):

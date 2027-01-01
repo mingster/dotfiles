@@ -1,0 +1,1 @@
+elon-tick: when checking live workers on a paired host, ignore `run_not_found` only for inherited coordinator Run IDs not returned by that host's own `run-list`, while failing closed on local Run IDs and all other read errors (#3461).
