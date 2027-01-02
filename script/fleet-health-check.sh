@@ -3668,19 +3668,24 @@ AGY_PROBE_UNVERIFIED_SKIPS = AGY_PROBE_CUTOFF_SKIPS + (
 )
 
 
-def load_agy_probe_unrestored(path):
-    """Read-only load of hosts whose last Antigravity quota probe failed to restore."""
+def _host_str_set(raw):
+    return {h for h in raw if isinstance(h, str) and h} if isinstance(raw, list) else set()
+
+
+def load_agy_probe_pending(path):
+    """Read-only load of (unrestored, unverified) host sets from previous Antigravity quota probes."""
     if not os.path.isfile(path):
-        return set()
+        return set(), set()
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, ValueError):
-        return set()
-    raw = data.get("agy_probe_unrestored") if isinstance(data, dict) else None
-    if not isinstance(raw, list):
-        return set()
-    return {h for h in raw if isinstance(h, str) and h}
+        return set(), set()
+    if not isinstance(data, dict):
+        return set(), set()
+    unrestored = _host_str_set(data.get("agy_probe_unrestored"))
+    unverified = _host_str_set(data.get("agy_probe_unverified")) - unrestored
+    return unrestored, unverified
 
 
 def probe_stale_secondary_agy_accounts(hosts, max_age_min=60):
@@ -3692,8 +3697,9 @@ def probe_stale_secondary_agy_accounts(hosts, max_age_min=60):
     restored=false or was cut off before restore was verified, even when every account reading is
     fresh, until that host answers restored=true."""
     if TIER not in ("fast", "deep") or ENV.get("FLEET_HEALTH_PROBE_AGY", "1") == "0":
-        return set(), set(), False
-    prior_unrestored = load_agy_probe_unrestored(STATE_PATH)
+        return set(), set(), set(), False
+    prior_unrestored, prior_unverified = load_agy_probe_pending(STATE_PATH)
+    prior_pending = prior_unrestored | prior_unverified
     reachable = {h["host"] for h in hosts if h.get("reachable")}
     probe_local = ENV.get("FLEET_HEALTH_PROBE_AGY_LOCAL") == "1"
 
@@ -3701,7 +3707,7 @@ def probe_stale_secondary_agy_accounts(hosts, max_age_min=60):
         return (0 if h.lower() == "miniu" else (2 if is_local(h) else 1), h.lower())
 
     pending_hosts = sorted(
-        (h for h in prior_unrestored if h in reachable and (probe_local or not is_local(h))),
+        (h for h in prior_pending if h in reachable and (probe_local or not is_local(h))),
         key=priority,
     )
 
@@ -3716,7 +3722,7 @@ def probe_stale_secondary_agy_accounts(hosts, max_age_min=60):
     stale_candidates = sorted(
         (
             h for h in reachable
-            if h not in prior_unrestored
+            if h not in prior_pending
             and (probe_local or not is_local(h))
             and len(AGY_SAVED_ACCOUNTS.get(h, ())) >= 2
             and (AGY_SAVED_ACCOUNTS[h] & missing)
@@ -3725,11 +3731,11 @@ def probe_stale_secondary_agy_accounts(hosts, max_age_min=60):
     ) if missing else []
 
     if not pending_hosts and not stale_candidates:
-        return set(), set(), False
+        return set(), set(), set(), False
 
     gate = ENV.get("FLEET_HEALTH_USAGE_GATE") or os.path.join(HERE, "usage-gate.py")
     by_host = {r["host"]: r for r in hosts}
-    mark_unrestored, clear_unrestored = set(), set()
+    mark_unrestored, mark_unverified, clear_hosts = set(), set(), set()
     stop_stale_probes = False
 
     def run_probe(host):
@@ -3762,15 +3768,20 @@ def probe_stale_secondary_agy_accounts(hosts, max_age_min=60):
             and not any(skipped.startswith(p) for p in AGY_PROBE_UNVERIFIED_SKIPS)
         )
         if verified_restored:
-            clear_unrestored.add(h)
+            clear_hosts.add(h)
             record_ok(reply, rc)
         else:
-            mark_unrestored.add(h)
+            explicit_unrestored = isinstance(reply, dict) and reply.get("restored") is False
+            if explicit_unrestored or h in prior_unrestored:
+                mark_unrestored.add(h)
+                detail = AGY_PROBE_UNRESTORED_DETAIL
+            else:
+                mark_unverified.add(h)
+                detail = AGY_PROBE_UNVERIFIED_DETAIL
             by_host[h]["checks"].append({
-                "name": "agy_probe", "level": "P2",
-                "detail": AGY_PROBE_UNRESTORED_DETAIL,
+                "name": "agy_probe", "level": "P2", "detail": detail,
             })
-            if isinstance(reply, dict) and reply.get("restored") is False:
+            if explicit_unrestored:
                 stop_stale_probes = True
 
     if not stop_stale_probes:
@@ -3789,10 +3800,16 @@ def probe_stale_secondary_agy_accounts(hosts, max_age_min=60):
             skipped = str((reply or {}).get("skipped") or "").lower()
             probe_cut_off = (
                 rc != 0
-                or (isinstance(reply, dict) and any(skipped.startswith(p) for p in AGY_PROBE_CUTOFF_SKIPS))
+                or (
+                    isinstance(reply, dict)
+                    and (
+                        reply.get("restored") is not True
+                        or any(skipped.startswith(p) for p in AGY_PROBE_CUTOFF_SKIPS)
+                    )
+                )
             )
             if probe_cut_off:
-                mark_unrestored.add(h)
+                mark_unverified.add(h)
                 by_host[h]["checks"].append({
                     "name": "agy_probe", "level": "P2",
                     "detail": AGY_PROBE_UNVERIFIED_DETAIL,
@@ -3800,8 +3817,12 @@ def probe_stale_secondary_agy_accounts(hosts, max_age_min=60):
                 continue
             record_ok(reply, rc)
 
-    state_changed = bool((mark_unrestored - prior_unrestored) or (clear_unrestored & prior_unrestored))
-    return mark_unrestored, clear_unrestored, state_changed
+    state_changed = bool(
+        (mark_unrestored - prior_unrestored)
+        or (mark_unverified - prior_unverified)
+        or (clear_hosts & prior_pending)
+    )
+    return mark_unrestored, mark_unverified, clear_hosts, state_changed
 
 with ThreadPoolExecutor(max_workers=len(HOSTS)) as pool:
     hosts = list(pool.map(check_all, HOSTS))
@@ -3828,7 +3849,7 @@ with ThreadPoolExecutor(max_workers=len(HOSTS)) as pool:
         escalate_dirty_main_after_repair(hosts, heals)
 
 warn_missing_saved_agy_accounts(hosts)
-agy_mark_unrestored, agy_clear_unrestored, agy_unrestored_changed = probe_stale_secondary_agy_accounts(hosts)
+agy_mark_unrestored, agy_mark_unverified, agy_clear_hosts, agy_pending_changed = probe_stale_secondary_agy_accounts(hosts)
 
 cur_ts = now_epoch()
 cur_iso = ha.now_iso(cur_ts)
@@ -3839,23 +3860,28 @@ recoveries_sent = 0
 remote_cleared_by_host = {}
 evaluated_checks = {h["host"]: {c["name"] for c in h["checks"]} for h in hosts}
 active_heal_fps = set()
-need_state = AUTO_HEAL or DO_ALERT or TIER == "fast" or agy_unrestored_changed
+need_state = AUTO_HEAL or DO_ALERT or TIER == "fast" or agy_pending_changed
 if need_state:
     try:
         with ha.state_lock(STATE_PATH):
             state = ha.load_state(STATE_PATH, label="fleet-health-check")
             heal_attempts = state.setdefault("heal_attempts", {})
             state_dirty = False
-            if agy_mark_unrestored or agy_clear_unrestored:
-                raw_unrestored = state.get("agy_probe_unrestored")
-                cur_unrestored = {h for h in raw_unrestored if isinstance(h, str) and h} if isinstance(raw_unrestored, list) else set()
-                new_unrestored = (cur_unrestored | agy_mark_unrestored) - agy_clear_unrestored
-                if new_unrestored != cur_unrestored:
-                    if new_unrestored:
-                        state["agy_probe_unrestored"] = sorted(new_unrestored)
-                    else:
-                        state.pop("agy_probe_unrestored", None)
-                    state_dirty = True
+            if agy_mark_unrestored or agy_mark_unverified or agy_clear_hosts:
+                cur_unrestored = _host_str_set(state.get("agy_probe_unrestored"))
+                cur_unverified = _host_str_set(state.get("agy_probe_unverified"))
+                new_unrestored = (cur_unrestored | agy_mark_unrestored) - agy_clear_hosts
+                new_unverified = (cur_unverified | agy_mark_unverified) - agy_clear_hosts - new_unrestored
+                for key, cur_set, new_set in (
+                    ("agy_probe_unrestored", cur_unrestored, new_unrestored),
+                    ("agy_probe_unverified", cur_unverified, new_unverified),
+                ):
+                    if new_set != cur_set:
+                        if new_set:
+                            state[key] = sorted(new_set)
+                        else:
+                            state.pop(key, None)
+                        state_dirty = True
             if TIER == "deep":
                 prior_history = valid_history(state.get("history"), cur_ts)
                 state["history"] = (prior_history + [build_history_snapshot(hosts, heals, cur_ts, cur_iso)])[-HISTORY_MAX_ENTRIES:]
