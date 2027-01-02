@@ -1,0 +1,1 @@
+check-issue-overlap: the embedded Python check now exits 3 on a real overlap and maps it to exit 1, so an uncaught Python error (exit 1) reports `check could not run` and exits 2 instead of blocking an issue as an overlap (#3638).
