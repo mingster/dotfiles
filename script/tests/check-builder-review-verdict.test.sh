@@ -46,20 +46,38 @@ expect 0 "a Verdict PASS after an empty comment" "" "Verdict: PASS head=$HEAD $w
 expect 0 "a Verdict PASS before an empty comment" "Verdict: PASS head=$HEAD $who" ""
 expect 0 "a Verdict PASS with CRLF line endings" "Verdict: PASS head=$HEAD $who"$'\r\n'"Command: x"$'\r\n'
 expect 0 "a Review PASS after an empty comment" "" "Review: PASS head=$HEAD model=sonnet"
+expect 0 "a tagged Verdict PASS at the head" "Verdict: PASS head=$HEAD $who same-family-different-model"
+expect 0 "a tagged Verdict PASS+NOTES at the head" "Verdict: PASS+NOTES head=$HEAD $who same-family-different-model
+Command: x"
+expect 0 "a tagged Verdict PASS after a tagged Verdict FAIL" \
+  "Verdict: FAIL head=$HEAD $who same-family-different-model" "Verdict: PASS head=$HEAD $who same-family-different-model"
 
 expect 1 "Verdict FAIL at the head" "Verdict: FAIL head=$HEAD $who"
+expect 1 "a tagged Verdict FAIL at the head" "Verdict: FAIL head=$HEAD $who same-family-different-model"
 expect 1 "a Verdict PASS at another head" "Verdict: PASS head=$OLD $who"
+expect 1 "a tagged Verdict PASS at another head" "Verdict: PASS head=$OLD $who same-family-different-model"
 expect 1 "a later Verdict FAIL cancels a Verdict PASS" "Verdict: PASS head=$HEAD $who" "Verdict: FAIL head=$HEAD $who"
+expect 1 "a later tagged Verdict FAIL cancels a Verdict PASS" "Verdict: PASS head=$HEAD $who" "Verdict: FAIL head=$HEAD $who same-family-different-model"
+expect 1 "a later tagged Verdict FAIL cancels a tagged Verdict PASS" "Verdict: PASS head=$HEAD $who same-family-different-model" "Verdict: FAIL head=$HEAD $who same-family-different-model"
+expect 1 "a later tagged Verdict FAIL without agent and model cancels a Verdict PASS" \
+  "Verdict: PASS head=$HEAD $who" "Verdict: FAIL head=$HEAD verifier=ctx_v author=ctx_a same-family-different-model"
 expect 1 "a later edited Verdict FAIL cancels a Verdict PASS" "Verdict: PASS head=$HEAD $who" "EDITED Verdict: FAIL head=$HEAD $who"
 expect 1 "an edited Verdict PASS" "EDITED Verdict: PASS head=$HEAD $who"
+expect 1 "an edited tagged Verdict PASS" "EDITED Verdict: PASS head=$HEAD $who same-family-different-model"
 expect 1 "a minimized Verdict PASS" "MINIMIZED Verdict: PASS head=$HEAD $who"
+expect 1 "a minimized tagged Verdict PASS" "MINIMIZED Verdict: PASS head=$HEAD $who same-family-different-model"
 expect 1 "a minimized Verdict PASS+NOTES" "MINIMIZED Verdict: PASS+NOTES head=$HEAD $who"
 expect 1 "a later minimized Verdict FAIL cancels a Verdict PASS" "Verdict: PASS head=$HEAD $who" "MINIMIZED Verdict: FAIL head=$HEAD $who"
 expect 1 "a later CRLF Verdict FAIL cancels a Verdict PASS" "Verdict: PASS head=$HEAD $who" "Verdict: FAIL head=$HEAD $who"$'\r\n'"Command: x"
 expect 1 "only an empty comment" ""
 expect 1 "a secops-finops Verdict PASS" "Verdict: PASS head=$HEAD $who role=secops-finops"
+expect 1 "a Verdict PASS with an unknown extra last word" "Verdict: PASS head=$HEAD $who extra-word"
+expect 1 "a tagged Verdict PASS with a trailing extra word" "Verdict: PASS head=$HEAD $who same-family-different-model extra"
+expect 1 "a Verdict PASS with the tag repeated twice" "Verdict: PASS head=$HEAD $who same-family-different-model same-family-different-model"
 expect 1 "a Verdict PASS with no verifier agent and model" "Verdict: PASS head=$HEAD verifier=ctx_v author=ctx_a"
+expect 1 "a tagged Verdict PASS with no verifier agent and model" "Verdict: PASS head=$HEAD verifier=ctx_v author=ctx_a same-family-different-model"
 expect 1 "a Verdict PASS by the author" "Verdict: PASS head=$HEAD verifier=ctx_a author=ctx_a agent=grok model=grok-5"
+expect 1 "a tagged Verdict PASS by the author" "Verdict: PASS head=$HEAD verifier=ctx_a author=ctx_a agent=grok model=grok-5 same-family-different-model"
 expect 1 "a quoted Verdict PASS" "> Verdict: PASS head=$HEAD $who"
 expect 1 "a Review FAIL at the head stands beside a Verdict PASS" "Review: FAIL head=$HEAD model=sonnet" "Verdict: PASS head=$HEAD $who"
 

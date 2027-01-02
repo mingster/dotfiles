@@ -1,0 +1,1 @@
+pr-review and check-builder-review: accept the trailing `same-family-different-model` tag on qa `Verdict:` lines (both PASS and FAIL), matching `script/ship.sh`, while still rejecting any other trailing word (#3631).
