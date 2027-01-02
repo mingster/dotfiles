@@ -1,0 +1,1 @@
+`usage-gate.py probe-agy` rechecks `local_antigravity_session()` inside the exclusive lock before each candidate account, treats an unreadable or corrupt coordinator config as a coordinator host (while keeping a missing config false), and reports an unopenable switch lock file as a lock open error instead of a switch in progress (#3556).
