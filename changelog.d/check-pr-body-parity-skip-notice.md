@@ -1,0 +1,1 @@
+- `script/check-pr-body.sh` now prints a one-line notice on stderr explaining why the mobile parity check was skipped when a repo ships `check-mobile-parity.ts` and `bun` is missing, no merge base is found, or `git diff` fails, without changing the exit code (#3636).

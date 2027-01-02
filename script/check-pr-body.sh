@@ -12,9 +12,10 @@
 # Readers: rule (#1882): --diff <file>, else the target checkout's diff from its merge base with origin/HEAD
 # (or origin/main) to HEAD; outside a checkout the rule is off. --asked yes|no is passed on (no means the
 # Decisions: rule applies).
-# Mobile parity (#3308): when the target checkout has bin/check-mobile-parity.ts (or web/bin/check-mobile-parity.ts),
+# Mobile parity (#3308, #3636): when the target checkout has bin/check-mobile-parity.ts (or web/bin/check-mobile-parity.ts),
 # bun is installed, and the merge-base..HEAD diff touches ios/, android/, web/src/app/api/mobile/v1/,
 # web/src/app/storeAdmin/, or web/src/actions/storeAdmin/, runs it with --base <merge-base> --head HEAD --body <file>.
+# When the checker file exists but bun, a merge base, or git diff is unavailable, prints one line on stderr without changing exit code.
 # UX scar (#3463): when the target checkout is a git repo with a merge base, runs script/check-ux-scar.sh
 # with --repo <repo root> --base <merge base> --head HEAD --title <title> (using --title, or the oldest
 # commit subject since the merge base when --title is omitted).
@@ -83,25 +84,33 @@ if [ -n "$repo_root" ]; then
     parity_cwd="$repo_root/web"
   fi
 fi
-if [ -n "$parity_cwd" ] && command -v bun >/dev/null 2>&1 && [ -n "$merge_base" ]; then
-  parity_touched=0
-  while IFS= read -r changed_path; do
-    case "$changed_path" in
-      ios/*|android/*|web/src/app/api/mobile/v1/*|web/src/app/storeAdmin/*|web/src/actions/storeAdmin/*)
-        parity_touched=1
-        ;;
-    esac
-  done < <(git -C "$repo_root" diff --name-only "$merge_base" HEAD 2>/dev/null || true)
-  if [ "$parity_touched" -eq 1 ]; then
-    abs_file="$(cd "$(dirname -- "$file")" && pwd)/$(basename -- "$file")"
-    if ! parity_out=$(cd "$parity_cwd" && bun bin/check-mobile-parity.ts --base "$merge_base" --head HEAD --body "$abs_file" 2>&1); then
-      if [ -n "$parity_out" ]; then
-        echo "check-pr-body: refused: mobile parity check failed:" >&2
-        printf '%s\n' "$parity_out" >&2
-      else
-        echo "check-pr-body: refused: mobile parity check failed" >&2
+if [ -n "$parity_cwd" ]; then
+  if ! command -v bun >/dev/null 2>&1; then
+    echo "check-pr-body: mobile parity check skipped: bun is not installed" >&2
+  elif [ -z "$merge_base" ]; then
+    echo "check-pr-body: mobile parity check skipped: no merge base with origin/HEAD or origin/main" >&2
+  elif ! parity_changed=$(git -C "$repo_root" diff --name-only "$merge_base" HEAD 2>/dev/null); then
+    echo "check-pr-body: mobile parity check skipped: git diff failed" >&2
+  else
+    parity_touched=0
+    while IFS= read -r changed_path; do
+      case "$changed_path" in
+        ios/*|android/*|web/src/app/api/mobile/v1/*|web/src/app/storeAdmin/*|web/src/actions/storeAdmin/*)
+          parity_touched=1
+          ;;
+      esac
+    done <<<"$parity_changed"
+    if [ "$parity_touched" -eq 1 ]; then
+      abs_file="$(cd "$(dirname -- "$file")" && pwd)/$(basename -- "$file")"
+      if ! parity_out=$(cd "$parity_cwd" && bun bin/check-mobile-parity.ts --base "$merge_base" --head HEAD --body "$abs_file" 2>&1); then
+        if [ -n "$parity_out" ]; then
+          echo "check-pr-body: refused: mobile parity check failed:" >&2
+          printf '%s\n' "$parity_out" >&2
+        else
+          echo "check-pr-body: refused: mobile parity check failed" >&2
+        fi
+        exit 1
       fi
-      exit 1
     fi
   fi
 fi
