@@ -898,14 +898,24 @@ FLEET_WATCH=1 ML_FLEET_WORKERS="$p1_next" ML_FLEET_PAGE2_CURSOR=c2 ML_FLEET_PAGE
 grep -q 'orchestration worker-start' "$tmp/orca-ml.log" && bad "7c-fw: FLEET_WATCH=1 failed page 2 must not reach worker-start" || ok
 "$PYTHON" - "$root/script/fleet-watch.py" "$tmp/ml.err" <<'PY' \
   && ok || bad "7c-fw: fleet-watch start_gate_refusal must treat failed fleet read as transient ($(cat "$tmp/ml.err"))"
-import ast, sys
+import ast, re, sys
 src = open(sys.argv[1], encoding="utf-8").read()
 err = open(sys.argv[2], encoding="utf-8").read()
-ns = {}
+ns = {"re": re}
 for node in ast.parse(src).body:
-    if isinstance(node, ast.FunctionDef) and node.name in {"transient_overlap_refusal", "start_gate_refusal"}:
+    is_re = isinstance(node, ast.Assign) and any(
+        isinstance(t, ast.Name) and t.id == "_OVERLAP_CHECK_ERROR_RE" for t in node.targets
+    )
+    is_fn = isinstance(node, ast.FunctionDef) and node.name in {
+        "transient_overlap_refusal",
+        "start_gate_refusal",
+    }
+    if is_re or is_fn:
         exec(compile(ast.Module(body=[node], type_ignores=[]), sys.argv[1], "exec"), ns)
-sys.exit(0 if ns["start_gate_refusal"](err) else 1)
+if not ns["start_gate_refusal"](err):
+    sys.exit("expected transient refusal")
+if ns["start_gate_refusal"]("worker-startup: refused: brief missing required field"):
+    sys.exit("unrelated refusal must return False")
 PY
 
 # 7c-allow-run: on a hand start with --allow-overlap and a failed fleet page 2, same-run duplicate check still runs and refuses.
