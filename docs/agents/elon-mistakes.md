@@ -4,7 +4,7 @@ Read it before adding a coordinator check or after the coordinator repeats a mis
 
 Each row is a mistake the coordinator made in a real Run, and the check in `~/dotfiles/script/elon-tick.sh` that now catches it. `elon-tick.sh --run <run_id>` runs every check (read only) and prints one numbered ACTION list, or `OK nothing to do`. A check that cannot read its input prints `NOT CHECKED`, never OK.
 
-**Rule:** every new coordinator mistake adds a row here and a check (with a fake `gh`/`orca` test in `script/tests/elon-tick.test.sh`) in the same PR. Keep this file and `docs/agents/elon-mistakes.md` in dotfiles identical.
+**Rule:** every new coordinator mistake adds a row here and a check (with a fake `gh`/`orca` test in `script/tests/elon-tick.test.sh`) in the same PR. The template copy (`templates/agent-team/docs/agents/elon-mistakes.md`) differs on purpose; it has no table and points to `script/elon-tick.py`.
 
 | Check | Mistake | What the ACTION line asks |
 |-------|---------|---------------------------|

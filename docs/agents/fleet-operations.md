@@ -309,7 +309,7 @@ With it, each host that has a recoverable finding gets one pass of `script/fleet
 
 | Finding | What the pass does |
 | --- | --- |
-| `claude`: another organization, 99 percent or more used, or no reading | Selects an account of the coordinator's organization that is under 99 percent, removes the old usage reading, and sends the coordinator's reading. With no reading on the host it sends none, since that would hide a real sign out |
+| `claude`: another organization, 99 percent or more used, or no reading | Selects an account of the coordinator's organization that is under 99 percent, clears the old usage reading (`pct`/`observed_at`) while keeping each account's saved reset time (`resets_at`), and sends the coordinator's reading. With no reading on the host it sends none, since that would hide a real sign out |
 | `toolchain`: Node is missing or is not the one in `~/.tool-versions` | Runs `asdf install nodejs <version>` |
 | `runners`: a configured GitHub runner is not running | Restarts its LaunchAgent, or its systemd user unit on Linux |
 | `orca_daemon`: `orca_daemon_mismatch` | Quits Orca, ends the old daemon and opens Orca again, on an idle Mac only |
