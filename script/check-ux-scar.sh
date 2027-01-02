@@ -158,7 +158,7 @@ if not ui_files:
 
 # Determine whether this diff is a UI/UX bugfix.
 BUGFIX_RE = re.compile(
-    r"^(?:fix|bugfix|hotfix)(?:\([^)]*\))?[: ]|\b(?:bug ?fix|ui/ux fix|ux defect|muggle finding)\b",
+    r"^(?:fix|bugfix|hotfix)(?:\([^)]*\))?!?[: ]|\b(?:bug ?fix|ui/ux fix|ux defect|muggle finding)\b",
     re.I,
 )
 

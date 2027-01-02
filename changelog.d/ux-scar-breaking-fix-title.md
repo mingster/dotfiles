@@ -1,0 +1,1 @@
+Updated `BUGFIX_RE` in `script/check-ux-scar.sh` to match optional `!` breaking markers (such as `fix(ui)!:`, `fix!:`, and `hotfix(ui)!:`) so breaking UI bugfixes do not skip the regression test check (#3635).
