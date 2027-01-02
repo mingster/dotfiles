@@ -170,8 +170,69 @@ free.sort(key=lambda k: (k != "system", weekly.get(k) if weekly.get(k) is not No
 print(free[0] if free else "full")' "$@"
 }
 
+# Drops pct/observed_at from claude-accounts.last-good.json while keeping each account's saved resets_at.
+clear_claude_last_good() { # <path>
+  python3 -c '
+import datetime, json, math, os, sys, tempfile
+path = sys.argv[1]
+try:
+    os.lstat(path)
+except FileNotFoundError:
+    sys.exit(0)
+except OSError:
+    sys.exit(1)
+try:
+    with open(path, encoding="utf-8") as f:
+        saved = json.load(f)
+except (OSError, ValueError):
+    sys.exit(1)
+if not isinstance(saved, dict) or not os.access(path, os.W_OK):
+    sys.exit(1)
+def valid_resets(raw):
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        ts = float(raw)
+    except (TypeError, ValueError):
+        if not isinstance(raw, str):
+            return None
+        iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        try:
+            ts = datetime.datetime.fromisoformat(iso).timestamp()
+        except ValueError:
+            return None
+    return ts if math.isfinite(ts) else None
+kept = {}
+for key, entry in saved.items():
+    if isinstance(entry, dict):
+        ts = valid_resets(entry.get("resets_at"))
+        if ts is not None:
+            kept[key] = {"resets_at": ts}
+parent = os.path.dirname(os.path.abspath(path)) or "."
+tmp = None
+try:
+    fd, tmp = tempfile.mkstemp(prefix=".claude-last-good-", suffix=".tmp", dir=parent)
+    try:
+        out = os.fdopen(fd, "w", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+    with out:
+        json.dump(kept, out, allow_nan=False)
+        out.flush()
+    os.replace(tmp, path)
+except Exception:
+    if tmp:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    sys.exit(1)
+' "$1" >/dev/null 2>&1
+}
+
 heal_claude() {
-  local action="select the Claude account of the coordinator's organization" pick kind fp
+  local action="select the Claude account of the coordinator's organization" pick kind fp last_good
   fp=$(fp_for claude "$reason")
   attempt_allowed claude "$fp" claude "$reason" "$action" || return 0
   [ -n "$org" ] || { say_rec claude "$fp" claude "$reason" failed "$action" "the coordinator's organization could not be read"; return; }
@@ -186,10 +247,11 @@ heal_claude() {
   if ! limited "$(at_most 20)" orca account select --agent claude --account "$pick" >/dev/null 2>&1; then
     say_rec claude "$fp" claude "$reason" failed "$action" "orca account select failed for $kind"; return
   fi
-  if ! rm -f "${USAGE_GATE_STATE:-$HOME/.claude/state/usage-gate}/claude-accounts.last-good.json"; then
-    say_rec claude "$fp" claude "$reason" failed "$action" "selected $kind, but the old usage reading could not be removed"; return
+  last_good="${USAGE_GATE_STATE:-$HOME/.claude/state/usage-gate}/claude-accounts.last-good.json"
+  if ! clear_claude_last_good "$last_good"; then
+    say_rec claude "$fp" claude "$reason" failed "$action" "selected $kind, but the old usage reading could not be cleared"; return
   fi
-  say_rec claude "$fp" claude "$reason" healed "$action" "selected $kind and removed the old usage reading"
+  say_rec claude "$fp" claude "$reason" healed "$action" "selected $kind and cleared the old usage reading"
 }
 
 # --- toolchain: install the pinned Node.

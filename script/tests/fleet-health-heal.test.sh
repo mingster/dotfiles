@@ -80,26 +80,32 @@ print(json.dumps({"ok": True, "result": {
 PY
 }
 last_good="$HOME/.claude/state/usage-gate/claude-accounts.last-good.json"
+now_s=$(date +%s)
+fut_s=$((now_s + 3600))
+past_s=$((now_s - 3600))
+iso_s=$((now_s + 7200))
+iso_str=$(python3 -c 'import datetime, sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$iso_s")
+obs_s=$((now_s - 60))
 seed_last_good() {
-  cat > "$last_good" <<'JSON'
-{"system":{"pct":99.0,"resets_at":4102444800,"observed_at":4102441200},"m1":{"pct":100.0,"resets_at":1700000000,"observed_at":1699999000},"m2":{"pct":20.0,"observed_at":4102441200},"m3":{"pct":85.0,"resets_at":"2027-01-05T00:00:00Z","observed_at":4102441200},"m4":{"resets_at":4102448400}}
-JSON
+  printf '{"system":{"pct":99.0,"resets_at":%s,"observed_at":%s},"m1":{"pct":100.0,"resets_at":%s,"observed_at":%s},"m2":{"pct":20.0,"observed_at":%s},"m3":{"pct":85.0,"resets_at":"%s","observed_at":%s},"m4":{"resets_at":%s}}\n' \
+    "$fut_s" "$obs_s" "$past_s" "$((past_s - 60))" "$obs_s" "$iso_str" "$obs_s" "$((fut_s + 3600))" > "$last_good"
 }
 claude() { seed_last_good; run --org ORG --claude-reason "$1" claude; }
 
 reset; accounts m1 ORG null other 10 ORG 20; claude mismatch
 got claude healed "own sign in"; logged "orca account select --agent claude --account system"
 [ -f "$last_good" ] || fail "heal deleted the saved reset times"
-python3 - "$last_good" "$root/script/usage-gate.py" <<'PY' || fail "healed last-good lost reset times or kept percentages"
+python3 - "$last_good" "$root/script/usage-gate.py" "$fut_s" "$past_s" "$iso_s" <<'PY' || fail "healed last-good lost reset times or kept percentages"
 import importlib.util, json, os, sys
 path, gate_path = sys.argv[1], sys.argv[2]
+fut_s, past_s, iso_s = float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
 with open(path, encoding="utf-8") as f:
     saved = json.load(f)
 want = {
-    "system": {"resets_at": 4102444800.0},
-    "m1": {"resets_at": 1700000000.0},
-    "m3": {"resets_at": 1799107200.0},
-    "m4": {"resets_at": 4102448400.0},
+    "system": {"resets_at": fut_s},
+    "m1": {"resets_at": past_s},
+    "m3": {"resets_at": iso_s},
+    "m4": {"resets_at": fut_s + 3600.0},
 }
 assert saved == want, f"got {saved!r}, want {want!r}"
 spec = importlib.util.spec_from_file_location("usage_gate_check", gate_path)
