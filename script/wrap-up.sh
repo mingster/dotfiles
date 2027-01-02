@@ -597,20 +597,19 @@ scratch_in_open_arr() { # <real_path> (reads caller's dir_open_arr): 0 when in u
   return 1
 }
 scratch_db_companion_active() { # <item> <real_dir> <days> (reads caller's dir_open_arr): 0 when a SQLite .db/-wal/-shm companion is recent or open
-  local item=$1 rdir=$2 days=$3 wal main_db
+  local item=$1 rdir=$2 days=$3 base peer
   case "$item" in
-    *.db)
-      for wal in "${item}-wal" "${item}-shm"; do
-        if [ -e "$wal" ] && { ! scratch_entry_older "$wal" "$days" || scratch_in_open_arr "$rdir/${wal##*/}"; }; then
-          return 0
-        fi
-      done ;;
-    *.db-wal|*.db-shm)
-      main_db=${item%-wal}; main_db=${main_db%-shm}
-      if [ -e "$main_db" ] && { ! scratch_entry_older "$main_db" "$days" || scratch_in_open_arr "$rdir/${main_db##*/}"; }; then
-        return 0
-      fi ;;
+    *.db) base=$item ;;
+    *.db-wal) base=${item%-wal} ;;
+    *.db-shm) base=${item%-shm} ;;
+    *) return 1 ;;
   esac
+  for peer in "$base" "${base}-wal" "${base}-shm"; do
+    [ "$peer" = "$item" ] && continue
+    if [ -e "$peer" ] && { ! scratch_entry_older "$peer" "$days" || scratch_in_open_arr "$rdir/${peer##*/}"; }; then
+      return 0
+    fi
+  done
   return 1
 }
 scratch_scan_aged_dirs() { # <root> <mins> <check_locks:0|1> <dir...>: sets skip_dirs_set and skip_dirs_ok (0|1)

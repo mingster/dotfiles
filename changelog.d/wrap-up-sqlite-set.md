@@ -1,0 +1,1 @@
+`script/wrap-up.sh`: `scratch_db_companion_active` now treats a SQLite `.db`, `-wal`, and `-shm` trio as one set, keeping all three files whenever any member is recent or open, and removing all three when all are old and closed (Closes #3589).
