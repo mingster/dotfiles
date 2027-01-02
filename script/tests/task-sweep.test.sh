@@ -34,7 +34,10 @@ cat >"$tmp/tasks.json" <<'EOF'
  {"id":"t_bare_then_diff_num","status":"blocked","task_title":"#10|fullstack-dev","spec":"Refs #10\n\nRefs: acme/app#99\n# build"},
  {"id":"t_unreadable_url","status":"blocked","task_title":"#10|fullstack-dev","spec":"Refs: https://github.com/acme/app/issues/10\n\n# build"},
  {"id":"t_unreadable_bare","status":"blocked","task_title":"#10|fullstack-dev","spec":"Refs: bad/path/extra#10\n\n# build"},
- {"id":"t_unreadable_after_bare","status":"blocked","task_title":"#10|fullstack-dev","spec":"Refs #10\nRefs: https://github.com/acme/app/issues/10\n# build"}
+ {"id":"t_unreadable_after_bare","status":"blocked","task_title":"#10|fullstack-dev","spec":"Refs #10\nRefs: https://github.com/acme/app/issues/10\n# build"},
+ {"id":"t_unreadable_between_bare_and_same","status":"blocked","task_title":"#10|fullstack-dev","spec":"Refs #10\nRefs: https://example.com/x\nRefs: acme/dots#10"},
+ {"id":"t_unreadable_after_same","status":"blocked","task_title":"#10|fullstack-dev","spec":"Refs: acme/dots#10\nRefs: https://example.com/x\n# build"},
+ {"id":"t_bare_then_multi_same","status":"blocked","task_title":"build","spec":"Refs #10\nRefs: acme/dots#10\nRefs dots#10\n# build"}
 ]}}
 EOF
 cat >"$tmp/bin/orca" <<'EOF'
@@ -70,19 +73,25 @@ grep -q '^t_colon_bare_closed failed -> completed' <<<"$out" && ok || bad "Refs:
 grep -q '^t_short_same blocked -> completed' <<<"$out" && ok || bad "short form Refs dots#10 counts as acme/dots ($out)"
 grep -q '^t_short_colon_same blocked -> completed' <<<"$out" && ok || bad "short form Refs: dots#10 counts as acme/dots ($out)"
 grep -q '^t_bare_then_same blocked -> completed' <<<"$out" && ok || bad "bare #10 followed by Refs: acme/dots#10 is swept ($out)"
+grep -q '^t_bare_then_multi_same blocked -> completed' <<<"$out" && ok || bad "bare #10 followed by readable same-repo lines is swept ($out)"
 grep -q '^t_bare_then_diff_num blocked -> completed' <<<"$out" && ok || bad "bare #10 followed by another number stays host repo ($out)"
 for id in t_blocked_open t_other_title t_done t_other_repo t_missing t_no_ref \
   t_colon_other_repo t_short_other t_other_owner_same_short t_bare_then_other \
-  t_bare_then_short_other t_unreadable_url t_unreadable_bare t_unreadable_after_bare; do
+  t_bare_then_short_other t_unreadable_url t_unreadable_bare t_unreadable_after_bare \
+  t_unreadable_between_bare_and_same t_unreadable_after_same; do
   grep -q "$id" <<<"$out" && bad "$id must not be swept ($out)" || ok
 done
 grep -q 'task-update' "$ORCA_LOG" && bad "dry run must not update" || ok
-grep -q '9 stale task' <<<"$out" && ok || bad "summary counts 9 ($out)"
+grep -q '10 stale task' <<<"$out" && ok || bad "summary counts 10 ($out)"
 grep -q '1 task(s) kept' "$tmp/err" && ok || bad "an unreadable issue is counted on stderr ($(cat "$tmp/err"))"
 run --apply
 grep -Fxq 'orchestration task-update --run run_x --id t_blocked_closed --status completed --result swept: acme/dots#10 is closed' "$ORCA_LOG" && ok || bad "apply updates the blocked task ($(cat "$ORCA_LOG"))"
 grep -q -- '--id t_failed_closed' "$ORCA_LOG" && ok || bad "apply updates the failed task"
-[ "$(grep -c task-update "$ORCA_LOG")" = 9 ] && ok || bad "apply updates only the nine stale tasks"
+grep -q -- '--id t_bare_then_multi_same' "$ORCA_LOG" && ok || bad "apply updates bare #10 followed by readable same-repo lines"
+for id in t_unreadable_between_bare_and_same t_unreadable_after_same t_bare_then_other; do
+  grep -q -- "--id $id" "$ORCA_LOG" && bad "apply must not update $id ($(cat "$ORCA_LOG"))" || ok
+done
+[ "$(grep -c task-update "$ORCA_LOG")" = 10 ] && ok || bad "apply updates only the ten stale tasks"
 ORCA_FAIL=1 run --apply
 [ "$ec" = 0 ] && grep -q 'could not list tasks' "$tmp/err" && ok || bad "a failed task-list exits 0 with a warning"
 set +e

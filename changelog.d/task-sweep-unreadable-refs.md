@@ -1,0 +1,1 @@
+* `script/task-sweep.sh` now checks every `Refs` line for readability before picking a repo, so a brief with an unreadable `Refs` line is kept even when an earlier or later `Refs` line names this repo (#3557).
