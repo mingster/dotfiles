@@ -1094,3 +1094,33 @@ case45_script_py_selects_suffixed_test_py() {
 }
 
 case45_script_py_selects_suffixed_test_py
+
+# #3558: owner-decisions-rules.test.sh reads architect-pm.md and elon.md, so a change to either must run it.
+case46_owner_decisions_roles_select_rules_test() {
+  local out role t f
+  for role in architect-pm elon; do
+    out=$(list_selector_output "templates/agent-team/.claude/agents/$role.md")
+    for t in owner-decisions-rules role-word-budget release-guard-rules template-doc-claims no-project-names script-docs-coverage; do
+      grep -Fxq "Selected: script/tests/$t.test.sh" <<<"$out" || fail "case46 $role.md must select $t.test.sh: $out"
+    done
+    for f in "$root"/script/tests/agent-team-cases-*.test.sh; do
+      [ -e "$f" ] || continue
+      grep -Fxq "Selected: script/tests/$(basename "$f")" <<<"$out" || fail "case46 $role.md must still select $(basename "$f"): $out"
+    done
+    grep -Fq 'Fallback:' <<<"$out" && fail "case46 $role.md must not fall back: $out"
+  done
+  out=$(list_selector_output templates/agent-team/.claude/agents/elon.md)
+  grep -Fxq 'Selected: script/tests/pm-skill-wiring.test.sh' <<<"$out" \
+    || fail "case46 elon.md must still select pm-skill-wiring.test.sh: $out"
+
+  # Negative paths: another role file and a doc with no test of its own select nothing new.
+  out=$(list_selector_output templates/agent-team/.claude/agents/release-manager.md)
+  grep -Fq 'owner-decisions-rules.test.sh' <<<"$out" \
+    && fail "case46 release-manager.md must not select owner-decisions-rules.test.sh: $out"
+  out=$(list_selector_output docs/agents/labels.md)
+  t=$(grep '^Selected: ' <<<"$out" | grep -Ev '/(no-project-names|script-docs-coverage)\.test\.sh$' || true)
+  [ -z "$t" ] || fail "case46 a doc with no test must select only the always-run guards, got $t"
+  ok "case46 architect-pm.md and elon.md select owner-decisions-rules.test.sh and keep existing tests"
+}
+
+case46_owner_decisions_roles_select_rules_test

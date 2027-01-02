@@ -1,0 +1,1 @@
+- `owner-decisions-rules.test.sh` now matches the current apply wording in `architect-pm.md` and checks the failure path when that sentence is removed, and `script/select-changed-script-tests.sh` selects it when `architect-pm.md` or `elon.md` changes. (#3558)

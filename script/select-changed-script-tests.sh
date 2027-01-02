@@ -192,6 +192,12 @@ map_file() {
       add_if_exists "script/tests/role-word-budget.test.sh"
       ;;
   esac
+  # owner-decisions-rules.test.sh checks the owner decisions rule in both role files (#3558).
+  case "$path" in
+    templates/agent-team/.claude/agents/architect-pm.md|templates/agent-team/.claude/agents/elon.md)
+      add_if_exists "script/tests/owner-decisions-rules.test.sh"
+      ;;
+  esac
   case "$path" in
     script/script-test-skip.list)
       ;;
