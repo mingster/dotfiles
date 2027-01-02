@@ -205,5 +205,91 @@ else
 fi
 unset PRG_WORKER_LIST_LOG
 
+# 3588: repeat gate failure after a newer Review on the same commit posts a new comment; without one it stays silent.
+gate_dir="$tmp/gate-repeat"
+mkdir -p "$gate_dir/bin"
+gate_sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+gate_other_sha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+gate_upper_sha=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+cat >"$gate_dir/bin/gh" <<'EOS'
+#!/usr/bin/env bash
+case "$1 ${2:-}" in
+  "repo "*) echo fake/o ;;
+  "pr view")
+    jq -nc --arg oid "$FAKE_HEAD" '{headRefOid:$oid,headRefName:"feat-x",state:"OPEN",title:"t",
+      body:"## Summary\nMissing verification section.\n",labels:[],closingIssuesReferences:[],commits:[]}' ;;
+  "pr diff") echo "diff --git a/a.txt b/a.txt" ;;
+  "pr comment") cp "${@: -1}" "$FAKE/posted" ;;
+  "api "*)
+    case "$*" in
+      */issues/*/comments*) cat "$FAKE/comments.json" ;;
+      */contents/.agents/head-checks.conf*) ;;
+      *) ;;
+    esac ;;
+esac
+EOS
+chmod +x "$gate_dir/bin/gh"
+
+run_gate_case() {
+  local comments_json=$1
+  rm -f "$gate_dir/posted"
+  printf '%s\n' "$comments_json" >"$gate_dir/comments.json"
+  gate_rc=0
+  FAKE="$gate_dir" FAKE_HEAD="$gate_sha" PATH="$gate_dir/bin:$PATH" GITHUB_REPOSITORY=fake/o \
+    bash "$here/pr-review.sh" 7 "$gate_sha" >"$gate_dir/out" 2>"$gate_dir/err" || gate_rc=$?
+}
+
+run_gate_case "$(jq -nc --arg h "$gate_sha" '[
+  {id:1, body:("PR body gate: FAIL head=" + $h + "\nPR body fails pr-body-gate: earlier"), created_at:"2026-01-01T00:01:00Z"},
+  {id:2, body:("Review: PASS head=" + $h + " model=sonnet\nLooks good."), created_at:"2026-01-01T00:02:00Z"}
+]')"
+if [ "$gate_rc" -ne 0 ] && [ -f "$gate_dir/posted" ] && [ "$(head -n 1 "$gate_dir/posted")" = "PR body gate: FAIL head=$gate_sha" ]; then
+  ok "gate failure after newer Review PASS on same commit posts a new comment"
+else
+  bad "gate failure after newer Review PASS should post a new comment (rc=$gate_rc posted=$(head -n 1 "$gate_dir/posted" 2>/dev/null || echo none))"
+fi
+
+run_gate_case "$(jq -nc --arg h "$gate_sha" '[
+  {id:1, body:("PR body gate: FAIL head=" + $h + "\nPR body fails pr-body-gate: earlier"), created_at:"2026-01-01T00:01:00Z"},
+  {id:2, body:("Review: FAIL head=" + $h + " model=sonnet\nClass: mechanical agent=claude\nFix it."), created_at:"2026-01-01T00:02:00Z"}
+]')"
+if [ "$gate_rc" -ne 0 ] && [ -f "$gate_dir/posted" ] && [ "$(head -n 1 "$gate_dir/posted")" = "PR body gate: FAIL head=$gate_sha" ]; then
+  ok "gate failure after newer Review FAIL on same commit posts a new comment"
+else
+  bad "gate failure after newer Review FAIL should post a new comment (rc=$gate_rc posted=$(head -n 1 "$gate_dir/posted" 2>/dev/null || echo none))"
+fi
+
+run_gate_case "$(jq -nc --arg h "$gate_upper_sha" '[
+  {id:1, body:"", created_at:"2026-01-01T00:00:30Z"},
+  {id:2, body:("PR body gate: FAIL head=" + $h + "\r\nPR body fails pr-body-gate: earlier"), created_at:"2026-01-01T00:01:00Z"},
+  {id:3, body:"Unrelated comment", created_at:"2026-01-01T00:02:00Z"}
+]')"
+if [ "$gate_rc" -ne 0 ] && [ ! -e "$gate_dir/posted" ]; then
+  ok "repeated gate failure with no newer Review posts nothing new"
+else
+  bad "repeated gate failure with no newer Review must post nothing new (rc=$gate_rc posted=$(head -n 1 "$gate_dir/posted" 2>/dev/null || echo none))"
+fi
+
+run_gate_case "$(jq -nc --arg h "$gate_sha" --arg o "$gate_other_sha" '[
+  {id:1, body:("PR body gate: FAIL head=" + $h + "\nPR body fails pr-body-gate: earlier"), created_at:"2026-01-01T00:01:00Z"},
+  {id:2, body:("Review: PASS head=" + $o + " model=sonnet\nLooks good."), created_at:"2026-01-01T00:02:00Z"}
+]')"
+if [ "$gate_rc" -ne 0 ] && [ ! -e "$gate_dir/posted" ]; then
+  ok "repeated gate failure with Review on another commit posts nothing new"
+else
+  bad "Review on another commit must not clear same-commit gate failure (rc=$gate_rc posted=$(head -n 1 "$gate_dir/posted" 2>/dev/null || echo none))"
+fi
+
+run_gate_case "$(jq -nc --arg h "$gate_sha" '[
+  {id:1, body:("PR body gate: FAIL head=" + $h + "\nPR body fails pr-body-gate: first"), created_at:"2026-01-01T00:01:00Z"},
+  {id:2, body:("Review: PASS head=" + $h + " model=sonnet\nLooks good."), created_at:"2026-01-01T00:02:00Z"},
+  {id:3, body:("PR body gate: FAIL head=" + $h + "\nPR body fails pr-body-gate: second"), created_at:"2026-01-01T00:03:00Z"}
+]')"
+if [ "$gate_rc" -ne 0 ] && [ ! -e "$gate_dir/posted" ]; then
+  ok "repeated gate failure after already re-posted failure posts nothing new"
+else
+  bad "re-posted gate failure with no newer Review must post nothing new (rc=$gate_rc posted=$(head -n 1 "$gate_dir/posted" 2>/dev/null || echo none))"
+fi
+
 echo "passed $pass failed $fail"
 [ "$fail" -eq 0 ]

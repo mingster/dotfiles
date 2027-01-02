@@ -76,6 +76,16 @@ case "$mode" in
   late) echo 100 > "$FAKE/clock"; echo "stream closed" >&2; exit 1 ;;
   refuse-sonnet) case "$*" in *"--model sonnet"*) echo "refused: sonnet" >&2; exit 1 ;; *) printf 'Review: PASS\nLooks good.\n' ;; esac ;;
   verdict) printf 'Review: FAIL\nClass: mechanical\nA real finding about a weekly limit.\n'; exit 1 ;;
+  quoted-login)
+    cat <<'EOF'
+I read script/pr-review.sh and traced the sign-in handling path carefully.
+When claude is signed out it prints "not logged in" or "Not logged in · Please run /login".
+The diff updates that branch so a review that only quotes "not logged in" is not misclassified as an auth failure.
+All existing checks and token redaction paths still look sound and no blockers were found in the change.
+EOF
+    exit 0 ;;
+  login-err) echo "Not logged in · Please run /login"; exit 1 ;;
+  keychain) echo "SecKeychainCopySettings: User interaction is not allowed." >&2; exit 1 ;;
 esac
 F
 cat > "$tmp/gate" <<'F'
@@ -166,5 +176,27 @@ for how in FAKE_AUTH=locked FAKE_DEFAULT_MODE=login; do
   [ "$rc" -eq 0 ] && grep -qE "^Review: PASS head=$sha model=opus" "$tmp/posted" \
     || fail "a refusal with a working token must leave local claude usable ($how)"
   [ "$(tail -n 1 "$tmp/claude-calls") $(tail -n 1 "$tmp/claude-models")" = "$tok opus" ] || fail "opus must run with the token ($how)"
+done
+
+# 7. #3588: a long answer that only quotes "not logged in" with no verdict line is reported as malformed, not a sign-in error.
+run CLAUDE_HEADLESS_OAUTH_ENV="$tmp/missing.env" FAKE_DEFAULT_MODE=quoted-login
+[ "$rc" -ne 0 ] && [ ! -e "$tmp/posted" ] || fail "quoted-login answer without verdict must fail without posting"
+grep -q "malformed review answer" "$tmp/err" || fail "quoted-login answer must be reported as malformed review answer"
+! grep -qi "failed auth" "$tmp/err" || fail "quoted-login answer must not be reported as an auth failure"
+[ "$(calls claude-calls)" = "none none " ] || fail "quoted-login answer must retry once as malformed, got: $(calls claude-calls)"
+
+run CLAUDE_HEADLESS_OAUTH_ENV="$tmp/oauth.env" FAKE_TOKEN_MODE=quoted-login
+[ "$rc" -ne 0 ] && [ ! -e "$tmp/posted" ] || fail "quoted-login answer with token must fail without posting"
+grep -q "malformed review answer" "$tmp/err" || fail "quoted-login answer with token must be reported as malformed review answer"
+! grep -qi "failed auth" "$tmp/err" || fail "quoted-login answer with token must not be reported as an auth failure"
+[ "$(calls claude-calls)" = "$tok $tok " ] || fail "quoted-login answer with token must retry once with the same token, got: $(calls claude-calls)"
+
+# 8. #3588 negative path: real sign-in and Keychain errors are still reported as auth failures, not malformed answers.
+for mode in login login-err keychain; do
+  run CLAUDE_HEADLESS_OAUTH_ENV="$tmp/missing.env" FAKE_DEFAULT_MODE=$mode
+  [ "$rc" -ne 0 ] && [ ! -e "$tmp/posted" ] || fail "real auth error '$mode' must fail without posting"
+  grep -q "failed auth/Keychain check" "$tmp/err" || fail "real auth error '$mode' must report auth failure"
+  ! grep -q "malformed review answer" "$tmp/err" || fail "real auth error '$mode' must not report malformed review answer"
+  [ "$(calls claude-calls)" = "none " ] || fail "real auth error '$mode' must not retry as malformed, got: $(calls claude-calls)"
 done
 echo "pr-review-oauth-fallback tests passed"
