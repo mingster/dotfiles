@@ -1,0 +1,1 @@
+Updated `RESOURCE_ASK_RE` in `owner-decisions-stop.py` so common Chinese owner resource requests (including `請再新增`, `麻煩您`, and `請協助升級`) are allowed when a shortage is named, while routine quota chatter and unprefixed `再新增` phrases stay blocked (#3607).

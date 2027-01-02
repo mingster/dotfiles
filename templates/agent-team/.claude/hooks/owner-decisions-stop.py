@@ -48,14 +48,15 @@ RESOURCE_NOUN_ZH = r"(?:配額|額度|訂閱|帳號|點數|席位|工具|憑證)
 RESOURCE_ASK_VERBS_EN = (
     r"(?:add|provide|approve|upgrade|top\s*up|buy|get|give|enable|supply|grant|provision)"
 )
-RESOURCE_ASK_VERBS_ZH = r"(?:提供|補充|新增|開啟|購買|核准|加購|申請|給予)"
+RESOURCE_ASK_VERBS_ZH = r"(?:提供|補充|新增|開啟|購買|核准|加購|申請|給予|升級)"
 RESOURCE_ASK_RE = re.compile(
     r"(?i)(?:\b(?:(?:please|kindly)\s+|(?:could|can|would)\s+you\s+(?:please\s+)?|"
     r"need(?:s)?\s+(?:you|your|the\s+owner|owner)\s+(?:help\s+)?to\s+|"
     r"ask(?:ing)?\s+(?:you|the\s+owner)\s+to\s+)"
     + RESOURCE_ASK_VERBS_EN + r"\b[^\n]{0,80}" + RESOURCE_NOUN_EN + r"|"
     r"\bask(?:ing)?\s+(?:you|the\s+owner)\s+for\b[^\n]{0,80}" + RESOURCE_NOUN_EN + r"|"
-    r"(?:請(?:您)?(?:協助|幫(?:忙|我))?|需要您(?:協助)?|能否(?:協助)?)"
+    r"(?:(?:請|麻煩)(?:您)?(?:(?:協助|幫(?:忙|我))再?|再(?:協助|幫(?:忙|我))?)?|"
+    r"(?:需要您|能否)(?:協助)?再?)"
     + RESOURCE_ASK_VERBS_ZH + r"[^\n]{0,40}" + RESOURCE_NOUN_ZH + r")"
 )
 SHORTAGE_RE = re.compile(
