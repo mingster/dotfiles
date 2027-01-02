@@ -701,6 +701,103 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
         self.assertEqual(selected, ["acct-2", "acct-1"])
         self.assertEqual(res["probed"][0]["status"], "ok")
 
+    def test_probe_sees_live_antigravity_session_behind_node_flags(self):
+        live_cases = [
+            ("single flag", "77 node --no-warnings /opt/x/bin/antigravity-cli chat\n"),
+            ("full node path and multiple flags",
+             "78 /opt/homebrew/bin/node --no-warnings --max-old-space-size=4096 /opt/x/bin/antigravity-cli\n"),
+            ("flag with value before script",
+             "79 node -r /opt/preload.js --no-warnings /opt/x/bin/antigravity-cli\n"),
+            ("long require flag before script",
+             "80 node --require /opt/preload.js /opt/x/bin/agy\n"),
+            ("end of options marker", "81 node --no-warnings -- /opt/x/bin/antigravity-cli\n"),
+        ]
+        for label, ps_out in live_cases:
+            with self.subTest(live=label):
+                (self.state / "antigravity-accounts.last-good.json").unlink(missing_ok=True)
+                with self._real_session_check(coordinator_runs=[]):
+                    res, selected, _state = self._probe_local(ps=(0, ps_out))
+                self.assertEqual(selected, [])
+                self.assertEqual(res["skipped"], "active antigravity process running")
+                self.assertTrue(res["restored"])
+                self.assertEqual(res["probed"], [])
+
+        # Negative paths: later arguments to other scripts or commands are not Antigravity sessions.
+        idle_cases = [
+            ("node running another script with antigravity-cli arg",
+             "82 node /opt/other.js /opt/x/bin/antigravity-cli\n"),
+            ("node with flag running another script with antigravity-cli arg",
+             "83 node --no-warnings /opt/other.js /opt/x/bin/antigravity-cli\n"),
+            ("node eval with trailing arg",
+             "84 node -e console.log(1) /opt/x/bin/antigravity-cli\n"),
+            ("non-node command with flag before arg",
+             "85 grep --color /opt/x/bin/antigravity-cli\n"),
+            ("python with flag and other script before arg",
+             "86 python3 -u /opt/other.py /opt/x/bin/antigravity-cli\n"),
+        ]
+        for label, ps_out in idle_cases:
+            with self.subTest(idle=label):
+                (self.state / "antigravity-accounts.last-good.json").unlink(missing_ok=True)
+                with self._real_session_check(coordinator_runs=[]):
+                    res, selected, _state = self._probe_local(ps=(0, ps_out))
+                self.assertEqual(selected, ["acct-2", "acct-1"])
+                self.assertEqual(res["probed"][0]["status"], "ok")
+
+        # Unreadable process list still counts as live.
+        with self._real_session_check(coordinator_runs=[]), \
+                mock.patch.object(self.ug.subprocess, "run", side_effect=OSError("ps missing")):
+            self.assertEqual(self.ug.local_antigravity_session(), "antigravity process state unreadable")
+
+    def test_parse_claude_pool_limit_caps_far_future_reset_times(self):
+        default_until = self.now + self.ug.CLAUDE_POOL_COOLDOWN_DEFAULT_SEC
+        too_far_cases = [
+            ("year 9999 ms resetsAt", 'monthly spend limit {"resetsAt": 253402300800000}'),
+            ("year 2100 sec resetsAt", 'monthly spend limit {"resetsAt": 4102444800}'),
+            ("huge overflow resetsAt", 'rate limit {"resetsAt": 253402300800000000}'),
+            ("far future ISO resets at", "monthly spend limit resets at 2099-01-01T00:00:00Z"),
+            ("far future resets in days", "monthly spend limit resets in 40d"),
+            ("overflow resets in days", f"rate limit resets in {'9' * 400}d"),
+            ("just over 32 day cap", f'monthly spend limit {{"resetsAt": {int(self.now + 32 * 86400 + 60)}}}'),
+        ]
+        for label, text in too_far_cases:
+            with self.subTest(too_far=label):
+                parsed = self.ug.parse_claude_pool_limit(text, now=self.now)
+                self.assertIsNotNone(parsed)
+                until, _reason = parsed
+                self.assertAlmostEqual(until, default_until, delta=1)
+
+                # Recording from untrusted text stores the default pause and formats until_local safely.
+                pools_file = self.tmp / f"pools-{label.replace(' ', '_')}.json"
+                rec = self.ug.record_claude_pool_cooldown(
+                    self.CLAUDE_1, text=text, now=self.now, path=str(pools_file),
+                )
+                self.assertAlmostEqual(rec["until"], default_until, delta=1)
+                self.assertTrue(rec["until_local"])
+
+        # Negative path: realistic reset times within the monthly window (e.g. 20 days away) are kept.
+        twenty_days = int(self.now + 20 * 86400)
+        thirty_one_days = int(self.now + 31 * 86400)
+        kept_cases = [
+            ("20 days epoch sec", f'monthly spend limit {{"resetsAt": {twenty_days}}}', twenty_days),
+            ("20 days epoch ms", f'monthly spend limit {{"resetsAt": {twenty_days * 1000}}}', twenty_days),
+            ("20 days ISO", f"monthly spend limit resets at {_iso_utc(twenty_days)}", twenty_days),
+            ("20 days resets in", "monthly spend limit resets in 20d", self.now + 20 * 86400),
+            ("31 days monthly limit", f'monthly spend limit {{"resetsAt": {thirty_one_days}}}', thirty_one_days),
+        ]
+        for label, text, expected in kept_cases:
+            with self.subTest(kept=label):
+                parsed = self.ug.parse_claude_pool_limit(text, now=self.now)
+                self.assertIsNotNone(parsed)
+                until, _reason = parsed
+                self.assertAlmostEqual(until, expected, delta=1)
+
+        # Out of scope: an explicit --until set by the owner is not capped by parse_claude_pool_limit.
+        explicit_file = self.tmp / "pools-explicit.json"
+        rec_explicit = self.ug.record_claude_pool_cooldown(
+            self.CLAUDE_1, until=4102444800, reason="manual pause", now=self.now, path=str(explicit_file),
+        )
+        self.assertAlmostEqual(rec_explicit["until"], 4102444800, delta=1)
+
     def test_unread_probe_backs_the_account_off_for_an_hour(self):
         res, selected, state = self._probe_local(secondary_status="error")
         self.assertEqual(selected, ["acct-2", "acct-1"])
