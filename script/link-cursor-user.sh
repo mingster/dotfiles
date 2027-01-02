@@ -47,8 +47,13 @@ for file in settings.json keybindings.json environment.json; do
   fi
   if [ "$file" = settings.json ] && [ -f "$BASE_CURSOR_DIR/settings.local.json" ]; then
     # An untracked settings.local.json adds list items (spell words), so the result is a rendered copy, not a link.
-    rm -f "$CURSOR_USER/$file"
-    python3 "$DOTFILES/script/apply-ide-overlay.py" "$BASE_CURSOR_DIR/$file" "$BASE_CURSOR_DIR/settings.local.json" > "$CURSOR_USER/$file"
+    CURSOR_SETTINGS="$CURSOR_USER/$file"
+    if ! python3 "$DOTFILES/script/apply-ide-overlay.py" "$BASE_CURSOR_DIR/$file" "$BASE_CURSOR_DIR/settings.local.json" > "$CURSOR_SETTINGS.tmp"; then
+      rm -f "$CURSOR_SETTINGS.tmp"
+      echo "link-cursor-user: could not merge $BASE_CURSOR_DIR/settings.local.json into $CURSOR_SETTINGS; fix or remove it and rerun." >&2
+      exit 1
+    fi
+    mv -f "$CURSOR_SETTINGS.tmp" "$CURSOR_SETTINGS"
   else
     link_user_file "$BASE_CURSOR_DIR/$file" "$CURSOR_USER/$file"
   fi
