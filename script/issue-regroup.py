@@ -75,7 +75,7 @@ _CASE_FUNC_RE = re.compile(
     r'^(?:owner_only_path|protected_path)\(\)\s*\{(.*?)^\}',
     re.M | re.S,
 )
-_CASE_PATTERN_RE = re.compile(r'^\s*([^\s#][^)]*)\)\s*return\s+0\b', re.M)
+_CASE_PATTERN_RE = re.compile(r'^\s*([^\s#)\n][^)\n]*)\)\s*return\s+0\b', re.M)
 _MONEY_PATTERN_RE = re.compile(r"^REVIEW_MODEL_MONEY='([^']+)'", re.M)
 _MONEY_IGNORE_RE = re.compile(r"^SECOPS_MONEY_IGNORE='([^']+)'", re.M)
 _PRIORITY_ORDER = {'P0': 0, 'P1': 1, 'P2': 2, 'P3': 3}
@@ -108,7 +108,11 @@ def load_protected_globs(path: Path = PROTECTED_PATHS_FILE) -> tuple[str, ...]:
         for pat_match in _CASE_PATTERN_RE.finditer(body):
             for raw in pat_match.group(1).split('|'):
                 pat = raw.strip()
-                if pat and pat not in globs:
+                if not pat:
+                    continue
+                if any(ch.isspace() for ch in pat):
+                    raise RuntimeError(f'malformed protected-path glob {pat!r} parsed from {path}')
+                if pat not in globs:
                     globs.append(pat)
     if not globs:
         raise RuntimeError(f'no protected-path patterns parsed from {path}')
@@ -125,7 +129,10 @@ def load_money_patterns(path: Path = MONEY_PATHS_FILE) -> tuple[re.Pattern[str],
     m_ignore = _MONEY_IGNORE_RE.search(text)
     if not m_money or not m_ignore:
         raise RuntimeError(f'missing REVIEW_MODEL_MONEY or SECOPS_MONEY_IGNORE in {path}')
-    return re.compile(m_money.group(1), re.I), re.compile(m_ignore.group(1), re.I)
+    try:
+        return re.compile(m_money.group(1), re.I), re.compile(m_ignore.group(1), re.I)
+    except re.error as exc:
+        raise RuntimeError(f'invalid regex in {path}: {exc}') from exc
 
 
 def is_changelog_path(path: str) -> bool:
@@ -240,7 +247,7 @@ def detect_vague_placeholders(body: str, allowed_paths: list[str]) -> list[str]:
     """Detect vague test placeholders (prose phrases or bare test directories/globs)."""
     found: list[str] = []
     for line in _extract_allowed_section_lines(body):
-        cleaned = re.sub(r'`[^`]+`', ' ', line)
+        cleaned = line.replace('`', ' ')
         m = _VAGUE_TEST_PHRASES_RE.search(cleaned)
         if m:
             found.append(f'Allowed files vague test placeholder: "{m.group(0)}"')
@@ -400,7 +407,7 @@ def _line_references_needle(line: str, needle: str, suffix: str) -> bool:
     if needle not in line:
         return False
     if needle.startswith(('@/', '/')) or '/' in needle or needle.endswith(('.py', '.sh')):
-        pat = re.compile(r'(?:^|[\s\'"`(/=])' + re.escape(needle) + r'(?:$|[\s\'"`/),;:.])')
+        pat = re.compile(r'(?:^|[\s\'"`(/=.])' + re.escape(needle) + r'(?:$|[\s\'"`/),;:.])')
         return bool(pat.search(line))
     if suffix in {'.py', '.swift', '.kt'}:
         pat = re.compile(r'(?<![A-Za-z0-9_])' + re.escape(needle) + r'(?![A-Za-z0-9_])')
@@ -431,9 +438,14 @@ def _git_grep_test_matches(rel_path: str, needles: list[str], repo_root: Path) -
         cmd.extend(['-e', needle])
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f'issue-regroup: warning: git grep failed for {rel_path}: {exc}', file=sys.stderr)
         return []
     if proc.returncode not in (0, 1):
+        print(
+            f'issue-regroup: warning: git grep exited {proc.returncode} for {rel_path}: {proc.stderr.strip()}',
+            file=sys.stderr,
+        )
         return []
     hits: list[str] = []
     for raw in proc.stdout.splitlines():
@@ -598,7 +610,8 @@ def analyze_issues(
                 file_platforms[path] = plat
                 platforms_set.add(plat)
 
-        if re.search(r'^\s*Secops:\s*required\b', body, re.M | re.I):
+        non_fenced_body = '\n'.join(_non_fenced_lines(body))
+        if re.search(r'^\s*Secops:\s*required\b', non_fenced_body, re.M | re.I):
             for path, risk in list(file_risks.items()):
                 if risk == 'standard' and not is_locale_path(path):
                     file_risks[path] = 'money-path'

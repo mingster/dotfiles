@@ -186,18 +186,25 @@ class IssueRegroupTests(unittest.TestCase):
                 'labels': ['ready-for-agent', 'P1'],
                 'body': _make_body(['web/src/lib/checkout.ts']),
             },
-            # 203 (owner-gated) vs 204 (standard)
+            # 203 (owner-gated via root .claude/hooks/*) vs 204 (standard)
             {
                 'number': 203,
-                'title': 'Hook change',
+                'title': 'Root hook change',
                 'labels': ['ready-for-agent', 'P2'],
-                'body': _make_body(['templates/agent-team/.claude/hooks/guard-bash.py']),
+                'body': _make_body(['.claude/hooks/guard-bash.py']),
             },
             {
                 'number': 204,
                 'title': 'Regular script change',
                 'labels': ['ready-for-agent', 'P2'],
                 'body': _make_body(['script/check-appdir.sh']),
+            },
+            # 213 (owner-gated + standard mixed on root .claude/hooks/*) -> must SPLIT, never MERGE with 203
+            {
+                'number': 213,
+                'title': 'Mixed root hook and script change',
+                'labels': ['ready-for-agent', 'P2'],
+                'body': _make_body(['.claude/hooks/guard-bash.py', 'script/check-appdir.sh']),
             },
             # 205 (web) vs 206 (ios)
             {
@@ -267,6 +274,11 @@ class IssueRegroupTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         data = json.loads(proc.stdout)
         self.assertEqual(data['actions']['MERGE'], [], f'unexpected merges: {data["actions"]["MERGE"]}')
+        by_num = {row['number']: row for row in data['issues']}
+        self.assertEqual(by_num[203]['risk_lanes'], ['owner-gated'])
+        splits = {s['issue']: s for s in data['actions']['SPLIT']}
+        self.assertIn(213, splits)
+        self.assertTrue(any('owner-gated' in r for r in splits[213]['reasons']))
 
     def test_split_candidates_mixed_risk_cross_platform_and_oversized(self):
         issues = [
@@ -342,6 +354,10 @@ class IssueRegroupTests(unittest.TestCase):
             'import { CartDrawer } from "../CartDrawer";\n',
         )
         self._write_repo_file(
+            'web/src/components/__tests__/checkout-flow.test.tsx',
+            'import { CartDrawer } from "../CartDrawer";\n',
+        )
+        self._write_repo_file(
             'web/src/ux-invariants/cart-contract.test.ts',
             'import { CartDrawer } from "@/components/CartDrawer";\n',
         )
@@ -361,7 +377,7 @@ class IssueRegroupTests(unittest.TestCase):
                     [
                         'web/src/components/CartDrawer.tsx',
                         'ux-invariants/',
-                        'Matching unit tests',
+                        '`Matching unit tests`',
                     ],
                     tests='Matching unit tests',
                     include_headers=False,
@@ -394,6 +410,7 @@ class IssueRegroupTests(unittest.TestCase):
         self.assertTrue(any('ux-invariants/' in v for v in p401['vague_placeholders']))
         discovered = {item['test_file']: item['method'] for item in p401['missing_tests']}
         self.assertEqual(discovered.get('web/src/components/__tests__/CartDrawer.test.tsx'), 'co-located')
+        self.assertEqual(discovered.get('web/src/components/__tests__/checkout-flow.test.tsx'), 'git-grep')
         self.assertEqual(discovered.get('web/src/ux-invariants/cart-contract.test.ts'), 'git-grep')
         self.assertIn('Cause:', p401['missing_headers'])
         self.assertIn('UX reviewed:', p401['missing_headers'])
