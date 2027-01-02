@@ -1356,7 +1356,15 @@ class TestPipelineSla(unittest.TestCase):
             # A closed issue is not filed again for PRs that were already reported.
             open_issues.clear()
             self.assertEqual(file([*base, private]), (["deduplicated"], []))
-            self.assertEqual(file([*base, self._size_s_pr(53, 40)])[0], ["filed"])
+            # Dropping to PASS while the same PRs are still late must not forget them on a later BREACH.
+            many_on_time = [self._size_s_pr(200 + i, 20) for i in range(12)]
+            self.assertEqual(file([*base, private, *many_on_time]), ([], []))
+            self.assertEqual(file([*base, private]), (["deduplicated"], []))
+            actions, writes = file([*base, self._size_s_pr(53, 40)])
+            self.assertEqual((actions, len(writes)), (["filed"], 1))
+            self.assertIn("#53", " ".join(writes[0]))
+            self.assertNotIn("#51", " ".join(writes[0]))
+            self.assertNotIn("#50", " ".join(writes[0]))
 
     def test_issue_text_hides_the_names_of_other_repos(self):
         text = 'owner/app#1 "owner/app-web" rework|owner/app-web|5 owner/app-web: docs/x owner/app-web-2'

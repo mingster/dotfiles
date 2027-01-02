@@ -1456,7 +1456,10 @@ def file_regressions(
             if slo["status"] == "PASS":
                 streaks[slo_id] = 0
                 if is_review:
-                    state["reviewed_prs"] = []
+                    known = state.get("reviewed_prs")
+                    known = known if isinstance(known, list) else []
+                    late_keys = {f"{b['repo']}#{b['pr']}" for b in slo.get("late_prs") or []}
+                    state["reviewed_prs"] = [key for key in known if key in late_keys]
                 continue
             streak = int(streaks.get(slo_id, 0)) + 1
             streaks[slo_id] = streak
