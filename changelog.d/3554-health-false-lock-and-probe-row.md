@@ -1,0 +1,1 @@
+`script/fleet-health-check.sh` ignores an empty unheld `antigravity-switch.lock` in `probe_repo_hygiene`, `.gitignore` ignores `/arch/bin/.new.tar.gz`, and `probe_stale_secondary_agy_accounts` remembers hosts that answered `"restored": false` in `fleet-health-state.json` so fast and deep runs keep the `agy_probe` P2 row until that host answers `"restored": true` (Refs #3554).

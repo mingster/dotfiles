@@ -521,6 +521,7 @@ import fcntl, os, re, shutil, stat, subprocess, sys, time
 
 STALE_LOCK_S = 30 * 60
 PID_RE = re.compile(r"^\s*(?:pid\s*=\s*)?(\d+)\s*$")
+PERMANENT_FLOCK_NAMES = frozenset({"antigravity-switch.lock"})
 
 now_raw = sys.argv[1]
 try:
@@ -731,6 +732,8 @@ for ldir in raw_lock_dirs:
                     print(f"repo_hygiene {name}: stale lock dir ({age_m}m old)")
             elif stat.S_ISREG(st.st_mode):
                 if is_flock_held(path):
+                    continue
+                if name in PERMANENT_FLOCK_NAMES and st.st_size == 0:
                     continue
                 pid = read_pid_file(path)
                 if pid is not None:
@@ -3647,63 +3650,138 @@ def _fresh_agy_account_keys(state_dir, now_ts, max_age_sec):
     return fresh_keys
 
 
+AGY_PROBE_UNRESTORED_DETAIL = (
+    "the original Antigravity account was not restored after a quota probe; "
+    "Antigravity starts are blocked until it is selected again"
+)
+AGY_PROBE_UNVERIFIED_SKIPS = (
+    "ssh failed", "ssh disabled", "invalid json", "invalid reply",
+    "invalid host name", "switch in progress",
+)
+
+
+def load_agy_probe_unrestored(path):
+    """Read-only load of hosts whose last Antigravity quota probe failed to restore."""
+    if not os.path.isfile(path):
+        return set()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return set()
+    raw = data.get("agy_probe_unrestored") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return set()
+    return {h for h in raw if isinstance(h, str) and h}
+
+
 def probe_stale_secondary_agy_accounts(hosts, max_age_min=60):
     """Non-disruptively refresh saved Antigravity accounts whose cached reading is missing or
     older than max_age_min via an idle remote host (delegating lock/worker/restore guardrails to
     usage-gate.py probe-agy). Never leaks emails or fails fleet-health-check. The host running this
     check is the coordinator, where an account switch ends its session, so it is probed only with
-    FLEET_HEALTH_PROBE_AGY_LOCAL=1."""
+    FLEET_HEALTH_PROBE_AGY_LOCAL=1. Also rechecks any host whose previous probe returned
+    restored=false even when every account reading is fresh, until that host answers restored=true."""
     if TIER not in ("fast", "deep") or ENV.get("FLEET_HEALTH_PROBE_AGY", "1") == "0":
-        return
-    if not AGY_SAVED_ACCOUNTS:
-        return
-    fleet_union = set().union(*AGY_SAVED_ACCOUNTS.values())
-    if len(fleet_union) < 2:
-        return
-    state_dir = ENV.get("USAGE_GATE_STATE") or os.path.expanduser("~/.claude/state/usage-gate")
-    now_ts = now_epoch()
-    fresh_keys = _fresh_agy_account_keys(state_dir, now_ts, float(max_age_min) * 60.0)
-    missing = {k for k in fleet_union if k not in fresh_keys and k.lower() not in fresh_keys}
-    if not missing:
-        return
+        return set(), set(), False
+    prior_unrestored = load_agy_probe_unrestored(STATE_PATH)
     reachable = {h["host"] for h in hosts if h.get("reachable")}
     probe_local = ENV.get("FLEET_HEALTH_PROBE_AGY_LOCAL") == "1"
-    candidates = [
-        h for h in reachable
-        if (probe_local or not is_local(h))
-        and len(AGY_SAVED_ACCOUNTS.get(h, ())) >= 2 and (AGY_SAVED_ACCOUNTS[h] & missing)
-    ]
-    if not candidates:
-        return
-    candidates.sort(key=lambda h: (0 if h.lower() == "miniu" else (2 if is_local(h) else 1), h.lower()))
+
+    def priority(h):
+        return (0 if h.lower() == "miniu" else (2 if is_local(h) else 1), h.lower())
+
+    pending_hosts = sorted(
+        (h for h in prior_unrestored if h in reachable and (probe_local or not is_local(h))),
+        key=priority,
+    )
+
+    fleet_union = set().union(*AGY_SAVED_ACCOUNTS.values()) if AGY_SAVED_ACCOUNTS else set()
+    missing = set()
+    if len(fleet_union) >= 2:
+        state_dir = ENV.get("USAGE_GATE_STATE") or os.path.expanduser("~/.claude/state/usage-gate")
+        now_ts = now_epoch()
+        fresh_keys = _fresh_agy_account_keys(state_dir, now_ts, float(max_age_min) * 60.0)
+        missing = {k for k in fleet_union if k not in fresh_keys and k.lower() not in fresh_keys}
+
+    stale_candidates = sorted(
+        (
+            h for h in reachable
+            if h not in prior_unrestored
+            and (probe_local or not is_local(h))
+            and len(AGY_SAVED_ACCOUNTS.get(h, ())) >= 2
+            and (AGY_SAVED_ACCOUNTS[h] & missing)
+        ),
+        key=priority,
+    ) if missing else []
+
+    if not pending_hosts and not stale_candidates:
+        return set(), set(), False
+
     gate = ENV.get("FLEET_HEALTH_USAGE_GATE") or os.path.join(HERE, "usage-gate.py")
-    for h in candidates:
-        if not missing:
-            break
+    by_host = {r["host"]: r for r in hosts}
+    mark_unrestored, clear_unrestored = set(), set()
+    stop_stale_probes = False
+
+    def run_probe(host):
         args = ["probe-agy", "--max-age-min", str(max_age_min), "--json"]
-        if not is_local(h):
-            args += ["--host", h]
+        if not is_local(host):
+            args += ["--host", host]
         out, rc = run_helper(gate, args, 25)
         try:
             reply = json.loads(out or "")
         except ValueError:
-            continue
-        if isinstance(reply, dict) and reply.get("restored") is False:
-            # Stop here: a shared account error would block the next host too.
-            row = next(r for r in hosts if r["host"] == h)
-            row["checks"].append({
-                "name": "agy_probe", "level": "P2",
-                "detail": "the original Antigravity account was not restored after a quota probe; "
-                          "Antigravity starts are blocked until it is selected again",
-            })
-            break
-        if rc != 0:
-            continue
-        for item in (reply.get("probed") if isinstance(reply, dict) else None) or []:
+            return None, rc
+        return (reply if isinstance(reply, dict) else None), rc
+
+    def record_ok(reply, rc):
+        if rc != 0 or not isinstance(reply, dict):
+            return
+        for item in reply.get("probed") or []:
             if isinstance(item, dict) and item.get("status") == "ok" and isinstance(item.get("account_key"), str):
                 akey = item["account_key"].strip()
                 missing.discard(akey)
                 missing.discard(akey.lower())
+
+    for h in pending_hosts:
+        reply, rc = run_probe(h)
+        skipped = str((reply or {}).get("skipped") or "").lower()
+        verified_restored = (
+            rc == 0
+            and isinstance(reply, dict)
+            and reply.get("restored") is True
+            and not any(skipped.startswith(p) for p in AGY_PROBE_UNVERIFIED_SKIPS)
+        )
+        if verified_restored:
+            clear_unrestored.add(h)
+            record_ok(reply, rc)
+        else:
+            mark_unrestored.add(h)
+            by_host[h]["checks"].append({
+                "name": "agy_probe", "level": "P2",
+                "detail": AGY_PROBE_UNRESTORED_DETAIL,
+            })
+            stop_stale_probes = True
+
+    if not stop_stale_probes:
+        for h in stale_candidates:
+            if not missing:
+                break
+            reply, rc = run_probe(h)
+            if not isinstance(reply, dict):
+                continue
+            if reply.get("restored") is False:
+                # Stop here: a shared account error would block the next host too.
+                mark_unrestored.add(h)
+                by_host[h]["checks"].append({
+                    "name": "agy_probe", "level": "P2",
+                    "detail": AGY_PROBE_UNRESTORED_DETAIL,
+                })
+                break
+            record_ok(reply, rc)
+
+    state_changed = bool((mark_unrestored - prior_unrestored) or (clear_unrestored & prior_unrestored))
+    return mark_unrestored, clear_unrestored, state_changed
 
 with ThreadPoolExecutor(max_workers=len(HOSTS)) as pool:
     hosts = list(pool.map(check_all, HOSTS))
@@ -3730,7 +3808,7 @@ with ThreadPoolExecutor(max_workers=len(HOSTS)) as pool:
         escalate_dirty_main_after_repair(hosts, heals)
 
 warn_missing_saved_agy_accounts(hosts)
-probe_stale_secondary_agy_accounts(hosts)
+agy_mark_unrestored, agy_clear_unrestored, agy_unrestored_changed = probe_stale_secondary_agy_accounts(hosts)
 
 cur_ts = now_epoch()
 cur_iso = ha.now_iso(cur_ts)
@@ -3741,13 +3819,23 @@ recoveries_sent = 0
 remote_cleared_by_host = {}
 evaluated_checks = {h["host"]: {c["name"] for c in h["checks"]} for h in hosts}
 active_heal_fps = set()
-need_state = AUTO_HEAL or DO_ALERT or TIER == "fast"
+need_state = AUTO_HEAL or DO_ALERT or TIER == "fast" or agy_unrestored_changed
 if need_state:
     try:
         with ha.state_lock(STATE_PATH):
             state = ha.load_state(STATE_PATH, label="fleet-health-check")
             heal_attempts = state.setdefault("heal_attempts", {})
             state_dirty = False
+            if agy_mark_unrestored or agy_clear_unrestored:
+                raw_unrestored = state.get("agy_probe_unrestored")
+                cur_unrestored = {h for h in raw_unrestored if isinstance(h, str) and h} if isinstance(raw_unrestored, list) else set()
+                new_unrestored = (cur_unrestored | agy_mark_unrestored) - agy_clear_unrestored
+                if new_unrestored != cur_unrestored:
+                    if new_unrestored:
+                        state["agy_probe_unrestored"] = sorted(new_unrestored)
+                    else:
+                        state.pop("agy_probe_unrestored", None)
+                    state_dirty = True
             if TIER == "deep":
                 prior_history = valid_history(state.get("history"), cur_ts)
                 state["history"] = (prior_history + [build_history_snapshot(hosts, heals, cur_ts, cur_iso)])[-HISTORY_MAX_ENTRIES:]
