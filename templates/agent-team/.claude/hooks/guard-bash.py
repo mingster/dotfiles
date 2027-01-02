@@ -520,10 +520,439 @@ def load_guard_config(start_dir):
 
 
 KEYWORD_BREAK = re.compile(r"(?:do|then|else|elif|!|time(?:[ \t]+-p)?)(?=[\s;&|(){]|\Z)")
+_COMMENT_BEFORE = " \t\n;&|()<>"
+_CMD_START_WORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "time"}
+_SCAN_HEREDOC_OP = re.compile(r"<<(-?)[ \t]*")
+_SCAN_WORD = re.compile(r"[A-Za-z0-9_./-]+")
+GH_PLACEHOLDER = re.compile(r"\{(?:owner|repo|branch)\}")  # `gh api` fills these in; they are not shell groups
 
 
-def join_continuations(command):
-    """Drop a backslash newline outside single quotes, as bash does before it parses."""
+class _ShellFrame:
+    __slots__ = ("kind", "quote", "comment", "paren_depth", "brace_depth",
+                 "case_stack", "case_pat_started", "case_pat_paren", "cmd_start", "pending_heredocs")
+
+    def __init__(self, kind):
+        self.kind = kind
+        self.quote = ""
+        self.comment = False
+        self.paren_depth = 0
+        self.brace_depth = 0
+        self.case_stack = []
+        self.case_pat_started = False
+        self.case_pat_paren = 0
+        self.cmd_start = True
+        self.pending_heredocs = []
+
+
+def _read_heredoc_delim(text, j):
+    delim, q = "", ""
+    while j < len(text):
+        c = text[j]
+        if q:
+            if c == q:
+                q = ""
+            else:
+                delim += c
+        elif c in "'\"":
+            q = c
+        elif c == "\\" and j + 1 < len(text):
+            j += 1
+            delim += text[j]
+        elif c in " \t\n;&|<>()":
+            break
+        else:
+            delim += c
+        j += 1
+    return (delim if delim and not q else None), j
+
+
+def _consume_nested_heredocs(command, i, pending, emit):
+    n = len(command)
+    ambiguous = False
+    unclosed = False
+    for strip_tabs, delim in pending:
+        while True:
+            if i >= n:
+                unclosed = True
+                break
+            nl = command.find("\n", i)
+            end = nl + 1 if nl >= 0 else n
+            raw = command[i:end]
+            body = raw.rstrip("\r\n")
+            check = body.lstrip("\t") if strip_tabs else body
+            emit("heredoc", raw, i, False)
+            i = end
+            if check == delim:
+                break
+            if ")" in body:
+                ambiguous = True
+            if nl < 0:
+                unclosed = True
+                break
+    pending.clear()
+    return i, ambiguous, unclosed
+
+
+def _scan_shell_structure(command, emit, *, split_top=False):
+    """Walk `command` tracking quotes, `#` comments, `$(...)`/`<(...)`/`>(...)`, `${...}`, backticks,
+    nested `case` patterns, and nested heredoc bodies. Returns (clean, ambiguous)."""
+    stack = [_ShellFrame("top")]
+    i, n = 0, len(command)
+    prev_ch = "\n"
+    buf_has_nonspace = False
+    ambiguous = False
+    unclosed = False
+
+    def put(kind, chunk, orig_i, at_top):
+        nonlocal prev_ch, buf_has_nonspace
+        emit(kind, chunk, orig_i, at_top)
+        if kind == "break":
+            prev_ch = chunk[-1] if chunk else "\n"
+            buf_has_nonspace = False
+        elif chunk:
+            prev_ch = chunk[-1]
+            if at_top and chunk.strip():
+                buf_has_nonspace = True
+
+    while i < n:
+        frame = stack[-1]
+        at_top = len(stack) == 1
+        c = command[i]
+
+        if frame.comment:
+            if c == "\n":
+                frame.comment = False
+                frame.cmd_start = True
+                if at_top and split_top:
+                    put("break", "\n", i, True)
+                else:
+                    put("text", "\n", i, at_top)
+                i += 1
+                if frame.kind == "$(" and frame.pending_heredocs:
+                    i, amb, unc = _consume_nested_heredocs(command, i, frame.pending_heredocs, put)
+                    ambiguous = ambiguous or amb
+                    unclosed = unclosed or unc
+                    frame.cmd_start = True
+                continue
+            if frame.kind == "`" and c == "`":
+                frame.comment = False
+                stack.pop()
+                put("text", "`", i, False)
+                i += 1
+                continue
+            put("comment", c, i, at_top)
+            i += 1
+            continue
+
+        if frame.kind == "`":
+            if c == "\\" and i + 1 < n:
+                if command[i + 1] == "\n":
+                    i += 2
+                else:
+                    put("text", command[i:i + 2], i, False)
+                    i += 2
+                continue
+            if c == "`":
+                stack.pop()
+                put("text", "`", i, False)
+                i += 1
+                continue
+
+        if frame.quote == "'":
+            put("text", c, i, at_top)
+            if c == "'":
+                frame.quote = ""
+            i += 1
+            continue
+
+        if frame.quote == "$'":
+            if c == "\\" and i + 1 < n:
+                put("text", command[i:i + 2], i, at_top)
+                i += 2
+                continue
+            put("text", c, i, at_top)
+            if c == "'":
+                frame.quote = ""
+            i += 1
+            continue
+
+        if c == "\\" and i + 1 < n and command[i + 1] == "\n":
+            i += 2
+            continue
+
+        if frame.quote == '"':
+            if c == "\\" and i + 1 < n:
+                put("text", command[i:i + 2], i, at_top)
+                i += 2
+                continue
+            if command.startswith("$(", i):
+                stack.append(_ShellFrame("$("))
+                put("text", "$(", i, at_top)
+                i += 2
+                continue
+            if command.startswith("${", i):
+                stack.append(_ShellFrame("${"))
+                put("text", "${", i, at_top)
+                i += 2
+                continue
+            if c == "`":
+                stack.append(_ShellFrame("`"))
+                put("text", "`", i, at_top)
+                i += 1
+                continue
+            if c == '"':
+                frame.quote = ""
+            put("text", c, i, at_top)
+            i += 1
+            continue
+
+        if frame.kind == "${":
+            if c == "\\" and i + 1 < n:
+                put("text", command[i:i + 2], i, False)
+                i += 2
+                continue
+            if command.startswith("$'", i):
+                frame.quote = "$'"
+                put("text", "$'", i, False)
+                i += 2
+                continue
+            if c in "'\"":
+                frame.quote = c
+                put("text", c, i, False)
+                i += 1
+                continue
+            if command.startswith("$(", i):
+                stack.append(_ShellFrame("$("))
+                put("text", "$(", i, False)
+                i += 2
+                continue
+            if command.startswith("${", i):
+                stack.append(_ShellFrame("${"))
+                put("text", "${", i, False)
+                i += 2
+                continue
+            if c == "`":
+                stack.append(_ShellFrame("`"))
+                put("text", "`", i, False)
+                i += 1
+                continue
+            if c == "{":
+                frame.brace_depth += 1
+            elif c == "}":
+                if frame.brace_depth > 0:
+                    frame.brace_depth -= 1
+                else:
+                    stack.pop()
+            put("text", c, i, False)
+            i += 1
+            continue
+
+        if at_top and split_top and not buf_has_nonspace and not c.isspace():
+            keyword = KEYWORD_BREAK.match(command, i)
+            if keyword:
+                put("break", "", i, True)
+                i = keyword.end()
+                continue
+
+        in_case_pat = frame.kind == "$(" and bool(frame.case_stack) and frame.case_stack[-1] == "pattern"
+        if c == "\\" and i + 1 < n:
+            frame.cmd_start = False
+            if in_case_pat:
+                frame.case_pat_started = True
+            put("text", command[i:i + 2], i, at_top)
+            i += 2
+            continue
+        if command.startswith("$'", i):
+            frame.quote = "$'"
+            frame.cmd_start = False
+            if in_case_pat:
+                frame.case_pat_started = True
+            put("text", "$'", i, at_top)
+            i += 2
+            continue
+        if command.startswith('$"', i):
+            frame.quote = '"'
+            frame.cmd_start = False
+            if in_case_pat:
+                frame.case_pat_started = True
+            put("text", '$"', i, at_top)
+            i += 2
+            continue
+        if c in "'\"":
+            frame.quote = c
+            frame.cmd_start = False
+            if in_case_pat:
+                frame.case_pat_started = True
+            put("text", c, i, at_top)
+            i += 1
+            continue
+        if c == "#" and prev_ch in _COMMENT_BEFORE:
+            frame.comment = True
+            put("comment", "#", i, at_top)
+            i += 1
+            continue
+        if command.startswith(("$(", "<(", ">("), i):
+            frame.cmd_start = False
+            stack.append(_ShellFrame("$("))
+            put("text", command[i:i + 2], i, at_top)
+            i += 2
+            continue
+        if command.startswith("${", i):
+            frame.cmd_start = False
+            stack.append(_ShellFrame("${"))
+            put("text", "${", i, at_top)
+            i += 2
+            continue
+        if c == "`":
+            frame.cmd_start = False
+            stack.append(_ShellFrame("`"))
+            put("text", "`", i, at_top)
+            i += 1
+            continue
+
+        if frame.kind == "$(" and command.startswith(("<<<", "<<="), i):
+            frame.cmd_start = False
+            put("text", command[i:i + 3], i, False)
+            i += 3
+            continue
+        if frame.kind == "$(" and command.startswith("<<", i):
+            op = _SCAN_HEREDOC_OP.match(command, i)
+            delim, end_j = _read_heredoc_delim(command, op.end())
+            if delim is not None:
+                frame.pending_heredocs.append((bool(op.group(1)), delim))
+                put("text", command[i:end_j], i, False)
+                i = end_j
+                continue
+            unclosed = True
+
+        if frame.kind == "$(" and frame.case_stack and frame.case_stack[-1] == "pattern":
+            if c in " \t\n":
+                put("text", c, i, False)
+                i += 1
+                if c == "\n" and frame.pending_heredocs:
+                    i, amb, unc = _consume_nested_heredocs(command, i, frame.pending_heredocs, put)
+                    ambiguous = ambiguous or amb
+                    unclosed = unclosed or unc
+                continue
+            if not frame.case_pat_started and command.startswith("esac", i) and (
+                i + 4 == n or command[i + 4] in _COMMENT_BEFORE
+            ):
+                frame.case_stack.pop()
+                frame.case_pat_paren = 0
+                frame.cmd_start = False
+                put("text", "esac", i, False)
+                i += 4
+                continue
+            if c == "(":
+                if frame.case_pat_started:
+                    frame.case_pat_paren += 1
+                else:
+                    frame.case_pat_started = True
+                put("text", c, i, False)
+                i += 1
+                continue
+            if c == ")":
+                if frame.case_pat_paren > 0:
+                    frame.case_pat_paren -= 1
+                else:
+                    frame.case_pat_started = False
+                    frame.case_stack[-1] = "body"
+                    frame.cmd_start = True
+                put("text", c, i, False)
+                i += 1
+                continue
+            frame.case_pat_started = True
+            put("text", c, i, False)
+            i += 1
+            continue
+
+        if frame.kind == "$(" and frame.case_stack and frame.case_stack[-1] == "body":
+            if command.startswith((";;&", ";;", ";&"), i):
+                tok = command[i:i + 3] if command.startswith(";;&", i) else command[i:i + 2]
+                frame.case_stack[-1] = "pattern"
+                frame.case_pat_started = False
+                frame.case_pat_paren = 0
+                frame.cmd_start = True
+                put("text", tok, i, False)
+                i += len(tok)
+                continue
+
+        if frame.kind == "$(" and (c == "!" or (c.isascii() and (c.isalnum() or c == "_"))) and prev_ch in " \t\n;&|(){}<>":
+            word = "!" if c == "!" else _SCAN_WORD.match(command, i).group(0)
+            end = i + len(word)
+            bare = end == n or command[end] in _COMMENT_BEFORE
+            if bare:
+                if word == "case" and frame.cmd_start:
+                    frame.case_stack.append("word")
+                    frame.cmd_start = False
+                elif word == "in" and frame.case_stack and frame.case_stack[-1] == "word":
+                    frame.case_stack[-1] = "pattern"
+                    frame.case_pat_started = False
+                    frame.case_pat_paren = 0
+                    frame.cmd_start = True
+                elif word == "esac" and frame.case_stack and frame.cmd_start:
+                    frame.case_stack.pop()
+                    frame.cmd_start = False
+                elif frame.cmd_start and word in _CMD_START_WORDS:
+                    frame.cmd_start = True
+                else:
+                    frame.cmd_start = False
+            else:
+                frame.cmd_start = False
+            put("text", word, i, False)
+            i = end
+            continue
+
+        if frame.kind == "$(":
+            if c == "(":
+                frame.paren_depth += 1
+                frame.cmd_start = True
+            elif c == ")":
+                if frame.paren_depth > 0:
+                    frame.paren_depth -= 1
+                    frame.cmd_start = False
+                else:
+                    if frame.pending_heredocs or frame.case_stack:
+                        unclosed = True
+                    stack.pop()
+            elif c in ";|&\n":
+                frame.cmd_start = True
+                put("text", c, i, False)
+                i += 1
+                if c == "\n" and frame.pending_heredocs:
+                    i, amb, unc = _consume_nested_heredocs(command, i, frame.pending_heredocs, put)
+                    ambiguous = ambiguous or amb
+                    unclosed = unclosed or unc
+                    frame.cmd_start = True
+                continue
+            elif c in "{}":
+                frame.cmd_start = c == "{"
+            elif c not in " \t":
+                frame.cmd_start = False
+            put("text", c, i, False)
+            i += 1
+            continue
+
+        if at_top and split_top:
+            if c == "{" and GH_PLACEHOLDER.match(command, i):
+                end = command.index("}", i)
+                put("text", command[i:end + 1], i, True)
+                i = end + 1
+                continue
+            if c in ";|&\n" or (c in "({" and not buf_has_nonspace) or c in ")}":
+                put("break", c, i, True)
+                i += 1
+                continue
+
+        put("text", c, i, at_top)
+        i += 1
+
+    clean = (len(stack) == 1 and not stack[0].quote and not stack[0].case_stack
+             and not stack[0].pending_heredocs and not unclosed)
+    return clean, ambiguous
+
+
+def _flat_join_continuations(command):
     out, quote, i = [], None, 0
     while i < len(command):
         c = command[i]
@@ -542,13 +971,9 @@ def join_continuations(command):
     return "".join(out)
 
 
-GH_PLACEHOLDER = re.compile(r"\{(?:owner|repo|branch)\}")  # `gh api` fills these in; they are not shell groups
-
-
-def segments(command):
-    """Split a command line on control operators, keeping quoted text intact. A keyword that starts a command
-    (do, then, else, elif, !, time [-p]) is a break too, so a command after it is judged as its own segment (#1810)."""
-    command = join_continuations(command)
+def _flat_segments(command):
+    """Fail-closed flat splitter used when the structured scan ends unclosed or hits an ambiguous nested heredoc."""
+    command = _flat_join_continuations(command)
     out, buf, quote, i = [], [], None, 0
     while i < len(command):
         c = command[i]
@@ -589,23 +1014,49 @@ def segments(command):
     return [s.strip() for s in out if s.strip()]
 
 
+def join_continuations(command):
+    """Drop a backslash newline outside single quotes, ANSI-C quotes, `#` comments, and nested heredocs."""
+    out = []
+    _scan_shell_structure(command, lambda _k, chunk, _i, _top: out.append(chunk))
+    return "".join(out)
+
+
+def segments(command):
+    """Split a command line on control operators, keeping quoted text and `#` comments to end-of-line intact.
+    A keyword that starts a command (do, then, else, elif, !, time [-p]) is a break too (#1810).
+    If structured scanning ends unclosed or hits an ambiguous nested heredoc, merge with the flat split to fail closed."""
+    joined = join_continuations(command)
+    out, buf = [], []
+
+    def on_event(kind, chunk, _orig_i, _at_top):
+        if kind == "break":
+            out.append("".join(buf))
+            buf.clear()
+        else:
+            buf.append(chunk)
+
+    clean, ambiguous = _scan_shell_structure(joined, on_event, split_top=True)
+    out.append("".join(buf))
+    result = [s.strip() for s in out if s.strip()]
+    if not clean or ambiguous:
+        seen = set(result)
+        for seg in _flat_segments(command):
+            if seg not in seen:
+                result.append(seg)
+                seen.add(seg)
+    return result
+
+
 def strip_comment(segment):
-    quote, i = None, 0
-    while i < len(segment):
-        c = segment[i]
-        if quote:
-            if c == "\\" and quote == '"':
-                i += 1
-            elif c == quote:
-                quote = None
-        elif c in "'\"":
-            quote = c
-        elif c == "\\":
-            i += 1
-        elif c == "#" and (i == 0 or segment[i - 1] in " \t\n;&|()<>"):
-            return segment[:i]
-        i += 1
-    return segment
+    cut = None
+
+    def on_event(kind, _chunk, orig_i, at_top):
+        nonlocal cut
+        if cut is None and kind == "comment" and at_top:
+            cut = orig_i
+
+    _scan_shell_structure(segment, on_event)
+    return segment if cut is None else segment[:cut]
 
 
 def words(segment):
@@ -3284,16 +3735,22 @@ def check_risky(segment, base, args, depth, segment_cwd=None):
                          f"Production moves only with git push or the promote script after the owner runs `{APPROVE} promote <sha>`.")
 
     # An admin merge bypasses branch protection: only inside the owner's `merge` window.
-    if base == "gh" and any(args[i:i + 2] == ["pr", "merge"] for i in range(len(args))):
-        if any(a.startswith("--admin") for a in args):
-            ok, why = approval_for({"merge"})
-            if not ok:
-                owner_go("An admin merge (gh pr merge --admin)", f"{APPROVE} merge [<hours>]", why)
-        else:
-            deny(
-                "Direct `gh pr merge` outside `ship.sh` is refused (R4). "
-                "Merge only through `~/dotfiles/script/ship.sh <pr>` once checks and review/verdict pass."
+    if base == "gh":
+        pr_sub, pr_rest = _gh_subcommand(args, "pr")
+        if pr_sub == "merge":
+            is_admin = any(
+                a == "--admin" or (a.startswith("--admin=") and a.split("=", 1)[1].lower() not in ("0", "false"))
+                for a in pr_rest
             )
+            if is_admin:
+                ok, why = approval_for({"merge"})
+                if not ok:
+                    owner_go("An admin merge (gh pr merge --admin)", f"{APPROVE} merge [<hours>]", why)
+            else:
+                deny(
+                    "Direct `gh pr merge` outside `ship.sh` is refused (R4). "
+                    "Merge only through `~/dotfiles/script/ship.sh <pr>` once checks and review/verdict pass."
+                )
 
     check_hidden_hosts(segment, base, args)
     if base == "ssh":
@@ -4273,8 +4730,8 @@ GH_ISSUE_EDIT_VALUE_FLAGS = {
 GH_ISSUE_URL_RE = re.compile(r"https?://[^/\s]+/[^/\s]+/[^/\s]+/issues/(\d+)/?(?:[?#]\S*)?")
 
 
-def _gh_issue_subcommand(args):
-    """Parse `gh [-R repo] issue [-R repo] <subcmd> ...`, returning (subcmd, rest)."""
+def _gh_subcommand(args, group):
+    """Parse `gh [-R repo] <group> [-R repo] <subcmd> ...`, returning (subcmd, rest)."""
     def skip_repo_and_redirects(idx):
         while idx < len(args):
             a = args[idx]
@@ -4289,12 +4746,17 @@ def _gh_issue_subcommand(args):
         return idx
 
     i = skip_repo_and_redirects(0)
-    if i >= len(args) or args[i] != "issue":
+    if i >= len(args) or args[i] != group:
         return None, []
     i = skip_repo_and_redirects(i + 1)
     if i >= len(args):
         return None, []
     return args[i], args[i + 1:]
+
+
+def _gh_issue_subcommand(args):
+    """Parse `gh [-R repo] issue [-R repo] <subcmd> ...`, returning (subcmd, rest)."""
+    return _gh_subcommand(args, "issue")
 
 
 def _gh_issue_edit_operands(rest):
@@ -4582,16 +5044,34 @@ def check_no_prose_bash(segment, base, args, cwd=None):
                 "List entry names with `pass ls` instead."
             )
     if base == "security" and args:
-        sub = next((a for a in args if not a.startswith("-")), "")
+        idx = 0
+        while idx < len(args) and args[idx].startswith("-") and args[idx] != "--":
+            if args[idx] in ("-l", "-p") and idx + 1 < len(args):
+                idx += 2
+            else:
+                idx += 1
+        sub = args[idx] if idx < len(args) else ""
+        sub_args = args[idx + 1:] if idx < len(args) else []
+        opts = sub_args[:sub_args.index("--")] if "--" in sub_args else sub_args
         if re.fullmatch(r"find-[a-z-]+-password", sub):
             has_secret_flag = any(
                 a in ("-w", "-g") or (a.startswith("-") and not a.startswith("--") and any(ch in a[1:] for ch in "wg"))
-                for a in args
+                for a in opts
             )
             if has_secret_flag:
                 deny(
                     f"`security {sub} -w/-g` prints raw Keychain secret values and is refused (R7). "
                     f"Omit `-w` and `-g` (`security {sub} -s <service>`) or use `security dump-keychain` to inspect item names only."
+                )
+        elif sub == "dump-keychain":
+            has_decrypt_flag = any(
+                a.startswith("-") and not a.startswith("--") and "d" in a[1:]
+                for a in opts
+            )
+            if has_decrypt_flag:
+                deny(
+                    "`security dump-keychain -d` dumps decrypted Keychain secret data and is refused (R7). "
+                    "Use `security dump-keychain` without `-d` to inspect item labels and accounts only."
                 )
 
     # R8: gh issue close as completed without merged PR; gh issue edit --remove-label status:進行中 with live worker

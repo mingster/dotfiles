@@ -8,7 +8,7 @@
 
 ## Pre-escalation fleet search checklist
 
-Before escalating missing host config, SMTP, token, or env var, search all six stores without printing values (Zero-Env Disclosure): (1) active fleet hosts over `ssh`, (2) `~/.config/`, (3) `/opt/secrets-gate/` names only, (4) `pass ls` (never `pass show`), (5) macOS Keychain labels/accounts (`security dump-keychain`, never `-w`), (6) sibling configs/LaunchAgents/unit files/`python3 "$HOME/.claude/bin/env-peek.py"`.
+Before escalating missing host config, SMTP, token, or env var, search all six stores without printing values (Zero-Env Disclosure): (1) active fleet hosts over `ssh`, (2) `~/.config/`, (3) `/opt/secrets-gate/` names only, (4) `pass ls` (never `pass show`), (5) macOS Keychain labels/accounts (`security dump-keychain`, never `-d`), (6) sibling configs/LaunchAgents/unit files/`python3 "$HOME/.claude/bin/env-peek.py"`.
 
 If found anywhere, wire directly (`chmod 600`, no printed values), restart, and verify end to end. Escalate only interactive browser OAuth, `sudo`, or a brand-new external credential, with this verified line:
 
