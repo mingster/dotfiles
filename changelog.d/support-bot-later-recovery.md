@@ -1,0 +1,1 @@
+support-bot-health: when a missing bot terminal returns on a later run with a healthy LaunchAgent and no newer error, `reconcile_no_sender_terminal` now clears a `pass failed` match on the same line as `no_sender_terminal` instead of leaving it P1 until `--ack-log`. Other `pass failed` causes and unrelated errors such as `401` still stay P1 (#3605).

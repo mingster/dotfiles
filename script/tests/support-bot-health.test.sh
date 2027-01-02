@@ -1827,4 +1827,108 @@ assert lo.get("offset", 0) == 0, lo
 PY
 no_leak 3555-pass-failed-streak
 
+# --- Issue #3605: later terminal recovery clears same-line pass failed alongside no_sender_terminal.
+later_recovery_setup() {
+  local log_content=$1
+  reset_fake
+  rm -f "$tmp/state/state.json"
+  printf '100 0 com.example.project-a.relay\n' > "$FAKE_STATE/launchctl.list"
+  printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.project-a.relay"
+  printf '%s' "$log_content" > "$FAKE_STATE/logs/later-rec.log"
+  touch_epoch "$FAKE_STATE/logs/later-rec.log" "$SUPPORT_BOT_HEALTH_NOW"
+  cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "launchagents": [
+    {"label": "com.example.project-a.relay", "require_running": true}
+  ],
+  "logs": [
+    {"name": "later-rec", "path": "$FAKE_STATE/logs/later-rec.log", "max_age_seconds": 900, "tail_lines": 50, "sender_terminal": "project-a-sender", "launchagent": "com.example.project-a.relay"}
+  ],
+  "terminals": [
+    {"name": "project-a-sender", "worktree": "path:/tmp/example", "launchagent": "com.example.project-a.relay"}
+  ]
+}
+EOF
+}
+
+# 1. Terminal absent -> comes back with healthy LaunchAgent and no newer error: same-line pass failed clears too.
+later_recovery_setup $'pass failed: no_sender_terminal\n'
+run_check --alert --json
+[ "$rc" = 1 ] || fail "3605-same-line: run 1 (terminal absent) should exit 1 (got $rc)"
+python3 - "$tmp/stdout" "$tmp/state/state.json" <<'PY' || fail "3605-same-line: run 1 expected both faults and was_absent"
+import json, sys
+codes = {f["code"] for f in json.load(open(sys.argv[1]))["faults"]}
+assert {"no_sender_terminal", "pass failed", "terminal_missing"} <= codes, codes
+ts = json.load(open(sys.argv[2]))["log_terminal_state"]["later-rec"]
+assert ts["was_absent"] is True, ts
+PY
+echo '{"ok":true,"result":{"terminals":[{"handle":"term_restored","title":"project-a-sender","connected":true}],"truncated":false}}' > "$FAKE_STATE/orca.terminals.json"
+run_check --alert --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3605-same-line: later recovery should clear same-line pass failed and exit 0 (got $rc)"; }
+python3 - "$tmp/stdout" "$tmp/state/state.json" "$FAKE_STATE/logs/later-rec.log" <<'PY' || fail "3605-same-line: expected healthy status and log-wide offset"
+import json, os, sys
+d = json.load(open(sys.argv[1]))
+assert d["status"] == "healthy" and d["faults"] == [], d
+assert any(c["kind"] == "log" and c["target"] == "later-rec" and c["level"] == "ok" for c in d["checks"]), d["checks"]
+st = os.stat(sys.argv[3])
+lo = json.load(open(sys.argv[2]))["log_offsets"]["later-rec"]
+assert lo["offset"] == st.st_size and lo["inode"] == st.st_ino and lo["reason"] == "terminal_recovered", lo
+assert "patterns" not in lo, lo
+PY
+run_check --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3605-same-line: next run should stay healthy (got $rc)"; }
+
+# 2. Negative path: a new error line after the recovery raises P1 again.
+printf 'pass failed: upstream timeout\n' >> "$FAKE_STATE/logs/later-rec.log"
+touch_epoch "$FAKE_STATE/logs/later-rec.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3605-new-error: new error after recovery must exit 1 (got $rc)"; }
+python3 - "$tmp/stdout" <<'PY' || fail "3605-new-error: expected P1 pass failed"
+import json, sys
+assert [(f["level"], f["code"]) for f in json.load(open(sys.argv[1]))["faults"]] == [("P1", "pass failed")]
+PY
+
+# 3. Negative path: a pass failed line with another cause stays P1.
+later_recovery_setup $'pass failed: no_sender_terminal\npass failed: upstream timeout\n'
+run_check --alert --json
+[ "$rc" = 1 ] || fail "3605-other-cause: run 1 should exit 1 (got $rc)"
+echo '{"ok":true,"result":{"terminals":[{"handle":"term_restored","title":"project-a-sender","connected":true}],"truncated":false}}' > "$FAKE_STATE/orca.terminals.json"
+run_check --alert --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3605-other-cause: other pass failed must keep exit 1 (got $rc)"; }
+python3 - "$tmp/stdout" "$tmp/state/state.json" <<'PY' || fail "3605-other-cause: expected pass failed P1 and only no_sender_terminal cleared"
+import json, sys
+codes = {f["code"] for f in json.load(open(sys.argv[1]))["faults"]}
+assert codes == {"pass failed"}, codes
+lo = json.load(open(sys.argv[2]))["log_offsets"]["later-rec"]
+assert lo["offset"] == 0 and sorted(lo["patterns"]) == ["no_sender_terminal"], lo
+PY
+run_check --json
+[ "$rc" = 1 ] || fail "3605-other-cause: next run must keep pass failed P1"
+grep -Fq '"code": "pass failed"' "$tmp/stdout" || fail "3605-other-cause: missing pass failed on next run"
+
+# 4. Negative path: a 401 in the same log stays P1, and only no_sender_terminal is cleared.
+later_recovery_setup $'pass failed: no_sender_terminal\nupstream returned error: 401\n'
+run_check --alert --json
+[ "$rc" = 1 ] || fail "3605-401: run 1 should exit 1 (got $rc)"
+echo '{"ok":true,"result":{"terminals":[{"handle":"term_restored","title":"project-a-sender","connected":true}],"truncated":false}}' > "$FAKE_STATE/orca.terminals.json"
+run_check --alert --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3605-401: co-occurring 401 must keep exit 1 (got $rc)"; }
+python3 - "$tmp/stdout" "$tmp/state/state.json" <<'PY' || fail "3605-401: expected 401 P1 and only no_sender_terminal cleared"
+import json, sys
+codes = {f["code"] for f in json.load(open(sys.argv[1]))["faults"]}
+assert "no_sender_terminal" not in codes, codes
+assert {"returned error: 401", "pass failed"} == codes, codes
+lo = json.load(open(sys.argv[2]))["log_offsets"]["later-rec"]
+assert lo["offset"] == 0 and sorted(lo["patterns"]) == ["no_sender_terminal"], lo
+PY
+run_check --json
+[ "$rc" = 1 ] || fail "3605-401: next run must keep 401 P1"
+python3 - "$tmp/stdout" <<'PY' || fail "3605-401: next run expected 401 and pass failed without no_sender_terminal"
+import json, sys
+codes = {f["code"] for f in json.load(open(sys.argv[1]))["faults"]}
+assert "no_sender_terminal" not in codes and "returned error: 401" in codes, codes
+PY
+no_leak 3605-later-recovery
+
 echo "PASS: support-bot-health"
