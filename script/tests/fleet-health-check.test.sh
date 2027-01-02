@@ -2782,6 +2782,70 @@ assert by["disk_keep"]["disk"]["level"] == "P1" and "under 60 GB" in by["disk_ke
 assert by["disk_both_bad"]["disk"]["level"] == "P0" and "under 50 GB" in by["disk_both_bad"]["disk"]["detail"], by["disk_both_bad"]["disk"]
 PY
 
+# --- Issue #3642: fresh telemetry with claude.installed=false reports not installed (P1), not logged out.
+write_p3642_tel() { # <host> <age_sec> <claude_json>
+  local dir="$FAKE_HOSTS/$1/.local/state/agent-team"
+  mkdir -p "$dir"
+  python3 - "$dir/host-telemetry.json" "$2" "$3" <<'PY'
+import json, sys, time
+from datetime import datetime, timezone
+path, age, claude_raw = sys.argv[1:4]
+ts = int(time.time() - int(age))
+iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+json.dump({
+    "schema": 1,
+    "generated_at": iso,
+    "generated_at_epoch": ts,
+    "agy": {"installed": True, "signed_in": True, "pools": {}, "usage_ok": True},
+    "claude": json.loads(claude_raw),
+    "orca": {"alive": True, "version": "1.0.0", "checked_at": iso},
+}, open(path, "w"))
+PY
+}
+for h in c3642_miss c3642_out c3642_legacy_out c3642_null_out c3642_legacy_in c3642_stale_miss; do healthy "$h"; done
+write_p3642_tel c3642_miss 60 '{"installed":false,"logged_in":false,"auth_method":null,"expires_at":null}'
+write_p3642_tel c3642_out 60 '{"installed":true,"logged_in":false,"auth_method":"claude.ai","expires_at":null}'
+write_p3642_tel c3642_legacy_out 60 '{"logged_in":false}'
+write_p3642_tel c3642_null_out 60 '{"installed":null,"logged_in":false}'
+write_p3642_tel c3642_legacy_in 60 '{"logged_in":true}'
+write_p3642_tel c3642_stale_miss 1200 '{"installed":false,"logged_in":false,"auth_method":null,"expires_at":null}'
+
+FLEET_HEALTH_HOSTS="c3642_miss c3642_out c3642_legacy_out c3642_null_out c3642_legacy_in c3642_stale_miss" run
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3642 daily telemetry suite exited $rc"; }
+python3 - "$tmp/out/fleet-health-daily.json" <<'PY' || fail "3642 daily telemetry assertions failed"
+import json, sys
+rep = json.load(open(sys.argv[1]))
+by = {h["host"]: {c["name"]: c for c in h["checks"]} for h in rep["hosts"]}
+facts = {h["host"]: h["facts"] for h in rep["hosts"]}
+
+assert by["c3642_miss"]["claude"] == {"name": "claude", "level": "P1", "detail": "claude is not installed"}, by["c3642_miss"]["claude"]
+assert by["c3642_miss"]["claude_auth"] == {"name": "claude_auth", "level": "P1", "detail": "claude is not installed"}, by["c3642_miss"]["claude_auth"]
+assert facts["c3642_miss"]["claude_auth"]["state"] == "missing", facts["c3642_miss"]["claude_auth"]
+assert facts["c3642_miss"]["claude_auth"]["logged_in"] is False, facts["c3642_miss"]["claude_auth"]
+
+for h in ("c3642_out", "c3642_legacy_out", "c3642_null_out"):
+    assert by[h]["claude"] == {"name": "claude", "level": "P1", "detail": "logged out: host-telemetry reports claude logged_in=false"}, (h, by[h]["claude"])
+    assert by[h]["claude_auth"] == {"name": "claude_auth", "level": "P1", "detail": "logged out (host-telemetry reports logged_in=false)"}, (h, by[h]["claude_auth"])
+
+assert by["c3642_legacy_in"]["claude"]["level"] == "ok", by["c3642_legacy_in"]["claude"]
+assert by["c3642_legacy_in"]["claude_auth"]["level"] == "ok", by["c3642_legacy_in"]["claude_auth"]
+
+assert by["c3642_stale_miss"]["claude"]["level"] == "P2", by["c3642_stale_miss"]["claude"]
+assert by["c3642_stale_miss"]["claude_auth"]["level"] == "P2", by["c3642_stale_miss"]["claude_auth"]
+PY
+
+FLEET_HEALTH_HOSTS="c3642_miss c3642_out c3642_legacy_out" run --tier fast
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3642 fast telemetry suite exited $rc"; }
+python3 - "$tmp/out/fleet-health-fast.json" <<'PY' || fail "3642 fast telemetry assertions failed"
+import json, sys
+rep = json.load(open(sys.argv[1]))
+by = {h["host"]: {c["name"]: c for c in h["checks"]} for h in rep["hosts"]}
+assert by["c3642_miss"]["telemetry"]["level"] == "P1" and "claude is not installed" in by["c3642_miss"]["telemetry"]["detail"], by["c3642_miss"]["telemetry"]
+assert "logged out" not in by["c3642_miss"]["telemetry"]["detail"], by["c3642_miss"]["telemetry"]
+for h in ("c3642_out", "c3642_legacy_out"):
+    assert by[h]["telemetry"]["level"] == "P1" and "claude logged out" in by[h]["telemetry"]["detail"], (h, by[h]["telemetry"])
+PY
+
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
   [ "$rc" = 2 ] || fail "$1 exits $rc, expected 2"
