@@ -241,6 +241,25 @@ awk '
 live=$(orca="$TMP/bin/orca" python3=python3 bash -c '. "$1"; live_issue_numbers run' _ "$TMP/live.sh")
 [ "$live" = "72" ] && ok "live_issue_numbers drops a ready worker whose projection verdict is exited" || bad "live_issue_numbers (got '$live', want 72)"
 
+# uncaught error in the Python step exits 2 ("check could not run"), never 1 (#3638)
+jq -n '[{number: "bad", body: "## Allowed files\n- script/alpha.sh\n"}]' >"$FAKE/inflight.json"
+echo '[]' >"$FAKE/prs.json"
+run 10
+if [ "$rc" -eq 2 ] && grep -qF "check could not run" <<<"$out" && ! grep -qF "overlap found" <<<"$out"; then
+  ok "uncaught Python error on bad inflight issue exits 2 with check could not run"
+else
+  bad "uncaught inflight error (rc=$rc, $out)"
+fi
+
+echo '[]' >"$FAKE/inflight.json"
+jq -n '[{number: "bad", body: "x", files: [{path: "script/alpha.sh"}]}]' >"$FAKE/prs.json"
+run 10
+if [ "$rc" -eq 2 ] && grep -qF "check could not run" <<<"$out" && ! grep -qF "overlap found" <<<"$out"; then
+  ok "uncaught Python error on bad open PR exits 2 with check could not run"
+else
+  bad "uncaught PR error (rc=$rc, $out)"
+fi
+
 run
 [ "$rc" -eq 2 ] && ok "no arguments is a usage error" || bad "usage (rc=$rc)"
 
