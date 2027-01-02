@@ -6851,8 +6851,21 @@ _VERIFIER_HIGH_RISK_RE = re.compile(
 _VERIFIER_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
 
 
-def is_high_risk_verifier_path(path):
-    """Fail-closed check for paths requiring cross-family Claude Opus/Fable verification (Option A)."""
+_VERIFIER_REVIEW_HIGH_RISK_RE = re.compile(
+    r"(?:^|/)prisma/|\.prisma$|(?:^|/)migrations?/|\.sql$"
+    r"|(?:^|/)(?:\.claude|\.github|\.orca|deploy|infra|terraform|k8s|helm|docker)/"
+    r"|(?:^|/)docker-compose(?:\.[^/]*)?$"
+    r"|(?:^|/)hooks(?:/|$)"
+    r"|^docs/intent/|^docs/agents/(?:elon-dispatch|team)\.md$|^templates/agent-team/"
+    r"|^script/(?:usage-gate\.py|heavy-gate|head-checks|pr-body-gate\.py|agent-team\.sh|agent-hooks/guard\.sh|guard-)"
+    r"|^script/(?:coordinator-publication|fleet-watch|post-verdict|ship|pr-review|pr-review-gates)\.sh"
+    r"|^script/lib/(?:money-paths|protected-paths|pr-review-gates)\.sh"
+    r"|(?:^|/)bin/owner-approve\.sh$|\.rules$|(?:^|/)\.env",
+    re.I,
+)
+
+
+def _high_risk_path_match(path, path_re):
     if not isinstance(path, str) or not path.strip():
         return True
     norm = path.replace("\\", "/")
@@ -6862,7 +6875,7 @@ def is_high_risk_verifier_path(path):
     name = parts[-1]
     if name in _VERIFIER_HIGH_RISK_NAMES or re.fullmatch(r"settings[^/]*\.json", name, re.I):
         return True
-    if _VERIFIER_HIGH_RISK_RE.search(norm):
+    if path_re.search(norm):
         return True
     for seg in parts:
         compact = re.sub(r"[^a-z0-9]+", "", seg.lower())
@@ -6875,6 +6888,16 @@ def is_high_risk_verifier_path(path):
                for tok in re.split(r"[^a-z0-9]+", split_camel.lower()) if tok):
             return True
     return False
+
+
+def is_high_risk_verifier_path(path):
+    """Fail-closed check for qa-sdet paths requiring cross-family Claude Opus/Fable verification (Option A)."""
+    return _high_risk_path_match(path, _VERIFIER_HIGH_RISK_RE)
+
+
+def is_high_risk_review_path(path):
+    """Fail-closed check for pr-review.sh paths requiring reviewer_strong (auth/money/billing/schema/hooks/protected)."""
+    return _high_risk_path_match(path, _VERIFIER_REVIEW_HIGH_RISK_RE)
 
 
 def classify_verifier_risk(*, labels=(), issue_bodies=(), paths=None, size=None, high_risk_path_fn=None):

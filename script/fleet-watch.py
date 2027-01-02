@@ -21035,7 +21035,7 @@ def babysit_pass(
             avoid_providers.add('grok')
         avoid_prov = 'grok' if 'grok' in avoid_providers else None
         no_ui = kind == 'verifier' and not pr_needs_browser(repo, pr_row)
-        pr_risk = pr_verifier_risk(repo, pr_row)[0] if kind == 'verifier' else None
+        pr_risk = pr_verifier_risk(repo, pr_row)[0] if (kind == 'verifier' and avoid_fam == 'gemini') else None
         remote_host = None
         if not _pick_is_cached(role, avoid_fam, avoid_prov, avoid_model=avoid_mod, risk=pr_risk) and probe_budget_exceeded():
             lines.append(_babysit_line(repo, number, head, 'skip', 'probe-budget'))

@@ -271,9 +271,7 @@ export function inferModelFamily(agent?: string, model?: string): string | null 
   const a = (agent ?? "").trim().toLowerCase();
   const m = (model ?? "").trim().toLowerCase();
   if (!a && !m) return null;
-  if (m.startsWith("claude-") || m.startsWith("sonnet") || m.startsWith("opus") || m.startsWith("fable") || m.startsWith("haiku") || a === "claude") {
-    return "claude";
-  }
+  if (a === "claude" || m.startsWith("claude-")) return "claude";
   if (m.startsWith("gpt-")) return "gpt";
   if (m.startsWith("composer")) return "composer";
   if (m.startsWith("grok")) return "grok";
@@ -605,7 +603,7 @@ export function computeMetrics(
 
   // Quality Monitoring Canary telemetry (#3671): split Verdict: FAIL catch rate, 72h follow-up defect rate,
   // rollback alert trigger (>95% rubber-stamp over >=20 same-family PRs, or >2x cross-family 72h defect baseline),
-  // and deterministic weekly 3-PR shadow-audit sample list for Claude Opus spot checks.
+  // and deterministic weekly 3-PR shadow-audit sample list for cross-family spot checks.
   const canaryBuckets: Record<VerifierMode, { total: number; caught: number; defects: number; prs: Pr[] }> = {
     "same-family": { total: 0, caught: 0, defects: 0, prs: [] },
     "cross-family": { total: 0, caught: 0, defects: 0, prs: [] },

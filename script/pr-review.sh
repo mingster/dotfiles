@@ -88,7 +88,7 @@ if os.path.isfile(sys.argv[2]):
     spec = importlib.util.spec_from_file_location("usage_gate_risk", sys.argv[2])
     ug = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ug)
-    if any(ug.is_high_risk_verifier_path(p) for p in paths):
+    if any(ug.is_high_risk_review_path(p) for p in paths):
         sys.exit(0)
 sys.exit(1)
 PY
@@ -1566,8 +1566,8 @@ review_host=""
 # One gate pick; prints the selected candidate as JSON, or nothing. Extra arguments go to the gate.
 gate_pick() {
   "$gate" pick --role "$REVIEW_ROLE" --json ${no_ui_flag:+"$no_ui_flag"} \
-    ${review_risk_flag[@]+"${review_risk_flag[@]}"} \
-    ${review_failed[@]+"${review_failed[@]}"} "$@" 2> >(grep 'same-family-different-model' >&2) |
+    ${review_failed[@]+"${review_failed[@]}"} "$@" \
+    ${review_risk_flag[@]+"${review_risk_flag[@]}"} 2> >(grep 'same-family-different-model' >&2) |
     jq -ce '.selected // empty | select(.provider and .model and (.cli_args | type == "array"))' 2>/dev/null || true
 }
 # Probe remote fleet hosts for a cross-family reviewer with headroom before degrading to same-family fallback.
@@ -1778,7 +1778,7 @@ pick_reviewer() {
     # #3170: when local claude auth/Keychain failed, immediately probe healthy remote hosts (miniu / oauth-ready hosts)
     # before falling back to local non-claude or same-family candidates.
     if [ "${review_local_claude_auth_failed:-0}" -eq 1 ]; then
-      remote_pick=$(pick_remote_reviewer "${cross[@]}" "${remote_extra[@]}" || true)
+      remote_pick=$(pick_remote_reviewer "${cross[@]}" ${remote_extra[@]+"${remote_extra[@]}"} || true)
       if [ -n "$remote_pick" ]; then
         review_host=${remote_pick%%$'\t'*}
         pick=${remote_pick#*$'\t'}
@@ -1802,7 +1802,7 @@ pick_reviewer() {
     # When local cross-family reviewers are exhausted, check remote fleet hosts with headroom
     # before degrading to same-family-different-model fallback (#3082).
     if [ -z "$pick" ]; then
-      remote_pick=$(pick_remote_reviewer "${cross[@]}" "${remote_extra[@]}" || true)
+      remote_pick=$(pick_remote_reviewer "${cross[@]}" ${remote_extra[@]+"${remote_extra[@]}"} || true)
       if [ -n "$remote_pick" ]; then
         review_host=${remote_pick%%$'\t'*}
         pick=${remote_pick#*$'\t'}
@@ -1833,7 +1833,7 @@ pick_reviewer() {
             # #3121 / #3125: escalate to the strictly stronger reviewer tier once before giving up,
             # probing remote cross-family hosts before local same-family fallback.
             REVIEW_ROLE=reviewer
-            remote_pick=$(pick_remote_reviewer "${cross[@]}" "${remote_extra[@]}" || true)
+            remote_pick=$(pick_remote_reviewer "${cross[@]}" ${remote_extra[@]+"${remote_extra[@]}"} || true)
             if [ -n "$remote_pick" ]; then
               review_host=${remote_pick%%$'\t'*}
               pick=${remote_pick#*$'\t'}
