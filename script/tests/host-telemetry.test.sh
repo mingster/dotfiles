@@ -750,6 +750,110 @@ assert agy["saved_account_keys"] == ["clean.user@example.test"], agy
 PY
 check "host-telemetry keeps only non-token saved_account_keys" true
 
+# Issue #3561: never mix two Antigravity accounts, keep normal emails holding sk-/eyj, handle "Not logged in" exit 0.
+cat >"$tmp/bin/orca-agy-json" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "account" ] && [ "${2:-}" = "list" ]; then
+  printf '%s\n' "${TEST_ORCA_ACCOUNT_JSON}"
+  exit 0
+fi
+echo "1.4.323"
+EOF
+chmod +x "$tmp/bin/orca-agy-json"
+
+run_agy_identity_case() {
+  local out_path=$1 payload=$2
+  TEST_ORCA_ACCOUNT_JSON="$payload" \
+    HOST_TELEMETRY_OS=Darwin \
+    HOST_TELEMETRY_AGY="$tmp/bin/agy" \
+    HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" \
+    HOST_TELEMETRY_ORCA="$tmp/bin/orca-agy-json" \
+    bash "$script" --out "$out_path"
+}
+
+run_agy_identity_case "$tmp/state-agy-mix-email/host-telemetry.json" \
+  '{"ok":true,"result":{"antigravity":{"activeAccountId":"acct-1","accounts":[{"id":"acct-1","email":"first@example.com","subject":null},{"id":"acct-2","email":"second@example.com","subject":"sub-second-002"}],"currentAccount":{"email":"second@example.com","subject":"sub-second-002"}}}}'
+run_agy_identity_case "$tmp/state-agy-mix-sub/host-telemetry.json" \
+  '{"ok":true,"result":{"antigravity":{"activeAccountId":"acct-1","accounts":[{"id":"acct-1","email":null,"subject":"sub-first-001"},{"id":"acct-2","email":"second@example.com","subject":"sub-second-002"}],"currentAccount":{"email":"second@example.com","subject":"sub-second-002"}}}}'
+run_agy_identity_case "$tmp/state-agy-same-email/host-telemetry.json" \
+  '{"ok":true,"result":{"antigravity":{"activeAccountId":"acct-1","accounts":[{"id":"acct-1","email":"First@Example.com","subject":null}],"currentAccount":{"email":"first@example.com","subject":"sub-first-001"}}}}'
+run_agy_identity_case "$tmp/state-agy-no-selected/host-telemetry.json" \
+  '{"ok":true,"result":{"antigravity":{"accounts":[],"currentAccount":{"email":"fallback@example.test","subject":"sub-fallback-001"}}}}'
+run_agy_identity_case "$tmp/state-agy-desk/host-telemetry.json" \
+  '{"ok":true,"result":{"antigravity":{"activeAccountId":"acct-desk","accounts":[{"id":"acct-desk","email":"desk-team@example.test","subject":null},{"id":"acct-hey","email":"heyjude@example.test","subject":null},{"id":"acct-jwt","email":"eyJtoken@example.test","subject":null}],"currentAccount":{"email":"desk-team@example.test","subject":null}}}}'
+run_agy_identity_case "$tmp/state-agy-heyjude/host-telemetry.json" \
+  '{"ok":true,"result":{"antigravity":{"activeAccountId":"acct-hey","accounts":[{"id":"acct-desk","email":"desk-team@example.test","subject":null},{"id":"acct-hey","email":"heyjude@example.test","subject":null}],"currentAccount":{"email":"heyjude@example.test","subject":null}}}}'
+
+python3 - "$tmp" <<'PY'
+import json, os, sys
+tmp = sys.argv[1]
+def load_agy(name):
+    return json.load(open(os.path.join(tmp, name, "host-telemetry.json")))["agy"]
+
+mix_email = load_agy("state-agy-mix-email")
+assert mix_email["account_email"] == "first@example.com", mix_email
+assert mix_email["account_subject"] is None, mix_email
+assert mix_email["account_key"] == "first@example.com", mix_email
+
+mix_sub = load_agy("state-agy-mix-sub")
+assert mix_sub["account_subject"] == "sub-first-001", mix_sub
+assert mix_sub["account_email"] is None, mix_sub
+assert mix_sub["account_key"] == "sub-first-001", mix_sub
+
+same_email = load_agy("state-agy-same-email")
+assert same_email["account_email"] == "first@example.com", same_email
+assert same_email["account_subject"] == "sub-first-001", same_email
+assert same_email["account_key"] == "sub-first-001", same_email
+
+no_sel = load_agy("state-agy-no-selected")
+assert no_sel["account_email"] == "fallback@example.test", no_sel
+assert no_sel["account_subject"] == "sub-fallback-001", no_sel
+assert no_sel["account_key"] == "sub-fallback-001", no_sel
+
+desk = load_agy("state-agy-desk")
+assert desk["account_email"] == "desk-team@example.test", desk
+assert desk["account_key"] == "desk-team@example.test", desk
+assert desk["saved_account_keys"] == ["desk-team@example.test", "heyjude@example.test"], desk
+
+hey = load_agy("state-agy-heyjude")
+assert hey["account_email"] == "heyjude@example.test", hey
+assert hey["account_key"] == "heyjude@example.test", hey
+PY
+check "host-telemetry never mixes two accounts and keeps normal emails holding sk- or eyj" true
+
+cat >"$tmp/bin/agy-not-logged-in" <<EOF
+#!/usr/bin/env bash
+case "\$*" in
+  "login --status")
+    echo "Not logged in"
+    exit 0
+    ;;
+  "usage")
+    touch "$tmp/not-logged-in-usage-called"
+    exit 1
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+EOF
+chmod +x "$tmp/bin/agy-not-logged-in"
+
+not_logged_out="$tmp/state-agy-not-logged-in/host-telemetry.json"
+HOST_TELEMETRY_OS=Darwin \
+  HOST_TELEMETRY_AGY="$tmp/bin/agy-not-logged-in" \
+  HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
+  bash "$script" --out "$not_logged_out"
+python3 - "$not_logged_out" <<'PY'
+import json, sys
+agy = json.load(open(sys.argv[1]))["agy"]
+assert agy["signed_in"] is False, agy
+assert agy["account_id_hash"] is None, agy
+assert agy["usage_ok"] is False and agy["pools"] == {}, agy
+PY
+check "host-telemetry treats 'Not logged in' with exit 0 as signed_in=false" test ! -e "$tmp/not-logged-in-usage-called"
+
 # Memory alert thresholds match check_memory in fleet-health-check.sh and malformed readings do not crash.
 cat >"$tmp/bin/sysctl-mem" <<'EOF'
 #!/usr/bin/env bash
