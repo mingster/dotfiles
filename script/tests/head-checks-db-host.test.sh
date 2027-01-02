@@ -263,6 +263,53 @@ else
   check "a remote checkout another host holds past the cap is INFRA naming the holder" bad
 fi
 
+# Remote setup failure (exit 255 with "remote-heavy: remote setup failed") is INFRA: the command never ran (#3641).
+cat > "$tmp/remote-heavy-setup-fail.sh" <<'EOF2'
+#!/usr/bin/env bash
+echo 'remote-heavy: the remote checkout lacks the base commit of the bundle (its origin/main is behind this one); update origin/main there and retry' >&2
+echo 'remote-heavy: remote setup failed' >&2
+exit 255
+EOF2
+chmod +x "$tmp/remote-heavy-setup-fail.sh"
+run_hc LEAD_MERGE_REMOTE_HOST=db-host-849 LEAD_MERGE_REMOTE_REPO_DIR=/srv/repo LEAD_MERGE_REMOTE_DIR=/srv/checks HEAD_CHECKS_REMOTE_HEAVY="$tmp/remote-heavy-setup-fail.sh"; rc=$?
+if [ "$rc" -ne 0 ] && grep -q '^Checks: INFRA' "$tmp/out" && ! grep -q '^Checks: FAIL' "$tmp/out" \
+  && grep -q '^Result: host fault; .*remote setup.*did not run.*Not a verdict on the code' "$tmp/out" \
+  && ! grep -q '^Result: exit 255' "$tmp/out"; then
+  check "a database step whose remote setup fails (exit 255) is INFRA, not a verdict on the code" ok
+else
+  check "a database step whose remote setup fails (exit 255) is INFRA, not a verdict on the code" bad
+fi
+
+# Negative path: a remote command that exits 255 on its own (without the setup failure line) stays a FAIL.
+cat > "$tmp/remote-heavy-exit-255.sh" <<'EOF2'
+#!/usr/bin/env bash
+echo 'command failed with exit 255' >&2
+exit 255
+EOF2
+chmod +x "$tmp/remote-heavy-exit-255.sh"
+run_hc LEAD_MERGE_REMOTE_HOST=db-host-849 LEAD_MERGE_REMOTE_REPO_DIR=/srv/repo LEAD_MERGE_REMOTE_DIR=/srv/checks HEAD_CHECKS_REMOTE_HEAVY="$tmp/remote-heavy-exit-255.sh"; rc=$?
+if [ "$rc" -ne 0 ] && grep -q '^Checks: FAIL' "$tmp/out" && ! grep -q '^Checks: INFRA' "$tmp/out" \
+  && grep -q '^Result: exit 255; remaining checks stopped' "$tmp/out" && ! grep -q 'host fault' "$tmp/out"; then
+  check "a remote command that exits 255 without the setup failure line stays a FAIL" ok
+else
+  check "a remote command that exits 255 without the setup failure line stays a FAIL" bad
+fi
+
+# Negative path: a failing test on the database host stays a FAIL even if its output mentions remote setup failure.
+cat > "$tmp/remote-heavy-test-fail.sh" <<'EOF2'
+#!/usr/bin/env bash
+printf 'bun test v1.3.0\n(fail) remote setup check [1.00ms]\nremote-heavy: remote setup failed\n 0 pass\n 1 fail\n'
+exit 1
+EOF2
+chmod +x "$tmp/remote-heavy-test-fail.sh"
+run_hc LEAD_MERGE_REMOTE_HOST=db-host-849 LEAD_MERGE_REMOTE_REPO_DIR=/srv/repo LEAD_MERGE_REMOTE_DIR=/srv/checks HEAD_CHECKS_REMOTE_HEAVY="$tmp/remote-heavy-test-fail.sh"; rc=$?
+if [ "$rc" -ne 0 ] && grep -q '^Checks: FAIL' "$tmp/out" && ! grep -q '^Checks: INFRA' "$tmp/out" \
+  && grep -q '^Result: exit 1; remaining checks stopped' "$tmp/out"; then
+  check "a failing test on the database host stays a FAIL" ok
+else
+  check "a failing test on the database host stays a FAIL" bad
+fi
+
 # The receipt carries the wait seconds of an admitted remote step.
 cat > "$tmp/remote-heavy-waited.sh" <<'EOF2'
 #!/usr/bin/env bash
