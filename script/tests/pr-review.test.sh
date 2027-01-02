@@ -1900,7 +1900,7 @@ FAKE_STATUS_FAIL=1 REVIEW_POST_STATUS=1 run || true
 FAKE_STATUS_FAIL= REVIEW_POST_STATUS=1 run
 grep -qE "^Review: PASS head=$sha model=sonnet( patch=[^ ]+)?\$" "$tmp/posted" || fail "after status recovery the review posts"
 
-# Same patch as last PASS with patch= carries PASS with model=carried and no agent
+# Same patch as last PASS with patch= carries PASS preserving original model, patch id, and carried_from with no agent (#3673)
 rm -f "$tmp/files-api-lines"
 issue_comments_set
 echo web/src/a.ts > "$tmp/files"
@@ -1909,7 +1909,7 @@ printf 'Review: PASS\nolder\n' > "$tmp/diff-patch"
 issue_comments_set "Review: PASS head=0000000000000000000000000000000000000000 model=sonnet patch=$pid"
 FAKE_PATCH_ID=$pid run
 [ ! -e "$tmp/claude-args" ] || fail "same patch carry skips the agent"
-grep -q "^Review: PASS head=$sha model=carried patch=$pid\$" "$tmp/posted" || fail "carry posts PASS with model=carried and patch id"
+grep -q "^Review: PASS head=$sha model=sonnet patch=$pid carried_from=0000000000000000000000000000000000000000\$" "$tmp/posted" || fail "carry posts PASS preserving original model, patch id, and carried_from"
 
 # Different patch id: full review
 issue_comments_set "Review: PASS head=0000000000000000000000000000000000000000 model=sonnet patch=$pid"

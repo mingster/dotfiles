@@ -598,6 +598,171 @@ review_fetch_head_clone() { # <repo> <head> <dest_dir>
   return 1
 }
 
+# #3673: locate a local git clone holding <head> for clean-rebase carry checks (blank commits and patch-id).
+# Checks PR_REVIEW_REPO_ROOT first (for explicit callers and tests), then review_clone_candidates matching <repo>.
+review_carry_clone_root() { # <repo> <head>
+  local repo_lc head_lc clone common origin seen="|"
+  repo_lc=$(tr '[:upper:]' '[:lower:]' <<<"$1")
+  head_lc=$(tr '[:upper:]' '[:lower:]' <<<"$2")
+  if [ -n "${PR_REVIEW_REPO_ROOT:-}" ] && [ -d "${PR_REVIEW_REPO_ROOT:-}" ]; then
+    if git -C "$PR_REVIEW_REPO_ROOT" cat-file -e "$head_lc^{commit}" 2>/dev/null; then
+      printf '%s\n' "$PR_REVIEW_REPO_ROOT"
+      return 0
+    fi
+  fi
+  while IFS= read -r clone; do
+    [ -n "$clone" ] && [ -d "$clone" ] || continue
+    common=$(git -C "$clone" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || continue
+    case "$seen" in *"|$common|"*) continue ;; esac
+    seen+="$common|"
+    origin=$(git -C "$clone" remote get-url origin 2>/dev/null | tr '[:upper:]' '[:lower:]') || continue
+    origin=${origin%/}
+    origin=${origin%.git}
+    [[ "$origin" == *[:/]"$repo_lc" ]] || continue
+    if ! git -C "$clone" cat-file -e "$head_lc^{commit}" 2>/dev/null; then
+      if [ "$(git -C "$clone" rev-parse --is-shallow-repository 2>/dev/null)" != false ]; then
+        continue
+      fi
+      GIT_TERMINAL_PROMPT=0 git -C "$clone" fetch --quiet --no-tags --no-write-fetch-head --no-auto-maintenance \
+        --no-recurse-submodules origin main </dev/null 2>/dev/null || true
+      GIT_TERMINAL_PROMPT=0 git -C "$clone" fetch --quiet --no-tags --no-write-fetch-head --no-auto-maintenance \
+        --no-recurse-submodules origin "$head_lc" </dev/null 2>/dev/null || continue
+    fi
+    if git -C "$clone" cat-file -e "$head_lc^{commit}" 2>/dev/null; then
+      printf '%s\n' "$clone"
+      return 0
+    fi
+  done <<<"$(review_clone_candidates "$1")"
+  return 1
+}
+
+# #3673: returns 0 (true) if any carried commit is empty or whitespace-only (or cannot be verified on strict lanes),
+# matching ship.sh blank_commit(); returns 1 when zero blank commits are confirmed.
+review_carry_has_blank_commit() { # <repo> <pass_head> <cur_head> <pr_meta_json> <clone_root> <strict_blank>
+  local r=$1 pass_h=$2 cur_h=$3 meta_f=$4 clone_root=$5 strict_blank=${6:-0}
+  local base_ref from commits c diff_rc commit_oids seen_pass check_oids commit_f py_rc
+  if [ -n "$clone_root" ]; then
+    base_ref=main
+    git -C "$clone_root" rev-parse --verify -q origin/main >/dev/null 2>&1 && base_ref=origin/main
+    if [[ "$pass_h" =~ ^[0-9a-f]{40}$ ]] \
+      && git -C "$clone_root" cat-file -e "$pass_h^{commit}" 2>/dev/null \
+      && git -C "$clone_root" merge-base --is-ancestor "$pass_h" "$cur_h" 2>/dev/null; then
+      from=$pass_h
+    else
+      from=$(git -C "$clone_root" merge-base "$base_ref" "$cur_h" 2>/dev/null) || return 0
+      [ -n "$from" ] || return 0
+    fi
+    commits=$(git -C "$clone_root" rev-list --no-merges "$from..$cur_h" 2>/dev/null) || return 0
+    for c in $commits; do
+      diff_rc=0
+      git -C "$clone_root" diff --quiet --ignore-all-space --ignore-blank-lines "$c^" "$c" 2>/dev/null || diff_rc=$?
+      [ "$diff_rc" -eq 1 ] || return 0
+    done
+    return 1
+  fi
+  commit_oids=$(jq -r '(.commits // [])[]?.oid // empty' "$meta_f" 2>/dev/null || true)
+  if [ -n "$commit_oids" ]; then
+    check_oids=""
+    seen_pass=0
+    if [[ "$pass_h" =~ ^[0-9a-f]{40}$ ]] && grep -qix "$pass_h" <<<"$commit_oids"; then
+      while IFS= read -r c; do
+        [ -n "$c" ] || continue
+        if [ "$seen_pass" -eq 1 ]; then
+          check_oids+="$c"$'\n'
+        elif [ "$(tr '[:upper:]' '[:lower:]' <<<"$c")" = "$pass_h" ]; then
+          seen_pass=1
+        fi
+      done <<<"$commit_oids"
+    else
+      check_oids=$commit_oids
+    fi
+    commit_f=$(mktemp) || return 0
+    while IFS= read -r c; do
+      [ -n "$c" ] || continue
+      if ! gh api "repos/$r/commits/$c" >"$commit_f" 2>/dev/null; then
+        rm -f "$commit_f"
+        return 0
+      fi
+      # Fail closed: python3 exits 0 ONLY when the commit is confirmed non-blank (or a merge commit).
+      # Any non-zero exit (blank, omitted patch, invalid JSON, or runtime error) refuses carry.
+      py_rc=0
+      python3 - "$commit_f" <<'PY' || py_rc=$?
+import json, re, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        data = json.load(fh)
+except (OSError, ValueError):
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+if len(data.get("parents") or []) > 1:
+    sys.exit(0)  # merge commit -> skip like --no-merges
+files = data.get("files")
+if not isinstance(files, list) or not files:
+    sys.exit(1)  # empty commit
+for f in files:
+    if not isinstance(f, dict):
+        sys.exit(1)
+    patch = f.get("patch")
+    if not isinstance(patch, str):
+        sys.exit(1)  # omitted/unverifiable patch -> fail closed
+    minus_lines = []
+    plus_lines = []
+    for line in patch.splitlines():
+        if line.startswith("@@ "):
+            continue
+        if line.startswith("-"):
+            s = re.sub(r"\s+", "", line[1:])
+            if s:
+                minus_lines.append(s)
+        elif line.startswith("+"):
+            s = re.sub(r"\s+", "", line[1:])
+            if s:
+                plus_lines.append(s)
+    if minus_lines != plus_lines:
+        sys.exit(0)  # confirmed non-whitespace change
+sys.exit(1)  # whitespace-only commit
+PY
+      if [ "$py_rc" -ne 0 ]; then
+        rm -f "$commit_f"
+        return 0
+      fi
+    done <<<"$check_oids"
+    rm -f "$commit_f"
+    return 1
+  fi
+  [ "$strict_blank" -eq 0 ] && return 1
+  return 0
+}
+
+# #3673: verify via local git that pass_head and cur_head have identical --stable and --verbatim patch-ids against base.
+review_carry_git_patch_match() { # <clone_root> <pass_head> <cur_head> <recorded_patch>
+  local clone_root=$1 pass_h=$2 cur_h=$3 rec_patch=${4:-}
+  local base_ref base_v base_h stable_v stable_h verbatim_v verbatim_h
+  [ -n "$clone_root" ] && [[ "$pass_h" =~ ^[0-9a-f]{40}$ ]] && [[ "$cur_h" =~ ^[0-9a-f]{40}$ ]] || return 1
+  if ! git -C "$clone_root" cat-file -e "$pass_h^{commit}" 2>/dev/null; then
+    [ "$(git -C "$clone_root" rev-parse --is-shallow-repository 2>/dev/null)" = false ] || return 1
+    GIT_TERMINAL_PROMPT=0 git -C "$clone_root" fetch --quiet --no-tags --no-write-fetch-head --no-auto-maintenance \
+      --no-recurse-submodules origin "$pass_h" </dev/null 2>/dev/null || return 1
+  fi
+  base_ref=main
+  git -C "$clone_root" rev-parse --verify -q origin/main >/dev/null 2>&1 && base_ref=origin/main
+  base_v=$(git -C "$clone_root" merge-base "$base_ref" "$pass_h" 2>/dev/null) || return 1
+  base_h=$(git -C "$clone_root" merge-base "$base_ref" "$cur_h" 2>/dev/null) || return 1
+  [ -n "$base_v" ] && [ -n "$base_h" ] || return 1
+  stable_v=$(git -C "$clone_root" diff "$base_v..$pass_h" 2>/dev/null | git patch-id --stable | awk 'NF { print $1; exit }')
+  stable_h=$(git -C "$clone_root" diff "$base_h..$cur_h" 2>/dev/null | git patch-id --stable | awk 'NF { print $1; exit }')
+  [ -n "$stable_v" ] && [ "$stable_v" = "$stable_h" ] || return 1
+  verbatim_v=$(git -C "$clone_root" diff "$base_v..$pass_h" 2>/dev/null | git patch-id --verbatim | awk 'NF { print $1; exit }')
+  verbatim_h=$(git -C "$clone_root" diff "$base_h..$cur_h" 2>/dev/null | git patch-id --verbatim | awk 'NF { print $1; exit }')
+  [ -n "$verbatim_v" ] && [ "$verbatim_v" = "$verbatim_h" ] || return 1
+  if [ -n "$rec_patch" ] && [ "$rec_patch" != "$verbatim_v" ] && [ "$rec_patch" != "$stable_v" ]; then
+    return 1
+  fi
+  printf '%s\n' "$verbatim_h"
+  return 0
+}
+
 HEAD_IS_SPARSE=0
 HEAD_SOURCE=tarball # clone, api or tarball, for the review_timing line
 review_fetch_head() { # <repo> <head> <dest_dir> <names> <use_sparse>
@@ -1255,7 +1420,15 @@ newest_head_verdict_json=$(
   '
 )
 
-any_fail_blocks_carry=$(jq -n --argjson v "$newest_head_verdict_json" '($v | to_entries | map(select(.value.kind == "FAIL")) | length)')
+any_fail_blocks_carry=$(jq -n --argjson v "$newest_head_verdict_json" --argjson ac "$all_comments_json" '
+  (($v | to_entries | map(select(.value.kind == "FAIL")) | length) +
+   ([ $ac[] | (.body // "" | split("\n")[0]) as $l
+      | select($l | test("^Verdict: (PASS\\+NOTES|PASS|FAIL) head=[0-9a-fA-F]{40}(\\s|$)"))
+      | {f: (.flagged // false), res: ($l | split(" ")[1]), role: ((try ($l | capture(" role=(?<r>[a-z-]+)$").r) catch "") // "")}
+      | select((.f | not) or .res == "FAIL") ]
+    | reduce .[] as $r ({}; .[$r.role] = $r.res)
+    | to_entries | map(select(.value == "FAIL")) | length))
+')
 
 has_review_strong=0
 strong_labels=$(jq -r '(.labels // [])[]?.name // empty' "$pr_meta_json" 2>/dev/null || true)
@@ -1324,8 +1497,9 @@ if [ -n "$names" ] && [ "$visual_baseline" -eq 0 ]; then
   done <<<"$names"
 fi
 
-# #2525: a size:M pure backend PR gets the Strong reviewer, so its cold Review PASS can stand in for the qa verifier
-# (ship.sh and fleet-watch size:M backend lane). A carried PASS is not Strong, so this PR never carries.
+# #2525 / #3673: a size:M pure backend PR gets the Strong reviewer, so its cold Review PASS can stand in for the qa
+# verifier (ship.sh and fleet-watch size:M backend lane). On a clean trunk rebase (identical patch-id, zero blank
+# commits, no uncovered FAIL), an existing Strong cross-family Review PASS carries cleanly with its model preserved.
 size_m_backend=0
 if [ "$docs_only" -eq 0 ] && [ "$has_review_strong" -eq 0 ] && review_size_m_backend "$repo" "$pr" "$names" "$closing_issues"; then
   size_m_backend=1
@@ -1392,23 +1566,44 @@ head_reviews_before=$(jq -r --arg h "$head" '
     | select(test("^Review: ") and (ascii_downcase | contains("head=" + ($h | ascii_downcase))))] | length' <<<"$issue_comments_json")
 
 last_pass_patch_id=
+last_pass_head=
+last_pass_model=
 pass_line_num=0
 line_num=0
 fail_after_pass=
 while IFS= read -r c_line || [ -n "$c_line" ]; do
   line_num=$((line_num + 1))
   case "$c_line" in
-    Review:\ PASS\ head=* | Verdict:\ PASS\ head=* | Verdict:\ PASS+NOTES\ head=*)
+    Review:\ PASS\ head=*)
+      cand_head=$(sed -nE 's/.* head=([0-9a-fA-F]{40})( .*|$)/\1/p' <<<"$c_line" | tr '[:upper:]' '[:lower:]')
+      cand_model=$(sed -nE 's/.* model=([^ ]+).*/\1/p' <<<"$c_line")
+      cand_patch=
+      case "$c_line" in *patch=*)
+        cand_patch=${c_line##*patch=}
+        cand_patch=${cand_patch%% *}
+        ;;
+      esac
+      if [ -n "$cand_patch" ] || [ -n "$cand_head" ]; then
+        last_pass_patch_id=$cand_patch
+        last_pass_head=$cand_head
+        last_pass_model=$cand_model
+        pass_line_num=$line_num
+        fail_after_pass=
+      fi
+      ;;
+    Verdict:\ PASS\ head=* | Verdict:\ PASS+NOTES\ head=*)
       case "$c_line" in *patch=*)
         last_pass_patch_id=${c_line##*patch=}
         last_pass_patch_id=${last_pass_patch_id%% *}
+        last_pass_head=$(sed -nE 's/.* head=([0-9a-fA-F]{40})( .*|$)/\1/p' <<<"$c_line" | tr '[:upper:]' '[:lower:]')
+        last_pass_model=$(sed -nE 's/.* model=([^ ]+).*/\1/p' <<<"$c_line")
         pass_line_num=$line_num
         fail_after_pass=
         ;;
       esac
       ;;
     Review:\ FAIL* | Verdict:\ FAIL*)
-      if [ -n "$last_pass_patch_id" ] && [ "$line_num" -gt "$pass_line_num" ]; then
+      if [ "$pass_line_num" -gt 0 ] && [ "$line_num" -gt "$pass_line_num" ]; then
         fail_after_pass=1
       fi
       ;;
@@ -1416,19 +1611,55 @@ while IFS= read -r c_line || [ -n "$c_line" ]; do
 done <<<"$comments"
 
 carry_same_patch=0
+carry_is_strong=0
 current_patch_id=
-if [ -n "$last_pass_patch_id" ] && [ -z "${fail_after_pass:-}" ] && [ "${any_fail_blocks_carry:-0}" -eq 0 ] && [ "$has_review_strong" -eq 0 ] && [ "$size_m_backend" -eq 0 ]; then
-  current_patch_id=$(git patch-id --verbatim <"$pr_diff_file" | awk 'NF { print $1; exit }')
-  if [ -n "$current_patch_id" ] && [ "$current_patch_id" = "$last_pass_patch_id" ]; then
-    carry_same_patch=1
+if { [ -n "$last_pass_patch_id" ] || [ -n "$last_pass_head" ]; } \
+  && [ -z "${fail_after_pass:-}" ] && [ "${any_fail_blocks_carry:-0}" -eq 0 ]; then
+  carry_strength_ok=1
+  if [ "$has_review_strong" -eq 1 ] || [ "$size_m_backend" -eq 1 ]; then
+    if [ -n "$last_pass_model" ] && review_strong_cross_family "$last_pass_model" "$pr_body"; then
+      carry_is_strong=1
+    else
+      carry_strength_ok=0
+    fi
+  elif [ -n "$last_pass_model" ]; then
+    case "$last_pass_model" in
+      *fable* | *opus* | *neon*)
+        review_strong_cross_family "$last_pass_model" "$pr_body" && carry_is_strong=1 || true
+        ;;
+    esac
+  fi
+  if [ "$carry_strength_ok" -eq 1 ]; then
+    carry_clone_root=$(review_carry_clone_root "$repo" "$head" 2>/dev/null || true)
+    carry_patch_ok=0
+    current_patch_id=$(git patch-id --verbatim <"$pr_diff_file" | awk 'NF { print $1; exit }')
+    if [ -n "$current_patch_id" ] && [ -n "$last_pass_patch_id" ] && [ "$current_patch_id" = "$last_pass_patch_id" ]; then
+      carry_patch_ok=1
+    elif git_carried_pid=$(review_carry_git_patch_match "$carry_clone_root" "$last_pass_head" "$head_lc" "$last_pass_patch_id"); then
+      carry_patch_ok=1
+      [ -n "$current_patch_id" ] || current_patch_id=$git_carried_pid
+    fi
+    if [ "$carry_patch_ok" -eq 1 ]; then
+      strict_blank=$((has_review_strong || size_m_backend))
+      if ! review_carry_has_blank_commit "$repo" "$last_pass_head" "$head_lc" "$pr_meta_json" "$carry_clone_root" "$strict_blank"; then
+        carry_same_patch=1
+      fi
+    fi
   fi
 fi
 
 if [ "$carry_same_patch" -eq 1 ]; then
+  carried_model=$last_pass_model
+  if [ -z "$carried_model" ] || [ "$carried_model" = "none" ]; then
+    carried_model="carried"
+  fi
+  carried_line="Review: PASS head=$head model=$carried_model patch=$current_patch_id"
+  [ -z "$last_pass_head" ] || carried_line="$carried_line carried_from=$last_pass_head"
+  [ "$carry_is_strong" -eq 0 ] || carried_line="$carried_line strength=strong"
   post_review_status success
   review_f=$(mktemp)
   {
-    echo "Review: PASS head=$head model=carried patch=$current_patch_id"
+    echo "$carried_line"
   } >"$review_f"
   gh pr comment "$pr" --repo "$repo" --body-file "$review_f"
   kick_verifier_pass
