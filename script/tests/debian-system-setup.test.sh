@@ -511,19 +511,30 @@ log_content=$(cat "$LOG")
 assert_not_contains "does not re-add broad 22/tcp when scoped rule exists" "$log_content" "ufw allow 22/tcp"
 assert_contains "logs preserving SSH rules" "$(cat "$TMP/stdout.txt")" "preserving existing"
 
-# 9b. Stubbed default run preserves existing LIMIT rules (scoped and broad) without adding broad allow
-for limit_case in \
+# 9b. Stubbed default run preserves existing LIMIT and inbound scoped ALLOW rules without adding broad allow
+for preserved_case in \
   $'22/tcp                     LIMIT       10.0.0.5' \
   $'22/tcp                     LIMIT       Anywhere' \
-  $'OpenSSH                    LIMIT IN    10.0.0.0/24'; do
+  $'22/tcp                     LIMIT IN    Anywhere' \
+  $'OpenSSH                    LIMIT IN    10.0.0.0/24' \
+  $'22/tcp                     ALLOW IN    203.0.113.5'; do
   set +e
-  TEST_UFW_STATUS=$'Status: active\n\nTo                         Action      From\n--                         ------      ----\n'"$limit_case"$'\n' \
+  TEST_UFW_STATUS=$'Status: active\n\nTo                         Action      From\n--                         ------      ----\n'"$preserved_case"$'\n' \
     run_setup 2>"$TMP/stderr.txt" >"$TMP/stdout.txt"
   rc=$?
   set -e
-  [ "$rc" -eq 0 ] && pass "preserves LIMIT rule ($limit_case) exits 0" || fail "preserves LIMIT rule ($limit_case)" "rc=$rc stderr=$(cat "$TMP/stderr.txt")"
-  assert_not_contains "no broad allow beside LIMIT ($limit_case)" "$(cat "$LOG")" "ufw allow 22/tcp"
+  [ "$rc" -eq 0 ] && pass "preserves inbound rule ($preserved_case) exits 0" || fail "preserves inbound rule ($preserved_case)" "rc=$rc stderr=$(cat "$TMP/stderr.txt")"
+  assert_not_contains "no broad allow beside inbound rule ($preserved_case)" "$(cat "$LOG")" "ufw allow 22/tcp"
 done
+
+# An OUT rule before a real inbound scoped rule must not stop scanning.
+set +e
+TEST_UFW_STATUS=$'Status: active\n\nTo                         Action      From\n--                         ------      ----\n22/tcp                     ALLOW OUT   Anywhere\n22/tcp                     ALLOW IN    203.0.113.5\n' \
+  run_setup 2>"$TMP/stderr.txt" >"$TMP/stdout.txt"
+rc=$?
+set -e
+[ "$rc" -eq 0 ] && pass "OUT rule followed by inbound ALLOW IN exits 0" || fail "OUT rule followed by inbound ALLOW IN" "rc=$rc stderr=$(cat "$TMP/stderr.txt")"
+assert_not_contains "no broad allow when inbound ALLOW IN follows OUT rule" "$(cat "$LOG")" "ufw allow 22/tcp"
 
 # 9c. Negative path: active UFW with no SSH rule (only non-SSH or DENY) still allows 22/tcp before deny/enable
 for no_ssh_case in \
@@ -538,6 +549,33 @@ for no_ssh_case in \
   log_content=$(cat "$LOG")
   assert_before "allows 22/tcp before deny ($no_ssh_case)" "$log_content" "ufw allow 22/tcp" "ufw default deny incoming"
   assert_before "denies before enable ($no_ssh_case)" "$log_content" "ufw default deny incoming" "ufw --force enable"
+done
+
+# 9d. Negative path: outbound (OUT) or forwarded (FWD) SSH rules do not count as inbound SSH access
+for outbound_case in \
+  $'22/tcp                     LIMIT OUT   Anywhere' \
+  $'22/tcp                     LIMIT OUT   203.0.113.5' \
+  $'22/tcp                     ALLOW OUT   Anywhere' \
+  $'22/tcp                     ALLOW OUT   203.0.113.5' \
+  $'22                         ALLOW OUT   203.0.113.5' \
+  $'22                         LIMIT OUT   Anywhere' \
+  $'OpenSSH                    LIMIT OUT   Anywhere' \
+  $'OpenSSH                    ALLOW OUT   Anywhere' \
+  $'OpenSSH                    ALLOW OUT   203.0.113.5' \
+  $'22/tcp (v6)                ALLOW OUT   Anywhere (v6)' \
+  $'22/tcp (v6)                LIMIT OUT   2001:db8::1' \
+  $'22/tcp                     ALLOW FWD   203.0.113.5' \
+  $'22/tcp                     LIMIT FWD   Anywhere'; do
+  set +e
+  TEST_UFW_STATUS=$'Status: active\n\nTo                         Action      From\n--                         ------      ----\n'"$outbound_case"$'\n' \
+    run_setup 2>"$TMP/stderr.txt" >"$TMP/stdout.txt"
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] && pass "non-inbound SSH rule ($outbound_case) exits 0" || fail "non-inbound SSH rule ($outbound_case)" "rc=$rc stderr=$(cat "$TMP/stderr.txt")"
+  log_content=$(cat "$LOG")
+  assert_before "adds ufw allow 22/tcp before deny ($outbound_case)" "$log_content" "ufw allow 22/tcp" "ufw default deny incoming"
+  assert_before "denies before enable ($outbound_case)" "$log_content" "ufw default deny incoming" "ufw --force enable"
+  assert_not_contains "does not claim preserving existing ($outbound_case)" "$(cat "$TMP/stdout.txt")" "preserving existing"
 done
 
 # 10. Stubbed --ssh-allow adds scoped rules first then deletes broad allow and limit rules
