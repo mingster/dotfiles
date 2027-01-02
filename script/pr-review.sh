@@ -1329,7 +1329,7 @@ nv_kind=$(sed -nE 's/^Review: (PASS|FAIL).*/\1/p' <<<"$nv_line")
 # The newest qa Verdict decides, in the shape ship.sh parses (verdict_re). Keep in step with check-builder-review.sh.
 # An edited or minimized FAIL counts, an edited or minimized PASS does not.
 qa_verdict_pass=$(jq -r --arg h "$head" '[.[] | .flagged as $flagged | (.body // "" | split("\n")[0])
-    | capture("^Verdict: (?<r>PASS\\+NOTES|PASS|FAIL) head=(?<h>[0-9a-f]{40}) verifier=(?<v>[a-zA-Z0-9_-]+) author=(?<a>[a-zA-Z0-9_-]+)(?<by> agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+)?$")
+    | capture("^Verdict: (?<r>PASS\\+NOTES|PASS|FAIL) head=(?<h>[0-9a-f]{40}) verifier=(?<v>[a-zA-Z0-9_-]+) author=(?<a>[a-zA-Z0-9_-]+)(?<by> agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+)?( same-family-different-model)?$")
     | select(.r == "FAIL" or ($flagged | not))] | last // {}
   | if .h == ($h | ascii_downcase) and .r != "FAIL" and .by != null and .v != .a then 1 else 0 end' <<<"$all_comments_json")
 # #2525: on the size:M backend lane a PASS settles the head only when a Strong reviewer of another family than the

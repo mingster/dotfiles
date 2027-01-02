@@ -85,7 +85,7 @@ fi
 # An edited or minimized FAIL counts, an edited or minimized PASS does not. A Review FAIL at the head still needs a fix.
 if [ -n "$head" ] && [ "$head_review" != FAIL ] && jq -e --arg h "$head" '
   [.comments[] | ((.includesCreatedEdit // false) or (.isMinimized // false)) as $flagged | (.body // "" | split("\n")[0])
-    | capture("^Verdict: (?<r>PASS\\+NOTES|PASS|FAIL) head=(?<h>[0-9a-f]{40}) verifier=(?<v>[a-zA-Z0-9_-]+) author=(?<a>[a-zA-Z0-9_-]+)(?<by> agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+)?$")
+    | capture("^Verdict: (?<r>PASS\\+NOTES|PASS|FAIL) head=(?<h>[0-9a-f]{40}) verifier=(?<v>[a-zA-Z0-9_-]+) author=(?<a>[a-zA-Z0-9_-]+)(?<by> agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+)?( same-family-different-model)?$")
     | select(.r == "FAIL" or ($flagged | not))] | last // {}
   | .h == $h and .r != "FAIL" and .by != null and .v != .a' <<<"$json" >/dev/null; then
   exit 0
