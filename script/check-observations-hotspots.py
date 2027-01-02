@@ -235,6 +235,8 @@ def build_correct_body(
     detail = f"{finding} (logged {date_s}, count {count}, evidence {evidence})"
     return (
         f"{intro}\n\n"
+        f"Cause: incident\n"
+        f"Evidence: recurring observation {fp} (count {count}, logged {date_s})\n"
         f"Role: ops\nType: build\nTests: script/tests/team-audit.test.sh\n"
         f"Domain: `observation`\nFingerprint: `{fp}`\nSize: S\n\n"
         f"## Evidence\n\n```text\n{detail}\n```\n\n"

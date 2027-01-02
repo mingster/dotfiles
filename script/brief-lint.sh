@@ -1197,11 +1197,15 @@ if [ "$need_refs" -eq 0 ] && [ -n "$labels" ]; then
   norm_labels=",$(printf '%s' "$labels" | tr -d '[:space:]'),"
   case "$norm_labels" in
     *,ready-for-agent,*)
-      intake_py="$lint_here/lib/issue_intake_gate.py"
       intake_py_bin=""
       for cand in "${PYTHON:-}" python3; do
         [ -n "$cand" ] && command -v "$cand" >/dev/null 2>&1 && "$cand" -c '' >/dev/null 2>&1 && { intake_py_bin=$cand; break; }
       done
+      intake_py="$lint_here/lib/issue_intake_gate.py"
+      if [ ! -f "$intake_py" ] && [ -n "$intake_py_bin" ]; then
+        real_lint_dir=$("$intake_py_bin" -c 'import os, sys; print(os.path.dirname(os.path.realpath(sys.argv[1])))' "${BASH_SOURCE[0]}" 2>/dev/null || true)
+        [ -n "$real_lint_dir" ] && [ -f "$real_lint_dir/lib/issue_intake_gate.py" ] && intake_py="$real_lint_dir/lib/issue_intake_gate.py"
+      fi
       if [ ! -f "$intake_py" ] || [ -z "$intake_py_bin" ]; then
         echo "brief-lint: issue_intake_gate.py could not run (missing validator or python3)"
         lint_rc=1
