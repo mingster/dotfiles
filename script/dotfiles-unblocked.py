@@ -14,7 +14,12 @@ def main(argv):
     if len(argv) < 3 or len(argv) > 4:
         raise SystemExit('usage: dotfiles-unblocked.py <fleet-watch.py> <repo> [<issues-json>|-]')
     path, repo = argv[1:3]
-    raw = sys.stdin.read() if len(argv) == 3 or argv[3] == '-' else argv[3]
+    if len(argv) == 3 or argv[3] == '-':
+        if sys.stdin.isatty():
+            raise SystemExit('dotfiles-unblocked: expected issues JSON on stdin or as arg 3')
+        raw = sys.stdin.read()
+    else:
+        raw = argv[3]
     issues = json.loads(raw)
     if not isinstance(issues, list):
         raise SystemExit('dotfiles-unblocked: expected JSON list')
