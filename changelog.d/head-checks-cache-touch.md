@@ -1,0 +1,1 @@
+`nm_cache_restore` in `script/head-checks.sh` now uses `touch -c` when marking a cache folder as recently used, so a folder pruned concurrently is not recreated as an empty file that blocks future cache saves (#3583).
