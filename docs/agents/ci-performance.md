@@ -84,14 +84,14 @@ Rules for a new part:
 
 | Check | Alerts when |
 |-------|-------------|
-| `size_s_review` | A `size:S` PR takes more than 30 minutes from creation to merge (or to now, when it is still open) |
+| `size_s_review` | More than 1 in 5 (20%) of checked `size:S` PRs take more than 30 minutes from creation to merge (or to now, when still open). Exactly 1 in 5 passes. Late PRs still appear in the JSON and text reports when the check passes |
 | `checks_latency` | The time from a push to `Checks: PASS` has a median over 6 minutes or a p95 over 12 minutes |
-| `ci_churn` | Merged PRs average more than 2.0 Checks runs, or more than 25% of finished Checks runs were cancelled, or a PR got a new commit after its head already had both `Checks: PASS` and `Review: PASS` |
+| `ci_churn` | Merged PRs average more than 2.0 Checks runs, or more than 25% of finished Checks runs were cancelled, or pushes after a head already had both `Checks: PASS` and `Review: PASS` exceed 2% of merged PRs. Exactly 2% passes. Those pushes still appear in the JSON and text reports when the check passes |
 
 How the numbers are read:
 
 1. Checks results come from GitHub Actions runs and from `Checks:` comments. When a PR has both, the larger count is used, so one run is not counted twice.
-2. A median, p95, average or cancelled share needs at least 5 samples before it can alert. The number itself is always reported.
+2. A median, p95, average or share (late `size:S` share, cancelled share, or pushes after a pass share) needs at least 5 samples before it can alert. The number and the individual late PRs or pushes are always reported.
 3. A push after a `Review: FAIL` or `Verdict: FAIL` on the same head is a needed fix, not churn.
 4. When a `size:S` PR waits only for the owner to merge it, the clock stops at its last receipt.
 5. When GitHub does not return runs or commits for a repo, those values stay unknown and the other checks still run.
@@ -99,7 +99,7 @@ How the numbers are read:
 
 ### Review of a `size:S` PR over 30 minutes
 
-`--file-regressions` files one review issue on the first breach. Later slow PRs are added to the open issue as a comment, and a PR is reported once while it stays over the limit. Each entry has the minutes, commits, `Checks` comments, `Review` comments and Checks runs. The review answers three questions:
+`size_s_review` breaches when more than 1 in 5 (20%) of at least 5 checked `size:S` PRs take more than 30 minutes. At or below 1 in 5, or with fewer than 5 checked `size:S` PRs, the check passes, late PRs still appear in the report (first five in text output), and `--file-regressions` files nothing. On a breach, `--file-regressions` files one review issue on the first breach. Later slow PRs are added to the open issue as a comment, and a PR is reported once while it stays over the limit. Each entry has the minutes, commits, `Checks` comments, `Review` comments and Checks runs. The review answers three questions:
 
 1. Performance: which stage took the time, and what makes it faster?
 2. Guide tune-up: which guide, brief or role file was missing, wrong or too long?

@@ -1,0 +1,1 @@
+`script/check-pipeline-sla.py` now gates `size_s_review` on more than 1 in 5 (20%) of checked `size:S` PRs taking over 30 minutes and gates `ci_churn` pushes after a full PASS on more than 2% of merged PRs, both with a 5-sample floor, while still listing every late PR and push in the JSON and text reports on `PASS` (#3548, #3549).
