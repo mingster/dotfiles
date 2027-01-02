@@ -131,6 +131,27 @@ class MultiLaneOrdering(unittest.TestCase):
         ordered = fw.order_candidates_multilane(candidates, cfg, [DOT, APP_A])
         self.assertEqual([r['number'] for _repo, r in ordered], [99, 88, 1, 11, 2])
 
+    def test_priority_tiers_stay_ordered_across_repos_in_multilane(self):
+        cfg = base_config(
+            work_order={
+                'queue_groups': [
+                    {'name': 'dotfiles', 'repo': DOT},
+                    {'name': 'project-a', 'repo': APP_A},
+                    {'name': 'project-b', 'repo': APP_B},
+                ]
+            }
+        )
+        candidates = [
+            (DOT, make_issue(1, labels=('P3',), files=('d3.py',))),
+            (DOT, make_issue(2, labels=('P2',), files=('d2.py',))),
+            (APP_A, make_issue(11, labels=('P1',), files=('a1.ts',))),
+            (APP_A, make_issue(12, labels=('P1',), files=('a2.ts',))),
+            (APP_B, make_issue(21, labels=('P1',), files=('b1.ts',))),
+            (APP_A, make_issue(13, labels=('P2',), files=('a3.ts',))),
+        ]
+        ordered = fw.order_candidates_multilane(candidates, cfg, [DOT, APP_A, APP_B])
+        self.assertEqual([r['number'] for _repo, r in ordered], [11, 21, 12, 2, 13, 1])
+
     def test_without_queue_groups_interleaves_distinct_repos(self):
         cfg = base_config(work_order={'min_active': 6, 'target_workers': 18, 'max_workers': 18})
         candidates = [

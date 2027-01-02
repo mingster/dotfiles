@@ -89,10 +89,13 @@ class PlatformOrder(unittest.TestCase):
 
 
 class RepoOrder(unittest.TestCase):
-    def test_dotfiles_then_configured_order_beats_p_label_and_platform(self):
-        pairs = [(TWO, row(1, 'feat(web): x', ('P1',))), (ONE, row(2, 'feat(android): x', ('P3',))), (DOT, row(3, 'x', ('P3',)))]
-        self.assertEqual(order(pairs), [3, 2, 1])
-        self.assertEqual(order(pairs, [TWO, ONE, DOT]), [3, 1, 2])
+    def test_priority_beats_repo_order_while_dotfiles_and_configured_order_break_same_p_ties(self):
+        mixed = [(TWO, row(1, 'feat(web): x', ('P1',))), (ONE, row(2, 'feat(android): x', ('P3',))), (DOT, row(3, 'x', ('P3',)))]
+        self.assertEqual(order(mixed), [1, 3, 2])
+        self.assertEqual(order(mixed, [TWO, ONE, DOT]), [1, 3, 2])
+        same_p = [(TWO, row(1, 'feat(web): x', ('P1',))), (ONE, row(2, 'feat(android): x', ('P1',))), (DOT, row(3, 'x', ('P1',)))]
+        self.assertEqual(order(same_p), [3, 2, 1])
+        self.assertEqual(order(same_p, [TWO, ONE, DOT]), [3, 1, 2])
 
     def test_p0_bug_and_red_main_in_a_later_repo_go_first(self):
         self.assertEqual(order([

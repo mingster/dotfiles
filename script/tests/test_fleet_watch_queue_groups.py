@@ -39,13 +39,14 @@ class QueueGroups(unittest.TestCase):
         ]
         self.assertEqual(order(pairs), [1, 2, 3, 4])
 
-    def test_group_beats_p_label(self):
+    def test_priority_beats_group_while_group_breaks_same_p_ties(self):
         pairs = [
             (APP, row(1, 'feat(inventory): w', ('P1',))),
             (APP, row(2, 'rsvp(ios): month', ('P2',))),
             (DOT, row(3, 'docs: x', ('P2',))),
+            (DOT, row(4, 'chore: low', ('P3',))),
         ]
-        self.assertEqual(order(pairs), [3, 2, 1])
+        self.assertEqual(order(pairs), [1, 3, 2, 4])
 
     def test_p0_and_main_red_beat_every_group(self):
         red = row(9, fw.MAIN_RED_TITLE_PREFIX + ' x', ('P2',))
@@ -73,13 +74,18 @@ class QueueGroups(unittest.TestCase):
         self.assertEqual((repo, issue['number']), (APP, 2))
         listed[DOT] = [row(3, 'fix(fleet-watch): z', ('P2',))]
         repo, issue = fw.next_ready_issue(list(listed), listed.get, CONFIG)
-        self.assertEqual((repo, issue['number']), (DOT, 3))
+        self.assertEqual((repo, issue['number']), (APP, 2))
+        listed[DOT].append(row(4, 'fix(fleet-watch): p1', ('P1',)))
+        repo, issue = fw.next_ready_issue(list(listed), listed.get, CONFIG)
+        self.assertEqual((repo, issue['number']), (DOT, 4))
 
-    def test_absent_or_malformed_groups_keep_dotfiles_first(self):
-        pairs = [(APP, row(2, 'fix(rsvp): x')), (APP, row(1, 'feat(inventory): w')), (DOT, row(3, 'z', ('P3',)))]
+    def test_absent_or_malformed_groups_keep_priority_first_with_dotfiles_same_p_tiebreaker(self):
+        same_p = [(APP, row(2, 'fix(rsvp): x')), (APP, row(1, 'feat(inventory): w')), (DOT, row(3, 'z', ('P1',)))]
+        lower_dot = [(APP, row(2, 'fix(rsvp): x', ('P1',))), (DOT, row(3, 'z', ('P3',)))]
         for config in (None, {}, {'work_order': {}}, {'work_order': {'queue_groups': []}},
                        {'work_order': {'queue_groups': 'dotfiles'}}, {'work_order': 'x'}):
-            self.assertEqual(order(pairs, config), [3, 1, 2], config)
+            self.assertEqual(order(same_p, config), [3, 1, 2], config)
+            self.assertEqual(order(lower_dot, config), [2, 3], config)
 
     def test_malformed_entries_never_match(self):
         config = {'work_order': {'queue_groups': [
