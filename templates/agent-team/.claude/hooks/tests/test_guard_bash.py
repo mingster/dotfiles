@@ -1319,5 +1319,72 @@ class ElonApprovePromoteGuard(GuardTest):
                 self.assertDenied(bad, "owner's")
 
 
+class CommentLineSplitting(GuardTest):
+    """#3621: unquoted `#` comments end at the newline so quotes inside them never swallow the next line."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("guard_bash_comment_split", HOOK)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cls.mod = mod
+
+    def test_segments_stops_comment_at_newline_ignoring_quotes_and_operators(self):
+        cases = (
+            ("ls # don't\necho SECOND", ["ls # don't", "echo SECOND"]),
+            ("# it's a comment\necho SECOND", ["# it's a comment", "echo SECOND"]),
+            ('ls # "unclosed\necho SECOND', ['ls # "unclosed', "echo SECOND"]),
+            ("ls # don't; echo ignored\necho SECOND", ["ls # don't; echo ignored", "echo SECOND"]),
+            ("ls # comment \\\necho SECOND", ["ls # comment \\", "echo SECOND"]),
+            ("ls\t# it's\necho SECOND", ["ls\t# it's", "echo SECOND"]),
+            ("ls;# it's\necho SECOND", ["ls", "# it's", "echo SECOND"]),
+            ("ls|# it's\necho SECOND", ["ls", "# it's", "echo SECOND"]),
+            ("ls&# it's\necho SECOND", ["ls", "# it's", "echo SECOND"]),
+            ("(ls)# it's\necho SECOND", ["ls", "# it's", "echo SECOND"]),
+            ("ls># it's\necho SECOND", ["ls># it's", "echo SECOND"]),
+            ("ls<# it's\necho SECOND", ["ls<# it's", "echo SECOND"]),
+            ("ls # don't\necho \"a\\\nb\"", ["ls # don't", 'echo "ab"']),
+            ("ls \\\n# don't\necho SECOND", ["ls # don't", "echo SECOND"]),
+        )
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.mod.segments(command), expected)
+
+    def test_segments_keeps_hash_inside_quotes_or_words_as_ordinary_text(self):
+        cases = (
+            ("echo 'a # b'; echo SECOND", ["echo 'a # b'", "echo SECOND"]),
+            ('echo "a # b"; echo SECOND', ['echo "a # b"', "echo SECOND"]),
+            ("echo 'a # b\nc'", ["echo 'a # b\nc'"]),
+            ("echo foo#bar; echo SECOND", ["echo foo#bar", "echo SECOND"]),
+            ("echo $#; echo SECOND", ["echo $#", "echo SECOND"]),
+            ("echo \\# plain; echo SECOND", ["echo \\# plain", "echo SECOND"]),
+            ("echo \\;# plain; echo SECOND", ["echo \\;# plain", "echo SECOND"]),
+            ("echo foo\\\n#bar; echo SECOND", ["echo foo#bar", "echo SECOND"]),
+        )
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.mod.segments(command), expected)
+
+    def test_comment_apostrophe_does_not_hide_guarded_command_on_next_line(self):
+        for command in (
+            "ls # it's\nbin/owner-approve.sh host",
+            "# don't\nbin/owner-approve.sh host",
+            'ls # "unclosed\nbin/owner-approve.sh host',
+            "ls # comment \\\nbin/owner-approve.sh host",
+            "ls;# it's\nbin/owner-approve.sh host",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, "is the owner's own approval")
+        self.assertDenied("ls # it's\npkill -f node", "lsof -ti tcp:<port> -sTCP:LISTEN")
+        for command in (
+            "ls # it's\necho SECOND",
+            "echo 'a # b'\necho SECOND",
+            "echo foo#bar",
+            "echo $#",
+        ):
+            with self.subTest(allowed=command):
+                self.assertAllowed(command)
+
+
 if __name__ == "__main__":
     unittest.main()

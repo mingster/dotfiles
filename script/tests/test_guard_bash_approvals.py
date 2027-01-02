@@ -392,6 +392,20 @@ class ElonApprovePromote(ApprovalCase):
         self.allowed(f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA}")
         self.denied(f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote web {SHA}", "is the owner's own approval")
 
+    def test_comment_apostrophe_on_line_one_still_denies_owner_approve_on_line_two(self):
+        for cmd in (
+            "ls # it's\nbin/owner-approve.sh host",
+            "ls # it's\nELON_OWNER_APPROVED=1 bin/owner-approve.sh host",
+            f"ls # it's\nELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA}",
+            'ls # "unclosed\nbin/owner-approve.sh host',
+            "# don't\nbin/owner-approve.sh host",
+            "ls # comment \\\nbin/owner-approve.sh host",
+        ):
+            with self.subTest(cmd=cmd):
+                self.denied(cmd, "is the owner's own approval")
+        self.denied(f"ls # it's\n{DEPLOY}", "needs the owner's go")
+        self.allowed("ls # it's\necho SECOND")
+
 
 if __name__ == "__main__":
     unittest.main()
