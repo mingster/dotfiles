@@ -2046,6 +2046,37 @@ done
 issue_comments_set "Verdict: PASS head=$sha $who" "Verdict: FAIL head=$sha $who"$'\r\n'"Command: x"
 run
 [ -e "$tmp/posted" ] || fail "a later CRLF Verdict FAIL cancels a Verdict PASS"
+# #3631: same-family-different-model as the last word on a Verdict line settles on PASS/PASS+NOTES and cancels on FAIL;
+# any other extra word or another head still settles nothing.
+for v in \
+  "Verdict: PASS head=$sha $who same-family-different-model" \
+  "Verdict: PASS+NOTES head=$sha $who same-family-different-model"$'\n'"Command: x"; do
+  issue_comments_set "$v"
+  run
+  [ ! -e "$tmp/posted" ] || fail "tagged '$v' settles the head"
+done
+issue_comments_set "Verdict: FAIL head=$sha $who same-family-different-model" "Verdict: PASS head=$sha $who same-family-different-model"
+run
+[ ! -e "$tmp/posted" ] || fail "a tagged Verdict PASS after a tagged Verdict FAIL settles the head"
+issue_comments_set "Verdict: PASS head=$sha $who" "Verdict: FAIL head=$sha $who same-family-different-model"
+run
+[ -e "$tmp/posted" ] || fail "a later tagged Verdict FAIL cancels a Verdict PASS"
+issue_comments_set "Verdict: PASS head=$sha $who same-family-different-model" "Verdict: FAIL head=$sha $who same-family-different-model"
+run
+[ -e "$tmp/posted" ] || fail "a later tagged Verdict FAIL cancels a tagged Verdict PASS"
+issue_comments_set "Verdict: PASS head=$sha $who" "Verdict: FAIL head=$sha verifier=ctx_v author=ctx_a same-family-different-model"
+run
+[ -e "$tmp/posted" ] || fail "a later tagged Verdict FAIL without agent and model cancels a Verdict PASS"
+for v in \
+  "Verdict: PASS head=$hA $who same-family-different-model" \
+  "Verdict: PASS head=$sha $who extra-word" \
+  "Verdict: PASS head=$sha $who same-family-different-model extra" \
+  "Verdict: PASS head=$sha $who same-family-different-model same-family-different-model" \
+  "Verdict: PASS head=$sha verifier=ctx_v author=ctx_a same-family-different-model"; do
+  issue_comments_set "$v"
+  run
+  grep -q "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "'$v' does not settle the head: a Review is posted"
+done
 # A Verdict posted while the reviewer runs does not drop its Review.
 issue_comments_set "Verdict: FAIL head=$sha $who"
 cp "$tmp/issue-comments.json" "$tmp/race-verdict.json"
