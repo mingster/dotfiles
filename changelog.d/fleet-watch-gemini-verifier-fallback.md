@@ -1,0 +1,1 @@
+fleet-watch: verifier and reviewer retry picks now pass `--avoid-model` and key the pass cache on it so Gemini built PRs can fall back to the other Gemini model when Claude is blocked; `refill_nothing_left_notices` now reports `unreadable` instead of `none` when a repo's open issues were not read; `model-routing.md` now documents the Antigravity same family fallback (#3604).
