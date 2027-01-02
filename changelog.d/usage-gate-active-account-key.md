@@ -1,0 +1,1 @@
+Fixed `_active_antigravity_account_key` in `script/usage-gate.py` so it only fills a missing subject from `currentAccount` when both describe the same account, preventing `_block_pool` from recording a quota block under another account (#3579).
