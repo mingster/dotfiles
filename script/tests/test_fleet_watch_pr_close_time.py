@@ -1802,8 +1802,8 @@ class RemoteSameFamilyVerifier3630Tests(unittest.TestCase):
                  'verdict': 'blocked', 'headroom': 0.0, 'eligible': False,
                  'excluded_family': True, 'same_family_fallback': True},
             ]}),
-            ('excluded_family_only', {'selected': None, 'candidates': [
-                {'provider': 'antigravity', 'model': 'gemini-4-neon-high',
+            ('excluded_family_other_model_only', {'selected': None, 'candidates': [
+                {'provider': 'antigravity', 'model': 'gemini-helium-high',
                  'verdict': 'blocked', 'headroom': 0.0, 'eligible': False,
                  'excluded_family': True},
             ]}),

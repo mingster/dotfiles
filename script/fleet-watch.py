@@ -17406,7 +17406,12 @@ def _local_pick_rules_out_remote_verifier(
             continue
         if cand.get('excluded_provider'):
             continue
-        if not same_family:
+        if same_family:
+            if (_exact_pair(agent, model, avoid)
+                    or (low_agent == 'claude' and _builder_claude_model(model, avoid))
+                    or (_avoid_family((agent, model)) == 'gemini' and _builder_gemini_model(model, avoid))):
+                continue
+        else:
             if cand.get('excluded_family') or cand.get('same_family_fallback'):
                 continue
             if _same_agent_model(agent, model, avoid):
