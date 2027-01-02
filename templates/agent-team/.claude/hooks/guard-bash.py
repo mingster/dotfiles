@@ -685,6 +685,11 @@ def _scan_shell_structure(command, emit, *, split_top=False):
                 put("text", command[i:i + 2], i, at_top)
                 i += 2
                 continue
+            if command.startswith("$((", i):
+                stack.append(_ShellFrame("$(("))
+                put("text", "$((", i, at_top)
+                i += 3
+                continue
             if command.startswith("$(", i):
                 stack.append(_ShellFrame("$("))
                 put("text", "$(", i, at_top)
@@ -706,6 +711,71 @@ def _scan_shell_structure(command, emit, *, split_top=False):
             i += 1
             continue
 
+        if frame.kind in ("$((", "(("):
+            if c == "\\" and i + 1 < n:
+                put("text", command[i:i + 2], i, False)
+                i += 2
+                continue
+            if command.startswith("$'", i):
+                frame.quote = "$'"
+                put("text", "$'", i, False)
+                i += 2
+                continue
+            if c in "'\"":
+                frame.quote = c
+                put("text", c, i, False)
+                i += 1
+                continue
+            if command.startswith("$((", i):
+                stack.append(_ShellFrame("$(("))
+                put("text", "$((", i, False)
+                i += 3
+                continue
+            if command.startswith("$(", i):
+                stack.append(_ShellFrame("$("))
+                put("text", "$(", i, False)
+                i += 2
+                continue
+            if command.startswith("${", i):
+                stack.append(_ShellFrame("${"))
+                put("text", "${", i, False)
+                i += 2
+                continue
+            if c == "`":
+                stack.append(_ShellFrame("`"))
+                put("text", "`", i, False)
+                i += 1
+                continue
+            if c == "(":
+                frame.paren_depth += 1
+                put("text", "(", i, False)
+                i += 1
+                continue
+            if c == ")":
+                if frame.paren_depth > 0:
+                    frame.paren_depth -= 1
+                    put("text", ")", i, False)
+                    i += 1
+                elif command.startswith("))", i):
+                    stack.pop()
+                    put("text", "))", i, False)
+                    i += 2
+                elif frame.kind == "$((":
+                    frame.kind = "$("
+                    frame.cmd_start = False
+                    put("text", ")", i, False)
+                    i += 1
+                else:
+                    stack.pop()
+                    stack[-1].paren_depth += 1
+                    stack[-1].cmd_start = False
+                    put("text", ")", i, False)
+                    i += 1
+                continue
+            put("text", c, i, False)
+            i += 1
+            continue
+
         if frame.kind == "${":
             if c == "\\" and i + 1 < n:
                 put("text", command[i:i + 2], i, False)
@@ -720,6 +790,11 @@ def _scan_shell_structure(command, emit, *, split_top=False):
                 frame.quote = c
                 put("text", c, i, False)
                 i += 1
+                continue
+            if command.startswith("$((", i):
+                stack.append(_ShellFrame("$(("))
+                put("text", "$((", i, False)
+                i += 3
                 continue
             if command.startswith("$(", i):
                 stack.append(_ShellFrame("$("))
@@ -790,6 +865,12 @@ def _scan_shell_structure(command, emit, *, split_top=False):
             frame.comment = True
             put("comment", "#", i, at_top)
             i += 1
+            continue
+        if command.startswith("$((", i):
+            frame.cmd_start = False
+            stack.append(_ShellFrame("$(("))
+            put("text", "$((", i, at_top)
+            i += 3
             continue
         if command.startswith(("$(", "<(", ">("), i):
             frame.cmd_start = False
@@ -904,6 +985,12 @@ def _scan_shell_structure(command, emit, *, split_top=False):
             continue
 
         if frame.kind == "$(":
+            if command.startswith("((", i) and frame.cmd_start:
+                frame.cmd_start = False
+                stack.append(_ShellFrame("(("))
+                put("text", "((", i, False)
+                i += 2
+                continue
             if c == "(":
                 frame.paren_depth += 1
                 frame.cmd_start = True
@@ -5045,8 +5132,17 @@ def check_no_prose_bash(segment, base, args, cwd=None):
             )
     if base == "security" and args:
         idx = 0
-        while idx < len(args) and args[idx].startswith("-") and args[idx] != "--":
-            if args[idx] in ("-l", "-p") and idx + 1 < len(args):
+        while idx < len(args) and args[idx].startswith("-") and len(args[idx]) > 1:
+            a = args[idx]
+            if a == "--":
+                idx += 1
+                break
+            if a.startswith("--"):
+                idx += 1
+                continue
+            # macOS security(1) uses getopt("hilqp:v"): only -p takes an argument.
+            p_pos = a.find("p", 1)
+            if p_pos != -1 and p_pos == len(a) - 1 and idx + 1 < len(args):
                 idx += 2
             else:
                 idx += 1

@@ -1375,6 +1375,12 @@ class CommentLineSplitting(GuardTest):
             ('echo "$(case x in a) echo "fix #12";; esac)"; pkill -f node', "pkill"),
             ('echo "$( (echo "fix #12") )"; pkill -f node', "pkill"),
             ('echo "$(( (1 + 2) ))"; pkill -f node', "pkill"),
+            ("echo $((1 << 2\n  + 3)) # it's\npkill -f node", "pkill"),
+            ("echo $(( (1 << 2)\n  + 3)) # it's\npkill -f node", "pkill"),
+            ("echo $(( (1 + 2))) # it's\npkill -f node", "pkill"),
+            ("echo $((echo a); (echo b)) # it's\npkill -f node", "pkill"),
+            ('echo "$( ((1 << 2\n  + 3)) && echo ok )" # it\'s\npkill -f node', "pkill"),
+            ('echo "$( ((echo a); echo b) )"; pkill -f node', "pkill"),
             ('echo `echo "fix #12"`; pkill -f node', "pkill"),
             ('echo "`echo \\"fix #12\\"`"; pkill -f node', "pkill"),
             ("echo `echo hi # don't`; pkill -f node", "pkill"),
@@ -1427,7 +1433,13 @@ class DumpKeychainAndGhPrMerge(GuardTest):
             "security dump-keychain -r -d",
             "security dump-keychain login.keychain-db -d",
             "security -v dump-keychain -d",
-            "security -l /tmp/sec.log dump-keychain -ad",
+            "security -l dump-keychain -d",
+            "security -- dump-keychain -d",
+            "security -p myprompt dump-keychain -d",
+            "security -pmyprompt dump-keychain -d",
+            "security -vp myprompt dump-keychain -ad",
+            "security -vpmyprompt dump-keychain -ad",
+            "security -pv dump-keychain -d",
             "/usr/bin/security dump-keychain -d",
             "bash -c 'security dump-keychain -d'",
         ):
@@ -1438,6 +1450,9 @@ class DumpKeychainAndGhPrMerge(GuardTest):
     def test_safe_security_commands_still_allowed(self):
         for cmd in (
             "security dump-keychain",
+            "security -l dump-keychain",
+            "security -- dump-keychain",
+            "security -vp myprompt dump-keychain",
             "security dump-keychain -a",
             "security dump-keychain -r",
             "security dump-keychain login.keychain-db",
@@ -1445,7 +1460,14 @@ class DumpKeychainAndGhPrMerge(GuardTest):
         ):
             with self.subTest(cmd=cmd):
                 self.assertAllowed(cmd)
-        self.assertDenied("security find-generic-password -w -s x", "-w")
+        for cmd in (
+            "security find-generic-password -w -s x",
+            "security -l find-generic-password -w -s x",
+            "security -- find-generic-password -w -s x",
+            "security -vp myprompt find-generic-password -w -s x",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertDenied(cmd, "-w")
 
     def test_gh_pr_merge_with_repo_flag_refused(self):
         for cmd in (
