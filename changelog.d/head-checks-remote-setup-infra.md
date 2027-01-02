@@ -1,0 +1,1 @@
+head-checks: when a database step's `remote-heavy.sh` exits 255 with `remote-heavy: remote setup failed`, post `Checks: INFRA` (`Result: host fault`) instead of `Checks: FAIL`, since the remote command never ran (#3641).
