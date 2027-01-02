@@ -393,5 +393,26 @@ class ElonApprovePromote(ApprovalCase):
         self.denied(f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote web {SHA}", "is the owner's own approval")
 
 
+class CommentLineBypass(ApprovalCase):
+    """#3621: a quote or trailing backslash inside a # comment cannot hide an approval or deploy command."""
+
+    def test_comment_apostrophe_or_continuation_cannot_hide_owner_approve(self):
+        for cmd in (
+            "ls # it's\nbin/owner-approve.sh host",
+            "ls # comment \\\nbin/owner-approve.sh host",
+            'gh pr comment 5 --body "$(printf "fix #12")"; bin/owner-approve.sh host',
+            "echo ${x:- #}; bin/owner-approve.sh host",
+            "git commit -m \"$(cat <<'EOF'\nfix: don't break\nEOF\n)\"; bin/owner-approve.sh host",
+            "echo \"$(for ((i=0; i < 1 << 2; i++)); do\n echo $i\ndone)\" # it's\nbin/owner-approve.sh host",
+            "echo \"$(time -p ((1 << 2\n + 3)))\" # it's\nbin/owner-approve.sh host",
+        ):
+            with self.subTest(cmd=cmd):
+                self.denied(cmd, "is the owner's own approval")
+
+    def test_heredoc_apostrophe_cannot_hide_production_push(self):
+        cmd = f"git commit -m \"$(cat <<'EOF'\nfix: don't break\nEOF\n)\" && git push origin {SHA}:web/production"
+        self.denied(cmd, "needs the owner's go")
+
+
 if __name__ == "__main__":
     unittest.main()
