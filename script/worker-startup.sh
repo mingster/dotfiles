@@ -1842,11 +1842,12 @@ agy_screen_text() { # <orca terminal read json>
 
 # True when the agy screen shows an empty ">" prompt at ctx 0% and no sign of work: the brief never reached it (#2359).
 agy_prompt_unsent() { # <orca terminal read json>
-  local text
+  local text non_path
   text=$(agy_screen_text "${1:-}")
   grep -qE '^[[:space:]]*>[[:space:]]*$' <<<"$text" || return 1
   grep -qE 'ctx:[[:space:]]*0%' <<<"$text" || return 1
-  ! grep -qiE 'esc to (interrupt|cancel)|thinking|working|generating|running|⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|⣾|⣽|⣻|⢿|⡿|⣟|⣯|⣷' <<<"$text"
+  non_path=$(grep -vE '^[[:space:]]*(/|~/)' <<<"$text" || true)
+  ! grep -qiE 'esc to (interrupt|cancel)|(^|[^[:alnum:]_])(thinking|working|generating|running)([^[:alnum:]_]|$)|⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|⣾|⣽|⣻|⢿|⡿|⣟|⣯|⣷' <<<"$non_path"
 }
 
 # True when the agy screen shows active agent progress (not an unsent prompt, and active markers or non-zero ctx; #3305).
@@ -3944,10 +3945,28 @@ release_claim() { # a failed start: put back the state claim_issue changed
 }
 
 # A ready issue whose body says `Blocked by #N` with #N still open (or unreadable) is not startable, so it cannot hold other
-# repos back (#1823). Uses fleet-watch's own blocker parser. Any failure returns the list unchanged.
+# repos back (#1823). Uses fleet-watch's own blocker parser over stdin so large REST payloads never hit the argv limit (#3578).
+# Any failure logs one warning line to stderr and returns the list unchanged.
 drop_blocked_issues() { # <repo> <issues_json>
-  local out
-  out=$("$python3" "$here/dotfiles-unblocked.py" "$here/fleet-watch.py" "$1" "$2" 2>/dev/null) || { printf '%s' "$2"; return 0; }
+  local repo=$1 issues_json=$2 out errf err rc=0
+  [ -n "$issues_json" ] && [ "$issues_json" != "[]" ] || { printf '%s' "$issues_json"; return 0; }
+  errf=$(mktemp "${TMPDIR:-/tmp}/drop-blocked-err.XXXXXX" 2>/dev/null || true)
+  if [ -n "$errf" ]; then
+    out=$(printf '%s' "$issues_json" | "$python3" "$here/dotfiles-unblocked.py" "$here/fleet-watch.py" "$repo" 2>"$errf") || rc=$?
+  else
+    out=$(printf '%s' "$issues_json" | "$python3" "$here/dotfiles-unblocked.py" "$here/fleet-watch.py" "$repo" 2>/dev/null) || rc=$?
+  fi
+  if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
+    err=
+    if [ -n "$errf" ]; then
+      err=$(awk 'NF { line = $0 } END { print line }' "$errf" 2>/dev/null || true)
+      rm -f "$errf"
+    fi
+    echo "worker-startup: drop_blocked_issues failed for $repo (exit $rc${err:+: $err}); continuing with unfiltered issues" >&2
+    printf '%s' "$issues_json"
+    return 0
+  fi
+  [ -z "$errf" ] || rm -f "$errf"
   printf '%s' "$out"
 }
 
