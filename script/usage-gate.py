@@ -6568,7 +6568,7 @@ def same_gemini_model(left, right):
 def family(entry):
     """One model-family map. ship.sh and fleet-watch call model_family, which uses this."""
     provider, model = entry["provider"], entry["model"]
-    if model.startswith(("claude-", "sonnet", "opus", "fable")) or provider == "claude":
+    if model.startswith(("claude-", "sonnet", "opus", "fable", "haiku")) or provider == "claude":
         return "claude"
     if model.startswith("gpt-"):
         return "gpt"
@@ -6817,8 +6817,219 @@ def _gated_model(entry):
     return None
 
 
+_HIGH_RISK_VERIFIER_LABELS = frozenset({"p0", "bug", "size:l", "review-strong", "secops:required"})
+_SECOPS_REQUIRED_RE = re.compile(r"^\s*Secops:\s*required\s*$", re.I | re.M)
+_VERIFIER_HIGH_RISK_STEMS = (
+    "auth", "login", "logon", "signin", "signup", "signout", "session",
+    "security", "permission", "tenan", "csrf", "token", "webhook",
+    "money", "payment", "stripe", "wallet", "ledger", "billing", "subscri",
+    "payout", "refund", "invoice", "pricing",
+    "deploy", "production", "rollback", "dockerfile", "dockercompose",
+    "prisma", "migration", "schema",
+    "secret", "credential", "password", "passkey", "passcode",
+)
+_VERIFIER_HIGH_RISK_SHORT_WORDS = frozenset((
+    "prod", "acl", "rls", "cors", "rbac", "jwt", "otp", "mfa", "totp",
+))
+_VERIFIER_HIGH_RISK_NAMES = frozenset((
+    "ship.sh", "post-verdict.sh", "owner-approve.sh", "model-routing.md", "AGENTS.md", "CLAUDE.md", "head-checks.conf",
+))
+_VERIFIER_HIGH_RISK_RE = re.compile(
+    r"(?:^|/)prisma/|\.prisma$|(?:^|/)migrations?/|\.sql$"
+    r"|(?:^|/)api/|(?:^|/)routes?/|(?:^|/)route\.[cm]?[jt]sx?$"
+    r"|(?:^|/)(?:ios|android)/|\.(?:swift|kt|kts|java|storyboard|xib|xcstrings|pbxproj)$|\.xcassets/"
+    r"|(?:^|/)(?:\.claude|\.agents|\.github|\.orca|deploy|infra|terraform|k8s|helm|docker)/"
+    r"|(?:^|/)docker-compose(?:\.[^/]*)?$"
+    r"|(?:^|/)hooks(?:/|$)"
+    r"|^docs/intent/|^docs/agents/(?:elon-dispatch|team)\.md$|^templates/agent-team/"
+    r"|^script/(?:usage-gate\.py|heavy-gate|head-checks|pr-body-gate\.py|agent-team\.sh|agent-hooks/guard\.sh|guard-)"
+    r"|^script/(?:coordinator-publication|fleet-watch|post-verdict|ship|pr-review|pr-review-gates)\.sh"
+    r"|^script/lib/(?:money-paths|protected-paths|pr-review-gates)\.sh"
+    r"|(?:^|/)bin/owner-approve\.sh$|\.rules$|(?:^|/)\.env",
+    re.I,
+)
+_VERIFIER_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
+
+
+def is_high_risk_verifier_path(path):
+    """Fail-closed check for paths requiring cross-family Claude Opus/Fable verification (Option A)."""
+    if not isinstance(path, str) or not path.strip():
+        return True
+    norm = path.replace("\\", "/")
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return True
+    name = parts[-1]
+    if name in _VERIFIER_HIGH_RISK_NAMES or re.fullmatch(r"settings[^/]*\.json", name, re.I):
+        return True
+    if _VERIFIER_HIGH_RISK_RE.search(norm):
+        return True
+    for seg in parts:
+        compact = re.sub(r"[^a-z0-9]+", "", seg.lower())
+        if any(stem in compact for stem in _VERIFIER_HIGH_RISK_STEMS):
+            return True
+        split_camel = _VERIFIER_CAMEL_RE.sub(
+            lambda m: (m.group(1) or m.group(3)) + "_" + (m.group(2) or m.group(4)), seg,
+        )
+        if any(tok in _VERIFIER_HIGH_RISK_SHORT_WORDS
+               for tok in re.split(r"[^a-z0-9]+", split_camel.lower()) if tok):
+            return True
+    return False
+
+
+def classify_verifier_risk(*, labels=(), issue_bodies=(), paths=None, size=None, high_risk_path_fn=None):
+    """Option A fail-closed risk classifier: ('high', reasons) or ('low', []).
+
+    High-risk triggers: P0, bug, size:L, review-strong, Secops: required, size not in (S, M),
+    missing/empty paths, or any path hitting low_risk_high_risk_path / protected / auth / money / schema / hooks.
+    """
+    reasons = []
+    for raw in labels or ():
+        name = (raw.get("name") if isinstance(raw, dict) else raw) or ""
+        low = str(name).strip().lower()
+        if low in _HIGH_RISK_VERIFIER_LABELS:
+            reasons.append(f"label:{low}")
+    if size is not None:
+        sz = str(size).strip().upper()
+        if sz not in ("S", "M"):
+            reasons.append(f"size:{sz or 'unknown'}")
+    for body in issue_bodies or ():
+        if isinstance(body, str) and _SECOPS_REQUIRED_RE.search(body):
+            reasons.append("secops:required")
+            break
+    if paths is None:
+        reasons.append("missing_paths")
+    else:
+        path_list = list(paths)
+        if not path_list:
+            reasons.append("empty_paths")
+        else:
+            for p in path_list:
+                hit = is_high_risk_verifier_path(p)
+                if not hit and high_risk_path_fn is not None:
+                    try:
+                        hit = bool(high_risk_path_fn(p))
+                    except Exception:
+                        hit = True
+                if hit:
+                    reasons.append(f"high_risk_path:{p}")
+                    break
+    return ("high", reasons) if reasons else ("low", [])
+
+
+def _same_verifier_model(left_agent, left_model, right_agent, right_model):
+    """True when two (agent, model) pairs represent the exact or normalized same model."""
+    la = (left_agent or "").strip().lower()
+    lm = (left_model or "").strip().lower()
+    ra = (right_agent or "").strip().lower()
+    rm = (right_model or "").strip().lower()
+    if not la or not lm or not ra or not rm:
+        return False
+    if (la, lm) == (ra, rm):
+        return True
+    if la == ra == "claude" and same_claude_model(lm, rm):
+        return True
+    if la == ra == "antigravity" and family({"provider": la, "model": lm}) == "gemini" and same_gemini_model(lm, rm):
+        return True
+    return False
+
+
+def validate_verifier_pair(builder_agent, builder_model, verifier_agent, verifier_model, *, tag="", risk=None):
+    """Validate verifier vs builder pair fail-closed. Returns (ok, verifier_mode, reason)."""
+    ba = (builder_agent or "").strip()
+    bm = (builder_model or "").strip()
+    va = (verifier_agent or "").strip()
+    vm = (verifier_model or "").strip()
+    if not ba or not bm:
+        return False, "unknown", "missing_builder"
+    if not va or not vm:
+        return False, "unknown", "missing_verifier"
+    bf = model_family(ba, bm)
+    vf = model_family(va, vm)
+    same_family = bool(bf and vf and bf != "unknown" and vf != "unknown" and bf == vf)
+    mode = "same-family" if same_family else "cross-family"
+    if _same_verifier_model(ba, bm, va, vm):
+        return False, mode, "same_agent_model"
+    if same_family and (tag or "").strip() != "same-family-different-model":
+        return False, mode, "same_family_untagged"
+    if same_family and risk == "high":
+        return False, mode, "high_risk_same_family_refused"
+    return True, mode, "ok"
+
+
+def _pick_option_a_gemini_verifier(candidates, rows, avoid_model=None, skip_model=None, failed=(), eval_row=None,
+                                   avoid_provider=None, known=None):
+    """Option A non-sensitive size:S/size:M Gemini qa-sdet pick: choose the other Gemini model, never avoid_model."""
+    if not avoid_model or avoid_provider == "antigravity":
+        return None
+    now = time.time()
+    floor = low_headroom_floor()
+    for extra in _GEMINI_FALLBACK:
+        if (same_gemini_model(extra["model"], avoid_model)
+                or same_gemini_model(extra["model"], skip_model)
+                or is_failed(extra, failed)):
+            continue
+        if known is not None and extra["model"] not in known and antigravity_pool(extra["model"]) is None:
+            continue
+        extra_key = (extra["provider"], _gated_model(extra))
+        if extra_key in rows:
+            extra_row = rows[extra_key]
+        elif eval_row is not None:
+            extra_row = eval_row(extra)
+            rows[extra_key] = extra_row
+        else:
+            continue
+        if extra_row.get("verdict") != "allowed":
+            continue
+        room, fraction = headroom(extra_row)
+        low = room is not None and room / extra_row.get("accounts", 1) < floor
+        reason = "; ".join(filter(None, (extra_row.get("reason"), "low_headroom" if low else None))) or None
+        existing = next((c for c in candidates if c["provider"] == extra["provider"] and c["model"] == extra["model"]), None)
+        if existing is not None:
+            existing.update({
+                "verdict": extra_row["verdict"],
+                "headroom": room,
+                "headroom_fraction": fraction,
+                "headroom_per_day": pace(extra_row, now),
+                "reason": reason,
+                "low_headroom": low,
+                "reading_age_min": extra_row.get("reading_age_min"),
+                "last_headroom": extra_row.get("headroom"),
+                "excluded_family": False,
+                "eligible": True,
+                "same_family_fallback": True,
+                "option_a_same_family": True,
+                "tag": "same-family-different-model",
+                "verifier_mode": "same-family",
+            })
+            return existing
+        picked = {
+            **extra,
+            "verdict": extra_row["verdict"],
+            "headroom": room,
+            "headroom_fraction": fraction,
+            "headroom_per_day": pace(extra_row, now),
+            "reason": reason,
+            "low_headroom": low,
+            "reading_age_min": extra_row.get("reading_age_min"),
+            "last_headroom": extra_row.get("headroom"),
+            "excluded_family": False,
+            "excluded_provider": False,
+            "failed": False,
+            "cli_args": cli_args(extra),
+            "eligible": True,
+            "same_family_fallback": True,
+            "option_a_same_family": True,
+            "tag": "same-family-different-model",
+            "verifier_mode": "same-family",
+        }
+        candidates.append(picked)
+        return picked
+    return None
+
+
 def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False, tier=None, hosts=(), sensitive=False, avoid_model=None,
-         bounded=False, no_ui=False, skip_model=None, failed=()):
+         bounded=False, no_ui=False, skip_model=None, failed=(), risk=None):
     reported = role
     target = hosts[0] if len(hosts) == 1 else None  # one named host: its grok slot, not this host's (#2136)
     if tier == "strong" and role == "architect-pm":
@@ -6836,6 +7047,11 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
                   if entry["provider"] == "claude" else [entry])]
     verifiers = {"qa-sdet": VERIFIERS, "reviewer": REVIEWERS, REVIEWER_LIGHT_ROLE: REVIEWERS}.get(role, {}).get(avoid)
     sensitive = sensitive or role in (STRONG_TIER_ROLE, SENSITIVE_ROLE)
+    # Fail-closed Option A risk tier: --sensitive, --tier strong, or reviewer_strong always override --risk low to high.
+    effective_risk = risk
+    if sensitive or tier == "strong" or role == REVIEWER_STRONG_ROLE:
+        if effective_risk == "low":
+            effective_risk = "high"
     bounded = bounded and builder and not sensitive
     no_ui = no_ui and role in VERIFIER_ROLES and not builder
     gemini_first = gemini_first_model(role, sensitive=sensitive)
@@ -6847,6 +7063,15 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         chain = _order_architect_chain(chain, strong=(tier == "strong"))
     elif role in ("qa-sdet", REVIEWER_STRONG_ROLE):
         chain = _order_verifier_claude(chain, prefer_fable=sensitive)
+    # Option A non-sensitive size:S/size:M Gemini-built cold review stays cross-family using Claude Sonnet (#3671).
+    if role in ("reviewer", REVIEWER_LIGHT_ROLE) and avoid == "gemini" and effective_risk == "low":
+        sonnet_entry = {"provider": "claude", "model": "sonnet", "effort": "medium"}
+        non_haiku = [e for e in chain if not (e.get("provider") == "claude" and claude_model(e.get("model")) == "haiku")]
+        has_sonnet = any(e.get("provider") == "claude" and claude_model(e.get("model")) == "sonnet" for e in non_haiku)
+        if not has_sonnet:
+            chain = [sonnet_entry, *non_haiku]
+        else:
+            chain = sorted(non_haiku, key=lambda e: 0 if (e.get("provider") == "claude" and claude_model(e.get("model")) == "sonnet") else 1)
     if role == REVIEWER_STRONG_ROLE and avoid == "gemini":
         # Append Strong Antigravity Claude after direct Claude so it is used only as last resort
         # when direct Claude CLI is unavailable (#2750, #2790, #3055).
@@ -6906,32 +7131,46 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         if candidate["eligible"]:
             allowed.append((index, candidate))
     chosen = None
-    if any(not is_agy_claude(pair[1]) for pair in allowed):
-        for _, candidate in allowed:
-            if is_agy_claude(candidate):
-                candidate["eligible"] = False
-        allowed = [pair for pair in allowed if not is_agy_claude(pair[1])]
-    # After the Antigravity Claude rule, low headroom goes only when a measured healthy provider remains (an unread one, such as Grok, proves nothing);
-    # with none, the pick stays and says low_headroom (#2819).
-    if any(pair[1]["headroom"] is not None and not pair[1]["low_headroom"] for pair in allowed):
-        for _, candidate in allowed:
-            if candidate["low_headroom"]:
-                candidate["eligible"] = False
-        allowed = [pair for pair in allowed if not pair[1]["low_headroom"]]
-    if verifiers is not None:
-        allowed.sort(key=lambda pair: (is_agy_claude(pair[1]), verifiers.index(family(pair[1])), pair[0]))
-    else:
-        # Owner 2026-12-27 (#3106): healthy Antigravity Gemini stays ahead of Claude for builder/work roles
-        # regardless of pacing; Antigravity's Claude pool stays strictly last.
-        allowed.sort(key=lambda pair: (is_agy_claude(pair[1]), pair[0]))
-    if allowed:
-        chosen = allowed[0][1]
+
+    def _eval_fallback_row(entry):
+        return run(entry["provider"], cap, ceiling, per_worker=per_worker, model=_gated_model(entry), auto=auto,
+                   role=reported, **({"host": target} if target and entry["provider"] in ("grok", "claude", "antigravity") else {}))
+
+    # Option A (#3671): non-sensitive size:S/size:M Gemini-built qa-sdet routes to same-family-different-model Gemini
+    # (neon <-> helium, never matching the builder's exact model) and stamps Tag: same-family-different-model.
+    if role == "qa-sdet" and avoid == "gemini" and effective_risk == "low" and avoid_model:
+        opt_a = _pick_option_a_gemini_verifier(
+            candidates, rows, avoid_model=avoid_model, skip_model=skip_model, failed=failed,
+            eval_row=_eval_fallback_row, avoid_provider=avoid_provider, known=known,
+        )
+        if opt_a is not None:
+            chosen = opt_a
+            print(f"option-a non-sensitive: routing to Gemini {chosen['model']}, "
+                  f"same-family-different-model", file=sys.stderr)
+    if chosen is None:
+        if any(not is_agy_claude(pair[1]) for pair in allowed):
+            for _, candidate in allowed:
+                if is_agy_claude(candidate):
+                    candidate["eligible"] = False
+            allowed = [pair for pair in allowed if not is_agy_claude(pair[1])]
+        # After the Antigravity Claude rule, low headroom goes only when a measured healthy provider remains (an unread one, such as Grok, proves nothing);
+        # with none, the pick stays and says low_headroom (#2819).
+        if any(pair[1]["headroom"] is not None and not pair[1]["low_headroom"] for pair in allowed):
+            for _, candidate in allowed:
+                if candidate["low_headroom"]:
+                    candidate["eligible"] = False
+            allowed = [pair for pair in allowed if not pair[1]["low_headroom"]]
+        if verifiers is not None:
+            allowed.sort(key=lambda pair: (is_agy_claude(pair[1]), verifiers.index(family(pair[1])), pair[0]))
+        else:
+            # Owner 2026-12-27 (#3106): healthy Antigravity Gemini stays ahead of Claude for builder/work roles
+            # regardless of pacing; Antigravity's Claude pool stays strictly last.
+            allowed.sort(key=lambda pair: (is_agy_claude(pair[1]), pair[0]))
+        if allowed:
+            chosen = allowed[0][1]
     verifier_families = verifiers if verifiers is not None else VERIFIERS.get(avoid)
     if (role in ("qa-sdet", "reviewer", REVIEWER_LIGHT_ROLE) and avoid == "claude" and chosen is None
             and _verifiers_blocked(chain, verifiers, rows)):
-        def _eval_fallback_row(entry):
-            return run(entry["provider"], cap, ceiling, per_worker=per_worker, model=_gated_model(entry), auto=auto,
-                       role=reported, **({"host": target} if target and entry["provider"] in ("grok", "claude", "antigravity") else {}))
         fallback = _mark_claude_fallback(candidates, chain, rows, avoid_model, skip_model, failed,
                                          eval_row=_eval_fallback_row)
         if fallback is not None:
@@ -6939,20 +7178,32 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
             print(f"no other family has room: falling back to Claude {fallback['model']}, "
                   f"same-family-different-model", file=sys.stderr)
     elif (role in GEMINI_FALLBACK_ROLES and avoid == "gemini" and avoid_model and chosen is None
+            and not (role == "qa-sdet" and effective_risk == "high")
             and verifier_families and _verifiers_blocked(chain, verifier_families, rows)):
-        def _eval_fallback_row(entry):
-            return run(entry["provider"], cap, ceiling, per_worker=per_worker, model=_gated_model(entry), auto=auto,
-                       role=reported, **({"host": target} if target and entry["provider"] in ("grok", "claude", "antigravity") else {}))
         fallback = _mark_gemini_fallback(candidates, chain, rows, avoid_model, skip_model, failed,
                                          eval_row=_eval_fallback_row, avoid_provider=avoid_provider)
         if fallback is not None:
             chosen = fallback
             print(f"no other family has room: falling back to Gemini {fallback['model']}, "
                   f"same-family-different-model", file=sys.stderr)
+    # Fail-closed guard: never select the builder's exact or normalized same model.
+    if chosen is not None and avoid_model:
+        if ((chosen["provider"] == "antigravity" and family(chosen) == "gemini"
+             and same_gemini_model(chosen["model"], avoid_model))
+                or (chosen["provider"] == "claude" and same_claude_model(chosen["model"], avoid_model))
+                or (avoid_provider and chosen["provider"] == avoid_provider
+                    and chosen["model"].lower() == avoid_model.lower())):
+            chosen = None
+    verifier_mode = None
+    if chosen is not None:
+        is_same_fam = bool(chosen.get("same_family_fallback") or (avoid and family(chosen) == avoid))
+        verifier_mode = "same-family" if is_same_fam else "cross-family"
+        chosen["verifier_mode"] = verifier_mode
     resets = [r["blocked_until"] for r in rows.values() if r.get("blocked_until")]
     until = min(resets) if resets else None
     return {"role": reported, "selected": chosen, "queue": chosen is None, "candidates": candidates,
             "low_headroom": bool(chosen and chosen.get("low_headroom")),
+            "risk": effective_risk, "verifier_mode": verifier_mode,
             "blocked_until": until, "blocked_until_local": local(until)}
 
 
@@ -7044,8 +7295,13 @@ def _cmd_probe_agy(a):
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["check", "show", "pick", "banner", "exhausted", "publish", "link", "family",
-                                    "pools", "pool-cooldown", "probe-agy"])
+                                    "validate-verifier", "pools", "pool-cooldown", "probe-agy"])
     ap.add_argument("--agent")
+    ap.add_argument("--builder-agent", help="validate-verifier: builder agent")
+    ap.add_argument("--builder-model", help="validate-verifier: builder model")
+    ap.add_argument("--verifier-agent", help="validate-verifier: verifier agent")
+    ap.add_argument("--verifier-model", help="validate-verifier: verifier model")
+    ap.add_argument("--tag", default="", help="validate-verifier: optional verdict tag (e.g. same-family-different-model)")
     ap.add_argument("--org-uuid", help="Claude subscription org_uuid for pool-cooldown")
     ap.add_argument("--until", help="Cooldown reset time (ISO-8601 or epoch seconds) for pool-cooldown")
     ap.add_argument("--reason", help="Short non-secret reason label for pool-cooldown")
@@ -7061,6 +7317,8 @@ def main(argv=None):
                     help="medium: a size:M builder unit, Antigravity gemini-helium-high then Claude opus then sonnet (ignored with --sensitive). strong: for architect-pm, Claude opus high then Antigravity gemini-4-neon-high (never fable); for builders, walk the Strong chain, Antigravity gemini-4-neon-high, Claude fable high, then opus high, never Grok; wins over --sensitive")
     ap.add_argument("--sensitive", action="store_true",
                     help="a sensitive fullstack-dev unit (Antigravity gemini-4-neon-high, then Claude opus high, never Grok) or high-stakes qa-sdet/reviewer_strong escalation (Claude fable high ahead of opus high)")
+    ap.add_argument("--risk", choices=["low", "high"], default=None,
+                    help="Option A verifier risk tier: low routes non-sensitive size:S/size:M Gemini-built qa-sdet to same-family-different-model Gemini and pr-review to Claude Sonnet; high keeps cross-family Claude Opus/Fable")
     ap.add_argument("--bounded", action="store_true",
                     help="kept for caller compatibility; ignored for Grok selection since 2026-12-26 (#3055)")
     ap.add_argument("--no-ui", action="store_true",
@@ -7088,6 +7346,15 @@ def main(argv=None):
             ap.error("family requires --agent and --model")
         print(model_family(a.agent, a.model) or "unknown")
         return 0
+    if a.cmd == "validate-verifier":
+        ok, mode, reason = validate_verifier_pair(
+            a.builder_agent, a.builder_model, a.verifier_agent, a.verifier_model, tag=a.tag, risk=a.risk,
+        )
+        if a.json:
+            print(json.dumps({"ok": ok, "verifier_mode": mode, "reason": reason}))
+        else:
+            print(f"{mode} {reason}")
+        return 0 if ok else 1
     if a.cmd in ("check", "pick", "link"):
         link_presets()
     if a.cmd == "link":
@@ -7145,7 +7412,7 @@ def main(argv=None):
             ap.error("pick requires --role")
         try:
             result = pick(a.role, a.avoid_family, a.cap, a.ceiling, a.reserve, a.avoid_provider, a.auto, a.tier, a.host, a.sensitive, a.avoid_model,
-                          bounded=a.bounded, no_ui=a.no_ui, skip_model=a.skip_model, failed=a.failed)
+                          bounded=a.bounded, no_ui=a.no_ui, skip_model=a.skip_model, failed=a.failed, risk=a.risk)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"cannot read role presets: {type(exc).__name__}", file=sys.stderr)
             return 4

@@ -10316,6 +10316,50 @@ def low_risk_fast_ship(pr_row, *, size='', paths=None, builder=None, repo='', is
     return True, 'low_risk_fast_ship (%s; review=%s)' % (category, rev_detail)
 
 
+def pr_verifier_risk(repo, pr_row, labels_of=None, issue_fetch=None):
+    """Option A fail-closed risk classification for qa-sdet verifier routing (#3671).
+
+    Returns ('high', reasons) or ('low', []). High-risk triggers: P0, bug, size:L,
+    review-strong, Secops: required, unreadable closing issue, missing/truncated files,
+    or any path hitting low_risk_high_risk_path.
+    """
+    if not isinstance(pr_row, dict):
+        return 'high', ['invalid_pr']
+    all_labels = []
+    for item in pr_row.get('labels') or ():
+        name = item.get('name') if isinstance(item, dict) else item
+        if isinstance(name, str) and name.strip():
+            all_labels.append(name.strip())
+    refs = closing_issue_refs(repo, pr_row.get('body')) if repo else []
+    for issue_repo, number in refs:
+        names = (labels_of or issue_label_names_or_none)(issue_repo, number)
+        if names is None:
+            return 'high', ['unreadable_issue_labels:%s#%s' % (issue_repo, number)]
+        all_labels.extend(names)
+    secops = secops_required_reason(repo, pr_row, issue_fetch=issue_fetch) if repo else ''
+    if secops is None:
+        return 'high', ['unreadable_secops_issue']
+    if secops:
+        return 'high', ['secops:required']
+    if any(lbl.lower() == 'size:l' for lbl in all_labels):
+        size = 'L'
+    elif refs and repo:
+        size = pr_budget_size(repo, pr_row, labels_of)
+    elif any(lbl.lower() == 'size:s' for lbl in all_labels):
+        size = 'S'
+    else:
+        size = 'M'
+    paths = _pr_all_paths(pr_row)
+    ug = _sibling('usage_gate_family', 'usage-gate.py')
+    return ug.classify_verifier_risk(
+        labels=all_labels,
+        issue_bodies=[pr_row.get('body') or ''],
+        paths=paths,
+        size=size,
+        high_risk_path_fn=low_risk_high_risk_path,
+    )
+
+
 def small_lane_no_verifier(repo, pr_row, labels_of=None, issue_of=None):
     """'size-s', 'size-m-dotfiles', 'size-m-backend' or '': the lane that ships on a cold Review PASS with no qa verifier.
     A UI sweep has no such lane (#2978). High-risk paths always keep mandatory qa-sdet Verdict (#3331)."""
@@ -17202,7 +17246,7 @@ def _usage_gate_argv():
 
 def _pick_role_cache_key(
     role, avoid_family=None, tier=None, avoid_provider=None, sensitive=False,
-    host=None, skip_model=None, run=None, avoid_model=None,
+    host=None, skip_model=None, run=None, avoid_model=None, risk=None,
 ):
     """Normalized per-pass cache key for pick_role (#3365).
 
@@ -17224,6 +17268,7 @@ def _pick_role_cache_key(
         bool(sensitive),
         str(host or ''),
         str(skip_model or ''),
+        str(risk or ''),
     )
 
 
@@ -17247,13 +17292,13 @@ def _call_pick_compat(pick_fn, role, kwargs):
     return pick_fn(role, **filtered) if filtered else pick_fn(role)
 
 
-def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_provider=None, sensitive=False, no_ui=False, host=None, skip_model=None, avoid_model=None):
+def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_provider=None, sensitive=False, no_ui=False, host=None, skip_model=None, avoid_model=None, risk=None):
     cache = _PASS.pick_cache if _PASS is not None else None
     cache_key = None
     if cache is not None:
         cache_key = _pick_role_cache_key(
             role, avoid_family=avoid_family, avoid_model=avoid_model, tier=tier, avoid_provider=avoid_provider,
-            sensitive=sensitive, host=host, skip_model=skip_model, run=run,
+            sensitive=sensitive, host=host, skip_model=skip_model, run=run, risk=risk,
         )
         if cache_key in cache:
             return copy.deepcopy(cache[cache_key])
@@ -17268,6 +17313,8 @@ def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_prov
         command += ['--tier', tier]
     if sensitive:
         command += ['--sensitive']
+    if risk:
+        command += ['--risk', risk]
     if no_ui:
         command += ['--no-ui']
     if host:
@@ -17429,7 +17476,7 @@ def _local_pick_rules_out_remote_verifier(
 
 
 def _remote_verifier_cache_key(
-    remotes, role, avoid_family, avoid_provider, avoid, avoid_providers, pick_fn, same_family=False,
+    remotes, role, avoid_family, avoid_provider, avoid, avoid_providers, pick_fn, same_family=False, risk=None,
 ):
     avoid_norm = (avoid[0].lower(), avoid[1].lower()) if avoid and len(avoid) == 2 else None
     provs_norm = tuple(sorted(p.lower() for p in (avoid_providers or ()) if isinstance(p, str) and p))
@@ -17447,13 +17494,14 @@ def _remote_verifier_cache_key(
         provs_norm,
         pick_key,
         same_family,
+        str(risk or ''),
     )
 
 
 def find_remote_agy_verifier(
     config, role, avoid_family, avoid_provider, no_ui, avoid, avoid_providers, pick_fn,
     local_picked=None, check_live_pauses=None, probe_budget_exceeded=None, remote_cache=None,
-    remotes=None, same_family=False,
+    remotes=None, same_family=False, risk=None,
 ):
     """Find a remote fleet host with verifier headroom (before same-family fallback).
 
@@ -17468,7 +17516,7 @@ def find_remote_agy_verifier(
     cache_key = None
     if cache is not None:
         cache_key = _remote_verifier_cache_key(
-            remotes, role, avoid_family, avoid_provider, avoid, avoid_providers, pick_fn, same_family)
+            remotes, role, avoid_family, avoid_provider, avoid, avoid_providers, pick_fn, same_family, risk=risk)
         if cache_key in cache:
             cached = cache[cache_key]
             if cached is None:
@@ -17501,6 +17549,8 @@ def find_remote_agy_verifier(
         }
         if avoid_model:
             call_kw['avoid_model'] = avoid_model
+        if risk:
+            call_kw['risk'] = risk
         try:
             remote_picked = _call_pick_compat(pick_fn, role, call_kw)
         except TypeError:
@@ -17509,7 +17559,9 @@ def find_remote_agy_verifier(
         if not chosen:
             continue
         agent, model, tag = chosen
-        if (tag == 'same-family-different-model' and not same_family) or agent in ('grok', 'cursor'):
+        opt_a = bool(isinstance(remote_picked, dict) and isinstance(remote_picked.get('selected'), dict)
+                     and remote_picked['selected'].get('option_a_same_family'))
+        if (tag == 'same-family-different-model' and not same_family and not opt_a) or agent in ('grok', 'cursor'):
             continue
         if agent == 'antigravity' and not agy_usable('antigravity', rhost, config):
             continue
@@ -17517,8 +17569,8 @@ def find_remote_agy_verifier(
         if hr is not None and hr <= 0:
             continue
         rank = (
-            1 if tag else 0,
-            0 if agent == 'claude' else 1,
+            0 if opt_a else (1 if tag else 0),
+            0 if (opt_a and agent == 'antigravity') or (not opt_a and agent == 'claude') else 1,
             0 if hr is not None else 1,
             -(hr if hr is not None else 0.0),
             idx,
@@ -17605,6 +17657,8 @@ def choose_pick(data, avoid=None, avoid_providers=()):
                 or (agent.lower() == 'claude' and _builder_claude_model(model, avoid))
                 or (_avoid_family((agent, model)) == 'gemini' and _builder_gemini_model(model, avoid))):
             continue
+        if candidate.get('option_a_same_family') and candidate.get('verdict') in ('allowed', None):
+            return agent, model, 'same-family-different-model'
         if candidate.get('same_family_fallback'):
             if fallback is None:
                 fallback = (agent, model)
@@ -17983,7 +18037,7 @@ def _verifier_green_checks_instructions(
     return ('\n' if multiline else ' ').join(parts)
 
 
-def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standing=False):
+def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standing=False, option_a=False):
     number = pr_row['number']
     head = pr_row.get('headRefOid') or ''
     verify = checks_local_verify_text(root, 'bash script/checks-local.sh')
@@ -18001,7 +18055,12 @@ def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standi
         else:
             who = 'The builder agent and model were not recorded.'
         if verdict_tag:
-            who += ' No other family has quota. Tag the Verdict %s.' % verdict_tag
+            if option_a:
+                who += ' Option A non-sensitive routing. Tag the Verdict %s (put `Tag: %s` on its own line).' % (
+                    verdict_tag, verdict_tag,
+                )
+            else:
+                who += ' No other family has quota. Tag the Verdict %s.' % verdict_tag
         prior_fail = prior_verdict_fail(pr_row)
         if prior_fail:
             last_head, findings = prior_fail
@@ -18703,7 +18762,7 @@ def _babysit_command_title(_config, _repo, pr_row, kind, *_a, standing_host=None
 
 @_guard_missing_kickoff(_babysit_command_title)
 def build_babysit_command(config, repo, pr_row, kind, agent, model, builder, verdict_tag='', standing_host=None, on_host=None,
-                          local_only=False):
+                          local_only=False, option_a=False):
     startup, run_id, from_terminal, roots = babysit_settings(config)
     root = roots.get(repo)
     if not startup or not run_id or not from_terminal or not isinstance(root, str) or not root:
@@ -18723,7 +18782,8 @@ def build_babysit_command(config, repo, pr_row, kind, agent, model, builder, ver
         title = '#%s|fullstack-dev' % pr_row['number']
         name = 'fix-%s' % pr_row['number']
     spec = (build_secops_spec(repo, pr_row, builder, root, verdict_tag) if kind == 'secops'
-            else build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag, standing=bool(standing_host)))
+            else build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag, standing=bool(standing_host),
+                                    option_a=option_a))
     command = [
         'bash', startup,
         '--run', run_id,
@@ -20161,20 +20221,21 @@ def babysit_pass(
             return True
         return False
 
-    def _pick_is_cached(role, avoid_family=None, avoid_provider=None, host=None, avoid_model=None):
-        key = (role, avoid_family or '', avoid_model or '', avoid_provider or '', host or '')
+    def _pick_is_cached(role, avoid_family=None, avoid_provider=None, host=None, avoid_model=None, risk=None):
+        key = (role, avoid_family or '', avoid_model or '', avoid_provider or '', host or '', risk or '')
         if key in picks:
             return True
         if pick is pick_role and _PASS is not None:
             rkey = _pick_role_cache_key(
-                role, avoid_family=avoid_family, avoid_model=avoid_model, avoid_provider=avoid_provider, host=host,
+                role, avoid_family=avoid_family, avoid_model=avoid_model, avoid_provider=avoid_provider,
+                host=host, risk=risk,
             )
             return rkey in _PASS.pick_cache
         return False
 
-    def cached_pick(role, avoid_family=None, avoid_provider=None, no_ui=False, host=None, avoid_model=None):
+    def cached_pick(role, avoid_family=None, avoid_provider=None, no_ui=False, host=None, avoid_model=None, risk=None):
         # no_ui is normalized out because usage-gate.py pick ignores --no-ui since #3055 (#3365).
-        key = (role, avoid_family or '', avoid_model or '', avoid_provider or '', host or '')
+        key = (role, avoid_family or '', avoid_model or '', avoid_provider or '', host or '', risk or '')
         if key not in picks:
             kwargs = {}
             if avoid_family:
@@ -20187,10 +20248,13 @@ def babysit_pass(
                 kwargs['no_ui'] = True
             if host:
                 kwargs['host'] = host
+            if risk:
+                kwargs['risk'] = risk
             was_pass_cached = (
                 pick is pick_role and _PASS is not None
                 and _pick_role_cache_key(
-                    role, avoid_family=avoid_family, avoid_model=avoid_model, avoid_provider=avoid_provider, host=host,
+                    role, avoid_family=avoid_family, avoid_model=avoid_model, avoid_provider=avoid_provider,
+                    host=host, risk=risk,
                 ) in _PASS.pick_cache
             )
             t0 = time.time()
@@ -20971,16 +21035,32 @@ def babysit_pass(
             avoid_providers.add('grok')
         avoid_prov = 'grok' if 'grok' in avoid_providers else None
         no_ui = kind == 'verifier' and not pr_needs_browser(repo, pr_row)
+        pr_risk = pr_verifier_risk(repo, pr_row)[0] if kind == 'verifier' else None
         remote_host = None
-        if not _pick_is_cached(role, avoid_fam, avoid_prov, avoid_model=avoid_mod) and probe_budget_exceeded():
+        if not _pick_is_cached(role, avoid_fam, avoid_prov, avoid_model=avoid_mod, risk=pr_risk) and probe_budget_exceeded():
             lines.append(_babysit_line(repo, number, head, 'skip', 'probe-budget'))
             log_bits.append('babysit_probe_budget=%s' % number)
             continue
-        picked = cached_pick(role, avoid_fam, avoid_prov, no_ui=no_ui, avoid_model=avoid_mod)
+        picked = cached_pick(role, avoid_fam, avoid_prov, no_ui=no_ui, avoid_model=avoid_mod, risk=pr_risk)
         chosen = choose_pick(picked, avoid=avoid, avoid_providers=avoid_providers)
+        option_a_selected = bool(
+            isinstance(picked, dict)
+            and isinstance(picked.get('selected'), dict)
+            and picked['selected'].get('option_a_same_family')
+        )
         local_only = False
         local_agy = kind == 'verifier' and bool(chosen) and chosen[0] == 'antigravity'
-        ask_remotes = kind == 'verifier' and (local_agy or not chosen or chosen[2] == 'same-family-different-model')
+        if option_a_selected and local_agy:
+            this_host = _host_start_key('', config)
+            if _hosts_for_verifier(config, [this_host], pr_row, no_ui) \
+                    and _agy_signin().usable('antigravity', this_host, config):
+                local_only = True
+                ask_remotes = False
+                log_bits.append('agy_local_only=%s' % number)
+            else:
+                ask_remotes = True
+        else:
+            ask_remotes = kind == 'verifier' and (local_agy or not chosen or chosen[2] == 'same-family-different-model')
         if ask_remotes and repo not in mapped_remotes:
             mapped_remotes[repo] = [h for h in _remote_fleet_hosts(config) if _host_maps_repo(config, h, repo)]
         if ask_remotes and mapped_remotes[repo]:
@@ -20995,8 +21075,9 @@ def babysit_pass(
                     remote_cache=remote_picks if _PASS is None else _PASS.remote_verifier_cache,
                     remotes=able_remotes,
                     same_family=same_family,
+                    risk=pr_risk,
                 )
-            remote_hit = remote_verifier()
+            remote_hit = remote_verifier(same_family=option_a_selected)
             if remote_hit is None and probe_budget_exceeded():
                 log_bits.append('babysit_probe_budget=%s' % number)
             if remote_hit is None and local_agy:
@@ -21018,6 +21099,11 @@ def babysit_pass(
             if remote_hit is not None:
                 _ra, _rm, _rt, picked, remote_host = remote_hit
                 chosen = (_ra, _rm, _rt)
+                option_a_selected = bool(
+                    isinstance(picked, dict)
+                    and isinstance(picked.get('selected'), dict)
+                    and picked['selected'].get('option_a_same_family')
+                )
                 log_bits.append('remote_agy_host=%s:%s' % (number, remote_host))
         if not chosen:
             why = pick_failure_reason(picked, avoid)
@@ -21089,7 +21175,7 @@ def babysit_pass(
             count_refused(MAX_WORKERS_REASON)
             continue
         command = build_babysit_command(config, repo, pr_row, kind, agent, model, builder, tag, on_host=remote_host,
-                                       local_only=local_only)
+                                       local_only=local_only, option_a=option_a_selected)
         if command is None:
             lines.append(_babysit_line(repo, number, head, 'skip', 'no-root'))
             continue

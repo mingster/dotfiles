@@ -66,21 +66,31 @@ review_diff_removes_contract() {
   return 1
 }
 
-# True when any changed path (one per line) is protected by pr-tier.py is_protected or the Strong/money/extra regexes.
+# True when any changed path (one per line) is protected or high-risk (pr-tier.py, usage-gate.py Option A, or Strong/money/extra regexes).
 review_has_protected_path() {
   local names=$1
   [ -n "$names" ] || return 1
   if grep -qiE "$REVIEW_MODEL_STRONG|$REVIEW_MODEL_MONEY|$REVIEW_MODEL_PROTECTED_EXTRA" <<<"$names"; then
     return 0
   fi
-  [ -f "$PR_REVIEW_DIR/pr-tier.py" ] || return 1
-  python3 - "$PR_REVIEW_DIR/pr-tier.py" "$names" <<'PY'
-import importlib.util, sys
-spec = importlib.util.spec_from_file_location("pr_tier", sys.argv[1])
-tier = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tier)
-paths = [p for p in sys.argv[2].splitlines() if p]
-sys.exit(0 if any(tier.is_protected(p) for p in paths) else 1)
+  python3 - "$PR_REVIEW_DIR/pr-tier.py" "$PR_REVIEW_DIR/usage-gate.py" "$names" <<'PY'
+import importlib.util, os, sys
+paths = [p for p in sys.argv[3].splitlines() if p]
+if not paths:
+    sys.exit(1)
+if os.path.isfile(sys.argv[1]):
+    spec = importlib.util.spec_from_file_location("pr_tier", sys.argv[1])
+    tier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tier)
+    if any(tier.is_protected(p) for p in paths):
+        sys.exit(0)
+if os.path.isfile(sys.argv[2]):
+    spec = importlib.util.spec_from_file_location("usage_gate_risk", sys.argv[2])
+    ug = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ug)
+    if any(ug.is_high_risk_verifier_path(p) for p in paths):
+        sys.exit(0)
+sys.exit(1)
 PY
 }
 
@@ -1498,11 +1508,22 @@ if [ "$has_protected" -eq 0 ] && [ "$has_size_m_plus" -eq 0 ] && [ "$size_m_back
   fi
 fi
 
-REVIEW_MODEL_HAS_REVIEW_STRONG=$((has_review_strong || size_m_backend))
+has_secops_required=0
+if grep -qixE 'secops:required' <<<"$strong_labels" \
+  || grep -qE '^[[:space:]]*[Ss]ecops:[[:space:]]*required[[:space:]]*$' <<<"$(tr -d '\r' <<<"$pr_body")" \
+  || ( [ -s "$work/issues.json" ] && jq -r '.body // ""' "$work/issues.json" 2>/dev/null | tr -d '\r' | grep -qE '^[[:space:]]*[Ss]ecops:[[:space:]]*required[[:space:]]*$' ); then
+  has_secops_required=1
+fi
+REVIEW_MODEL_HAS_REVIEW_STRONG=$((has_review_strong || size_m_backend || is_p0 || has_secops_required))
 REVIEW_MODEL_NAMES_MULTILINE=$names
 REVIEW_MODEL_HAS_PROTECTED=$has_protected
 REVIEW_MODEL_IS_LIGHT=$is_light_tier
 review_role_pick
+review_risk_flag=(--risk low)
+if [ "$REVIEW_ROLE" = reviewer_strong ] || [ "${REVIEW_MODEL_DUAL:-0}" -eq 1 ] \
+  || [ "$has_protected" -eq 1 ] || [ "$is_p0" -eq 1 ] || [ "$has_secops_required" -eq 1 ] || [ "$has_review_strong" -eq 1 ]; then
+  review_risk_flag=(--risk high)
+fi
 
 # #2750 / #3248: use fast sparse changed-file checkout only for small safe diffs where every line removed outside
 # tests and docs is plain ASCII code; use the full tree on Strong, dual, protected, visual baseline, design token,
@@ -1545,6 +1566,7 @@ review_host=""
 # One gate pick; prints the selected candidate as JSON, or nothing. Extra arguments go to the gate.
 gate_pick() {
   "$gate" pick --role "$REVIEW_ROLE" --json ${no_ui_flag:+"$no_ui_flag"} \
+    ${review_risk_flag[@]+"${review_risk_flag[@]}"} \
     ${review_failed[@]+"${review_failed[@]}"} "$@" 2> >(grep 'same-family-different-model' >&2) |
     jq -ce '.selected // empty | select(.provider and .model and (.cli_args | type == "array"))' 2>/dev/null || true
 }
@@ -1746,6 +1768,7 @@ adopt_pick() { # <selected json>
 # pick_soft=1 an empty pick returns 1 instead of ending the run.
 pick_reviewer() {
   local pick="" fallback_pick="" remote_pick="" orig_role=$REVIEW_ROLE cross=(--avoid-family "$author_family" ${builder_model:+--avoid-model "$builder_model"})
+  local remote_extra=(${review_risk_flag[@]+"${review_risk_flag[@]}"} "$@")
   local local_avoid=()
   if [ "${review_local_claude_auth_failed:-0}" -eq 1 ]; then
     local_avoid=(--avoid-provider claude)
@@ -1755,7 +1778,7 @@ pick_reviewer() {
     # #3170: when local claude auth/Keychain failed, immediately probe healthy remote hosts (miniu / oauth-ready hosts)
     # before falling back to local non-claude or same-family candidates.
     if [ "${review_local_claude_auth_failed:-0}" -eq 1 ]; then
-      remote_pick=$(pick_remote_reviewer "${cross[@]}" "$@" || true)
+      remote_pick=$(pick_remote_reviewer "${cross[@]}" "${remote_extra[@]}" || true)
       if [ -n "$remote_pick" ]; then
         review_host=${remote_pick%%$'\t'*}
         pick=${remote_pick#*$'\t'}
@@ -1779,7 +1802,7 @@ pick_reviewer() {
     # When local cross-family reviewers are exhausted, check remote fleet hosts with headroom
     # before degrading to same-family-different-model fallback (#3082).
     if [ -z "$pick" ]; then
-      remote_pick=$(pick_remote_reviewer "${cross[@]}" "$@" || true)
+      remote_pick=$(pick_remote_reviewer "${cross[@]}" "${remote_extra[@]}" || true)
       if [ -n "$remote_pick" ]; then
         review_host=${remote_pick%%$'\t'*}
         pick=${remote_pick#*$'\t'}
@@ -1810,7 +1833,7 @@ pick_reviewer() {
             # #3121 / #3125: escalate to the strictly stronger reviewer tier once before giving up,
             # probing remote cross-family hosts before local same-family fallback.
             REVIEW_ROLE=reviewer
-            remote_pick=$(pick_remote_reviewer "${cross[@]}" "$@" || true)
+            remote_pick=$(pick_remote_reviewer "${cross[@]}" "${remote_extra[@]}" || true)
             if [ -n "$remote_pick" ]; then
               review_host=${remote_pick%%$'\t'*}
               pick=${remote_pick#*$'\t'}

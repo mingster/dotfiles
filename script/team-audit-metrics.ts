@@ -27,7 +27,19 @@
 // Worker starts per merged PR: the number of log rows for its closing issue plus the rows keyed by
 // the PR's own number (every start writes one), reported per size label (size:S, size:M, size:L; no size label counts as M) as median,
 // p90, max and sample count. A PR with no log row under either number is left out, never counted as zero.
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+export type VerifierMode = "same-family" | "cross-family";
+
+export type ShipAuditEntry = {
+  pr: number;
+  verifierMode: VerifierMode;
+  verifierModel: string;
+  repo?: string;
+  mergedAt?: string;
+};
 
 export type Pr = {
   number: number;
@@ -40,6 +52,11 @@ export type Pr = {
   builderAgent?: string;
   builderModel?: string;
   firstVerdict?: "PASS" | "PASS+NOTES" | "FAIL";
+  verifierMode?: VerifierMode;
+  verifierModel?: string;
+  hasVerdictFail?: boolean;
+  followupDefectWithin72h?: boolean;
+  body?: string;
   createdAt?: string;
   size?: "S" | "M" | "L";
   reviewPassAt?: string | null;
@@ -55,6 +72,11 @@ export const P0_CYCLE_TIME_LIMIT_MINUTES = 30;
 export const P0_REVIEW_REWORK_LIMIT = 1;
 export const DUPLICATE_CHECKS_PASS_MIN = 2;
 export const P0_STARVATION_WAIT_MINUTES = 20;
+export const CANARY_FOLLOWUP_WINDOW_HOURS = 72;
+export const CANARY_RUBBER_STAMP_THRESHOLD = 0.95;
+export const CANARY_RUBBER_STAMP_MIN_PRS = 20;
+export const CANARY_FOLLOWUP_MULTIPLIER = 2.0;
+export const CANARY_SHADOW_AUDIT_SAMPLE_SIZE = 3;
 
 export type Issue = {
   number: number;
@@ -242,12 +264,130 @@ export function median(values: number[]): number | null {
 const num = (v: number | null): string => (v === null ? UNKNOWN : String(Math.round(v * 100) / 100));
 const rate = (hit: number, total: number): string => (total === 0 ? UNKNOWN : num(hit / total));
 
+const FOLLOWUP_DEFECT_TITLE_RE = /\b(?:revert|hotfix|bugfix|regression|fix(?:es|ed)?)\b/i;
+const FOLLOWUP_DEFECT_LABELS = new Set(["bug", "hotfix", "revert", "regression", "p0"]);
+
+export function inferModelFamily(agent?: string, model?: string): string | null {
+  const a = (agent ?? "").trim().toLowerCase();
+  const m = (model ?? "").trim().toLowerCase();
+  if (!a && !m) return null;
+  if (m.startsWith("claude-") || m.startsWith("sonnet") || m.startsWith("opus") || m.startsWith("fable") || m.startsWith("haiku") || a === "claude") {
+    return "claude";
+  }
+  if (m.startsWith("gpt-")) return "gpt";
+  if (m.startsWith("composer")) return "composer";
+  if (m.startsWith("grok")) return "grok";
+  if (m.startsWith("gemini-")) return "gemini";
+  return null;
+}
+
+export function parseShipAudit(text: string, repo?: string): Map<number, ShipAuditEntry> {
+  const out = new Map<number, ShipAuditEntry>();
+  const wantRepo = repo?.trim().toLowerCase() || undefined;
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || (!line.startsWith("ship ") && !line.startsWith("fast-ship "))) continue;
+    const parts = line.split(/\s+/);
+    const mergedAt = parts[1];
+    const kv: Record<string, string> = {};
+    for (const tok of parts.slice(2)) {
+      const eq = tok.indexOf("=");
+      if (eq <= 0) continue;
+      kv[tok.slice(0, eq)] = tok.slice(eq + 1);
+    }
+    if (wantRepo && kv.repo && kv.repo.toLowerCase() !== wantRepo) continue;
+    const pr = Number(kv.pr);
+    const mode = kv.verifier_mode;
+    if (!Number.isInteger(pr) || pr <= 0) continue;
+    if (mode !== "same-family" && mode !== "cross-family") continue;
+    out.set(pr, {
+      pr,
+      verifierMode: mode,
+      verifierModel: kv.verifier_model || UNKNOWN,
+      ...(kv.repo ? { repo: kv.repo } : {}),
+      ...(mergedAt && Number.isFinite(Date.parse(mergedAt)) ? { mergedAt } : {}),
+    });
+  }
+  return out;
+}
+
+function referencesAnyNumber(text: string | undefined, nums: number[]): boolean {
+  if (!text || nums.length === 0) return false;
+  for (const n of nums) {
+    const re = new RegExp(`(?<![0-9A-Za-z_])#${n}(?![0-9])`);
+    if (re.test(text)) return true;
+  }
+  return false;
+}
+
+function has72hFollowupDefect(p: Pr, allPrs: Pr[], allIssues: Issue[]): boolean {
+  if (p.followupDefectWithin72h !== undefined) return p.followupDefectWithin72h;
+  const mergedMs = Date.parse(p.mergedAt);
+  if (!Number.isFinite(mergedMs)) return Boolean(p.closingIssue?.reopened);
+  const windowEnd = mergedMs + CANARY_FOLLOWUP_WINDOW_HOURS * 3600 * 1000;
+  const refNums = [p.number, ...(p.closingIssue?.number ? [p.closingIssue.number] : [])];
+  for (const other of allPrs) {
+    if (other.number === p.number) continue;
+    const otherMs = Date.parse(other.mergedAt);
+    if (!Number.isFinite(otherMs) || otherMs <= mergedMs || otherMs > windowEnd) continue;
+    const looksDefect =
+      FOLLOWUP_DEFECT_TITLE_RE.test(other.title) ||
+      other.labels.some((l) => FOLLOWUP_DEFECT_LABELS.has(l.toLowerCase()));
+    if (looksDefect && referencesAnyNumber(`${other.title}\n${other.body ?? ""}`, refNums)) {
+      return true;
+    }
+  }
+  for (const issue of allIssues) {
+    if (p.closingIssue && issue.number === p.closingIssue.number) continue;
+    const createdMs = Date.parse(issue.createdAt);
+    if (!Number.isFinite(createdMs) || createdMs <= mergedMs || createdMs > windowEnd) continue;
+    const looksDefect = issue.labels.some((l) => FOLLOWUP_DEFECT_LABELS.has(l.toLowerCase()));
+    if (looksDefect && referencesAnyNumber(issue.body, refNums)) {
+      return true;
+    }
+  }
+  return Boolean(p.closingIssue?.reopened);
+}
+
+function fnv1a32(input: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h;
+}
+
+function isoWeekKey(nowIso: string): string {
+  const d = new Date(Date.parse(nowIso));
+  if (!Number.isFinite(d.getTime())) return "unknown";
+  const utc = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  const day = utc.getUTCDay() || 7;
+  utc.setUTCDate(utc.getUTCDate() + 4 - day);
+  const yearStart = new Date(Date.UTC(utc.getUTCFullYear(), 0, 1));
+  const week = Math.ceil(((utc.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return `${utc.getUTCFullYear()}-W${String(week).padStart(2, "0")}`;
+}
+
+export function selectShadowAuditSample(sameFamilyPrs: Pr[], nowIso: string, repo?: string): number[] {
+  const week = isoWeekKey(nowIso);
+  const repoKey = (repo ?? "").trim().toLowerCase();
+  const ranked = [...sameFamilyPrs]
+    .map((p) => ({ num: p.number, score: fnv1a32(`${week}:${repoKey}:${p.number}`) }))
+    .sort((a, b) => (a.score !== b.score ? a.score - b.score : a.num - b.num));
+  return ranked
+    .slice(0, CANARY_SHADOW_AUDIT_SAMPLE_SIZE)
+    .map((item) => item.num)
+    .sort((a, b) => a - b);
+}
+
 export function computeMetrics(
   data: Data,
   days = 7,
   dispatches: Map<number, string> = new Map(),
   starts: Map<number, number> = new Map(),
   repo?: string,
+  shipAudit: Map<number, ShipAuditEntry> = new Map(),
 ): Record<string, string> {
   const now = Date.parse(data.now);
   const since = now - days * 86400000;
@@ -463,6 +603,52 @@ export function computeMetrics(
   out.p0_overlap_downstream_starvation = String(starvationCount);
   out.p0_overlap_downstream_starvation_max_wait_minutes = num(starvationMaxWait);
 
+  // Quality Monitoring Canary telemetry (#3671): split Verdict: FAIL catch rate, 72h follow-up defect rate,
+  // rollback alert trigger (>95% rubber-stamp over >=20 same-family PRs, or >2x cross-family 72h defect baseline),
+  // and deterministic weekly 3-PR shadow-audit sample list for Claude Opus spot checks.
+  const canaryBuckets: Record<VerifierMode, { total: number; caught: number; defects: number; prs: Pr[] }> = {
+    "same-family": { total: 0, caught: 0, defects: 0, prs: [] },
+    "cross-family": { total: 0, caught: 0, defects: 0, prs: [] },
+  };
+  for (const p of prs) {
+    const mode = p.verifierMode ?? shipAudit.get(p.number)?.verifierMode;
+    if (mode !== "same-family" && mode !== "cross-family") continue;
+    const bucket = canaryBuckets[mode];
+    bucket.total += 1;
+    bucket.prs.push(p);
+    if (p.hasVerdictFail === true || p.firstVerdict === "FAIL") bucket.caught += 1;
+    if (has72hFollowupDefect(p, data.prs, data.issues)) bucket.defects += 1;
+  }
+  const sf = canaryBuckets["same-family"];
+  const cf = canaryBuckets["cross-family"];
+  out.same_family_verdict_fail_catch_rate = rate(sf.caught, sf.total);
+  out.same_family_verdict_fail_catch_rate_n = String(sf.total);
+  out.same_family_rubber_stamp_rate = rate(sf.total - sf.caught, sf.total);
+  out.cross_family_verdict_fail_catch_rate = rate(cf.caught, cf.total);
+  out.cross_family_verdict_fail_catch_rate_n = String(cf.total);
+  out.cross_family_rubber_stamp_rate = rate(cf.total - cf.caught, cf.total);
+  out.same_family_72h_followup_defect_rate = rate(sf.defects, sf.total);
+  out.same_family_72h_followup_defect_rate_n = String(sf.total);
+  out.cross_family_72h_followup_defect_rate = rate(cf.defects, cf.total);
+  out.cross_family_72h_followup_defect_rate_n = String(cf.total);
+
+  const alertReasons: string[] = [];
+  if (
+    sf.total >= CANARY_RUBBER_STAMP_MIN_PRS &&
+    (sf.total - sf.caught) * 100 > Math.round(CANARY_RUBBER_STAMP_THRESHOLD * 100) * sf.total
+  ) {
+    alertReasons.push("rubber_stamp_rate_exceeded");
+  }
+  if (sf.total > 0 && cf.total > 0 && sf.defects * cf.total > CANARY_FOLLOWUP_MULTIPLIER * cf.defects * sf.total) {
+    alertReasons.push("followup_defect_rate_exceeded");
+  }
+  out.verifier_canary_rollback_alert = alertReasons.length > 0 ? "true" : "false";
+  out.verifier_canary_alert_reasons = alertReasons.length > 0 ? alertReasons.join(",") : "none";
+
+  const shadowSample = selectShadowAuditSample(sf.prs, data.now, measuredRepo);
+  out.verifier_shadow_audit_sample = shadowSample.length > 0 ? shadowSample.map((n) => `#${n}`).join(",") : "none";
+  out.verifier_shadow_audit_sample_n = String(shadowSample.length);
+
   return out;
 }
 
@@ -564,13 +750,29 @@ function builderAndVerdict(p: RawPr): Partial<Pr> {
     (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
   );
   let firstVerdict: Pr["firstVerdict"];
+  let hasVerdictFail: boolean | undefined;
+  let verifierAgent: string | undefined;
+  let verifierModel: string | undefined;
+  let verifierTaggedSameFamily = false;
   for (const comment of comments) {
-    const line = (comment.body ?? "").split("\n")[0];
+    const body = comment.body ?? "";
+    const lines = body.split("\n");
+    const line = (lines[0] ?? "").replace(/\r$/, "");
+    if (/\brole=[a-z-]+\s*$/.test(line)) continue;
     const verdict = line.match(/^Verdict:\s*(PASS\+NOTES|PASS|FAIL)\b/);
-    if (verdict) {
-      firstVerdict = verdict[1] as Pr["firstVerdict"];
-      break;
-    }
+    if (!verdict) continue;
+    if (!firstVerdict) firstVerdict = verdict[1] as Pr["firstVerdict"];
+    if (verdict[1] === "FAIL") hasVerdictFail = true;
+    else if (hasVerdictFail === undefined) hasVerdictFail = false;
+    const ag = line.match(/\bagent=([A-Za-z0-9._-]+)/)?.[1];
+    const mo = line.match(/\bmodel=([A-Za-z0-9._:-]+)/)?.[1];
+    const tagged =
+      line.endsWith(" same-family-different-model") ||
+      lines.slice(1).some((l) => /^\s*(?:Tag:\s*)?same-family-different-model\s*$/.test(l.replace(/\r$/, "")));
+    if (ag) verifierAgent = ag;
+    if (mo) verifierModel = mo;
+    if (tagged) verifierTaggedSameFamily = true;
+    else if (verdict[1] !== "FAIL" && mo) verifierTaggedSameFamily = false;
   }
   const extra: Partial<Pr> = {};
   if (match) {
@@ -578,6 +780,17 @@ function builderAndVerdict(p: RawPr): Partial<Pr> {
     extra.builderModel = match[2];
   }
   if (firstVerdict) extra.firstVerdict = firstVerdict;
+  if (hasVerdictFail !== undefined) extra.hasVerdictFail = hasVerdictFail;
+  if (verifierModel) {
+    extra.verifierModel = verifierModel;
+    const bf = inferModelFamily(extra.builderAgent, extra.builderModel);
+    const vf = inferModelFamily(verifierAgent, verifierModel);
+    extra.verifierMode = verifierTaggedSameFamily || (bf !== null && vf !== null && bf === vf)
+      ? "same-family"
+      : "cross-family";
+  } else if (verifierTaggedSameFamily) {
+    extra.verifierMode = "same-family";
+  }
   return extra;
 }
 
@@ -662,14 +875,25 @@ function main(argv: string[]): number {
   const fixture = opt("--fixture");
   const days = Number(opt("--days") ?? 7);
   if ((!repo && !fixture) || !Number.isFinite(days) || days <= 0) {
-    console.error("usage: team-audit-metrics.ts --repo <owner/name> [--days <n>] [--json] [--dispatches <tsv>]");
+    console.error("usage: team-audit-metrics.ts --repo <owner/name> [--days <n>] [--json] [--dispatches <tsv>] [--ship-audit <log>]");
     return 2;
   }
   try {
     const data = fixture ? (JSON.parse(readFileSync(fixture, "utf8")) as Data) : fetchData(repo as string, days);
     const log = opt("--dispatches");
     const text = log ? readFileSync(log, "utf8") : "";
-    const metrics = computeMetrics(data, days, parseDispatches(text, repo), countDispatches(text, repo), repo);
+    const shipAuditOpt = opt("--ship-audit") ?? process.env.SHIP_AUDIT_LOG;
+    const defaultAuditPath = !fixture ? join(homedir(), ".claude", "state", "ship-audit.log") : undefined;
+    const shipAuditPath = shipAuditOpt || (defaultAuditPath && existsSync(defaultAuditPath) ? defaultAuditPath : undefined);
+    const shipAuditText = shipAuditPath && existsSync(shipAuditPath) ? readFileSync(shipAuditPath, "utf8") : "";
+    const metrics = computeMetrics(
+      data,
+      days,
+      parseDispatches(text, repo),
+      countDispatches(text, repo),
+      repo,
+      parseShipAudit(shipAuditText, repo ?? data.repo),
+    );
     if (argv.includes("--json")) console.log(JSON.stringify(metrics, null, 2));
     else for (const [k, v] of Object.entries(metrics)) console.log(`${k}=${v}`);
     return 0;
