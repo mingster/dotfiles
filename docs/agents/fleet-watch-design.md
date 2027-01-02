@@ -87,7 +87,7 @@ A red head check on an open PR gets this sequence, and nothing else.
 
 1. **Rerun once.** The dispatcher reruns the failed workflow run once per head (a flaky runner is the common cause).
 2. **Rework.** If the rerun is red too, the dispatcher starts one rework worker for that head. At most two rework rounds per PR.
-3. **Redesign.** After the second round fails, the dispatcher labels the PR `needs-redesign` and sends one notice. Only now does a human see an issue level signal. The coordinator closes the PR and dispatches a redesign.
+3. **Redesign.** After the second round fails, the dispatcher labels the PR `needs-redesign`. Once the label is at least 10 minutes old and all guards hold (see [Fleet watch](fleet-watch.md), Reconcile phase, #3339), fleet-watch closes the PR automatically, links the failed Reviews and Verdicts on the target issue, and moves the issue to `needs-triage` (sending a three-strikes notice to the coordinator only on the third PR closed this way for one issue).
 
 The "X failed twice on <sha>" `needs-elon` issue is removed. It opened 47 issues in four days, all closed by hand, while rework was already running on the same heads. Red checks on `main` still get one notice from the monitor, because no PR owns them.
 

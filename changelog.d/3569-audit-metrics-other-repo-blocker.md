@@ -1,0 +1,1 @@
+`parseIssueBlockedBy` in `script/team-audit-metrics.ts` now checks any `owner/repo` prefix before `#<number>` against the measured repo, so `Blocked by: other/repo#100` no longer counts as a local blocker in P0 starvation metrics while bare `#100` and same-repo references still count (Closes #3569).

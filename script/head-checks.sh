@@ -461,7 +461,7 @@ nm_cache_restore() {
   step_pid=""
   # Pruning renames an entry before it deletes it, so an entry still in place was whole during the copy.
   if [ "$rc" -eq 0 ] && nm_cache_valid "$entry"; then
-    touch "$entry" 2>/dev/null || true # marks it as recently used for the prune
+    touch -c "$entry" 2>/dev/null || true # marks it as recently used for the prune
     printf 'node_modules cache: hit %s\n' "$nm_key" >> "$log"
   else
     rm -rf "$real/node_modules"

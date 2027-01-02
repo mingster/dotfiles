@@ -1,0 +1,1 @@
+* Fix `script/ship.sh` Verdict parsing so `extract_single_note_items` counts a bare `Note:` followed by a fenced code block and `review_fail_blocks_merge` accepts `same-family-different-model` at the end of the Verdict line (#3581).

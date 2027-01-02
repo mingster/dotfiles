@@ -128,6 +128,7 @@ names = [
     "fleet-health-daily",
     "team-audit-daily",
     "team-audit-weekly",
+    "self-regression-bottleneck",
     "weekly-update",
     "fleet-toolchain",
     "daily-program-1900",
@@ -300,7 +301,10 @@ if clean[:2] == ["automations", "edit"]:
         elif k == "--precheck-timeout": row["precheck"]["timeoutSeconds"] = int(clean[j + 1]); j += 2
         elif k == "--timezone": row["timezone"] = clean[j + 1]; j += 2
         elif k == "--enabled": row["enabled"] = True; j += 1
-        elif k == "--disabled": row["enabled"] = False; j += 1
+        elif k == "--disabled":
+            if row["name"] not in doc.get("stuck_enabled", []):
+                row["enabled"] = False
+            j += 1
         else: j += 1
     save()
     print(json.dumps({"ok": True, "result": {"automation": row}}))
@@ -493,7 +497,7 @@ autos_are() { # host, 0 or 1, names...
   shift 2
   for n in "$@"; do [ "$(orca_auto_enabled "$h" "$n")" = "$want" ] || { echo "  $n on $h is not $want"; return 1; }; done
 }
-COORD_ONLY="fleet-watch board-sweep team-audit-daily team-audit-weekly fleet-toolchain daily-program-1900"
+COORD_ONLY="fleet-watch board-sweep team-audit-daily team-audit-weekly self-regression-bottleneck fleet-toolchain daily-program-1900"
 # shellcheck disable=SC2086
 flipped_off() { autos_are "$1" 0 $COORD_ONLY; }
 elon() { echo "$W/home-$1/.claude/state/fleet-watch-elon.json"; }
@@ -779,6 +783,17 @@ check ok 'test "$rc" -eq 0 && ! out_has "old host automations turned off" && ! o
 DESC="without Orca on the old host the takeover stays pending"; check test "$(pending backup-a)" = coordinator-a
 tk backup-a --yes
 DESC="a re-run with Orca back finishes"; check ok 'test "$rc" -eq 0 && flipped_off coordinator-a && test ! -e "$(pending_file backup-a)"'
+
+# 14b. self-regression-bottleneck stays enabled on the old host after install
+world; clone_for backup-a
+edit_js "$W/fake/orca-coordinator-a.json" 'd["stuck_enabled"] = ["self-regression-bottleneck"]'
+tk backup-a --yes
+DESC="a bottleneck job still on at the old host is reported and does not mark the host clean"
+check ok 'test "$rc" -eq 0 && out_has "not shown as disabled after the install: self-regression-bottleneck" && ! out_has "old host automations turned off" && ! out_has "is demoted" && test "$(pending backup-a)" = coordinator-a && last_part | grep -q "not shown as disabled after the install: self-regression-bottleneck"'
+edit_js "$W/fake/orca-coordinator-a.json" 'd["stuck_enabled"] = []'
+tk backup-a --yes
+DESC="once the bottleneck job turns off a re-run finishes demotion"
+check ok 'test "$rc" -eq 0 && flipped_off coordinator-a && test ! -e "$(pending_file backup-a)" && out_has "coordinator-a is demoted"'
 
 # 15. a later stop still prints what step 5 left open
 world; clone_for backup-a; touch "$W/fake/down-coordinator-a"

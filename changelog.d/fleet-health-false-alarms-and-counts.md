@@ -1,0 +1,1 @@
+* `script/fleet-health-check.sh`: skip old terminating signals on running LaunchAgents in `launchagent_classify`, count only `healed` and `failed` rows as attempted recovery actions, anchor `SECRET_LIKE_RE` at the start of account strings, and preserve valid `fleet-config.json` per-host disk thresholds when a later config has an invalid value (#3577).

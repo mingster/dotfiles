@@ -2448,6 +2448,157 @@ grep -Fq -- "--host agyprobe_a" "$p3567_log" || fail "3567 recovery did not rech
 grep -Fq -- "--host agyprobe_b" "$p3567_log" || fail "3567 recovery did not probe host B"
 if p3567_has_agy_probe agyprobe_a; then fail "3567 recovery kept agy_probe on host A after restored=true"; fi
 
+# --- Issue #3577: LaunchAgent running-signal false alarm, recovery attempt counts, anchored SECRET_LIKE_RE, and two-config disk thresholds.
+
+# 1a. Running LaunchAgent whose only failure is an old terminating signal is not a crash loop.
+agent_home la3577_ok
+agent_job la3577_ok 123 -15 com.x.sig $'state = running\nruns = 25\nlast terminating signal = Terminated: 15\nproperties = runatload'
+agent_job la3577_ok 124 -15 com.x.negexit $'state = running\nruns = 25\nlast exit code = -15\nproperties = runatload'
+agent_job la3577_ok 125 -15 com.x.statussig $'state = running\nruns = 25\nproperties = runatload'
+FLEET_HEALTH_HOSTS=la3577_ok run --check
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3577 running LaunchAgent with old signal exited $rc"; }
+[ -z "$(alerts)" ] || fail "3577 running LaunchAgent with old signal raised alerts: $(alerts)"
+said "| launchagents | ok | OK |"
+no_agent_mutate la3577_ok
+
+# 1b. Negative path: a LaunchAgent exiting with an error again and again is still P1, including when caught running.
+agent_home la3577_bad
+agent_job la3577_bad 126 7 com.x.errrun $'state = running\nruns = 25\nlast exit code = 7\nlast terminating signal = Terminated: 15\nproperties = runatload'
+agent_job la3577_bad - 7 com.x.errstop $'state = not running\nruns = 25\nlast exit code = 7\nproperties = runatload'
+agent_job la3577_bad - -15 com.x.sigstop $'state = not running\nruns = 25\nlast terminating signal = Terminated: 15\nproperties = runatload'
+FLEET_HEALTH_HOSTS=la3577_bad run --check
+[ "$rc" = 1 ] || fail "3577 repeating error LaunchAgents exited $rc"
+alerts | grep -Fxq "P1 la3577_bad launchagents" || { alerts >&2; fail "3577 repeating error LaunchAgents not P1"; }
+for text in \
+  "com.x.errrun: crash loop, exit 7 after 25 runs" \
+  "com.x.errstop: crash loop, exit 7 after 25 runs" \
+  "com.x.sigstop: crash loop, signal Terminated: 15 after 25 runs"; do
+  said "$text"
+done
+no_agent_mutate la3577_bad
+
+# 2. Recovery attempt counts include only healed and failed rows, never deferred or escalate.
+sick
+p3577_heal_state="$tmp/p3577-heal-state.json"
+python3 - "$p3577_heal_state" "$trend_now" <<'PY'
+import json, sys
+path, now = sys.argv[1], float(sys.argv[2])
+json.dump({
+    "schema": 1,
+    "active": {},
+    "heal_attempts": {},
+    "history": [
+        {"ts": now - 86400, "at": "2026-12-26T04:00:00+08:00", "heal_count": 1, "healed_count": 1, "hosts": {}},
+    ],
+}, open(path, "w"))
+PY
+FLEET_HEALTH_HOSTS="hacct hout hbusy" FLEET_HEALTH_NOW="$trend_now" FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" \
+  run --state "$p3577_heal_state" --auto-heal
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3577 heal counts run 1 exited $rc"; }
+said "2 snapshots over 1.0d. Recovery actions: 3 attempted, 2 succeeded."
+python3 - "$tmp/out/fleet-health-daily.json" "$p3577_heal_state" <<'PY' || fail "3577 run 1 heal_count mismatch"
+import json, sys
+rep = json.load(open(sys.argv[1]))
+st = json.load(open(sys.argv[2]))
+statuses = sorted(h["status"] for h in rep["heals"])
+assert statuses == ["deferred", "failed", "healed"], statuses
+last = st["history"][-1]
+assert last["heal_count"] == 2 and last["healed_count"] == 1, last
+PY
+
+FLEET_HEALTH_HOSTS="hout hbusy" FLEET_HEALTH_NOW="$((trend_now + 3600))" FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" \
+  run --state "$p3577_heal_state" --auto-heal
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3577 heal counts run 2 exited $rc"; }
+said "3 snapshots over 1.0d. Recovery actions: 3 attempted, 2 succeeded."
+python3 - "$tmp/out/fleet-health-daily.json" "$p3577_heal_state" <<'PY' || fail "3577 run 2 heal_count mismatch"
+import json, sys
+rep = json.load(open(sys.argv[1]))
+st = json.load(open(sys.argv[2]))
+statuses = sorted(h["status"] for h in rep["heals"])
+assert statuses == ["deferred", "escalate"], statuses
+last = st["history"][-1]
+assert last["heal_count"] == 0 and last["healed_count"] == 0, last
+PY
+
+# 3. SECRET_LIKE_RE anchors at the start: desk-team@x.test and heyjude@x.test are kept, real secret prefixes dropped.
+p3577_ug_state="$tmp/p3577-ug-state"
+mkdir -p "$p3577_ug_state"
+for ah in agyid_desk agyid_jude agyid_prefix_bad; do healthy "$ah"; done
+write_p3449_tel agyid_desk '"desk-team@x.test"' 'null' '"desk-team@x.test"' '["desk-team@x.test","heyjude@x.test"]'
+write_p3449_tel agyid_jude '"heyjude@x.test"' 'null' '"heyjude@x.test"' '["desk-team@x.test","heyjude@x.test"]'
+write_p3449_tel agyid_prefix_bad '"sk-real@x.test"' '"eyJreal"' '"sk-real@x.test"' '["sk-real@x.test","eyJreal","desk-team@x.test"]'
+USAGE_GATE_STATE="$p3577_ug_state" USAGE_GATE_FLEET_PAUSES="" USAGE_GATE_RUNTIME_PAUSES="" \
+  FLEET_HEALTH_HOSTS="agyid_desk agyid_jude agyid_prefix_bad" FLEET_HEALTH_NOW="$p3225_now" run
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3577 anchored secret regex check exited $rc"; }
+python3 - "$p3577_ug_state" "$tmp/out/fleet-health-daily.json" <<'PY' || fail "3577 anchored secret regex mismatch"
+import json, os, sys
+st, rep_path = sys.argv[1:3]
+qd = json.load(open(os.path.join(st, "hosts", "agyid_desk", "antigravity-quota.json")))
+qj = json.load(open(os.path.join(st, "hosts", "agyid_jude", "antigravity-quota.json")))
+qb = json.load(open(os.path.join(st, "hosts", "agyid_prefix_bad", "antigravity-quota.json")))
+assert qd["agy"]["account_email"] == "desk-team@x.test" and qd["agy"]["account_key"] == "desk-team@x.test", qd
+assert qj["agy"]["account_email"] == "heyjude@x.test" and qj["agy"]["account_key"] == "heyjude@x.test", qj
+assert "account_email" not in qb["agy"] and "account_subject" not in qb["agy"] and "account_key" not in qb["agy"], qb
+rep = json.load(open(rep_path))
+by_host = {h["host"]: h for h in rep["hosts"]}
+assert by_host["agyid_desk"]["facts"]["agy_accounts"] == {"saved": 2, "fleet_total": 2, "missing": 0}, by_host["agyid_desk"]
+assert by_host["agyid_jude"]["facts"]["agy_accounts"] == {"saved": 2, "fleet_total": 2, "missing": 0}, by_host["agyid_jude"]
+assert by_host["agyid_prefix_bad"]["facts"]["agy_accounts"] == {"saved": 1, "fleet_total": 2, "missing": 1}, by_host["agyid_prefix_bad"]
+PY
+
+# 4. Bad per-host disk threshold in second config keeps good value from first; with no good value, global default applies.
+p3577_disk_state="$tmp/p3577-disk-state"
+mkdir -p "$p3577_disk_state"
+cat > "$p3577_disk_state/fleet-config.json" <<'JSON'
+{
+  "host_disk_thresholds": {
+    "disk_keep": {"disk_p0_gb": 30, "disk_p1_gb": 60},
+    "disk_both_bad": {"disk_p0_gb": -5, "disk_p1_gb": "bad"}
+  }
+}
+JSON
+cat > "$p3577_disk_state/fleet-pull.json" <<'JSON'
+{
+  "hosts": ["disk_keep", "disk_both_bad"],
+  "repos": [],
+  "host_disk_thresholds": {
+    "disk_keep": {"disk_p0_gb": 0, "disk_p1_gb": "bad"},
+    "disk_both_bad": {"disk_p0_gb": null, "disk_p1_gb": 0}
+  }
+}
+JSON
+healthy disk_keep
+healthy disk_both_bad
+echo $((70 * 1048576)) > "$f/disk_keep/disk_kb"
+echo $((70 * 1048576)) > "$f/disk_both_bad/disk_kb"
+rc=0
+env -u FLEET_HEALTH_CONFIG -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$p3577_disk_state" \
+  FLEET_HEALTH_HOSTS="disk_keep,disk_both_bad" FLEET_HEALTH_NOW="$now_ep" \
+  bash "$root/script/fleet-health-check.sh" --out-dir "$tmp/out" --tier fast --state "$tmp/p3577-disk-70-state.json" > "$tmp/stdout" 2> "$tmp/stderr" || rc=$?
+[ "$rc" = 1 ] || fail "3577 two-config disk 70 GB exited $rc"
+python3 - "$tmp/out/fleet-health-fast.json" <<'PY' || fail "3577 two-config disk 70 GB threshold mismatch"
+import json, sys
+r = json.load(open(sys.argv[1]))
+by = {h["host"]: {c["name"]: c for c in h["checks"]} for h in r["hosts"]}
+assert by["disk_keep"]["disk"]["level"] == "ok", by["disk_keep"]["disk"]
+assert by["disk_both_bad"]["disk"]["level"] == "P1" and "under 100 GB" in by["disk_both_bad"]["disk"]["detail"], by["disk_both_bad"]["disk"]
+PY
+
+echo $((40 * 1048576)) > "$f/disk_keep/disk_kb"
+echo $((40 * 1048576)) > "$f/disk_both_bad/disk_kb"
+rc=0
+env -u FLEET_HEALTH_CONFIG -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$p3577_disk_state" \
+  FLEET_HEALTH_HOSTS="disk_keep,disk_both_bad" FLEET_HEALTH_NOW="$now_ep" \
+  bash "$root/script/fleet-health-check.sh" --out-dir "$tmp/out" --tier fast --state "$tmp/p3577-disk-40-state.json" > "$tmp/stdout" 2> "$tmp/stderr" || rc=$?
+[ "$rc" = 1 ] || fail "3577 two-config disk 40 GB exited $rc"
+python3 - "$tmp/out/fleet-health-fast.json" <<'PY' || fail "3577 two-config disk 40 GB threshold mismatch"
+import json, sys
+r = json.load(open(sys.argv[1]))
+by = {h["host"]: {c["name"]: c for c in h["checks"]} for h in r["hosts"]}
+assert by["disk_keep"]["disk"]["level"] == "P1" and "under 60 GB" in by["disk_keep"]["disk"]["detail"], by["disk_keep"]["disk"]
+assert by["disk_both_bad"]["disk"]["level"] == "P0" and "under 50 GB" in by["disk_both_bad"]["disk"]["detail"], by["disk_both_bad"]["disk"]
+PY
+
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
   [ "$rc" = 2 ] || fail "$1 exits $rc, expected 2"

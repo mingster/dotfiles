@@ -1,0 +1,1 @@
+`script/lib/gh_rest.py` now converts cut-short HTTP replies (`http.client.HTTPException`, including `IncompleteRead`) into `GhRestError` without caching partial data or returning stale cache, and logs a short redacted stderr warning instead of failing when the cache directory cannot be written (#3566).
