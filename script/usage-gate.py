@@ -979,7 +979,7 @@ def _check_orca_agy_snapshot(result, expected_id, expected_aliases, check_now, p
     agy = (result or {}).get("antigravity")
     if not isinstance(agy, dict):
         return "retry", None, "missing antigravity block from orca"
-    saved = _parse_saved_agy_accounts(agy.get("accounts") or [])
+    saved = _parse_saved_agy_accounts(agy.get("accounts") or [], agy.get("currentAccount"))
     matched_acct = _match_agy_saved_account(saved, account_id=expected_id)
     eff_aliases = set(expected_aliases or set())
     if matched_acct:
@@ -1411,6 +1411,22 @@ def _collect_coordinator_agy_peers(now, exclude_host=None):
     return peers
 
 
+def _agy_matching_current_subject(raw_accounts, current_account, email):
+    """Return currentAccount's subject for an email-only saved row when emails match and no saved row owns it."""
+    if not email or not isinstance(current_account, dict):
+        return None
+    cur_sub = current_account.get("subject").strip() if isinstance(current_account.get("subject"), str) and current_account.get("subject").strip() else None
+    cur_em = _agy_norm_email(current_account.get("email"))
+    if not cur_sub or not cur_em or cur_em != email:
+        return None
+    explicit_subs = {
+        acct.get("subject").strip()
+        for acct in (raw_accounts or ())
+        if isinstance(acct, dict) and isinstance(acct.get("subject"), str) and acct.get("subject").strip()
+    }
+    return None if cur_sub in explicit_subs else cur_sub
+
+
 def _active_antigravity_account_key(now=None):
     """Best-effort canonical account_key for the local host's active Antigravity account, else None."""
     try:
@@ -1432,8 +1448,8 @@ def _active_antigravity_account_key(now=None):
             if matched is not None:
                 m_sub = matched.get("subject").strip() if isinstance(matched.get("subject"), str) and matched.get("subject").strip() else None
                 m_em = _agy_norm_email(matched.get("email"))
-                same_email = bool(m_em and cur_em and m_em == cur_em)
-                return antigravity_account_key(m_sub or (cur_sub if same_email else None), m_em)
+                usable_cur_sub = None if m_sub else _agy_matching_current_subject(accts, current, m_em)
+                return antigravity_account_key(m_sub or usable_cur_sub, m_em)
             return antigravity_account_key(cur_sub, cur_em)
     except Exception:
         pass
@@ -1459,12 +1475,11 @@ def _match_agy_saved_account(saved, account_id=None, subject=None, email=None, a
     return None
 
 
-def _parse_saved_agy_accounts(raw_accounts):
+def _parse_saved_agy_accounts(raw_accounts, current_account=None):
     """Normalize Orca antigravity.accounts rows into [{id, subject, email, account_key, aliases}]."""
+    rows = [acct for acct in (raw_accounts or ()) if isinstance(acct, dict)]
     saved = []
-    for acct in raw_accounts:
-        if not isinstance(acct, dict):
-            continue
+    for acct in rows:
         acct_id = acct.get("id")
         if not isinstance(acct_id, str) or not acct_id.strip():
             continue
@@ -1473,12 +1488,17 @@ def _parse_saved_agy_accounts(raw_accounts):
         key = antigravity_account_key(sub, em)
         if not key:
             continue
+        aliases = _agy_key_aliases(subject=sub, email=em, account_key=key)
+        if sub is None:
+            cur_sub = _agy_matching_current_subject(rows, current_account, em)
+            if cur_sub:
+                aliases.add(cur_sub)
         saved.append({
             "id": acct_id.strip(),
             "subject": sub,
             "email": em,
             "account_key": key,
-            "aliases": _agy_key_aliases(subject=sub, email=em, account_key=key),
+            "aliases": aliases,
         })
     return saved
 
@@ -1496,7 +1516,7 @@ def orca_antigravity_accounts(now=None):
         agy_block = (result or {}).get("antigravity")
         if not isinstance(agy_block, dict) or not isinstance(agy_block.get("accounts"), list):
             return None
-        saved = _parse_saved_agy_accounts(agy_block["accounts"])
+        saved = _parse_saved_agy_accounts(agy_block["accounts"], agy_block.get("currentAccount"))
         if not saved:
             return None
 
@@ -1568,7 +1588,11 @@ def orca_antigravity_accounts(now=None):
                 _merge_agy_pool_readings(raw_pools[matched["account_key"]], peer_pools)
 
         broken_keys = set(switch_state["broken_accounts"])
-        good_pools = carry_antigravity_account_readings(raw_pools, now=now, drop_keys=broken_keys)
+        effective_broken = set(broken_keys)
+        for entry in saved:
+            if entry["aliases"] & broken_keys:
+                effective_broken.add(entry["account_key"])
+        good_pools = carry_antigravity_account_readings(raw_pools, now=now, drop_keys=effective_broken)
 
         accounts_out, others, unread = [], [], []
         for entry in saved:
@@ -1577,7 +1601,7 @@ def orca_antigravity_accounts(now=None):
             for pool_name, resets in read_banners(now, account_key=entry["aliases"]).items():
                 pools[pool_name] = {"pct": 100.0, "resets_at": resets, "observed_at": now, "source": "banner"}
             is_active = key == active_key
-            is_broken = key in broken_keys
+            is_broken = key in effective_broken
             row = {
                 "id": entry["id"], "account_key": key, "email": entry["email"],
                 "subject": entry["subject"], "aliases": entry["aliases"],
@@ -1598,6 +1622,9 @@ def orca_antigravity_accounts(now=None):
             for pool_name, resets in read_banners(now, account_key=unsaved_aliases or None).items():
                 unsaved_active_pools[pool_name] = {"pct": 100.0, "resets_at": resets, "observed_at": now, "source": "banner"}
             active_pools = unsaved_active_pools or None
+        active_aliases = set(active_entry["aliases"]) if active_entry else _agy_key_aliases(
+            subject=current.get("subject"), email=current.get("email"), account_key=active_key,
+        )
         return {
             "active": active_pools or None,
             "active_id": active_id,
@@ -1607,10 +1634,11 @@ def orca_antigravity_accounts(now=None):
             "active_subject": active_entry["subject"] if active_entry else (
                 current.get("subject").strip() if isinstance(current.get("subject"), str) and current.get("subject").strip() else None
             ),
+            "active_aliases": active_aliases,
             "accounts": accounts_out,
             "others": others,
             "unread": unread,
-            "auth_broken": broken_keys,
+            "auth_broken": effective_broken,
         }
     except Exception:
         return None
@@ -1694,7 +1722,7 @@ def _confirm_active_agy_account_id():
         agy = (result or {}).get("antigravity")
         if not isinstance(agy, dict):
             return False, None
-        saved = _parse_saved_agy_accounts(agy.get("accounts") or [])
+        saved = _parse_saved_agy_accounts(agy.get("accounts") or [], agy.get("currentAccount"))
         current = agy.get("currentAccount") if isinstance(agy.get("currentAccount"), dict) else {}
         active_id = agy.get("activeAccountId") or agy.get("selectedAccountId")
         matched = _match_agy_saved_account(
@@ -1877,7 +1905,7 @@ def maybe_switch_antigravity_account(pool, ceiling=None, now=None, host=None, ac
     active_id, active_key = accts.get("active_id"), accts.get("active_account_key")
     if not active_id or not active_key:
         return None
-    active_aliases = _agy_key_aliases(
+    active_aliases = set(accts.get("active_aliases") or ()) or _agy_key_aliases(
         subject=accts.get("active_subject"), email=accts.get("active_email"), account_key=active_key,
     )
     active_reading = (accts.get("active") or {}).get(pool)
@@ -2714,13 +2742,14 @@ def _ingest_agy_orca_accounts(entries, now):
     agy_block = (result or {}).get("antigravity")
     if not isinstance(agy_block, dict) or not isinstance(agy_block.get("accounts"), list):
         return active_meta
-    saved = _parse_saved_agy_accounts(agy_block["accounts"])
+    saved = _parse_saved_agy_accounts(agy_block["accounts"], agy_block.get("currentAccount"))
     for acct in saved:
         bucket = _agy_registry_upsert(
             entries, subject=acct["subject"], email=acct["email"],
             account_key=acct["account_key"], account_id=acct["id"],
         )
         if bucket is not None:
+            bucket["aliases"] |= acct["aliases"]
             bucket["saved"] = True
     current = agy_block.get("currentAccount") if isinstance(agy_block.get("currentAccount"), dict) else {}
     active_id = agy_block.get("activeAccountId") or agy_block.get("selectedAccountId")
@@ -2731,6 +2760,9 @@ def _ingest_agy_orca_accounts(entries, now):
     active_key = active_entry["account_key"] if active_entry else antigravity_account_key(
         current.get("subject"), current.get("email"),
     )
+    active_aliases = set(active_entry["aliases"]) if active_entry else _agy_key_aliases(
+        subject=current.get("subject"), email=current.get("email"), account_key=active_key,
+    )
     active_meta.update({
         "active_id": active_id,
         "active_account_key": active_key,
@@ -2738,6 +2770,7 @@ def _ingest_agy_orca_accounts(entries, now):
         "active_subject": active_entry["subject"] if active_entry else (
             current.get("subject").strip() if isinstance(current.get("subject"), str) and current.get("subject").strip() else None
         ),
+        "active_aliases": active_aliases,
         "active_in_saved": active_entry is not None,
     })
     inactive_max_age = load_config()["last_good_max_age_min"] * 60
@@ -3061,6 +3094,9 @@ def _fleet_agy_accounts_for_show(now):
         "active_account_key": fleet.get("active_account_key") or (display_acct["account_key"] if display_acct else None),
         "active_email": fleet.get("active_email") or (display_acct.get("email") if display_acct else None),
         "active_subject": fleet.get("active_subject") or (display_acct.get("subject") if display_acct else None),
+        "active_aliases": set(fleet.get("active_aliases") or ()) or (
+            set(display_acct.get("aliases") or ()) if display_acct else set()
+        ),
         "accounts": accounts,
         "others": others,
         "unread": unread,
@@ -3279,7 +3315,7 @@ def probe_stale_antigravity_accounts(now=None, max_age_min=60.0, host=None, live
         return {"host": this_host(), "probed": [], "skipped": "active antigravity workers running", "restored": True}
     active_id = accts["active_id"]
     active_key = accts["active_account_key"]
-    active_aliases = _agy_key_aliases(
+    active_aliases = set(accts.get("active_aliases") or ()) or _agy_key_aliases(
         subject=accts.get("active_subject"), email=accts.get("active_email"), account_key=active_key,
     )
     probed = []
@@ -5658,7 +5694,7 @@ def _run_antigravity(ceiling, now, live_clock, per_worker=None, model=None, host
                 active_id = agy_accts.get("active_id")
                 active_email = agy_accts.get("active_email")
                 active_subject = agy_accts.get("active_subject")
-                active_aliases = _agy_key_aliases(
+                active_aliases = set(agy_accts.get("active_aliases") or ()) or _agy_key_aliases(
                     subject=active_subject,
                     email=active_email,
                     account_key=active_key,
@@ -7159,7 +7195,7 @@ def main(argv=None):
                     agy_accts = _fleet_agy_accounts_for_show(now)
                     if agy_accts:
                         show_key = agy_accts.get("active_account_key")
-                        show_aliases = _agy_key_aliases(
+                        show_aliases = set(agy_accts.get("active_aliases") or ()) or _agy_key_aliases(
                             subject=agy_accts.get("active_subject"),
                             email=agy_accts.get("active_email"),
                             account_key=show_key,
