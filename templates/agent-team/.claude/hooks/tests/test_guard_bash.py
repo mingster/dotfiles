@@ -1310,6 +1310,9 @@ class ElonApprovePromoteGuard(GuardTest):
             "ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote HEAD",
             f"bash -c 'ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {self.SHA}'",
             f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {self.SHA} | cat",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {self.SHA} # owner's ok\nELON_OWNER_APPROVED=1 bin/owner-approve.sh rollback {self.SHA}",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {self.SHA} # comment",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {self.SHA}\nELON_OWNER_APPROVED=1 bin/owner-approve.sh host",
             f"echo '{{}}' > {self.approval}",
         ):
             with self.subTest(bad=bad):

@@ -369,6 +369,12 @@ class ElonApprovePromote(ApprovalCase):
             f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA} && echo ok",
             f"cd /tmp && ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA}",
             f"cat $(ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA})",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA} # owner's ok\nELON_OWNER_APPROVED=1 bin/owner-approve.sh rollback {SHA}",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA} # owner's ok\nELON_OWNER_APPROVED=1 bin/owner-approve.sh host",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA} # comment",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA}\nELON_OWNER_APPROVED=1 bin/owner-approve.sh rollback {SHA}",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA}\rELON_OWNER_APPROVED=1 bin/owner-approve.sh host",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA} \\\n--schema",
         ):
             with self.subTest(cmd=cmd):
                 self.denied(cmd, "is the owner's own approval")

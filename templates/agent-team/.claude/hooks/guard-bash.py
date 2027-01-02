@@ -3134,7 +3134,7 @@ def check_approval_secret_read(path):
 def elon_promote_approve_allowed(segment, base, args, depth):
     """True only when a repo opts in (`elon_can_approve_promote: true`) and Elon (coordinator) runs
     `[ELON_OWNER_APPROVED=1] <path>/owner-approve.sh promote [<component>] <40-hex> [--schema [--apply]]`
-    directly with no shell wrapper, pipe, redirect, or extra env assignments (#3613)."""
+    directly as one plain single-line command with no wrapper, pipe, redirect, comment, or extra env (#3613)."""
     if not ELON_CAN_APPROVE_PROMOTE or depth != 0 or base != "owner-approve.sh":
         return False
     if has_redirect(segment) or _has_unquoted_redirect(segment):
@@ -3149,25 +3149,20 @@ def elon_promote_approve_allowed(segment, base, args, depth):
         return False
     if effective_session_role() != "coordinator":
         return False
-    clean_seg = strip_comment(segment).strip()
-    if CODE_COMMAND:
-        joined = join_continuations(CODE_COMMAND)
-        if substitutions(strip_comment(joined)):
-            return False
-        segs = segments(CODE_COMMAND)
-        if len(segs) != 1 or strip_comment(joined).strip() != clean_seg:
-            return False
-    try:
-        tokens = shlex.split(clean_seg)
-    except ValueError:
+    raw_src = RAW_COMMAND if RAW_COMMAND else segment
+    if not raw_src or re.search(r"[\x00-\x08\x0a-\x1f\x7f]", raw_src):
         return False
+    text = raw_src.strip()
+    if not text or text != segment.strip() or re.search(r"[#;&|<>()$`*?\[\]{}\\'\"!]", text):
+        return False
+    tokens = text.split()
     if not tokens:
         return False
     idx = 1 if tokens[0] == "ELON_OWNER_APPROVED=1" else 0
     if idx >= len(tokens):
         return False
     prog = tokens[idx]
-    if os.path.basename(prog) != "owner-approve.sh" or re.search(r"[$`*?\[\]{}]", prog):
+    if os.path.basename(prog) != "owner-approve.sh":
         return False
     cmd_args = tokens[idx + 1:]
     if cmd_args != args or len(cmd_args) < 2 or cmd_args[0] != "promote":
