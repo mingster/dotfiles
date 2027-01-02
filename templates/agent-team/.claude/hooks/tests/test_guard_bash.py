@@ -1243,5 +1243,81 @@ class BuilderOwnerPathGate(GuardTest):
         self.assertIsNotNone(self.write(self.HOOK_PATH))
 
 
+class ElonApprovePromoteGuard(GuardTest):
+    """#3613: opt-in `elon_can_approve_promote` allows coordinator-only `owner-approve.sh promote`."""
+    SHA = "0123456789abcdef0123456789abcdef01234567"
+
+    def setUp(self):
+        super().setUp()
+        self.approval_dir = os.path.join(self.home, ".config", "sample")
+        os.makedirs(self.approval_dir)
+        self.approval = os.path.join(self.approval_dir, "approval.json")
+        self.cfg_path = os.path.join(self.home, "guard-config.json")
+        self.extra_env = {"GUARD_CONFIG": self.cfg_path, "ORCA_DISPATCH_ID": "", "WORKER_ROLE": ""}
+        self.set_config({"approval_namespace": "sample", "elon_can_approve_promote": True})
+        self.set_brief("/elon\n")
+
+    def set_config(self, cfg):
+        with open(self.cfg_path, "w") as f:
+            json.dump(cfg, f)
+
+    def set_brief(self, text):
+        path = os.path.join(self.home, "transcript.jsonl")
+        with open(path, "w") as f:
+            f.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
+        self.transcript = path
+
+    def test_coordinator_opt_in_promote_allowed(self):
+        self.assertAllowed(f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {self.SHA}")
+        self.assertAllowed(f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {self.SHA} --schema")
+        self.assertAllowed(f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {self.SHA} --schema --apply")
+        self.set_config({
+            "approval_namespace": "sample",
+            "production_branches": {"web/production": "web"},
+            "elon_can_approve_promote": True,
+        })
+        self.assertAllowed(f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote web {self.SHA} --schema --apply")
+
+    def test_default_off_and_non_boolean_denied(self):
+        cmd = f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {self.SHA}"
+        for val in (None, False, "true", 1):
+            with self.subTest(val=val):
+                cfg = {"approval_namespace": "sample"}
+                if val is not None:
+                    cfg["elon_can_approve_promote"] = val
+                self.set_config(cfg)
+                self.assertDenied(cmd, "is the owner's own approval")
+
+    def test_worker_sessions_and_high_risk_shapes_denied(self):
+        cmd = f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {self.SHA}"
+        self.extra_env["ORCA_DISPATCH_ID"] = "ctx_999"
+        self.assertDenied(cmd, "is the owner's own approval")
+        self.extra_env["ORCA_DISPATCH_ID"] = ""
+
+        self.extra_env["WORKER_ROLE"] = "release-manager"
+        self.assertDenied(cmd, "is the owner's own approval")
+        self.extra_env["WORKER_ROLE"] = ""
+
+        self.set_brief("Worker role: release-manager\nRefs #1\n")
+        self.assertDenied(cmd, "is the owner's own approval")
+
+        self.set_brief("/elon\n")
+        for bad in (
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh rollback {self.SHA}",
+            "ELON_OWNER_APPROVED=1 bin/owner-approve.sh host",
+            "ELON_OWNER_APPROVED=1 bin/owner-approve.sh status",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {self.SHA} --apply",
+            "ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote HEAD",
+            f"bash -c 'ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {self.SHA}'",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {self.SHA} | cat",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {self.SHA} # owner's ok\nELON_OWNER_APPROVED=1 bin/owner-approve.sh rollback {self.SHA}",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {self.SHA} # comment",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {self.SHA}\nELON_OWNER_APPROVED=1 bin/owner-approve.sh host",
+            f"echo '{{}}' > {self.approval}",
+        ):
+            with self.subTest(bad=bad):
+                self.assertDenied(bad, "owner's")
+
+
 if __name__ == "__main__":
     unittest.main()

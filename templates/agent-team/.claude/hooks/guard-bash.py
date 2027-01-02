@@ -108,6 +108,7 @@ HOST_DEPLOY_PATTERNS: dict[str, list[re.Pattern]] = {}
 PROMOTE_STEPS: dict | None = None
 CONFIG_LOADED_FROM: str | None = None
 GRILL_APPROVERS: set[str] = set()
+ELON_CAN_APPROVE_PROMOTE: bool = False
 
 DEFAULT_SECRETS_DIR_PATTERN = r"(?:^|[/\s='\"<(])secrets(?:/|$|[\s'\"\)])"
 SECRETS_DIR = re.compile(DEFAULT_SECRETS_DIR_PATTERN, re.IGNORECASE)
@@ -260,9 +261,11 @@ def load_guard_config(start_dir):
     global SIGN_IN_SCRIPT, SECRETS_STDIN_OK, SECRETS_EDIT_ASK, WORKTREE_ENV_ALLOW, SECRETS_DIR, SECRETS_WRITE_REDIRECT
     global CONFIG_LOADED_FROM, HOST_DEPLOY_PATTERNS, REMOTE_READ_ONLY, SECRETS_DIR_EXCEPTIONS, FORCE_PUSH_BRANCHES
     global EXACT_ONLY_SCRIPTS, SECRETS_DIR_RELPATHS, GRILL_APPROVERS, PROMOTE_STEPS, PRE_GO_LIVE_UNTIL, PRE_GO_LIVE_HOST_UNTIL
+    global ELON_CAN_APPROVE_PROMOTE
 
     BLOCKED_SCRIPTS = set()
     GRILL_APPROVERS = set()
+    ELON_CAN_APPROVE_PROMOTE = False
     PRODUCTION_HOSTS = set()
     BACKSTOP_HOSTS = set()
     PRODUCTION_HOSTS_ERROR = None
@@ -513,6 +516,7 @@ def load_guard_config(start_dir):
     for login in cfg_expect("grill_approvers", list, "list") or []:
         if isinstance(login, str) and login.strip():
             GRILL_APPROVERS.add(login.strip().lower())
+    ELON_CAN_APPROVE_PROMOTE = cfg_expect("elon_can_approve_promote", bool, "boolean") is True
 
 
 KEYWORD_BREAK = re.compile(r"(?:do|then|else|elif|!|time(?:[ \t]+-p)?)(?=[\s;&|(){]|\Z)")
@@ -3127,11 +3131,60 @@ def check_approval_secret_read(path):
             deny_approval_secret()
 
 
+def elon_promote_approve_allowed(segment, base, args, depth):
+    """True only when a repo opts in (`elon_can_approve_promote: true`) and Elon (coordinator) runs
+    `[ELON_OWNER_APPROVED=1] <path>/owner-approve.sh promote [<component>] <40-hex> [--schema [--apply]]`
+    directly as one plain single-line command with no wrapper, pipe, redirect, comment, or extra env (#3613)."""
+    if not ELON_CAN_APPROVE_PROMOTE or depth != 0 or base != "owner-approve.sh":
+        return False
+    if has_redirect(segment) or _has_unquoted_redirect(segment):
+        return False
+    if (os.environ.get("ORCA_DISPATCH_ID") or "").strip():
+        return False
+    brief = first_brief(HOOK_INPUT.get("transcript_path") if isinstance(HOOK_INPUT, dict) else "")
+    if stamped_worker_role(brief) or (brief and WORKER_STAMP_LINE.search(brief)):
+        return False
+    env_role = (os.environ.get("WORKER_ROLE") or "").strip().lower()
+    if env_role and env_role not in ("coordinator", "elon"):
+        return False
+    if effective_session_role() != "coordinator":
+        return False
+    raw_src = RAW_COMMAND if RAW_COMMAND else segment
+    if not raw_src or re.search(r"[\x00-\x08\x0a-\x1f\x7f]", raw_src):
+        return False
+    text = raw_src.strip()
+    if not text or text != segment.strip() or re.search(r"[#;&|<>()$`*?\[\]{}\\'\"!]", text):
+        return False
+    tokens = text.split()
+    if not tokens:
+        return False
+    idx = 1 if tokens[0] == "ELON_OWNER_APPROVED=1" else 0
+    if idx >= len(tokens):
+        return False
+    prog = tokens[idx]
+    if os.path.basename(prog) != "owner-approve.sh":
+        return False
+    cmd_args = tokens[idx + 1:]
+    if cmd_args != args or len(cmd_args) < 2 or cmd_args[0] != "promote":
+        return False
+    rest = cmd_args[1:]
+    if rest[0] and rest[0] in STAGE_BRANCH_COMPONENTS.values():
+        rest = rest[1:]
+    if not rest or not re.fullmatch(r"[0-9a-f]{40}", rest[0]):
+        return False
+    flags = rest[1:]
+    if len(flags) != len(set(flags)) or not all(f in ("--schema", "--apply") for f in flags):
+        return False
+    if "--apply" in flags and "--schema" not in flags:
+        return False
+    return True
+
+
 def check_risky(segment, base, args, depth, segment_cwd=None):
     tokens = words(segment)
     viewer = read_only_viewer(base, args)
     text = text_program(base, args)
-    if SCRIPT_NAME.search(segment) and not (viewer or text):
+    if SCRIPT_NAME.search(segment) and not (viewer or text) and not elon_promote_approve_allowed(segment, base, args, depth):
         deny(f"{APPROVE} is the owner's own approval: an agent never runs it, however wrapped. "
              f"Ask Elon to have the owner run `{APPROVE} <scope>` in his own terminal. "
              "Reading, grepping or committing the script is fine.")

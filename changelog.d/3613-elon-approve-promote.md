@@ -1,0 +1,1 @@
+guard-bash.py adds the opt in `elon_can_approve_promote` flag so the coordinator (Elon) can run `ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote [<component>] <40-hex> [--schema [--apply]]` after owner chat approval while workers, wrappers, redirects, pipes, direct `approval.json` writes, and all other scopes stay denied (#3613).
