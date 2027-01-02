@@ -39,15 +39,13 @@ rows=$(printf '%s' "$listed" | jq -r --arg repo "$repo" '
   | [(.spec // "" | split("\n")[] | sub("\r$"; "") | select(test("^Refs(:|[ \\t]|$)")))] as $ref_lines
   | (if ($ref_lines | length) == 0 then
        (.task_title // "" | capture("^#(?<n>[0-9]+)\\|") | .r = null)
+     elif any($ref_lines[]; (parse_ref // null) == null) then
+       empty
      else
        ($ref_lines[0] | parse_ref) as $first
        | if $first.r != null then $first
          else
-           ([$ref_lines[] | named_refs | select(.n == $first.n)][0]) as $later
-           | if $later != null then $later
-             elif any($ref_lines[1:][]; (parse_ref // null) == null) then empty
-             else $first
-             end
+           ([$ref_lines[] | named_refs | select(.n == $first.n)][0]) // $first
          end
      end) as $ref
   | select($ref.r == null or $ref.r == $repo or $ref.r == $short)
