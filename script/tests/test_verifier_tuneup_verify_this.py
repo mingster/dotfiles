@@ -392,6 +392,134 @@ sys.exit(1)
             self.assertEqual(proc.returncode, 0, f"non-bugfix PR {pr_num} ({title}) failed: {proc.stderr}")
             self.assertEqual(len(self._read_comments(pr_num)), 1)
 
+    def test_markdown_wrapped_verify_result_rejected(self):
+        self._write_pr(40, title="fix(verdict): reject markdown-wrapped non-verified outcomes")
+        base_proof = (
+            "Claim: Retry stops at 3 attempts\n"
+            "Baseline vs Treatment:\n"
+            "- Baseline: looped forever on HTTP 500\n"
+            "- Treatment: stopped after 3 attempts with exit 1\n"
+        )
+        for bad_line in (
+            "Verify-This: **NOT VERIFIED**",
+            "Verify-This: __NOT VERIFIED__",
+            "Verify-This: *NOT VERIFIED*",
+            "Verify-This: _NOT VERIFIED_",
+            "Verify-This: **INCONCLUSIVE**",
+            "**Verify-This:** **NOT VERIFIED**",
+            "*NOT VERIFIED*",
+            "_INCONCLUSIVE_",
+        ):
+            proc = self._run(*self._base_args(40, "PASS"), "--notes", base_proof + bad_line + "\n")
+            self.assertNotEqual(proc.returncode, 0, f"expected failure for {bad_line!r}")
+            self.assertIn("expected VERIFIED", proc.stderr, bad_line)
+            self.assertEqual(self._read_comments(40), [], f"comment leaked for {bad_line!r}")
+
+        ok_proc = self._run(*self._base_args(40, "PASS"), "--notes", base_proof + "Verify-This: **VERIFIED**\n")
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+        self.assertEqual(len(self._read_comments(40)), 1)
+
+    def test_non_verified_outcome_is_sticky_when_followed_by_verified(self):
+        self._write_pr(41, title="fix(verdict): keep non-verified sticky")
+        base_proof = (
+            "Claim: Retry stops at 3 attempts\n"
+            "Baseline vs Treatment:\n"
+            "- Baseline: looped forever on HTTP 500\n"
+            "- Treatment: stopped after 3 attempts with exit 1\n"
+        )
+        for tail in (
+            "NOT VERIFIED\nVERIFIED\n",
+            "INCONCLUSIVE\nVERIFIED\n",
+            "Verify-This: NOT VERIFIED\nVerify-This: VERIFIED\n",
+            "Verify-This: **INCONCLUSIVE**\nVERIFIED\n",
+            "VERIFIED\nNOT VERIFIED\n",
+        ):
+            proc = self._run(*self._base_args(41, "PASS"), "--notes", base_proof + tail)
+            self.assertNotEqual(proc.returncode, 0, f"expected failure for sticky case {tail!r}")
+            self.assertIn("expected VERIFIED", proc.stderr, tail)
+            self.assertEqual(self._read_comments(41), [], f"comment leaked for sticky case {tail!r}")
+
+    def test_large_pr_json_does_not_hit_arg_max(self):
+        # 1.5MB exceeds both Linux per-env 128KB limit and macOS 1MB ARG_MAX.
+        big_comments = [{"body": "x" * 1_500_000, "isMinimized": False}]
+        self._write_pr(42, title="fix(verdict): handle large PR payload", comments=big_comments)
+
+        fail_proc = self._run(*self._base_args(42, "PASS"))
+        self.assertNotEqual(fail_proc.returncode, 0)
+        self.assertIn("verify-this", fail_proc.stderr)
+        self.assertNotIn("Argument list too long", fail_proc.stderr)
+        self.assertEqual(len(self._read_comments(42)), 1)
+
+        ok_proc = self._run(
+            *self._base_args(42, "PASS"),
+            "--claim", "Large PR JSON passes without ARG_MAX failure",
+            "--baseline", "Before fix: 1.5MB PR payload crashed with Argument list too long",
+            "--treatment", "After fix: 1.5MB PR payload validated and posted cleanly",
+        )
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+        self.assertEqual(len(self._read_comments(42)), 2)
+
+    def test_short_numeric_and_cjk_evidence_accepted_while_placeholders_rejected(self):
+        self._write_pr(43, title="fix(metrics): clamp error count to zero")
+        num_proc = self._run(
+            *self._base_args(43, "PASS"),
+            "--claim", "Error count drops from 42 to 0",
+            "--baseline", "42",
+            "--treatment", "0",
+        )
+        self.assertEqual(num_proc.returncode, 0, num_proc.stderr)
+        self.assertEqual(len(self._read_comments(43)), 1)
+
+        self._write_pr(44, title="fix(i18n): allow CJK proof values")
+        cjk_proc = self._run(
+            *self._base_args(44, "PASS"),
+            "--claim", "結帳狀態由失敗變為成功",
+            "--baseline", "失敗",
+            "--treatment", "成功",
+        )
+        self.assertEqual(cjk_proc.returncode, 0, cjk_proc.stderr)
+        self.assertEqual(len(self._read_comments(44)), 1)
+
+        self._write_pr(45, title="fix(verdict): keep rejecting placeholders")
+        for bad in ("", "   ", "TBD", "N/A", "todo", "...", "placeholder", "x", "。。。"):
+            proc = self._run(
+                *self._base_args(45, "PASS"),
+                "--claim", "Placeholder rejection stays active",
+                "--baseline", bad,
+                "--treatment", "0",
+            )
+            self.assertNotEqual(proc.returncode, 0, f"expected placeholder {bad!r} to fail")
+            self.assertIn("--baseline", proc.stderr)
+            self.assertEqual(self._read_comments(45), [])
+
+    def test_unchecked_paths_error_names_all_checked_flags(self):
+        checks_comment = {
+            "body": f"Checks: PASS head={HEAD_SHA}\n\nUnchecked paths: web/e2e/checkout.spec.ts\n",
+            "isMinimized": False,
+        }
+        self._write_pr(46, title="fix(checkout): guard submit", comments=[checks_comment])
+        proc = self._run(
+            *self._base_args(46, "PASS"),
+            "--claim", "Checkout submits once",
+            "--baseline", "Before fix: double submit created 2 orders",
+            "--treatment", "After fix: double submit created 1 order",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Unchecked paths", proc.stderr)
+        for flag in ("--notes", "--claim", "--baseline", "--treatment"):
+            self.assertIn(flag, proc.stderr)
+        self.assertIn("web/e2e/checkout.spec.ts", proc.stderr)
+        self.assertEqual(len(self._read_comments(46)), 1)
+
+        ok_proc = self._run(
+            *self._base_args(46, "PASS"),
+            "--claim", "Checkout submits once",
+            "--baseline", "Before fix: double submit created 2 orders",
+            "--treatment", "After fix: web/e2e/checkout.spec.ts passed with 1 order",
+        )
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+        self.assertEqual(len(self._read_comments(46)), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

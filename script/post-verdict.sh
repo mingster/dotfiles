@@ -110,13 +110,16 @@ fi
 [[ "$verify_result" != *$'\n'* ]] || die "--verify-result must be one line"
 
 validate_verify_this() {
-  local mode=$1 pr_json=$2
-  PR_VIEW_JSON="$pr_json" python3 - "$mode" "$result" "$role" "$has_claim" "$claim" "$has_baseline" "$baseline" \
-    "$has_treatment" "$treatment" "$has_verify_result" "$verify_result" "$notes" <<'PY'
-import json, os, re, sys
+  local mode=$1 pr_json=$2 tmp_json rc=0
+  tmp_json=$(mktemp) || return 1
+  printf '%s' "$pr_json" >"$tmp_json" || { rm -f "$tmp_json"; return 1; }
+  python3 - "$mode" "$tmp_json" "$result" "$role" "$has_claim" "$claim" "$has_baseline" "$baseline" \
+    "$has_treatment" "$treatment" "$has_verify_result" "$verify_result" "$notes" <<'PY' || rc=$?
+import json, re, sys
 
 (
     mode,
+    pr_json_path,
     result,
     role,
     has_claim_s,
@@ -128,7 +131,7 @@ import json, os, re, sys
     has_vr_s,
     vr_arg,
     notes,
-) = sys.argv[1:13]
+) = sys.argv[1:14]
 
 has_claim = has_claim_s == "true"
 has_baseline = has_baseline_s == "true"
@@ -161,10 +164,13 @@ INLINE_BT_RE = re.compile(
     re.I,
 )
 VERIFY_RESULT_LINE_RE = re.compile(
-    r"^(?:[-*+]\s+)?(?:\*\*|__)?(?:Verify-This|Verify\s+Result|Verdict)(?:\*\*|__)?\s*:\s*(VERIFIED|NOT VERIFIED|INCONCLUSIVE)\s*$",
+    r"^(?:[-*+]\s+)?(?:\*\*|__|\*|_)?(?:Verify-This|Verify\s+Result|Verdict)(?:\*\*|__|\*|_)?\s*:(?:\*\*|__|\*|_)?\s*[*_` ]*(VERIFIED|NOT VERIFIED|INCONCLUSIVE)[*_` ]*$",
     re.I,
 )
-STANDALONE_OUTCOME_RE = re.compile(r"^(?:\*\*|__)?(VERIFIED|NOT VERIFIED|INCONCLUSIVE)(?:\*\*|__)?\s*$")
+STANDALONE_OUTCOME_RE = re.compile(
+    r"^[*_` ]*(VERIFIED|NOT VERIFIED|INCONCLUSIVE)[*_` ]*$"
+)
+CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
 
 
 def fail(msg):
@@ -184,7 +190,12 @@ def is_placeholder(val):
     norm = re.sub(r"\s+", " ", norm).lower()
     if not norm or norm in PLACEHOLDERS:
         return True
-    if len(re.sub(r"[^a-z0-9]", "", norm)) < 3:
+    alnum_only = "".join(ch for ch in norm if ch.isalnum())
+    if not alnum_only:
+        return True
+    if any(ch.isdigit() for ch in norm) or CJK_RE.search(norm):
+        return False
+    if len(alnum_only) < 3:
         return True
     return False
 
@@ -248,11 +259,15 @@ def parse_notes_verify_this(text):
             continue
         mvr = VERIFY_RESULT_LINE_RE.match(line)
         if mvr:
-            found_outcome = mvr.group(1).upper()
+            outcome = mvr.group(1).upper()
+            if found_outcome in (None, "VERIFIED"):
+                found_outcome = outcome
             continue
         mso = STANDALONE_OUTCOME_RE.match(line)
         if mso:
-            found_outcome = mso.group(1).upper()
+            outcome = mso.group(1).upper()
+            if found_outcome in (None, "VERIFIED"):
+                found_outcome = outcome
             continue
     return found_claim, found_baseline, found_treatment, found_outcome, saw_bvt
 
@@ -274,7 +289,8 @@ if mode == "flags":
 if result == "FAIL" or role == "secops-finops":
     sys.exit(0)
 
-data = json.loads(os.environ.get("PR_VIEW_JSON") or "{}")
+with open(pr_json_path, encoding="utf-8") as fh:
+    data = json.loads(fh.read() or "{}")
 title = (data.get("title") or "").strip()
 labels = data.get("labels") or []
 has_bug_label = any(
@@ -314,6 +330,8 @@ if missing or invalid:
         % "; ".join(parts)
     )
 PY
+  rm -f "$tmp_json"
+  return "$rc"
 }
 
 if ! err=$(validate_verify_this flags "{}" 2>&1); then
@@ -449,7 +467,7 @@ missing = [p for p in unchecked if p not in notes]
 if missing:
     print(", ".join(missing))
 ' "$head" "$unchecked_haystack" <<<"$pr_view") || die "cannot inspect Checks comments for Unchecked paths"
-  [ -z "$missing_unchecked" ] || die "Checks at ${head:0:12} reports Unchecked paths not covered in --notes: $missing_unchecked"
+  [ -z "$missing_unchecked" ] || die "Checks at ${head:0:12} reports Unchecked paths not covered in --notes, --claim, --baseline, or --treatment: $missing_unchecked"
 fi
 printf '%s\n' "$body" | gh pr comment "$pr" --repo "$repo" --body-file - >/dev/null
 status_state=failure; [ "$result" = FAIL ] || status_state=success
