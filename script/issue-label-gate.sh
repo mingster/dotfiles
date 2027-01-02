@@ -115,10 +115,34 @@ if [ -n "$issue" ]; then
   target_state=""
   [ "${#add_states[@]}" -eq 0 ] || target_state=${add_states[0]}
   effective_actor=${actor:-pm}
+  verified_actor=$effective_actor
   effective_reason=${reason:-"issue-label-gate --issue $issue"}
+  is_restricted_ready=0
+
+  actor_lower=$(printf '%s' "$actor" | tr '[:upper:]' '[:lower:]')
+  if [ "$target_state" = "ready-for-agent" ] || [ "$actor_lower" = "owner" ] || [ "$actor_lower" = "coordinator" ]; then
+    verify_actor_py="$here/lib/verify-gate-actor.py"
+    if [ ! -f "$verify_actor_py" ]; then
+      echo "issue-label-gate: refusing transition on $repo#$issue: missing $verify_actor_py" >&2
+      exit 1
+    fi
+    actor_err_file=$(mktemp)
+    if ! verified_actor=$("$python3_bin" "$verify_actor_py" --actor "$actor" 2>"$actor_err_file"); then
+      actor_err_msg=$(cat "$actor_err_file")
+      rm -f "$actor_err_file"
+      echo "issue-label-gate: ${actor_err_msg:-refusing --actor $actor}" >&2
+      exit 1
+    fi
+    rm -f "$actor_err_file"
+    if [ "$verified_actor" = "coordinator" ]; then
+      effective_actor=owner
+    else
+      effective_actor=$verified_actor
+    fi
+  fi
 
   if [ "$target_state" = "ready-for-agent" ]; then
-    issue_json=$(gh issue view "$issue" --repo "$repo" --json body,labels 2>/dev/null) || {
+    issue_json=$(gh issue view "$issue" --repo "$repo" --json body,labels,comments,title 2>/dev/null) || {
       echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: could not read issue body" >&2
       exit 1
     }
@@ -144,11 +168,33 @@ if [ -n "$issue" ]; then
 
     tmp_dir=$(mktemp -d)
     body_file="$tmp_dir/body.txt"
+    issue_json_file="$tmp_dir/issue.json"
     overlap_err="$tmp_dir/overlap.err"
     mine_file="$tmp_dir/mine.txt"
     ready_file="$tmp_dir/ready.json"
     trap 'rm -rf "$tmp_dir"' EXIT
+    printf '%s' "$issue_json" >"$issue_json_file"
     printf '%s' "$issue_json" | jq -r '.body' >"$body_file"
+
+    intake_py="$here/lib/issue_intake_gate.py"
+    if [ ! -f "$intake_py" ]; then
+      echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: missing $intake_py" >&2
+      exit 1
+    fi
+    if ! "$python3_bin" "$intake_py" \
+      --repo "$repo" \
+      --issue "$issue" \
+      --actor "$verified_actor" \
+      --labels "$final_labels_csv" \
+      --issue-json "$issue_json_file" \
+      --owner-decisions "$here/owner-decisions.sh"; then
+      exit 1
+    fi
+    if [ "$verified_actor" = "coordinator" ] && [ "$apply" -eq 1 ]; then
+      if "$python3_bin" "$intake_py" --check-restricted --labels "$final_labels_csv" --issue-json "$issue_json_file"; then
+        is_restricted_ready=1
+      fi
+    fi
 
     overlap_rc=0
     bash "$here/check-issue-overlap.sh" --repo "$repo" "$issue" 2>"$overlap_err" || overlap_rc=$?
@@ -242,7 +288,8 @@ PY
     fi
     lint_args=(--issue-body --labels "$final_labels_csv" "$body_file")
     [ -z "$repo_dir" ] || lint_args+=("$repo_dir")
-    if ! bash "$here/brief-lint.sh" "${lint_args[@]}"; then
+    if ! BRIEF_LINT_REPO="$repo" BRIEF_LINT_ISSUE="$issue" BRIEF_LINT_ISSUE_JSON="$issue_json_file" BRIEF_LINT_ACTOR="$actor" \
+      bash "$here/brief-lint.sh" "${lint_args[@]}"; then
       echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: brief-lint.sh failed" >&2
       exit 1
     fi
@@ -262,6 +309,9 @@ PY
     [ -z "$extra_add_csv" ] || move_args+=(--add-label "$extra_add_csv")
     [ -z "$extra_rm_csv" ] || move_args+=(--remove-label "$extra_rm_csv")
     [ "$apply" -ne 1 ] || move_args+=(--apply)
+    if [ "$apply" -eq 1 ] && [ "$verified_actor" = "coordinator" ] && [ "$is_restricted_ready" -eq 1 ] && [ -f "$here/elon-approve-issue.sh" ]; then
+      bash "$here/elon-approve-issue.sh" "$repo" "$issue" "$effective_reason" >/dev/null || exit 1
+    fi
     move_out=$(ISSUE_STATE_READER=gh "$python3_bin" "$here/issue_state.py" "${move_args[@]}") || exit 1
     printf '%s\n' "$move_out"
     if [ "$apply" -ne 1 ] && [[ "$move_out" != *" ok ("* ]]; then

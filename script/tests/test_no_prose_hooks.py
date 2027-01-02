@@ -1363,22 +1363,37 @@ class TestRuleChecksAndOwnerStopR21(HookTestBase):
         self.assertEqual(dec_plain, "allow", reason_plain)
 
     def test_r21_gh_issue_create_requires_priority_and_status_labels(self):
+        good_body = "Cause: user-bug\nEvidence: repro at script/a.sh:1"
+        coord_t = self.coord_transcript()
         for cmd in (
-            'gh issue create --title "bug" --body "broken"',
-            'gh issue create --title "bug" --body "broken" --label P1',
-            'gh issue create --title "bug" --body "broken" --label needs-triage',
+            f'gh issue create --title "bug" --body "{good_body}"',
+            f'gh issue create --title "bug" --body "{good_body}" --label P1',
+            f'gh issue create --title "bug" --body "{good_body}" --label needs-triage',
         ):
             with self.subTest(cmd=cmd):
                 dec, reason = self.run_rule_checks("PreToolUse", "Bash", {"command": cmd})
                 self.assertEqual(dec, "deny", reason)
                 self.assertIn("--label", reason)
-        for cmd in (
-            'gh issue create --title "bug" --body "broken" --label P1 --label needs-triage',
-            'gh issue create --title "bug" --body "broken" -l "P2,ready-for-agent"',
-        ):
-            with self.subTest(cmd=cmd):
-                dec, reason = self.run_rule_checks("PreToolUse", "Bash", {"command": cmd})
-                self.assertEqual(dec, "allow", reason)
+        dec_ok, reason_ok = self.run_rule_checks(
+            "PreToolUse",
+            "Bash",
+            {"command": f'gh issue create --title "bug" --body "{good_body}" --label P1 --label needs-triage'},
+        )
+        self.assertEqual(dec_ok, "allow", reason_ok)
+        # Non-coordinator cannot create directly with ready-for-agent (2A); coordinator can.
+        dec_non_coord, _ = self.run_rule_checks(
+            "PreToolUse",
+            "Bash",
+            {"command": f'gh issue create --title "bug" --body "{good_body}" -l "P2,ready-for-agent"'},
+        )
+        self.assertEqual(dec_non_coord, "deny")
+        dec_coord, reason_coord = self.run_rule_checks(
+            "PreToolUse",
+            "Bash",
+            {"command": f'gh issue create --title "bug" --body "{good_body}" -l "P2,ready-for-agent"'},
+            transcript=coord_t,
+        )
+        self.assertEqual(dec_coord, "allow", reason_coord)
 
     def test_r21_support_csm_pii_scan(self):
         csm_t = self.worker_transcript("support-csm")

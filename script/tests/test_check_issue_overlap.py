@@ -264,7 +264,9 @@ class CrossCallerOverlapParityTests(unittest.TestCase):
 
     def _run_label_gate_overlap(self, path_a, path_b):
         body_a = (
-            'Work item.\n\n'
+            'Work item.\n'
+            'Cause: user-bug\n'
+            'Evidence: overlap fixture repro\n\n'
             '## Acceptance\n- [ ] ok\n\n'
             '## Out of scope\n- none\n\n'
             '## Verify\n- echo ok\n\n'

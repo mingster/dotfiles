@@ -1522,6 +1522,8 @@ def _regression_issue_body(slo: dict, streak: int, checked_at: str) -> str:
     return (
         f"Automated SLA watchdog filed this issue after {streak} consecutive breaches "
         f"of `{slo['id']}` (last checked {checked_at}).\n\n"
+        f"Cause: incident\n"
+        f"Evidence: SLA watchdog breach `{slo['id']}` (streak {streak}, checked {checked_at})\n"
         f"Metrics: `{json.dumps(slo.get('metrics') or {})}`\n\n"
         f"{details}\n\n"
         f"## Acceptance\n{acceptance}\n"

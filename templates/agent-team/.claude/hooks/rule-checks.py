@@ -17,18 +17,16 @@ Anything unexpected exits 0 and lets the call through: this is a seatbelt, not a
 exception is pr-body-gate.py raising or bin/check-pr-body.sh failing or timing out, which denies,
 since the body went unchecked.
 """
-import importlib.machinery
-import importlib.util
 import json
 import os
 import re
-import shlex
-import signal
-import subprocess
 import sys
-import tempfile
 
-GH_TEXT = re.compile(r"(^|[;&|(]\s*|\s)gh\s+(?:pr\s+(?:create|edit|comment|review)|issue\s+(?:create|edit|comment))\b")
+GH_TEXT = re.compile(
+    r"(^|[;&|(]\s*|\s)gh\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)?"
+    r"(?:pr\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)?(?:create|edit|comment|review)|"
+    r"issue\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)?(?:create|edit|comment))\b"
+)
 PRODUCT = re.compile("claude" + r"[\s-]*code", re.I)
 TEST_PLAN = re.compile(r"^\s*(#{1,6}\s*|\*\*)test\s+plan\b", re.I | re.M)
 DASH = re.compile(r"(?<=\w) (?:—|–|-) (?=\w)")
@@ -37,13 +35,25 @@ INLINE_CODE = re.compile(r"`[^`\n]*`")
 AGENTS_LIMIT = 200
 GH_PR_BODY = re.compile(r"(^|[;&|(]\s*|\s)gh\s+pr\s+(create|edit)\b")
 GH_COMMENT_OR_REVIEW = re.compile(r"(^|[;&|(]\s*|\s)gh\s+(?:(?:pr|issue)\s+comment|pr\s+review)\b")
-GH_ISSUE_CREATE = re.compile(r"(^|[;&|(]\s*|\s)gh\s+issue\s+create\b")
+GH_ISSUE_CREATE = re.compile(r"(^|[;&|(]\s*|\s)gh\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)?issue\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)?create\b")
+GH_ISSUE_EDIT = re.compile(r"(^|[;&|(]\s*|\s)gh\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)?issue\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)?edit\b")
+GH_ISSUE_MUTATE = re.compile(r"(^|[;&|(]\s*|\s)gh\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)?issue\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)?(?:create|edit|comment)\b")
 VERDICT_LINE_RE = re.compile(r"(?im)^\s*(?:\*\*)?(?:Review|Verdict|UX-UI-WALK)\s*:\s*\S")
 PRIORITY_LABELS = {"p0", "p1", "p2", "p3"}
 STATUS_LABELS = {
-    "needs-triage", "ready-for-agent", "ready-for-human", "blocked",
-    "needs-owner", "needs-elon", "deferred", "tracking",
+    "needs-triage", "ready-for-agent", "status:進行中",
+    "blocked", "owner", "tracking",
 }
+WORKER_STAMP_LINE = re.compile(r"(?m)^Worker role: ([a-z0-9-]+)\r?$")
+COORD_MARKERS_RE = re.compile(
+    r"(?im)^\s*/(?:elon|ceo)\b|you are the coordinator|otherwise you are the coordinator|follow\s+[`'\"]?(?:~/)?\.claude/agents/elon\.md"
+)
+VALID_CAUSES_FALLBACK = {"incident", "user-bug", "security-money-data", "accepted-spec", "owner-request"}
+CAUSE_LINE_FALLBACK = re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*)?Cause:(?:\*\*)?\s*(.*?)\s*$", re.I)
+EVIDENCE_LINE_FALLBACK = re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*)?Evidence:(?:\*\*)?\s*(.*?)\s*$", re.I)
+PLACEHOLDER_EV_FALLBACK = re.compile(r"^(?:tbd|todo|to-do|n/?a|none|null|nil|pending|unknown|\?+|-+|\.+)$", re.I)
+REVIEW_NOTE_FALLBACK = re.compile(r"(?i)\b(review:\s*pass|pass\+notes|passing\s+review\s+note|job\s*1d)\b")
+APPROVAL_STAMP_FALLBACK = re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*)?(?:Elon|Owner)-approved:(?:\*\*)?\s*\S", re.I)
 PII_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 PII_PHONE_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?:"
@@ -75,7 +85,6 @@ PLACEHOLDER_SECRET_RE = re.compile(
     r"password|pass|pwd|secret|token|changeme|example|dummy|test|xxx+|placeholder|\*+)$",
     re.I,
 )
-ROLE_LINE_RE = re.compile(r"(?m)^(?:Worker role|Role):\s*([a-z0-9-]+)\b")
 HEREDOC_DELIM = re.compile(r"(-?)[ \t]*(\\?)(['\"]?)([\w.-]+)\3")
 CAT_HEREDOC = re.compile(r"\$\(\s*cat\s*<<(-?)[ \t]*(\\?)(['\"]?)([\w.-]+)\3[ \t]*\n")
 ANSI_C_ESCAPE = re.compile(r"\\(.)", re.S)
@@ -103,6 +112,7 @@ def deny(reason):
 
 
 def body_files(command, cwd):
+    import shlex
     try:
         tokens = shlex.split(command, posix=True)
     except ValueError:
@@ -366,6 +376,8 @@ def repo_root(cwd):
 
 
 def gate_reason(body):
+    import importlib.machinery
+    import importlib.util
     dotfiles = os.environ.get("DOTFILES_DIR") or os.path.expanduser("~/dotfiles")
     path = os.environ.get("PR_BODY_GATE") or os.path.join(dotfiles, "script", "pr-body-gate.py")
     if not os.path.isfile(path):
@@ -378,6 +390,9 @@ def gate_reason(body):
 
 def repo_check_output(body, cwd):
     """What the repo's bin/check-pr-body.sh printed when it rejected the body, else None."""
+    import signal
+    import subprocess
+    import tempfile
     root = repo_root(cwd)
     script = os.path.join(root, "bin", "check-pr-body.sh") if root else None
     if not script or not os.path.isfile(script):
@@ -427,16 +442,12 @@ def check_pr_body(command, cwd):
             return
 
 
-def session_role(data):
-    """Best-effort role from transcript brief or WORKER_ROLE env."""
-    env_role = (os.environ.get("WORKER_ROLE") or "").strip().lower()
-    if env_role:
-        return "coordinator" if env_role == "elon" else env_role
-    path = data.get("transcript_path") if isinstance(data, dict) else ""
-    if not isinstance(path, str) or not path:
+def first_brief(transcript_path):
+    """First real non-meta user message from transcript_path (matches guard-bash.py)."""
+    if not isinstance(transcript_path, str) or not transcript_path:
         return ""
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
+        with open(transcript_path, encoding="utf-8", errors="replace") as fh:
             raw = fh.read(65536)
     except OSError:
         return ""
@@ -454,39 +465,161 @@ def session_role(data):
         if isinstance(content, list):
             if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
                 continue
-            text = "\n".join(b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+            parts = [b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)]
+            if parts:
+                return "\n".join(parts)
         elif isinstance(content, str):
-            text = content
-        else:
-            continue
-        if not text:
-            continue
-        m = ROLE_LINE_RE.search(text)
-        if m:
-            role = m.group(1).lower()
-            return "coordinator" if role == "elon" else role
-        return ""
+            return content
     return ""
 
 
+def stamped_worker_role(text):
+    first = (text or "").lstrip("\ufeff").split("\n", 1)[0].rstrip("\r")
+    m = re.fullmatch(r"Worker role: ([a-z0-9-]+)", first)
+    if m:
+        return m.group(1)
+    m = WORKER_STAMP_LINE.search(text or "")
+    return m.group(1) if m else ""
+
+
+def agreed_session_role(text):
+    if not text:
+        return ""
+    named = re.search(r"(?m)^Role:\s*([a-z0-9-]+)\b", text)
+    title = re.search(r"(?m)^#\s*([a-z0-9-]+)\s+-\s+\S", text)
+    if not named or not title or named.group(1) != title.group(1):
+        return ""
+    return named.group(1)
+
+
+def session_role(data):
+    """Resolved role matching guard-bash.py: transcript Worker role stamp beats WORKER_ROLE env."""
+    brief = first_brief(data.get("transcript_path") if isinstance(data, dict) else "")
+    role = stamped_worker_role(brief) or agreed_session_role(brief)
+    if role:
+        return "coordinator" if role == "elon" else role
+    env_role = (os.environ.get("WORKER_ROLE") or "").strip().lower()
+    if env_role:
+        return "coordinator" if env_role == "elon" else env_role
+    if brief and "dispatched worker" not in brief.lower() and COORD_MARKERS_RE.search(brief):
+        return "coordinator"
+    return ""
+
+
+def _skip_gh_repo_flag(words, idx):
+    while idx < len(words):
+        tok, expands = words[idx]
+        if expands is None:
+            break
+        if tok in ("-R", "--repo") and idx + 1 < len(words):
+            idx += 2
+            continue
+        if tok.startswith("--repo=") or (tok.startswith("-R") and len(tok) > 2):
+            idx += 1
+            continue
+        break
+    return idx
+
+
 def gh_subcommands(command, noun, verbs):
-    """(verb, args) for every `gh <noun> <verb>` in command position."""
+    """(verb, args) for every `gh [-R ...] <noun> [-R ...] <verb>` in command position."""
     try:
         words = shell_words(command)
     except ValueError:
         return []
     found = []
     for i in range(len(words) - 2):
-        if (words[i] == ("gh", False) and words[i + 1] == (noun, False)
-                and words[i + 2][1] is not None and words[i + 2][0] in verbs
-                and at_command_start(words, i)):
-            args = []
-            for word in words[i + 3:]:
-                if word[1] is None and word[0] not in REDIRECTS:
-                    break
-                args.append(word)
-            found.append((words[i + 2][0], args))
+        if words[i] != ("gh", False) or not at_command_start(words, i):
+            continue
+        j = _skip_gh_repo_flag(words, i + 1)
+        if j >= len(words) or words[j] != (noun, False):
+            continue
+        k = _skip_gh_repo_flag(words, j + 1)
+        if k >= len(words) or words[k][1] is None or words[k][0] not in verbs:
+            continue
+        args = []
+        for word in words[k + 1:]:
+            if word[1] is None and word[0] not in REDIRECTS:
+                break
+            args.append(word)
+        found.append((words[k][0], args))
     return found
+
+
+def _load_intake_gate():
+    import importlib.machinery
+    import importlib.util
+    dotfiles = os.environ.get("DOTFILES_DIR") or os.path.expanduser("~/dotfiles")
+    repo_rel = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))),
+        "script", "lib", "issue_intake_gate.py",
+    )
+    for cand in (os.environ.get("ISSUE_INTAKE_GATE") or "", os.path.join(dotfiles, "script", "lib", "issue_intake_gate.py"), repo_rel):
+        if cand and os.path.isfile(cand):
+            try:
+                loader = importlib.machinery.SourceFileLoader("issue_intake_gate", cand)
+                mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("issue_intake_gate", loader))
+                loader.exec_module(mod)
+                return mod
+            except Exception:
+                continue
+    return None
+
+
+def _non_fenced_lines(text):
+    out, in_fence = [], False
+    for raw in (text or "").splitlines():
+        line = raw.rstrip("\r")
+        if FENCE.match(line):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            out.append(line)
+    return out
+
+
+def _has_approval_stamp(text):
+    mod = _load_intake_gate()
+    if mod is not None:
+        return mod.has_approval_stamp_outside_quotes(text)
+    for line in _non_fenced_lines(text):
+        if not line.lstrip().startswith(">") and APPROVAL_STAMP_FALLBACK.match(line):
+            return True
+    return False
+
+
+def _validate_intake_body(body, allow_review_note=False):
+    mod = _load_intake_gate()
+    if mod is not None:
+        return mod.validate_cause_evidence(body, allow_review_note=allow_review_note)
+    cause = evidence = ""
+    for line in _non_fenced_lines(body):
+        if not cause:
+            m = CAUSE_LINE_FALLBACK.match(line)
+            if m:
+                cause = m.group(1).strip().strip("`*_").rstrip(".;").strip()
+        if not evidence:
+            m = EVIDENCE_LINE_FALLBACK.match(line)
+            if m:
+                evidence = m.group(1).strip().strip("`*_").strip()
+    errs = []
+    cause_l = cause.lower()
+    if not cause:
+        errs.append("missing Cause: (allowed: incident, user-bug, security-money-data, accepted-spec, owner-request)")
+    elif cause_l not in VALID_CAUSES_FALLBACK:
+        errs.append(f"invalid Cause: '{cause}' (allowed: incident, user-bug, security-money-data, accepted-spec, owner-request)")
+    if not evidence:
+        errs.append("missing Evidence: (provide a concrete verifiable pointer matching Cause:)")
+    elif PLACEHOLDER_EV_FALLBACK.fullmatch(evidence):
+        errs.append(f"placeholder Evidence: '{evidence}' is not allowed")
+    else:
+        if cause_l == "accepted-spec" and not re.search(r"docs/intent/|#[0-9]+", evidence):
+            errs.append("Evidence: for Cause: accepted-spec must cite a docs/intent/ path or #<N>")
+        elif cause_l == "owner-request" and not re.search(r"\b\d{4}-\d{2}-\d{2}\b|#[0-9]+|elon-owner-asks\.md", evidence, re.I):
+            errs.append("Evidence: for Cause: owner-request must cite a date (YYYY-MM-DD), #<N>, or elon-owner-asks.md")
+        if not allow_review_note and REVIEW_NOTE_FALLBACK.search(evidence):
+            errs.append("review-note-only Evidence: (Review: PASS / PASS+NOTES / Job 1d) is rejected without verified Elon-approved: or Owner-approved:")
+    return errs
 
 
 def gh_comment_bodies(command, cwd):
@@ -516,41 +649,96 @@ def check_verdict_role(command, cwd, data):
     return True
 
 
-def check_issue_create_labels(command):
-    """R21: enforce priority + status labels on gh issue create."""
+def _flag_csv_values(args, long_flag, short_flag=None):
+    vals, i = [], 0
+    while i < len(args):
+        tok, expands = args[i]
+        i += 1
+        if expands is None:
+            continue
+        val = None
+        if tok == long_flag or (short_flag and tok == short_flag):
+            if i < len(args):
+                val = args[i][0]
+                i += 1
+        elif tok.startswith(long_flag + "="):
+            val = tok.split("=", 1)[1]
+        elif short_flag and tok.startswith(short_flag) and len(tok) > len(short_flag):
+            val = tok[len(short_flag):]
+        if val:
+            vals.extend(x.strip().lower() for x in val.split(",") if x.strip())
+    return vals
+
+
+def check_issue_create_labels(command, cwd, data):
+    """R21 + #3668 (2A): enforce priority + status labels, non-coordinator needs-triage funnel, and Cause/Evidence."""
     if not GH_ISSUE_CREATE.search(command):
         return False
+    role = session_role(data)
     for _verb, args in gh_subcommands(command, "issue", ("create",)):
-        labels = []
-        i = 0
-        while i < len(args):
-            tok, expands = args[i]
-            i += 1
-            if expands is None:
-                continue
-            val = None
-            if tok in ("--label", "-l"):
-                if i < len(args):
-                    val = args[i][0]
-                    i += 1
-            elif tok.startswith("--label="):
-                val = tok.split("=", 1)[1]
-            elif tok.startswith("-l") and len(tok) > 2:
-                val = tok[2:]
-            if val:
-                labels.extend(x.strip().lower() for x in val.split(",") if x.strip())
+        labels = _flag_csv_values(args, "--label", "-l")
         has_priority = any(lb in PRIORITY_LABELS for lb in labels)
-        has_status = any(lb in STATUS_LABELS or lb.startswith("status:") for lb in labels)
-        if not (has_priority and has_status):
+        status_found = [lb for lb in labels if lb in STATUS_LABELS]
+        if not (has_priority and status_found):
             missing = []
             if not has_priority:
                 missing.append("priority (`P0`-`P3`)")
-            if not has_status:
-                missing.append("status (`needs-triage`, `ready-for-agent`, `blocked`, or `status:*`)")
+            if not status_found:
+                missing.append("status (`needs-triage`, `ready-for-agent`, `status:進行中`, `blocked`, `owner`, or `tracking`)")
             deny(
                 f"`gh issue create` is missing required {' and '.join(missing)} label(s) (R21). "
                 'Pass both labels at creation, for example `gh issue create --title "..." --label P2 --label needs-triage`, '
                 "then run `~/dotfiles/script/issue-label-gate.sh --apply`."
+            )
+            return True
+        if role != "coordinator":
+            disallowed = [lb for lb in status_found if lb != "needs-triage"]
+            if disallowed:
+                deny(
+                    f"Non-coordinator `gh issue create` allows only `needs-triage` as the state label (2A); "
+                    f"refused {', '.join(disallowed)}. Create with `--label needs-triage` and transition through "
+                    "`bash ~/dotfiles/script/issue-label-gate.sh --apply`."
+                )
+                return True
+        _gated, body = pr_body("create", args, cwd)
+        if body is not None:
+            allow_rn = role == "coordinator" and _has_approval_stamp(body)
+            errs = _validate_intake_body(body, allow_review_note=allow_rn)
+            if errs:
+                deny("`gh issue create` body failed intake contract (#3668): " + "; ".join(errs) + ".")
+                return True
+    return False
+
+
+def check_issue_edit_ready(command, data):
+    """#3668: block non-coordinator raw `gh issue edit --add-label ready-for-agent`."""
+    if not GH_ISSUE_EDIT.search(command):
+        return False
+    if session_role(data) == "coordinator":
+        return False
+    for _verb, args in gh_subcommands(command, "issue", ("edit",)):
+        added = _flag_csv_values(args, "--add-label")
+        if "ready-for-agent" in added:
+            deny(
+                "Non-coordinator cannot add `ready-for-agent` via raw `gh issue edit` (#3668). "
+                "Use `bash ~/dotfiles/script/issue-label-gate.sh --apply --repo <owner/repo> --issue <N> --add-label ready-for-agent`."
+            )
+            return True
+    return False
+
+
+def check_approval_self_stamp(command, cwd, data):
+    """#3668: block non-coordinator stamping Elon-approved: or Owner-approved: in issue text."""
+    if not GH_ISSUE_MUTATE.search(command):
+        return False
+    if session_role(data) == "coordinator":
+        return False
+    for verb, args in gh_subcommands(command, "issue", ("create", "edit", "comment")):
+        _gated, body = pr_body("create" if verb == "create" else "edit", args, cwd)
+        if body and _has_approval_stamp(body):
+            deny(
+                "Non-coordinator cannot introduce `Elon-approved:` or `Owner-approved:` in GitHub issue text (#3668). "
+                "Only the coordinator (via `script/elon-approve-issue.sh`) or owner may record approvals."
             )
             return True
     return False
@@ -595,7 +783,11 @@ def check_bash(data):
         deny('PR text has no "Test plan" section (CLAUDE.md, Using GitHub). Remove that heading and retry.')
     elif check_verdict_role(command, cwd, data):
         return
-    elif check_issue_create_labels(command):
+    elif check_issue_create_labels(command, cwd, data):
+        return
+    elif check_issue_edit_ready(command, data):
+        return
+    elif check_approval_self_stamp(command, cwd, data):
         return
     elif check_support_csm_pii(command, text, data):
         return
