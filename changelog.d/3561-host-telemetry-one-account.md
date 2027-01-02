@@ -1,0 +1,1 @@
+Fixed `script/host-telemetry.sh` Antigravity identity collection so `collect_orca_agy_identity` only fills a missing subject or email from `currentAccount` when both name the same account, anchored `SECRET_LIKE_RE` at value start so normal addresses containing `sk-` or `eyj` are kept, and treated `Not logged in` with exit 0 as signed out (#3561).
