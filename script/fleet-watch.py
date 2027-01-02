@@ -10748,7 +10748,7 @@ def _has_uncovered_fail_for_carry(pr_row, verdict_head):
     head = pr_row.get('headRefOid') or ''
     counted = rs.counted_receipt_comments(pr_row.get('comments'))
     if verdict_head and rs.newest_receipt_kind(counted, 'Review', verdict_head) == 'FAIL':
-        if rs.newest_receipt_kind(counted, 'Review', head) != 'PASS':
+        if not rs.cold_review_passed(pr_row.get('comments'), head):
             return True
     return False
 

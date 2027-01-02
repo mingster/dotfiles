@@ -336,6 +336,12 @@ class FleetWatchRebaseVerdictCarryTests(unittest.TestCase):
                 {'body': f'Review: FAIL head={h1} model=fable', 'createdAt': '2027-01-02T01:10:00Z'},
                 {'body': f'Checks: PASS head={h2}', 'createdAt': '2027-01-02T02:00:00Z'},
             ]),
+            ('uncovered Review FAIL not cleared by model=none PASS', [
+                {'body': f'Verdict: PASS head={h1} verifier=ctx_v author=ctx_a agent=claude model=opus', 'createdAt': '2027-01-02T01:05:00Z'},
+                {'body': f'Review: FAIL head={h1} model=fable', 'createdAt': '2027-01-02T01:10:00Z'},
+                {'body': f'Checks: PASS head={h2}', 'createdAt': '2027-01-02T02:00:00Z'},
+                {'body': f'Review: PASS head={h2} model=none', 'createdAt': '2027-01-02T02:01:00Z'},
+            ]),
         ]
         for label, comments in cases:
             with self.subTest(label=label):
@@ -394,6 +400,13 @@ case "$1" in
       cat "$FAKE_DIR/comments.json"
     elif [[ "$*" == *"/pulls/"*"/files"* ]]; then
       echo '[{"filename":"src/lib/parse.ts","additions":2,"deletions":1}]'
+    elif [[ "$*" == *"/commits/"* ]]; then
+      oid=${2##*/}
+      if [ -f "$FAKE_DIR/commit-${oid}.json" ]; then
+        cat "$FAKE_DIR/commit-${oid}.json"
+      else
+        exit 1
+      fi
     elif [[ "$*" == *"/statuses/"* ]]; then
       echo "$*" >> "$FAKE_DIR/statuses.log"
     else
@@ -423,6 +436,8 @@ printf '{"selected":{"provider":"claude","model":"fable","cli_args":["--model","
         pr_body: str = BUILDER_BODY,
         pr_labels: list[dict] | None = None,
         issue_labels: list[dict] | None = None,
+        use_local_repo: bool = True,
+        api_commits: dict[str, str] | None = None,
     ) -> tuple[int, str, str, str, bool]:
         run_dir = Path(tempfile.mkdtemp(dir=self.tmp_path))
         try:
@@ -434,6 +449,8 @@ printf '{"selected":{"provider":"claude","model":"fable","cli_args":["--model","
             )
             commit_oids = _git(self.fx['repo'], 'rev-list', '--reverse', f'{base}..{head}').splitlines()
             (run_dir / 'pr-commits').write_text(json.dumps([{'oid': c} for c in commit_oids if c]), encoding='utf-8')
+            for oid, payload in (api_commits or {}).items():
+                (run_dir / f'commit-{oid}.json').write_text(payload, encoding='utf-8')
             (run_dir / 'diff.patch').write_bytes(_diff_bytes(self.fx['repo'], base, head))
             comment_objs = [
                 {
@@ -455,17 +472,21 @@ printf '{"selected":{"provider":"claude","model":"fable","cli_args":["--model","
                 'FAKE_DIR': str(run_dir),
                 'FAKE_HEAD': head,
                 'GITHUB_REPOSITORY': REPO,
-                'PR_REVIEW_REPO_ROOT': str(self.fx['repo']),
                 'REVIEW_USAGE_GATE': str(self.bin_dir / 'review-usage-gate'),
                 'FLEET_WATCH_CONFIG': str(run_dir / 'fw-config.json'),
                 'PR_REVIEW_NO_TELEMETRY': '1',
             })
+            if use_local_repo:
+                env['PR_REVIEW_REPO_ROOT'] = str(self.fx['repo'])
+            else:
+                env.pop('PR_REVIEW_REPO_ROOT', None)
             env.pop('FLEET_WATCH_STATE', None)
             env.pop('PR_REVIEW_REMOTE_HOSTS', None)
 
             proc = subprocess.run(
                 ['bash', str(PR_REVIEW_PATH), '77', head],
                 env=env,
+                cwd=str(run_dir),
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -575,6 +596,56 @@ printf '{"selected":{"provider":"claude","model":"fable","cli_args":["--model","
                 rc, _out, err, posted, called = self._run_pr_review(h2, m2, comments)
                 self.assertEqual(rc, 0, err)
                 self.assertTrue(called, f'{label}: must refuse carry and run fresh Claude review')
+                self.assertNotIn('carried_from=', posted)
+
+    def test_api_fallback_no_clone_carries_clean_and_fails_closed_on_large_whitespace_or_error(self) -> None:
+        h1, h2, h_empty, m2 = self.fx['h1'], self.fx['h2_clean'], self.fx['h2_empty'], self.fx['m2']
+        pid_v = self.fx['pid_h1_verbatim']
+
+        # Clean rebase without a local clone: API returns non-whitespace patch -> carries without calling Claude.
+        clean_json = json.dumps({
+            'parents': [{'sha': m2}],
+            'files': [{'filename': 'src/lib/parse.ts', 'patch': '@@ -1,2 +1,2 @@\n-  return Number(v);\n+  return v ? Number(v) : 0;'}],
+        })
+        rc, _out, err, posted, called = self._run_pr_review(
+            h2, m2, [f'Review: PASS head={h1} model=fable patch={pid_v}'],
+            use_local_repo=False,
+            api_commits={h2: clean_json},
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(called, f'API fallback clean rebase must carry without Claude; err={err}')
+        self.assertIn(f'Review: PASS head={h2} model=fable patch={pid_v}', posted)
+
+        # Oversized (>200 KB) whitespace-only commit JSON must NOT fail open via E2BIG.
+        big_ws_patch = '@@ -1,2000 +1,2000 @@\n' + ('-const x = 1;\n+  const x = 1;  \n' * 7000)
+        big_ws_json = json.dumps({
+            'parents': [{'sha': h2}],
+            'files': [{'filename': 'src/lib/parse.ts', 'patch': big_ws_patch}],
+        })
+        self.assertGreater(len(big_ws_json), 200_000)
+        rc, _out, err, posted, called = self._run_pr_review(
+            h_empty, m2, [f'Review: PASS head={h1} model=fable patch={pid_v}'],
+            use_local_repo=False,
+            api_commits={h2: clean_json, h_empty: big_ws_json},
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(called, 'oversized whitespace-only commit JSON in API fallback must refuse carry')
+        self.assertNotIn('carried_from=', posted)
+
+        # Omitted patch or invalid JSON or API error must fail closed (refuse carry).
+        for label, bad_payload in (
+            ('omitted patch', json.dumps({'parents': [{'sha': m2}], 'files': [{'filename': 'src/lib/parse.ts'}]})),
+            ('empty files', json.dumps({'parents': [{'sha': m2}], 'files': []})),
+            ('invalid json', '{not-json'),
+        ):
+            with self.subTest(label=label):
+                rc, _out, err, posted, called = self._run_pr_review(
+                    h2, m2, [f'Review: PASS head={h1} model=fable patch={pid_v}'],
+                    use_local_repo=False,
+                    api_commits={h2: bad_payload},
+                )
+                self.assertEqual(rc, 0, err)
+                self.assertTrue(called, f'API fallback {label} must fail closed and run fresh Claude review')
                 self.assertNotIn('carried_from=', posted)
 
 

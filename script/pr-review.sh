@@ -640,7 +640,7 @@ review_carry_clone_root() { # <repo> <head>
 # matching ship.sh blank_commit(); returns 1 when zero blank commits are confirmed.
 review_carry_has_blank_commit() { # <repo> <pass_head> <cur_head> <pr_meta_json> <clone_root> <strict_blank>
   local r=$1 pass_h=$2 cur_h=$3 meta_f=$4 clone_root=$5 strict_blank=${6:-0}
-  local base_ref from commits c diff_rc commit_oids seen_pass check_oids commit_json
+  local base_ref from commits c diff_rc commit_oids seen_pass check_oids commit_f py_rc
   if [ -n "$clone_root" ]; then
     base_ref=main
     git -C "$clone_root" rev-parse --verify -q origin/main >/dev/null 2>&1 && base_ref=origin/main
@@ -676,32 +676,40 @@ review_carry_has_blank_commit() { # <repo> <pass_head> <cur_head> <pr_meta_json>
     else
       check_oids=$commit_oids
     fi
+    commit_f=$(mktemp) || return 0
     while IFS= read -r c; do
       [ -n "$c" ] || continue
-      commit_json=$(gh api "repos/$r/commits/$c" 2>/dev/null) || return 0
-      if python3 - "$commit_json" <<'PY'
+      if ! gh api "repos/$r/commits/$c" >"$commit_f" 2>/dev/null; then
+        rm -f "$commit_f"
+        return 0
+      fi
+      # Fail closed: python3 exits 0 ONLY when the commit is confirmed non-blank (or a merge commit).
+      # Any non-zero exit (blank, omitted patch, invalid JSON, or runtime error) refuses carry.
+      py_rc=0
+      python3 - "$commit_f" <<'PY' || py_rc=$?
 import json, re, sys
 try:
-    data = json.loads(sys.argv[1])
-except ValueError:
-    sys.exit(0)  # invalid JSON -> fail closed (treat as blank)
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        data = json.load(fh)
+except (OSError, ValueError):
+    sys.exit(1)
 if not isinstance(data, dict):
-    sys.exit(0)
+    sys.exit(1)
 if len(data.get("parents") or []) > 1:
-    sys.exit(1)  # merge commit -> skip like --no-merges
+    sys.exit(0)  # merge commit -> skip like --no-merges
 files = data.get("files")
 if not isinstance(files, list) or not files:
-    sys.exit(0)  # empty commit
+    sys.exit(1)  # empty commit
 for f in files:
     if not isinstance(f, dict):
-        sys.exit(0)
+        sys.exit(1)
     patch = f.get("patch")
-    if patch is None:
-        sys.exit(1)  # binary/large file change is non-blank
+    if not isinstance(patch, str):
+        sys.exit(1)  # omitted/unverifiable patch -> fail closed
     minus_lines = []
     plus_lines = []
-    for line in str(patch).splitlines():
-        if line.startswith("---") or line.startswith("+++"):
+    for line in patch.splitlines():
+        if line.startswith("@@ "):
             continue
         if line.startswith("-"):
             s = re.sub(r"\s+", "", line[1:])
@@ -712,13 +720,15 @@ for f in files:
             if s:
                 plus_lines.append(s)
     if minus_lines != plus_lines:
-        sys.exit(1)  # has non-whitespace change
-sys.exit(0)  # whitespace-only commit
+        sys.exit(0)  # confirmed non-whitespace change
+sys.exit(1)  # whitespace-only commit
 PY
-      then
+      if [ "$py_rc" -ne 0 ]; then
+        rm -f "$commit_f"
         return 0
       fi
     done <<<"$check_oids"
+    rm -f "$commit_f"
     return 1
   fi
   [ "$strict_blank" -eq 0 ] && return 1
