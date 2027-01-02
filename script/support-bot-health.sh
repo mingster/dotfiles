@@ -177,6 +177,8 @@ DEFAULT_FATAL_PATTERNS = [
     "operator_not_configured",
     "Send authorization required",
 ]
+PASS_FAILED_MIN_STREAK = 3
+PASS_FAILED_STREAK_RE = re.compile(r"(?:^|[\s,:])(\d+)\s+in a row\s*$")
 # Internal drift the team fixes by PR: P2, reported and tracked as an issue, never sent to the owner push.
 OPS_ONLY_CODES = {"soul_drift"}
 
@@ -642,6 +644,13 @@ def find_terminal_spec(cfg, term_name):
     return None
 
 
+def is_ignored_pass_failed_line(pat_low, low):
+    if pat_low != "pass failed":
+        return False
+    m = PASS_FAILED_STREAK_RE.search(low)
+    return bool(m and 1 <= int(m.group(1)) < PASS_FAILED_MIN_STREAK)
+
+
 def check_logs(cfg, uid, current_epoch, log_offsets=None):
     items = cfg.get("logs") or []
     saved_map = log_offsets if isinstance(log_offsets, dict) else {}
@@ -735,7 +744,11 @@ def check_logs(cfg, uid, current_epoch, log_offsets=None):
                 pi = pinfo.get("inode")
                 if isinstance(po, int) and not isinstance(po, bool) and po > 0 and info["size"] >= po and (pi is None or pi == info["inode"]):
                     pat_floor = max(pat_floor, po)
-            matched_lines = [(lend, low) for lstart, lend, low in lowered_lines if lstart >= pat_floor and pat_low in low]
+            matched_lines = [
+                (lend, low)
+                for lstart, lend, low in lowered_lines
+                if lstart >= pat_floor and pat_low in low and not is_ignored_pass_failed_line(pat_low, low)
+            ]
             matched_ends = [lend for lend, _ in matched_lines]
             hits = len(matched_ends)
             if hits == 0:
