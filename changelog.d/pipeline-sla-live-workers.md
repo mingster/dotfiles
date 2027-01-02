@@ -1,0 +1,1 @@
+pipeline-sla: `script/check-pipeline-sla.py` now reads the live Orca worker list when `status:進行中` claims exist and passes it to `ready_supply` so stale claims with no live worker and no open PR no longer lower backlog supply or raise false `backlog_floor` alarms; unreadable worker lists fail closed and `--snapshot` runs never query Orca (#3606).

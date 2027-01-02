@@ -25,6 +25,7 @@ import math
 import os
 import pathlib
 import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -538,6 +539,131 @@ def _runs_of_pr(pr: dict, runs: list[dict]) -> list[dict]:
     ]
 
 
+def _run_orca_json(args: list[str], *, run=subprocess.run) -> dict:
+    """Run one Orca CLI JSON command and return its result object, raising on any failure."""
+    cmd = shlex.split(os.environ.get("ORCA_CLI_COMMAND") or "orca") + list(args) + ["--json"]
+    proc = run(cmd, capture_output=True, text=True, timeout=15, check=False)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"orca failed ({' '.join(args[:2])}): {err}")
+    data = json.loads(proc.stdout or "{}")
+    if not isinstance(data, dict) or data.get("ok") is False or not isinstance(data.get("result"), dict):
+        raise RuntimeError(f"malformed orca reply ({' '.join(args[:2])})")
+    return data["result"]
+
+
+def _orca_pages(args: list[str], list_key: str, *, run=subprocess.run) -> list[dict]:
+    """Collect every page of a paginated Orca list command; raise on missing list, truncation, or bad cursor."""
+    rows: list[dict] = []
+    cursor: str | None = None
+    seen: set[str] = set()
+    while True:
+        page_args = [*args, "--cursor", cursor] if cursor else list(args)
+        result = _run_orca_json(page_args, run=run)
+        items = result.get(list_key)
+        if not isinstance(items, list):
+            raise RuntimeError(f"orca reply missing {list_key} list")
+        rows.extend(item for item in items if isinstance(item, dict))
+        if "page" in result:
+            page = result["page"]
+            if not isinstance(page, dict) or page.get("hasMore") not in (True, False):
+                raise RuntimeError("malformed orca page object")
+            cursor = page.get("nextCursor") if page["hasMore"] else None
+            if page["hasMore"] and (not isinstance(cursor, str) or not cursor):
+                raise RuntimeError("missing nextCursor with hasMore=true")
+        else:
+            cursor = result.get("nextCursor")
+        if cursor is None:
+            if result.get("truncated"):
+                raise RuntimeError(f"truncated orca {list_key} list")
+            return rows
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise RuntimeError("invalid or repeated orca pagination cursor")
+        seen.add(cursor)
+
+
+def _worker_repo(worker: dict, roots_cfg: dict, fw) -> str | None:
+    if hasattr(fw, "repo_for_worker"):
+        repo_name = fw.repo_for_worker(worker, roots_cfg)
+        if repo_name:
+            return repo_name
+    spec = str(worker.get("_task_spec") or "")
+    for clause in CLOSING_CLAUSE_RE.findall(spec):
+        for ref_repo, _num in ISSUE_REF_RE.findall(clause):
+            if ref_repo:
+                return ref_repo
+    return None
+
+
+def _fetch_live_workers(
+    config: dict | None,
+    roots: dict[str, str],
+    fw,
+    *,
+    run=subprocess.run,
+) -> tuple[list[dict] | None, bool]:
+    """Read Orca worker rows joined with task metadata for ready_supply (#3606).
+
+    Returns (workers, True) on a complete read, or (None, False) on any Orca error so
+    fleet-watch.ready_supply fails closed and counts every status:進行中 claim.
+    """
+    try:
+        runs_cfg = config.get("runs") if isinstance(config, dict) else None
+        run_ids = (
+            [str(r["id"]).strip() for r in runs_cfg if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"].strip()]
+            if isinstance(runs_cfg, list)
+            else []
+        )
+        if not run_ids:
+            runs = _orca_pages(["orchestration", "run-list"], "runs", run=run)
+            run_ids = [str(r["id"]).strip() for r in runs if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"].strip()]
+        run_ids = _unique_keep_order(run_ids)
+
+        merged_roots = dict(roots or {})
+        if isinstance(config, dict):
+            for section in ("issue_scan", "babysit"):
+                block = config.get(section)
+                if isinstance(block, dict) and isinstance(block.get("repo_roots"), dict):
+                    for repo_key, path in block["repo_roots"].items():
+                        if isinstance(repo_key, str) and isinstance(path, str):
+                            merged_roots.setdefault(repo_key, os.path.expanduser(path))
+        roots_cfg = {"babysit": {"repo_roots": merged_roots}}
+
+        workers: list[dict] = []
+        for run_id in run_ids:
+            raw_tasks = _orca_pages(["orchestration", "task-list", "--run", run_id, "--full"], "tasks", run=run)
+            tasks = {t["id"]: t for t in raw_tasks if t.get("id")}
+            rows = _orca_pages(
+                ["orchestration", "worker-list", "--run", run_id, "--include-remote", "--full"],
+                "workers",
+                run=run,
+            )
+            for raw in rows:
+                row = dict(raw)
+                task_id = fw.worker_task_id(row) if hasattr(fw, "worker_task_id") else (row.get("taskId") or row.get("task_id") or "")
+                task = tasks.get(task_id) if task_id else None
+                title = (
+                    (task.get("title") or task.get("task_title") or task.get("display_name"))
+                    if isinstance(task, dict)
+                    else None
+                ) or row.get("title")
+                if title and not row.get("_task_title"):
+                    row["_task_title"] = title
+                if isinstance(task, dict) and isinstance(task.get("spec"), str) and not row.get("_task_spec"):
+                    row["_task_spec"] = task["spec"]
+                if not row.get("_repo"):
+                    repo_name = _worker_repo(row, roots_cfg, fw)
+                    if repo_name:
+                        row["_repo"] = repo_name
+                workers.append(row)
+
+        if hasattr(fw, "deduplicate_workers"):
+            workers = fw.deduplicate_workers(workers)
+        return workers, True
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return None, False
+
+
 def collect_snapshot(
     repos: list[str],
     roots: dict[str, str],
@@ -601,6 +727,7 @@ def collect_snapshot(
     issue_label_cache.update(zip(missing, _fetch_all(lambda key: _fetch_issue_labels(*key, run=run), missing)))
 
     fw = _load_sibling("_sla_fleet_watch", "fleet-watch.py")
+    repo_work: list[tuple[str, list[dict], list[dict], list[dict]]] = []
 
     for repo, repo_open, repo_merged, issues, claimed_raw in lists_by_repo:
         open_prs.extend(repo_open)
@@ -639,19 +766,30 @@ def collect_snapshot(
                 continue
             eligible.append(issue)
 
-        if fw is not None and hasattr(fw, "ready_supply"):
+        repo_work.append((repo, repo_open, eligible, claimed))
+
+        for path in _merged_tickets_files(roots.get(repo, "")):
+            merged_tickets.append(f"{repo}: {path}")
+
+    has_ready_supply = fw is not None and hasattr(fw, "ready_supply")
+    workers: list[dict] | None = None
+    inventory_ok = False
+    if has_ready_supply and any(eligible and claimed for _r, _p, eligible, claimed in repo_work):
+        workers, inventory_ok = _fetch_live_workers(config, roots, fw, run=run)
+
+    for repo, repo_open, eligible, claimed in repo_work:
+        if has_ready_supply:
             total_ready += fw.ready_supply(
                 [(repo, row) for row in eligible],
                 lambda _r, _i: False,
                 claimed_by_repo={repo: claimed},
                 prs_by_repo={repo: repo_open},
                 config=config,
+                workers=workers,
+                inventory_ok=inventory_ok,
             )
         else:
             total_ready += len(eligible)
-
-        for path in _merged_tickets_files(roots.get(repo, "")):
-            merged_tickets.append(f"{repo}: {path}")
 
     fleet_state = load_json_object(state_file, required=False)
     parked_rework = extract_parked_rework(_drop_closed_pr_entries(fleet_state, open_by_repo), now_dt)
