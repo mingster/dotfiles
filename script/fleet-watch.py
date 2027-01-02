@@ -9644,25 +9644,28 @@ def issue_repo_rank(repo, repos):
 
 
 def issue_scan_queue_key(repo, issue, config=None, repos=(), unblock_counts=None):
-    """Queue order: red main or red gate fix, then P0 or `bug` in any repo, then the rest. In each tier: queue group,
-    repo order, P label, platform, then the rest of the sort key.
+    """Queue order: red main or red gate fix, then P0 or `bug` in any repo, then strict P1 > P2 > P3 across all repos.
+    Within the same priority level: queue group, repo order (dotfiles first), platform, then the rest of the sort key.
 
-    Owner rules 2026-11-20 (dotfiles first), 2026-11-25 (P0 and bug first, #1791), 2026-12-13 (work_order.queue_groups,
-    #2500), 2026-12-24 (``repos`` order, #2915) and 2026-12-26 (Web, LIFF, iOS, Android, then oldest first, #3047)."""
+    Owner rules 2026-11-20 (dotfiles tie-break), 2026-11-25 (P0 and bug first, #1791), 2026-12-13 (work_order.queue_groups,
+    #2500), 2026-12-24 (``repos`` order, #2915), 2026-12-26 (Web, LIFF, iOS, Android, then oldest first, #3047), and
+    2027-01-02 (strict P0-P3 priority across all repos before repo/group rank, #3665)."""
     group = issue_queue_group(repo, issue, config)
     # A red main fix and a red gate fix go before everything else, in any repo (#1677, #1746).
     main_red_first = 0 if str(issue.get('title') or '').startswith((MAIN_RED_TITLE_PREFIX, RED_GATE_TITLE_PREFIX)) else 1
     urgent_first = 0 if issue_scan_priority(issue) == 0 else 1
     priority, *rest = issue_scan_sort_key(issue, unblock_counts=unblock_counts, repo=repo)
-    return (main_red_first, urgent_first, group, issue_repo_rank(repo, repos), priority, issue_platform_rank(repo, issue), *rest)
+    return (main_red_first, urgent_first, priority, group, issue_repo_rank(repo, repos), issue_platform_rank(repo, issue), *rest)
 
 
 def order_candidates_multilane(candidates, config=None, repos=(), unblock_counts=None):
-    """Keep red-main and P0 urgent fixes at the top, then interleave remaining candidates round-robin by lane.
+    """Keep red-main and P0 urgent fixes at the top, then interleave remaining candidates round-robin by lane
+    within each priority tier (P1 before P2 before P3 across all repos, #3665).
 
-    Each independent ``(group, repo_rank, repo, platform_lane)`` forms a lane (or ``(group, platform_lane)``
-    for a single repo without ``queue_groups``), so lane 0 (dotfiles) keeps the first slot of each round while
-    Web, LIFF, iOS, Android, and dedicated Locale/Copy lanes fill remaining slots in parallel (#3184, #3327)."""
+    Within each priority tier, each independent ``(group, repo_rank, repo, platform_lane)`` forms a lane (or
+    ``(group, platform_lane)`` for a single repo without ``queue_groups``), so dotfiles keeps the first slot
+    of each same-priority round while Web, LIFF, iOS, Android, and dedicated Locale/Copy lanes fill remaining
+    slots in parallel (#3184, #3327, #3665)."""
     ordered = sorted(candidates, key=lambda pair: issue_scan_queue_key(*pair, config, repos, unblock_counts=unblock_counts))
     if len(ordered) <= 1:
         return ordered
@@ -9680,9 +9683,11 @@ def order_candidates_multilane(candidates, config=None, repos=(), unblock_counts
     groups = block.get('queue_groups') if isinstance(block, dict) else None
     has_groups = isinstance(groups, list) and bool(groups)
     distinct_repos = {repo for repo, _row in rest}
-    lanes = collections.OrderedDict()
+    by_priority = collections.OrderedDict()
     for pair in rest:
         repo, row = pair
+        prio = issue_scan_priority(row)
+        lanes = by_priority.setdefault(prio, collections.OrderedDict())
         group = issue_queue_group(repo, row, config)
         platform_lane = issue_platform_rank(repo, row)
         if has_groups or len(distinct_repos) > 1:
@@ -9691,16 +9696,17 @@ def order_candidates_multilane(candidates, config=None, repos=(), unblock_counts
             lane_key = (group, platform_lane)
         lanes.setdefault(lane_key, []).append(pair)
     interleaved = []
-    depth = 0
-    while True:
-        added = False
-        for items in lanes.values():
-            if depth < len(items):
-                interleaved.append(items[depth])
-                added = True
-        if not added:
-            break
-        depth += 1
+    for lanes in by_priority.values():
+        depth = 0
+        while True:
+            added = False
+            for items in lanes.values():
+                if depth < len(items):
+                    interleaved.append(items[depth])
+                    added = True
+            if not added:
+                break
+            depth += 1
     return urgent + interleaved
 
 

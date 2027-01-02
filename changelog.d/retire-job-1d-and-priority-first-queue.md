@@ -1,0 +1,1 @@
+- Retire `Job 1d` auto-mining of passing PR review notes across all repos, document the Reinforced Option B (`1A 2A 3A`) Valid Cause Contract and PM promotion gate across role guides, and enforce strict `P0 > P1 > P2 > P3` priority-first cross-repo queue ordering in `script/fleet-watch.py` (`dotfiles` breaks ties only at the same priority) (#3665).
