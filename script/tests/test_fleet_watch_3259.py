@@ -76,12 +76,14 @@ def fleet_config(
     return cfg
 
 
-def _start_gh_rest_stub_server(ready_issues, open_prs=(), ref_issue=None):
+def _start_gh_rest_stub_server(ready_issues, open_prs=(), ref_issue=None, dotfiles_issues=None):
     """Local HTTP stub for script/lib/gh-rest.sh so refuse_before_dotfiles tests make zero network calls."""
     issues_payload = list(ready_issues)
     prs_payload = list(open_prs)
     ref_payload = ref_issue if ref_issue is not None else {'labels': [{'name': 'ready-for-agent'}], 'title': 'app'}
+    dotfiles_issue_map = dict(dotfiles_issues or {})
     ref_issue_re = re.compile(r'^/repos/%s/issues/\d+$' % re.escape(REPO))
+    dotfiles_issue_re = re.compile(r'^/repos/%s/issues/(\d+)$' % re.escape(DOTFILES))
     comments_re = re.compile(r'^/repos/%s/issues/(\d+)/comments$' % re.escape(DOTFILES))
     checks_re = re.compile(r'^/repos/%s/commits/([^/]+)/check-runs$' % re.escape(DOTFILES))
 
@@ -110,6 +112,12 @@ def _start_gh_rest_stub_server(ready_issues, open_prs=(), ref_issue=None):
             if ref_issue_re.match(path):
                 self._send_json(200, ref_payload, etag='"test-ref-etag"')
                 return
+            m_dot_issue = dotfiles_issue_re.match(path)
+            if m_dot_issue:
+                num = int(m_dot_issue.group(1))
+                if num in dotfiles_issue_map:
+                    self._send_json(200, dotfiles_issue_map[num], etag='"test-dot-issue-%d"' % num)
+                    return
             m_comments = comments_re.match(path)
             if m_comments:
                 num = int(m_comments.group(1))
@@ -139,10 +147,10 @@ def _start_gh_rest_stub_server(ready_issues, open_prs=(), ref_issue=None):
     return server, thread
 
 
-def run_refuse_before_dotfiles(ready_issues, open_prs=(), state_data=None, extra_env=None):
+def run_refuse_before_dotfiles(ready_issues, open_prs=(), state_data=None, extra_env=None, dotfiles_issues=None, fail_unblocked=False):
     """Run real worker-startup.sh refuse_before_dotfiles against an isolated local REST + ETag cache."""
     startup = ROOT / 'script/worker-startup.sh'
-    server, thread = _start_gh_rest_stub_server(ready_issues, open_prs=open_prs)
+    server, thread = _start_gh_rest_stub_server(ready_issues, open_prs=open_prs, dotfiles_issues=dotfiles_issues)
     try:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -161,6 +169,21 @@ def run_refuse_before_dotfiles(ready_issues, open_prs=(), state_data=None, extra
             )
             (bin_dir / 'gh').chmod(0o755)
             (bin_dir / 'orca').chmod(0o755)
+            if fail_unblocked:
+                (bin_dir / 'python3').write_text(
+                    '#!/usr/bin/env bash\n'
+                    'case "$*" in\n'
+                    '  *dotfiles-unblocked.py*)\n'
+                    '    echo "Traceback (most recent call last):" >&2\n'
+                    '    echo "  File dotfiles-unblocked.py, line 1" >&2\n'
+                    '    echo "RuntimeError: simulated blocker filter crash" >&2\n'
+                    '    exit 1\n'
+                    '    ;;\n'
+                    'esac\n'
+                    'exec "%s" "$@"\n' % sys.executable,
+                    encoding='utf-8',
+                )
+                (bin_dir / 'python3').chmod(0o755)
             spec_file = root / 'spec.md'
             spec_file.write_text('Refs acme/app#10\n\n## Acceptance\n- [ ] ok\n', encoding='utf-8')
             startup_text = startup.read_text(encoding='utf-8')
@@ -556,6 +579,81 @@ class DotfilesWaveSharing(unittest.TestCase):
         )
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
         self.assertIn('multi-lane: allowing acme/app#10', allowed.stderr)
+
+    def test_drop_blocked_issues_filters_payload_larger_than_1_5_mb(self):
+        """#3578: drop_blocked_issues filters >1.5 MB REST issue payloads via stdin and drops blocked issues."""
+        pad = 'x' * 45_000
+        all_blocked = [
+            {
+                'number': 1 + i,
+                'labels': [{'name': 'ready-for-agent'}],
+                'title': 'dot %d' % (1 + i),
+                'body': 'Blocked by #9000\n\n## Acceptance\n- [ ] ok\n' + pad,
+                'comments': 0,
+            }
+            for i in range(36)
+        ]
+        self.assertGreater(len(json.dumps(all_blocked).encode('utf-8')), 1_500_000)
+
+        allowed = run_refuse_before_dotfiles(
+            all_blocked,
+            dotfiles_issues={9000: {'state': 'open'}},
+        )
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertEqual(allowed.stderr.strip(), '')
+
+        mixed = list(all_blocked)
+        mixed[1] = {
+            'number': 2,
+            'labels': [{'name': 'ready-for-agent'}],
+            'title': 'dot 2',
+            'body': 'Blocked by #9001\n\n## Acceptance\n- [ ] ok\n' + pad,
+            'comments': 0,
+        }
+        refused = run_refuse_before_dotfiles(
+            mixed,
+            dotfiles_issues={9000: {'state': 'open'}, 9001: {'state': 'closed'}},
+        )
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('dotfiles issue #2 is ready and not started', refused.stderr)
+        self.assertNotIn('#1', refused.stderr)
+
+    def test_drop_blocked_issues_failure_logs_one_stderr_line_and_continues(self):
+        """#3578 negative path: when drop_blocked_issues fails, one line on stderr says so and the start goes on."""
+        ready_one = [
+            {
+                'number': 1,
+                'labels': [{'name': 'ready-for-agent'}],
+                'title': 'dot',
+                'body': 'Blocked by #9000\n\n## Acceptance\n- [ ] ok',
+                'comments': 0,
+            }
+        ]
+        allowed = run_refuse_before_dotfiles(
+            ready_one,
+            dotfiles_issues={9000: {'state': 'open'}},
+            extra_env={'FLEET_WATCH': '1', 'FLEET_WATCH_DOTFILES_LANE': 'scheduled'},
+            fail_unblocked=True,
+        )
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        warn_lines = [line for line in allowed.stderr.splitlines() if 'drop_blocked_issues' in line]
+        self.assertEqual(len(warn_lines), 1, allowed.stderr)
+        self.assertNotIn('Traceback', allowed.stderr)
+        self.assertEqual(len(allowed.stderr.splitlines()), 2, allowed.stderr)
+        self.assertIn('simulated blocker filter crash', warn_lines[0])
+        self.assertIn('multi-lane: allowing acme/app#10', allowed.stderr)
+
+        refused = run_refuse_before_dotfiles(
+            ready_one,
+            dotfiles_issues={9000: {'state': 'open'}},
+            fail_unblocked=True,
+        )
+        self.assertNotEqual(refused.returncode, 0)
+        refused_warn = [line for line in refused.stderr.splitlines() if 'drop_blocked_issues' in line]
+        self.assertEqual(len(refused_warn), 1, refused.stderr)
+        self.assertNotIn('Traceback', refused.stderr)
+        self.assertEqual(len(refused.stderr.splitlines()), 2, refused.stderr)
+        self.assertIn('dotfiles issue #1 is ready and not started', refused.stderr)
 
 
 class RefillSchedulingHostSupplyAndStop(unittest.TestCase):

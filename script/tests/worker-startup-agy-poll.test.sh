@@ -254,5 +254,49 @@ run_surface "$s13" WORKER_STARTUP_AGY_WAIT=20 WORKER_STARTUP_AGY_POLL=1 WORKER_S
 [ "$surface_ec" = 10 ] && [ "$surface_reads" = 2 ] && ok \
   || bad "case 13: path containing running does not short-circuit before sign-in (ec=$surface_ec reads=$surface_reads)"
 
+# 14. Unsent prompt is still detected and resent when the worktree path holds running, working, thinking, or generating (#3578).
+for path_line in \
+  '  ~/w/fix-running-total' \
+  '  /Users/worker/orca/workspaces/app/fix-working-dir' \
+  '  ~/w/fix-thinking-bug' \
+  '  /Users/worker/orca/workspaces/app/fix-generating-csv'; do
+  s14="$tmp/s14-$(printf '%s' "$path_line" | tr -c '[:alnum:]' '_')"
+  mkdir -p "$s14"
+  printf '%s\n' '  Antigravity CLI v1.4.2' "$path_line" '>' '  ? for shortcuts   ctx: 0%' >"$s14/default.txt"
+  run_surface "$s14" WORKER_STARTUP_AGY_WAIT=0 WORKER_STARTUP_AGY_POLL=1 WORKER_STARTUP_AGY_SETTLE=0 -- \
+    antigravity "$start_json"
+  [ "$surface_ec" = 0 ] && ok \
+    || bad "case 14 ($path_line): unsent prompt with path word exits 0 (ec=$surface_ec)"
+  [ "$(grep -c 'terminal send --terminal term_poll --text BRIEF-PREAMBLE --enter' "$tmp/orca.log")" = 1 ] && ok \
+    || bad "case 14 ($path_line): brief resent once despite path word ($(cat "$tmp/orca.log"))"
+  grep -q '^agy-brief: resent terminal=term_poll$' "$tmp/surface.err" && ok \
+    || bad "case 14 ($path_line): resend logged on stderr ($(cat "$tmp/surface.err"))"
+done
+
+# 15. Negative path: a screen with a real busy line (even alongside a path word and ctx: 0%) is not treated as unsent (#3578).
+for busy_line in \
+  '  Thinking...' \
+  '  Working on step 1' \
+  '  Generating response...' \
+  '  Running tests' \
+  '  esc to interrupt'; do
+  s15="$tmp/s15-$(printf '%s' "$busy_line" | tr -c '[:alnum:]' '_')"
+  mkdir -p "$s15"
+  printf '%s\n' '  Antigravity CLI v1.4.2' '  ~/w/fix-running-total' "$busy_line" '>' '  ? for shortcuts   ctx: 0%' >"$s15/default.txt"
+  run_surface "$s15" WORKER_STARTUP_AGY_WAIT=30 WORKER_STARTUP_AGY_POLL=1 WORKER_STARTUP_AGY_SETTLE=0 -- \
+    antigravity "$start_json"
+  [ "$surface_ec" = 0 ] && [ "$surface_reads" = 1 ] && [ "$surface_elapsed" -lt 5 ] && ok \
+    || bad "case 15 ($busy_line): real busy line stays active on poll 1 (ec=$surface_ec reads=$surface_reads elapsed=${surface_elapsed}s)"
+  ! grep -q 'terminal send' "$tmp/orca.log" && ok \
+    || bad "case 15 ($busy_line): real busy line must not resend brief ($(cat "$tmp/orca.log"))"
+done
+s15_spin="$tmp/s15-spinner"; mkdir -p "$s15_spin"
+printf '%s\n' '  Antigravity CLI v1.4.2' '  ~/w/fix-running-total' '⠋ Reading files' '>' '  ? for shortcuts   ctx: 0%' >"$s15_spin/default.txt"
+run_surface "$s15_spin" WORKER_STARTUP_AGY_WAIT=0 WORKER_STARTUP_AGY_POLL=1 WORKER_STARTUP_AGY_SETTLE=0 -- \
+  antigravity "$start_json"
+[ "$surface_ec" = 0 ] && ok || bad "case 15 (spinner): exits 0 (ec=$surface_ec)"
+! grep -q 'terminal send' "$tmp/orca.log" && ok \
+  || bad "case 15 (spinner): spinner line must not be treated as unsent ($(cat "$tmp/orca.log"))"
+
 echo "worker-startup-agy-poll: $pass passed, $fail failed"
 [ "$fail" = 0 ]
