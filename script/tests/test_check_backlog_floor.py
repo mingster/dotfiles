@@ -306,7 +306,7 @@ class TestBacklogAnalysisAndPagination(unittest.TestCase):
         self.assertEqual(cbf.fetch_blocker_state("acme/alpha", 11, run=fake_run), "MERGED")
         self.assertEqual(cbf.fetch_blocker_state("acme/alpha", 12, run=fake_run), "CLOSED")
 
-    def test_fetch_blocker_state_returns_unknown_on_404_and_raises_on_other_errors(self):
+    def test_fetch_blocker_state_distinguishes_not_found_unknown_and_errors(self):
         def fake_run(cmd, **_kwargs):
             endpoint = cmd[-1]
             if endpoint == "repos/acme/alpha/issues/998":
@@ -321,9 +321,34 @@ class TestBacklogAnalysisAndPagination(unittest.TestCase):
                     stderr="gh: Not Found (HTTP 404)\n",
                     returncode=1,
                 )
+            if endpoint == "repos/acme/alpha/issues/410":
+                return _proc(
+                    stdout=json.dumps({"message": "This issue was deleted", "status": "410"}),
+                    stderr="gh: This issue was deleted (HTTP 410)\n",
+                    returncode=1,
+                )
+            if endpoint == "repos/acme/alpha/issues/411":
+                return _proc(
+                    stdout=json.dumps({"message": "This issue was deleted", "status": "410"}),
+                    stderr="",
+                    returncode=1,
+                )
+            if endpoint == "repos/acme/alpha/issues/412":
+                return _proc(
+                    stdout="",
+                    stderr="gh: 410 Gone\n",
+                    returncode=1,
+                )
+            if endpoint == "repos/acme/alpha/issues/701":
+                return _proc(json.dumps({"state": "draft"}))
+            if endpoint == "repos/acme/alpha/issues/702":
+                return _proc(json.dumps({
+                    "state": "locked",
+                    "pull_request": {"url": "https://api.github.com/..."},
+                }))
             if endpoint == "repos/acme/alpha/issues/500":
                 return _proc(
-                    stderr="gh: Internal Server Error (HTTP 500)\n",
+                    stderr="gh: Internal Server Error for #410 (HTTP 500)\n",
                     returncode=1,
                 )
             if endpoint == "repos/acme/alpha/issues/401":
@@ -333,15 +358,24 @@ class TestBacklogAnalysisAndPagination(unittest.TestCase):
                 )
             if endpoint == "repos/acme/alpha/issues/403":
                 return _proc(
-                    stderr="gh: API rate limit exceeded (HTTP 403)\n",
+                    stderr="gh: API rate limit exceeded for issue 410 (HTTP 403)\n",
+                    returncode=1,
+                )
+            if endpoint == "repos/acme/alpha/issues/429":
+                return _proc(
+                    stderr="gh: Too Many Requests for #410 (HTTP 429)\n",
                     returncode=1,
                 )
             raise AssertionError(f"unexpected endpoint: {endpoint}")
 
-        self.assertEqual(cbf.fetch_blocker_state("acme/alpha", 998, run=fake_run), "UNKNOWN")
-        self.assertEqual(cbf.fetch_blocker_state("acme/alpha", 999, run=fake_run), "UNKNOWN")
-        for num in (500, 401, 403):
-            with self.subTest(num=num):
+        for num in (998, 999, 410, 411, 412):
+            with self.subTest(not_found=num):
+                self.assertEqual(cbf.fetch_blocker_state("acme/alpha", num, run=fake_run), "NOT_FOUND")
+        for num in (701, 702):
+            with self.subTest(unknown_state=num):
+                self.assertEqual(cbf.fetch_blocker_state("acme/alpha", num, run=fake_run), "UNKNOWN")
+        for num in (500, 401, 403, 429):
+            with self.subTest(error=num):
                 with self.assertRaises(cbf.CheckerError):
                     cbf.fetch_blocker_state("acme/alpha", num, run=fake_run)
 
@@ -600,28 +634,174 @@ class TestMainIsolationAndExitCodes(unittest.TestCase):
             ],
         )
 
-    def test_non_404_blocker_errors_still_exit_2_with_no_report(self):
+    def test_deleted_blocker_410_prints_report_keeps_blocked_and_names_blocker(self):
+        env = self._empty_env()
+
+        def fake_run(cmd, **_kwargs):
+            if "run-list" in cmd:
+                return _proc(json.dumps({"ok": True, "result": {"runs": []}}))
+            if cmd[:3] == ["gh", "api", "--paginate"]:
+                endpoint = cmd[-1]
+                if endpoint.startswith("repos/acme/alpha/issues?"):
+                    return _proc(json.dumps([
+                        _issue(
+                            130,
+                            ["blocked"],
+                            "Wait on deleted blocker",
+                            "Blocked by: #10, #410\n",
+                        ),
+                    ]))
+                if endpoint.startswith("repos/acme/beta/issues?"):
+                    return _proc(json.dumps([
+                        _issue(202, ["status:進行中"], "Stale in second repo"),
+                    ]))
+                return _proc("[]")
+            if cmd[:2] == ["gh", "api"]:
+                endpoint = cmd[-1]
+                if endpoint == "repos/acme/alpha/issues/10":
+                    return _proc(json.dumps({"state": "closed"}))
+                if endpoint == "repos/acme/alpha/issues/410":
+                    return _proc(
+                        stdout="",
+                        stderr="gh: This issue was deleted (HTTP 410)\n",
+                        returncode=1,
+                    )
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        out_txt, err_txt = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_txt), redirect_stderr(err_txt):
+            rc_txt = cbf.main(
+                ["--repo", "acme/alpha", "--repo", "acme/beta"],
+                run=fake_run,
+                env=env,
+            )
+        self.assertEqual(rc_txt, 1, err_txt.getvalue())
+        text = out_txt.getvalue()
+        self.assertIn("acme/beta#202", text)
+        self.assertIn("acme/alpha#130", text)
+        self.assertIn("#410", text)
+        self.assertNotIn("newly_unblockable (1):", text)
+
+        out_json, err_json = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_json), redirect_stderr(err_json):
+            rc_json = cbf.main(["--repo", "acme/alpha", "--json"], run=fake_run, env=env)
+        self.assertEqual(rc_json, 0, err_json.getvalue())
+        data = json.loads(out_json.getvalue())
+        self.assertEqual(data["total_gaps"], 0)
+        self.assertEqual(data["newly_unblockable"], [])
+        self.assertEqual(data["excluded_counts"]["still_blocked"], 1)
+        self.assertEqual(
+            [
+                (item["repo"], item["number"], item["blockers"])
+                for item in data["missing_blockers"]
+            ],
+            [("acme/alpha", 130, ["#410"])],
+        )
+
+    def test_unknown_blocker_state_keeps_issue_blocked_and_not_listed_missing(self):
+        env = self._empty_env()
+
+        def fake_run(cmd, **_kwargs):
+            if "run-list" in cmd:
+                return _proc(json.dumps({"ok": True, "result": {"runs": []}}))
+            if cmd[:3] == ["gh", "api", "--paginate"]:
+                if "/issues?" in cmd[-1]:
+                    return _proc(json.dumps([
+                        _issue(
+                            140,
+                            ["blocked"],
+                            "Blocked by unknown issue state",
+                            "Blocked by: #701\n",
+                        ),
+                        _issue(
+                            141,
+                            ["blocked"],
+                            "Blocked by unknown PR state",
+                            "Blocked by: #702\n",
+                        ),
+                        _issue(
+                            142,
+                            ["blocked"],
+                            "Blocked by unknown state and missing issue",
+                            "Blocked by: #701, #999\n",
+                        ),
+                    ]))
+                return _proc("[]")
+            if cmd[:2] == ["gh", "api"]:
+                endpoint = cmd[-1]
+                if endpoint == "repos/acme/alpha/issues/701":
+                    return _proc(json.dumps({"state": "draft"}))
+                if endpoint == "repos/acme/alpha/issues/702":
+                    return _proc(json.dumps({
+                        "state": "locked",
+                        "pull_request": {"url": "https://api.github.com/..."},
+                    }))
+                if endpoint == "repos/acme/alpha/issues/999":
+                    return _proc(
+                        stderr="gh: Not Found (HTTP 404)\n",
+                        returncode=1,
+                    )
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        out_txt, err_txt = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_txt), redirect_stderr(err_txt):
+            rc_txt = cbf.main(["--repo", "acme/alpha"], run=fake_run, env=env)
+        self.assertEqual(rc_txt, 0, err_txt.getvalue())
+        text = out_txt.getvalue()
+        self.assertNotIn("acme/alpha#140", text)
+        self.assertNotIn("acme/alpha#141", text)
+        self.assertNotIn("#701", text)
+        self.assertNotIn("#702", text)
+        self.assertIn("acme/alpha#142 [not found: #999]", text)
+
+        out_json, err_json = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_json), redirect_stderr(err_json):
+            rc_json = cbf.main(["--repo", "acme/alpha", "--json"], run=fake_run, env=env)
+        self.assertEqual(rc_json, 0, err_json.getvalue())
+        data = json.loads(out_json.getvalue())
+        self.assertEqual(data["total_gaps"], 0)
+        self.assertEqual(data["newly_unblockable"], [])
+        self.assertEqual(data["excluded_counts"]["still_blocked"], 3)
+        self.assertEqual(
+            [
+                (item["repo"], item["number"], item["blockers"])
+                for item in data["missing_blockers"]
+            ],
+            [("acme/alpha", 142, ["#999"])],
+        )
+
+    def test_non_missing_blocker_errors_still_exit_2_with_no_report(self):
         env = self._empty_env()
         cases = [
-            ("server_502", "", "gh: Bad Gateway (HTTP 502)\n"),
-            ("server_500_with_404_text", "", "gh: Server Error for #404 (HTTP 500)\n"),
-            ("login_401", "", "gh: Bad credentials (HTTP 401)\n"),
-            ("login_no_auth", "", "To get started with GitHub CLI, please run: gh auth login\n"),
-            ("rate_limit_403", "", "gh: API rate limit exceeded (HTTP 403)\n"),
-            ("rate_limit_429", "", "gh: Too Many Requests (HTTP 429)\n"),
+            ("server_502", 404, "", "gh: Bad Gateway (HTTP 502)\n"),
+            ("server_500_with_404_text", 404, "", "gh: Server Error for #404 (HTTP 500)\n"),
+            ("server_500_with_410_text", 410, "", "gh: Internal Server Error for #410 (HTTP 500)\n"),
+            (
+                "server_500_json_with_410_text",
+                410,
+                json.dumps({"message": "Internal error on issue 410", "status": "500"}),
+                "",
+            ),
+            ("login_401", 404, "", "gh: Bad credentials (HTTP 401)\n"),
+            ("login_no_auth", 404, "", "To get started with GitHub CLI, please run: gh auth login\n"),
+            ("rate_limit_403", 404, "", "gh: API rate limit exceeded (HTTP 403)\n"),
+            ("rate_limit_403_with_410_text", 410, "", "gh: API rate limit exceeded for issue 410 (HTTP 403)\n"),
+            ("rate_limit_429", 404, "", "gh: Too Many Requests (HTTP 429)\n"),
+            ("rate_limit_429_with_410_text", 410, "", "gh: Too Many Requests for #410 (HTTP 429)\n"),
+            ("plain_error_with_410_text", 410, "", "gh: failed reading issue 410\n"),
         ]
-        for label, err_stdout, err_stderr in cases:
+        for label, blocker_num, err_stdout, err_stderr in cases:
             with self.subTest(case=label):
-                def fake_run(cmd, _out=err_stdout, _err=err_stderr, **_kwargs):
+                def fake_run(cmd, _num=blocker_num, _out=err_stdout, _err=err_stderr, **_kwargs):
                     if "run-list" in cmd:
                         return _proc(json.dumps({"ok": True, "result": {"runs": []}}))
                     if cmd[:3] == ["gh", "api", "--paginate"]:
                         if "/issues?" in cmd[-1]:
                             return _proc(json.dumps([
-                                _issue(120, ["blocked"], "Blocked issue", "Blocked by: #404\n"),
+                                _issue(120, ["blocked"], "Blocked issue", f"Blocked by: #{_num}\n"),
                             ]))
                         return _proc("[]")
-                    if cmd[:2] == ["gh", "api"] and cmd[-1] == "repos/acme/alpha/issues/404":
+                    if cmd[:2] == ["gh", "api"] and cmd[-1] == f"repos/acme/alpha/issues/{_num}":
                         return _proc(stdout=_out, stderr=_err, returncode=1)
                     raise AssertionError(f"unexpected cmd: {cmd}")
 
