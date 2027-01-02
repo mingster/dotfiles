@@ -2529,22 +2529,30 @@ p3600_run --tier fast --state "$p3600_fh_state"
 [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3600 post-clear run 4 exited $rc"; }
 [ ! -s "$p3600_log" ] || { cat "$p3600_log" >&2; fail "3600 post-clear run 4 still probed after recovery"; }
 
-# Case 2: first probe cut off with invalid JSON from remote host also marks A, probes B, and clears on recovery.
-p3600_reset_stale
-rm -f "$p3600_fh_state"
-: > "$p3600_log"
-: > "$p3600_seed_b"
-printf '{"host":"agyprobe_a","probed":[],"skipped":"invalid JSON from agyprobe_a","restored":true}\n' > "$tmp/p3600-reply-agyprobe_a.out"
-echo 0 > "$tmp/p3600-rc-agyprobe_a"
-p3600_run --tier fast --state "$p3600_fh_state"
-[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3600 invalid-json run 1 exited $rc"; }
-grep -Fq -- "--host agyprobe_b" "$p3600_log" || fail "3600 invalid-json run 1 skipped host B"
-p3567_has_agy_probe agyprobe_a || fail "3600 invalid-json run 1 missing P2 agy_probe on host A"
-: > "$p3600_log"
-printf '{"host":"agyprobe_a","probed":[],"skipped":"all accounts fresh","restored":true}\n' > "$tmp/p3600-reply-agyprobe_a.out"
-p3600_run --tier fast --state "$p3600_fh_state"
-grep -Fq -- "--host agyprobe_a" "$p3600_log" || fail "3600 invalid-json run 2 did not re-probe host A"
-if p3567_has_agy_probe agyprobe_a; then fail "3600 invalid-json run 2 kept agy_probe after restored=true"; fi
+# Case 2: first probe cut off with invalid JSON or non-zero unreadable reply also marks A, probes B, and clears on recovery.
+for p3600_bad in "json" "rc1"; do
+  p3600_reset_stale
+  rm -f "$p3600_fh_state"
+  : > "$p3600_log"
+  : > "$p3600_seed_b"
+  if [ "$p3600_bad" = "json" ]; then
+    printf '{"host":"agyprobe_a","probed":[],"skipped":"invalid JSON from agyprobe_a","restored":true}\n' > "$tmp/p3600-reply-agyprobe_a.out"
+    echo 0 > "$tmp/p3600-rc-agyprobe_a"
+  else
+    printf 'not json\n' > "$tmp/p3600-reply-agyprobe_a.out"
+    echo 1 > "$tmp/p3600-rc-agyprobe_a"
+  fi
+  p3600_run --tier fast --state "$p3600_fh_state"
+  [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3600 $p3600_bad run 1 exited $rc"; }
+  grep -Fq -- "--host agyprobe_b" "$p3600_log" || fail "3600 $p3600_bad run 1 skipped host B"
+  p3567_has_agy_probe agyprobe_a || fail "3600 $p3600_bad run 1 missing P2 agy_probe on host A"
+  : > "$p3600_log"
+  printf '{"host":"agyprobe_a","probed":[],"skipped":"all accounts fresh","restored":true}\n' > "$tmp/p3600-reply-agyprobe_a.out"
+  echo 0 > "$tmp/p3600-rc-agyprobe_a"
+  p3600_run --tier fast --state "$p3600_fh_state"
+  grep -Fq -- "--host agyprobe_a" "$p3600_log" || fail "3600 $p3600_bad run 2 did not re-probe host A"
+  if p3567_has_agy_probe agyprobe_a; then fail "3600 $p3600_bad run 2 kept agy_probe after restored=true"; fi
+done
 
 # Case 3 (negative path): pre-SSH skips ("ssh disabled" and "invalid host name") do not mark host A.
 for p3600_skip in "ssh disabled" "invalid host name: agyprobe_a"; do

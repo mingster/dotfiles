@@ -3658,9 +3658,13 @@ AGY_PROBE_UNRESTORED_DETAIL = (
     "the original Antigravity account was not restored after a quota probe; "
     "Antigravity starts are blocked until it is selected again"
 )
-AGY_PROBE_UNVERIFIED_SKIPS = (
-    "ssh failed", "ssh disabled", "invalid json", "invalid reply",
-    "invalid host name", "switch in progress",
+AGY_PROBE_UNVERIFIED_DETAIL = (
+    "the Antigravity quota probe was cut off before restore was verified; "
+    "the host will be rechecked on the next run"
+)
+AGY_PROBE_CUTOFF_SKIPS = ("ssh failed", "invalid json", "invalid reply")
+AGY_PROBE_UNVERIFIED_SKIPS = AGY_PROBE_CUTOFF_SKIPS + (
+    "ssh disabled", "invalid host name", "switch in progress",
 )
 
 
@@ -3685,7 +3689,8 @@ def probe_stale_secondary_agy_accounts(hosts, max_age_min=60):
     usage-gate.py probe-agy). Never leaks emails or fails fleet-health-check. The host running this
     check is the coordinator, where an account switch ends its session, so it is probed only with
     FLEET_HEALTH_PROBE_AGY_LOCAL=1. Also rechecks any host whose previous probe returned
-    restored=false even when every account reading is fresh, until that host answers restored=true."""
+    restored=false or was cut off before restore was verified, even when every account reading is
+    fresh, until that host answers restored=true."""
     if TIER not in ("fast", "deep") or ENV.get("FLEET_HEALTH_PROBE_AGY", "1") == "0":
         return set(), set(), False
     prior_unrestored = load_agy_probe_unrestored(STATE_PATH)
@@ -3773,9 +3778,7 @@ def probe_stale_secondary_agy_accounts(hosts, max_age_min=60):
             if not missing:
                 break
             reply, rc = run_probe(h)
-            if not isinstance(reply, dict):
-                continue
-            if reply.get("restored") is False:
+            if isinstance(reply, dict) and reply.get("restored") is False:
                 # Stop here: a shared account error would block the next host too.
                 mark_unrestored.add(h)
                 by_host[h]["checks"].append({
@@ -3783,6 +3786,18 @@ def probe_stale_secondary_agy_accounts(hosts, max_age_min=60):
                     "detail": AGY_PROBE_UNRESTORED_DETAIL,
                 })
                 break
+            skipped = str((reply or {}).get("skipped") or "").lower()
+            probe_cut_off = (
+                rc != 0
+                or (isinstance(reply, dict) and any(skipped.startswith(p) for p in AGY_PROBE_CUTOFF_SKIPS))
+            )
+            if probe_cut_off:
+                mark_unrestored.add(h)
+                by_host[h]["checks"].append({
+                    "name": "agy_probe", "level": "P2",
+                    "detail": AGY_PROBE_UNVERIFIED_DETAIL,
+                })
+                continue
             record_ok(reply, rc)
 
     state_changed = bool((mark_unrestored - prior_unrestored) or (clear_unrestored & prior_unrestored))
