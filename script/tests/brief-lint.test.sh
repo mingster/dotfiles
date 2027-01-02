@@ -2227,5 +2227,103 @@ run_3678_repo
 if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
 else bad "3678: Type: rework must pass unchanged (ec=$ec, out=$out, err=$err)"; fi
 
+# #3682: Mandatory UI-MOCKUP: PASS for new intent App UI build briefs (refusing UX reviewed: exempt bypass).
+intent_ui_msg='brief-lint: intent App UI brief requires UI-MOCKUP: PASS (UX reviewed: exempt cannot bypass a new intent mockup)'
+write_3682() { # <head_extra> <context_sec> <allowed> <ux_line> [oos]
+  printf 'Refs #3682\nType: build\nTests: web/src/app/__tests__/page.test.tsx\nSimulator: no\nMobile parity: paired #1\n%b%b\n%b## Acceptance\n- [ ] Renders cleanly at 390x844.\n\n## Out of scope\n%b\n\n## Allowed files\n%b\n\nGrill approved: fixture\n\n## Verify\n`bash script/checks-local.sh`\n' \
+    "$1" \
+    "$4" \
+    "$2" \
+    "${5:-Unrelated files.}" \
+    "$3" >"$tmp/i3682.md"
+}
+run_3682() { # [extra brief-lint args...]
+  set +e
+  out=$(bash "$lint" "$@" "$tmp/i3682.md" 2>"$tmp/i3682.err")
+  ec=$?
+  err=$(cat "$tmp/i3682.err")
+  set -e
+}
+
+# Positive rejection: docs/intent/ referenced in Refs, Context, Evidence, or Allowed files + App UI file without UI-MOCKUP: PASS.
+for ux_bad in \
+  '' \
+  'UX reviewed: exempt (1-line layout fix)' \
+  'UX reviewed: Yes (ux-uat 2027-01-02)' \
+  'UI-MOCKUP: PASS+TWEAKS' \
+  'UI-MOCKUP: REVISE' \
+  '- [ ] UI-MOCKUP: PASS' \
+  '```\nUI-MOCKUP: PASS\n```'; do
+  # 1) docs/intent/ in Refs/Evidence header
+  write_3682 'Cause: accepted-spec\nEvidence: docs/intent/2027-01-02-checkout/spec.md\n' '' '- web/src/app/checkout/page.tsx' "$ux_bad"
+  run_3682
+  if [ "$ec" -eq 1 ] && [ "$out" = "$intent_ui_msg" ]; then ok
+  else bad "3682: Evidence docs/intent/ + App UI with '$ux_bad' must fail (ec=$ec, out=$out)"; fi
+  run_3682 --issue-body --labels 'ready-for-agent,role:dev'
+  if [ "$ec" -eq 1 ] && [ "$out" = "$intent_ui_msg" ]; then ok
+  else bad "3682: --issue-body ready-for-agent,role:dev with '$ux_bad' must fail (ec=$ec, out=$out)"; fi
+done
+
+# docs/intent/ in Refs line, ## Context section, and ## Allowed files (including Web, iOS, Android UI files).
+write_3682 'Refs: docs/intent/2027-01-02-checkout/intent.md\n' '' '- web/src/components/CartCard.tsx' 'UX reviewed: exempt (minor card)'
+run_3682
+if [ "$ec" -eq 1 ] && [ "$out" = "$intent_ui_msg" ]; then ok
+else bad "3682: Refs docs/intent/ + Web component with UX reviewed: exempt must fail (ec=$ec, out=$out)"; fi
+
+write_3682 '' '## Context\nImplements `docs/intent/2027-01-02-checkout/spec.md`.\n\n' '- ios/App/CheckoutView.swift' 'UX reviewed: exempt (native view)'
+run_3682
+if [ "$ec" -eq 1 ] && [ "$out" = "$intent_ui_msg" ]; then ok
+else bad "3682: Context docs/intent/ + iOS View with UX reviewed: exempt must fail (ec=$ec, out=$out)"; fi
+
+write_3682 '' '' '- docs/intent/2027-01-02-checkout/spec.md\n- app/src/main/ui/CheckoutScreen.kt' 'UX reviewed: exempt (compose screen)'
+run_3682
+if [ "$ec" -eq 1 ] && printf '%s\n' "$out" | grep -Fxq "$intent_ui_msg"; then ok
+else bad "3682: Allowed files docs/intent/ + Android Screen with UX reviewed: exempt must fail (ec=$ec, out=$out)"; fi
+
+# Positive acceptance: intent App UI build briefs WITH UI-MOCKUP: PASS pass cleanly.
+for ux_ok in 'UI-MOCKUP: PASS' '- **UI-MOCKUP:** PASS' '- `UI-MOCKUP: PASS` (fileServer/sales/checkout.html)'; do
+  write_3682 'Cause: accepted-spec\nEvidence: docs/intent/2027-01-02-checkout/spec.md\n' '## Context\nSee docs/intent/2027-01-02-checkout/spec.md.\n\n' '- web/src/app/checkout/page.tsx' "$ux_ok"
+  run_3682
+  if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+  else bad "3682: intent App UI with '$ux_ok' must pass (ec=$ec, out=$out, err=$err)"; fi
+  run_3682 --issue-body --labels 'ready-for-agent,role:dev'
+  if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+  else bad "3682: --issue-body intent App UI with '$ux_ok' must pass (ec=$ec, out=$out, err=$err)"; fi
+done
+
+# Negative path 1: non-intent UI bugfix briefs with UX reviewed: exempt (<reason>) continue to pass cleanly.
+write_3682 'Cause: user-bug\nEvidence: repro in #100\n' '## Context\nFixes button alignment bug reported in #100.\n\n' '- web/src/app/checkout/page.tsx' 'UX reviewed: exempt (1-line layout bugfix)'
+run_3682
+if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+else bad "3682: non-intent UI bugfix with UX reviewed: exempt must pass (ec=$ec, out=$out, err=$err)"; fi
+run_3682 --issue-body --labels 'ready-for-agent,role:dev'
+if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+else bad "3682: --issue-body non-intent UI bugfix with UX reviewed: exempt must pass (ec=$ec, out=$out, err=$err)"; fi
+
+# Negative path 2: docs/intent/ mentioned ONLY under Out of scope (or code fence) does NOT trigger the intent gate.
+write_3682 'Cause: user-bug\nEvidence: repro in #100\n' '' '- web/src/app/checkout/page.tsx' 'UX reviewed: exempt (1-line bugfix)' '- Do not modify docs/intent/2026-12-01-old/spec.md.'
+run_3682
+if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+else bad "3682: docs/intent/ only under Out of scope must not trigger intent gate (ec=$ec, out=$out, err=$err)"; fi
+
+write_3682 'Cause: user-bug\nEvidence: repro in #100\n' '## Context\n```text\ndocs/intent/2026-12-01-example/spec.md\n```\n\n' '- web/src/app/checkout/page.tsx' 'UX reviewed: exempt (1-line bugfix)'
+run_3682
+if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+else bad "3682: docs/intent/ only inside code fence must not trigger intent gate (ec=$ec, out=$out, err=$err)"; fi
+
+# Negative path 3: non-UI docs/intent/ backend briefs without App UI files pass cleanly without UI-MOCKUP: PASS.
+for backend_f in 'web/src/actions/checkout/create.ts' 'web/src/app/api/orders/route.ts' 'web/src/lib/pricing.ts' 'ios/App/CheckoutService.swift' 'app/src/main/CheckoutRepo.kt'; do
+  write_3682 'Cause: accepted-spec\nEvidence: docs/intent/2027-01-02-checkout/spec.md\n' '## Context\nBackend work for docs/intent/2027-01-02-checkout/spec.md.\n\n' "- $backend_f" ''
+  run_3682
+  if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+  else bad "3682: non-UI intent backend brief ($backend_f) must pass without UI-MOCKUP: PASS (ec=$ec, out=$out, err=$err)"; fi
+done
+
+# Negative path 4: needs-triage issue body with docs/intent/ + App UI is not prematurely blocked before ux-uat review.
+write_3682 'Cause: accepted-spec\nEvidence: docs/intent/2027-01-02-checkout/spec.md\n' '' '- web/src/app/checkout/page.tsx' ''
+run_3682 --issue-body --labels 'needs-triage,role:dev'
+if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+else bad "3682: needs-triage intent UI issue body must not fail prematurely (ec=$ec, out=$out, err=$err)"; fi
+
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
