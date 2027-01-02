@@ -9,7 +9,7 @@ root=$(cd "$here/../.." && pwd)
 # shellcheck source=lib/asdf-pin.sh
 . "$here/lib/asdf-pin.sh" # before the unset below: the heal must not see the real ASDF_DATA_DIR
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'chmod -R u+rwx "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 fail() { echo "FAIL: $*" >&2; [ ! -f "$tmp/out" ] || cat "$tmp/out" >&2; exit 1; }
 
 unset USAGE_GATE_STATE AGENT_STATE_DIR ASDF_DATA_DIR FLEET_ORCA_SUPPORT_DIR FLEET_ORCA_WAIT_SECS XDG_RUNTIME_DIR \
@@ -80,22 +80,87 @@ print(json.dumps({"ok": True, "result": {
 PY
 }
 last_good="$HOME/.claude/state/usage-gate/claude-accounts.last-good.json"
-claude() { : > "$last_good"; run --org ORG --claude-reason "$1" claude; }
+now_s=$(date +%s)
+fut_s=$((now_s + 3600))
+past_s=$((now_s - 3600))
+iso_s=$((now_s + 7200))
+iso_str=$(python3 -c 'import datetime, sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$iso_s")
+obs_s=$((now_s - 60))
+seed_last_good() {
+  printf '{"system":{"pct":99.0,"resets_at":%s,"observed_at":%s},"m1":{"pct":100.0,"resets_at":%s,"observed_at":%s},"m2":{"pct":20.0,"observed_at":%s},"m3":{"pct":85.0,"resets_at":"%s","observed_at":%s},"m4":{"resets_at":%s}}\n' \
+    "$fut_s" "$obs_s" "$past_s" "$((past_s - 60))" "$obs_s" "$iso_str" "$obs_s" "$((fut_s + 3600))" > "$last_good"
+}
+claude() { seed_last_good; run --org ORG --claude-reason "$1" claude; }
 
 reset; accounts m1 ORG null other 10 ORG 20; claude mismatch
 got claude healed "own sign in"; logged "orca account select --agent claude --account system"
-[ ! -e "$last_good" ] || fail "the old usage reading stayed"
-reset; accounts m1 other null other 10 ORG 20; claude mismatch
+[ -f "$last_good" ] || fail "heal deleted the saved reset times"
+python3 - "$last_good" "$root/script/usage-gate.py" "$fut_s" "$past_s" "$iso_s" <<'PY' || fail "healed last-good lost reset times or kept percentages"
+import importlib.util, json, os, sys
+path, gate_path = sys.argv[1], sys.argv[2]
+fut_s, past_s, iso_s = float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
+with open(path, encoding="utf-8") as f:
+    saved = json.load(f)
+want = {
+    "system": {"resets_at": fut_s},
+    "m1": {"resets_at": past_s},
+    "m3": {"resets_at": iso_s},
+    "m4": {"resets_at": fut_s + 3600.0},
+}
+assert saved == want, f"got {saved!r}, want {want!r}"
+spec = importlib.util.spec_from_file_location("usage_gate_check", gate_path)
+ug = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ug)
+ug.STATE = os.path.dirname(path)
+carried = ug.carry_account_readings({k: None for k in ("system", "m1", "m2", "m3", "m4")})
+assert carried == {}, f"old percentage readings were carried: {carried!r}"
+with open(path, encoding="utf-8") as f:
+    after = json.load(f)
+assert after == want, f"carry_account_readings altered reset times: {after!r}"
+PY
+reset; accounts m1 other null other 10 ORG 20; rm -f "$last_good"; run --org ORG --claude-reason mismatch claude
 got claude healed "a managed account"; logged "orca account select --agent claude --account m2"
+[ ! -e "$last_good" ] || fail "heal created a last-good file when none existed"
 reset; accounts null ORG 99 ORG 60 ORG 30; claude exhausted # the least used one
 logged "orca account select --agent claude --account m2"
 reset; accounts null ORG 99 ORG 99 other 5; claude exhausted
 got claude failed "weekly limit"; not_logged "account select"
-[ -e "$last_good" ] || fail "a failed heal removed the usage reading"
+grep -Fq '"pct":99.0' "$last_good" || fail "a failed heal altered the usage reading"
 reset; accounts null other 5 other 10 other 20; claude no-reading
 got claude failed "a person must sign in"; not_logged "account select"
 reset; accounts m1 ORG null other 10 other 20; echo 1 > "$HOME/select.rc"; claude mismatch
-got claude failed "account select failed"; [ -e "$last_good" ] || fail "a failed select removed the usage reading"
+got claude failed "account select failed"
+grep -Fq '"pct":99.0' "$last_good" || fail "a failed select altered the usage reading"
+reset; accounts m1 ORG null other 10 ORG 20; printf '{broken' > "$last_good"
+run --org ORG --claude-reason mismatch claude
+got claude failed "could not be"
+[ "$(cat "$last_good")" = '{broken' ] || fail "corrupt last-good was overwritten"
+reset; accounts m1 ORG null other 10 ORG 20; mkdir -p "$last_good"
+run --org ORG --claude-reason mismatch claude
+got claude failed "could not be"
+[ -d "$last_good" ] || fail "directory at last-good path was removed"
+if [ "$(id -u)" != 0 ]; then
+  reset; accounts m1 ORG null other 10 ORG 20; seed_last_good; chmod 000 "$last_good"
+  run --org ORG --claude-reason mismatch claude
+  chmod 644 "$last_good"
+  got claude failed "could not be"
+  grep -Fq '"pct":99.0' "$last_good" || fail "unreadable last-good was altered"
+  reset; accounts m1 ORG null other 10 ORG 20; seed_last_good; chmod 444 "$last_good"
+  run --org ORG --claude-reason mismatch claude
+  chmod 644 "$last_good"
+  got claude failed "could not be"
+  grep -Fq '"pct":99.0' "$last_good" || fail "read-only last-good was altered"
+  reset; accounts m1 ORG null other 10 ORG 20; seed_last_good; chmod 555 "$(dirname "$last_good")"
+  run --org ORG --claude-reason mismatch claude
+  chmod 755 "$(dirname "$last_good")"
+  got claude failed "could not be"
+  grep -Fq '"pct":99.0' "$last_good" || fail "last-good in read-only dir was altered"
+  reset; accounts m1 ORG null other 10 ORG 20; seed_last_good; chmod 000 "$(dirname "$last_good")"
+  run --org ORG --claude-reason mismatch claude
+  chmod 755 "$(dirname "$last_good")"
+  got claude failed "could not be"
+  grep -Fq '"pct":99.0' "$last_good" || fail "last-good in unsearchable dir was altered"
+fi
 reset; echo "not json" > "$HOME/accounts"; claude mismatch; got claude failed "could not be read"
 run claude; got claude failed "organization could not be read"
 accounts m2 other null other 10 ORG 20
