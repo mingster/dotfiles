@@ -384,6 +384,37 @@ esac
     expect('an entry that fails validation is replaced, not used',code==0 and count()==7 and (three/'bun.lock').read_text()=='three' and entries()==sorted([one.name,three.name]),(count(),entries(),out))
     lockfile('four',install+'echo changed > web/bun.lock'); code,out=check()
     expect('a run that rewrites bun.lock saves nothing',code==0 and entries()==sorted([one.name,three.name]),entries())
+    # #3583: nm_cache_restore must not recreate a just-pruned cache entry as an empty file,
+    # while an existing entry still has its mtime bumped on hit.
+    real_touch=shutil.which('touch')
+    (binpath/'touch').write_text(
+        '#!/bin/sh\n'
+        'if [ -n "${HEAD_CHECKS_TEST_DROP_BEFORE_TOUCH:-}" ]; then\n'
+        '  for a in "$@"; do\n'
+        '    [ "${a%/}" = "$HEAD_CHECKS_TEST_DROP_BEFORE_TOUCH" ] && rm -rf "$HEAD_CHECKS_TEST_DROP_BEFORE_TOUCH"\n'
+        '  done\n'
+        'fi\n'
+        f'exec "{real_touch}" "$@"\n'
+    )
+    (binpath/'touch').chmod(0o755)
+    old_mtime=time.time()-3600
+    os.utime(one,(old_mtime,old_mtime))
+    lockfile('one')
+    code,out=check()
+    expect('an existing cache folder is marked as recently used on hit',
+           code==0 and one.is_dir() and one.stat().st_mtime>old_mtime and 'node_modules cache: hit '+one.name in out,
+           (code,one.is_dir(),one.stat().st_mtime if one.exists() else None,old_mtime,out))
+    lockfile('one',install+'exit 5','pruned before touch')
+    code,out=check({'HEAD_CHECKS_TEST_DROP_BEFORE_TOUCH':str(one)})
+    expect('a cache folder gone before touch leaves no file in its place',
+           code==1 and not one.exists() and not one.is_symlink() and 'node_modules cache: hit '+one.name in out,
+           (code,one.exists(),one.is_file(),out))
+    lockfile('one',install+': resave','resave')
+    code,out=check()
+    expect('a cache entry removed before touch can be saved again cleanly',
+           code==0 and one.is_dir() and 'could not save' not in out,
+           (code,one.is_dir(),out))
+    (binpath/'touch').unlink()
     shutil.rmtree(cache); cache.symlink_to(outside); lockfile('one'); code,out=check()
     expect('a symlinked cache directory is never written',code==0 and sorted(p.name for p in outside.iterdir())==['keep'],out)
     cache.unlink(); (binpath/'cp').unlink()
