@@ -1258,5 +1258,193 @@ class ActiveAntigravityAccountKeyTest(unittest.TestCase):
             self.assertIsNone(ug._active_antigravity_account_key(NOW))
 
 
+class SavedAntigravityBlockLookupTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = os.path.join(self.tmp.name, "state")
+        os.makedirs(self.state, exist_ok=True)
+        self.banner_path = os.path.join(self.tmp.name, "antigravity-banner.json")
+        self.missing_telemetry = os.path.join(self.tmp.name, "missing-host-telemetry.json")
+        self.rt_pauses = os.path.join(self.tmp.name, "runtime-pauses.json")
+        self.fleet_pauses = os.path.join(self.tmp.name, "fleet-pauses.json")
+
+    def _patch_ctx(self, receipt, banner_path=None):
+        bpath = banner_path or self.banner_path
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.dict(os.environ, {
+            "HOST_TELEMETRY_FILE": self.missing_telemetry,
+            "USAGE_GATE_BANNER_FILE": bpath,
+            "USAGE_GATE_RUNTIME_PAUSES": self.rt_pauses,
+            "USAGE_GATE_FLEET_PAUSES": self.fleet_pauses,
+        }, clear=False))
+        stack.enter_context(mock.patch.object(ug, "STATE", self.state))
+        stack.enter_context(mock.patch.object(ug, "CONFIG", CONFIG_PATH))
+        stack.enter_context(mock.patch.object(ug, "BANNER_FILE", bpath))
+        stack.enter_context(mock.patch.object(ug, "HOST_TELEMETRY_FILE", self.missing_telemetry))
+        stack.enter_context(mock.patch.object(ug, "_orca_list", return_value=receipt))
+        stack.enter_context(mock.patch.object(ug, "live_workers", return_value=[]))
+        return stack
+
+    def test_block_saved_for_active_email_only_account_is_found_by_orca_and_fleet_and_run(self):
+        for label, acct_sub in (("none_subject", None), ("whitespace_subject", "   ")):
+            with self.subTest(case=label):
+                banner_path = os.path.join(self.tmp.name, f"banners-{label}.json")
+                receipt = {
+                    "antigravity": {
+                        "activeAccountId": "acct-a",
+                        "accounts": [
+                            {"id": "acct-a", "email": "a@x.test", "subject": acct_sub},
+                            {"id": "acct-b", "email": "b@x.test", "subject": "sub-b"},
+                        ],
+                        "currentAccount": {"email": "A@X.TEST", "subject": "sub-a"},
+                    },
+                    "rateLimits": {
+                        "antigravity": {
+                            "status": "ok",
+                            "updatedAt": int(NOW * 1000),
+                            "buckets": [
+                                {
+                                    "group": "Gemini Pro",
+                                    "windowName": "weekly",
+                                    "usedPercent": 10.0,
+                                    "resetsAt": int(FUT * 1000),
+                                },
+                            ],
+                        },
+                    },
+                }
+                with self._patch_ctx(receipt, banner_path=banner_path):
+                    ug._block_pool("gemini-pro", FUT, NOW, path=banner_path)
+                    accts = ug.orca_antigravity_accounts(now=NOW)
+                    fleet = ug._collect_fleet_agy_accounts(
+                        NOW, state=self.state, include_orca=True, include_local_telemetry=False,
+                    )
+                    res = ug.run(
+                        "antigravity", None, 90.0, now=NOW, model="gemini-4-neon-high", allow_switch=False,
+                    )
+
+                acct_a = next(a for a in accts["accounts"] if a["id"] == "acct-a")
+                acct_b = next(a for a in accts["accounts"] if a["id"] == "acct-b")
+                self.assertEqual(acct_a["pools"]["gemini-pro"]["source"], "banner")
+                self.assertEqual(acct_a["pools"]["gemini-pro"]["pct"], 100.0)
+                self.assertEqual(acct_a["pools"]["gemini-pro"]["resets_at"], FUT)
+                self.assertEqual(accts["active"]["gemini-pro"]["source"], "banner")
+                self.assertNotIn("gemini-pro", acct_b["pools"])
+
+                fleet_a = next(a for a in fleet["accounts"] if a["id"] == "acct-a")
+                fleet_b = next(a for a in fleet["accounts"] if a["id"] == "acct-b")
+                self.assertEqual(fleet_a["pools"]["gemini-pro"]["source"], "banner")
+                self.assertNotIn("gemini-pro", fleet_b["pools"])
+                self.assertEqual(res["verdict"], "blocked")
+
+    def test_preexisting_subject_and_email_blocks_are_both_found_for_email_only_saved_account(self):
+        receipt = {
+            "antigravity": {
+                "activeAccountId": "acct-a",
+                "accounts": [
+                    {"id": "acct-a", "email": "a@x.test", "subject": None},
+                    {"id": "acct-b", "email": "b@x.test", "subject": "sub-b"},
+                ],
+                "currentAccount": {"email": "a@x.test", "subject": "sub-a"},
+            }
+        }
+        for label, stored_key in (("earlier_version_subject", "sub-a"), ("stored_email", "a@x.test")):
+            with self.subTest(stored_key=label):
+                banner_path = os.path.join(self.tmp.name, f"preexisting-{label}.json")
+                with open(banner_path, "w", encoding="utf-8") as f:
+                    json.dump({"accounts": {stored_key: {"gemini-pro": FUT}}}, f)
+                with self._patch_ctx(receipt, banner_path=banner_path):
+                    accts = ug.orca_antigravity_accounts(now=NOW)
+                    acct_a = next(a for a in accts["accounts"] if a["id"] == "acct-a")
+                    acct_b = next(a for a in accts["accounts"] if a["id"] == "acct-b")
+                    banners_a = ug.read_banners(NOW, path=banner_path, account_key=acct_a["aliases"])
+                self.assertEqual(banners_a, {"gemini-pro": FUT})
+                self.assertEqual(acct_a["pools"]["gemini-pro"]["source"], "banner")
+                self.assertEqual(accts["active"]["gemini-pro"]["source"], "banner")
+                self.assertNotIn("gemini-pro", acct_b["pools"])
+
+    def test_current_account_with_other_or_missing_email_does_not_apply_block_to_saved_account(self):
+        with open(self.banner_path, "w", encoding="utf-8") as f:
+            json.dump({"accounts": {"sub-b": {"gemini-pro": FUT}}}, f)
+        for label, current in (
+            ("other_email", {"email": "b@x.test", "subject": "sub-b"}),
+            ("missing_email", {"email": None, "subject": "sub-b"}),
+        ):
+            with self.subTest(case=label):
+                receipt = {
+                    "antigravity": {
+                        "activeAccountId": "acct-a",
+                        "accounts": [
+                            {"id": "acct-a", "email": "a@x.test", "subject": None},
+                            {"id": "acct-b", "email": "b@x.test", "subject": "sub-b"},
+                        ],
+                        "currentAccount": current,
+                    }
+                }
+                with self._patch_ctx(receipt):
+                    accts = ug.orca_antigravity_accounts(now=NOW)
+                    fleet = ug._collect_fleet_agy_accounts(
+                        NOW, state=self.state, include_orca=True, include_local_telemetry=False,
+                    )
+                acct_a = next(a for a in accts["accounts"] if a["id"] == "acct-a")
+                acct_b = next(a for a in accts["accounts"] if a["id"] == "acct-b")
+                self.assertNotIn("gemini-pro", acct_a["pools"])
+                self.assertIsNone(accts["active"])
+                self.assertEqual(acct_b["pools"]["gemini-pro"]["source"], "banner")
+
+                fleet_a = next(a for a in fleet["accounts"] if a["id"] == "acct-a")
+                self.assertNotIn("gemini-pro", fleet_a["pools"])
+
+    def test_saved_account_with_own_subject_keeps_own_subject_and_ignores_other_current_subject(self):
+        receipt = {
+            "antigravity": {
+                "activeAccountId": "acct-a",
+                "accounts": [
+                    {"id": "acct-a", "email": "a@x.test", "subject": "sub-a-own"},
+                    {"id": "acct-b", "email": "b@x.test", "subject": "sub-b"},
+                ],
+                "currentAccount": {"email": "a@x.test", "subject": "sub-other"},
+            }
+        }
+        other_banner = os.path.join(self.tmp.name, "banner-other.json")
+        with open(other_banner, "w", encoding="utf-8") as f:
+            json.dump({"accounts": {"sub-other": {"gemini-pro": FUT}}}, f)
+        with self._patch_ctx(receipt, banner_path=other_banner):
+            accts_other = ug.orca_antigravity_accounts(now=NOW)
+        acct_a_other = next(a for a in accts_other["accounts"] if a["id"] == "acct-a")
+        self.assertEqual(acct_a_other["subject"], "sub-a-own")
+        self.assertEqual(acct_a_other["account_key"], "sub-a-own")
+        self.assertNotIn("gemini-pro", acct_a_other["pools"])
+
+        own_banner = os.path.join(self.tmp.name, "banner-own.json")
+        with open(own_banner, "w", encoding="utf-8") as f:
+            json.dump({"accounts": {"sub-a-own": {"gemini-pro": FUT}}}, f)
+        with self._patch_ctx(receipt, banner_path=own_banner):
+            accts_own = ug.orca_antigravity_accounts(now=NOW)
+        acct_a_own = next(a for a in accts_own["accounts"] if a["id"] == "acct-a")
+        self.assertEqual(acct_a_own["pools"]["gemini-pro"]["source"], "banner")
+
+        # Email-only account must not steal a subject explicitly owned by another saved account.
+        collision_receipt = {
+            "antigravity": {
+                "activeAccountId": "acct-a",
+                "accounts": [
+                    {"id": "acct-a", "email": "a@x.test", "subject": None},
+                    {"id": "acct-b", "email": "b@x.test", "subject": "sub-b"},
+                ],
+                "currentAccount": {"email": "a@x.test", "subject": "sub-b"},
+            }
+        }
+        collision_banner = os.path.join(self.tmp.name, "banner-collision.json")
+        with open(collision_banner, "w", encoding="utf-8") as f:
+            json.dump({"accounts": {"sub-b": {"gemini-pro": FUT}}}, f)
+        with self._patch_ctx(collision_receipt, banner_path=collision_banner):
+            accts_col = ug.orca_antigravity_accounts(now=NOW)
+        acct_a_col = next(a for a in accts_col["accounts"] if a["id"] == "acct-a")
+        self.assertEqual(acct_a_col["account_key"], "a@x.test")
+        self.assertNotIn("gemini-pro", acct_a_col["pools"])
+
+
 if __name__ == "__main__":
     unittest.main()
