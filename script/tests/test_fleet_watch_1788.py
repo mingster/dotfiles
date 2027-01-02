@@ -33,7 +33,9 @@ CONFIG = {
 
 # A brief that passes brief-lint, so an unblocked issue reaches the start path.
 BRIEF = (
-    'Refs owner/app#1788\n\n'
+    'Refs owner/app#1788\n'
+    'Cause: owner-request\n'
+    'Evidence: owner approved fixture 2026-12-29\n\n'
     '## Acceptance\n'
     '- [ ] prove it\n\n'
     '## Out of scope\n'
@@ -46,7 +48,7 @@ BRIEF = (
 
 
 def blocked_body(*lines):
-    return '\n'.join(lines) + '\n\n' + BRIEF
+    return BRIEF + '\n' + '\n'.join(lines) + '\n'
 
 
 class Harness:

@@ -653,14 +653,21 @@ model_family() { # <agent> <model>
 same_pair_gate() { # <body> <verifier agent> <verifier model> <where> [same-family tag] [PR diff]
   builder_record "$1"
   [ -n "$builder_agent" ] || refuse "$4 has no 'Builder: agent=<agent> model=<model>' line, so the verifier cannot be compared with the builder"
-  [ "$(tr '[:upper:]' '[:lower:]' <<<"$2/$3")" != "$(tr '[:upper:]' '[:lower:]' <<<"$builder_agent/$builder_model")" ] \
-    || refuse "verifier $2/$3 is the same agent and model as the builder; verify with a different agent or model"
-  local verifier_family builder_family body_reason
-  verifier_family=$(model_family "$2" "$3")
-  builder_family=$(model_family "$builder_agent" "$builder_model")
-  if [ -n "$verifier_family" ] && [ "$verifier_family" != unknown ] && [ "$verifier_family" = "$builder_family" ] \
-      && [ "${5:-}" != same-family-different-model ]; then
-    refuse "verifier $2/$3 is the same model family as the builder; verify with a different family or add the line 'Tag: same-family-different-model' to the Verdict"
+  local val_out="" val_rc=0 val_mode="" val_reason="" body_reason
+  val_out=$(python3 "$ship_dir/usage-gate.py" validate-verifier \
+    --builder-agent "$builder_agent" --builder-model "$builder_model" \
+    --verifier-agent "$2" --verifier-model "$3" \
+    ${5:+--tag "$5"} 2>/dev/null) || val_rc=$?
+  read -r val_mode val_reason <<<"$val_out"
+  if [ "$val_rc" -ne 0 ]; then
+    case "$val_reason" in
+      same_agent_model)
+        refuse "verifier $2/$3 is the same agent and model as the builder; verify with a different agent or model" ;;
+      same_family_untagged)
+        refuse "verifier $2/$3 is the same model family as the builder; verify with a different family or add the line 'Tag: same-family-different-model' to the Verdict" ;;
+      *)
+        refuse "verifier $2/$3 rejected against builder $builder_agent/$builder_model (${val_reason:-validation_failed})" ;;
+    esac
   fi
   # #1882: a sixth argument (the PR's own diff) turns on the Readers: rule. --verdict-from checks a merged
   # source PR's body, which never saw this diff, so it passes none.
@@ -1490,11 +1497,55 @@ sys.exit(0 if high else 3)
 PY
 }
 
-record_fast_ship_audit() { # <pr> <head> <merge_sha> <reason>
+cold_review_meta_at_head() {
+  jq -r --arg h "$head" '
+    [.comments[]? | (.body // "" | split("\n")[0] | rtrimstr("\r")) as $line
+      | select($line | test("^Review: (PASS|FAIL) head=" + $h + "( main=[0-9a-f]{40})?($| )"))
+      | {r: ($line | capture("^Review: (?<r>PASS|FAIL)").r),
+         a: ([$line | capture("(^| )agent=(?<a>[^ ]+)") | .a][0] // "-"),
+         m: ([$line | capture("(^| )model=(?<m>[^ ]+)") | .m][0] // ""),
+         f: ((.includesCreatedEdit // false) or (.isMinimized // false))}
+      | select(.r == "FAIL" or .f == false)] | last // {r: "none", a: "-", m: ""}
+    | if .r == "PASS" and (.m != "" and .m != "none" and .m != "carried") then "\(.a) \(.m)" else "- -" end' <<<"$info"
+}
+
+audit_verifier_mode="cross-family"
+audit_verifier_model="unknown"
+set_audit_verifier() { # <body_for_builder> <v_agent> <v_model> [v_tag]
+  local body_src=$1 va=${2:-} vm=${3:-} vt=${4:-} vf="" bf=""
+  [ "$va" != - ] || va=""
+  [ "$vm" != - ] || vm=""
+  audit_verifier_model=${vm:-unknown}
+  if [ "$vt" = same-family-different-model ]; then
+    audit_verifier_mode="same-family"
+    return 0
+  fi
+  builder_record "$body_src"
+  if [ -n "$builder_agent" ] && [ -n "$builder_model" ] && [ -n "$vm" ]; then
+    vf=$(model_family "${va:-unknown}" "$vm" 2>/dev/null || echo unknown)
+    bf=$(model_family "$builder_agent" "$builder_model" 2>/dev/null || echo unknown)
+    if [ -n "$vf" ] && [ "$vf" != unknown ] && [ "$vf" = "$bf" ]; then
+      audit_verifier_mode="same-family"
+    else
+      audit_verifier_mode="cross-family"
+    fi
+  else
+    audit_verifier_mode="cross-family"
+  fi
+}
+
+record_ship_audit() { # <pr> <head> <merge_sha> <lane> <verifier_mode> <verifier_model> [fast_ship_reason]
   local log=${SHIP_AUDIT_LOG:-$HOME/.claude/state/ship-audit.log}
+  local kind="ship"
+  [ -z "${7:-}" ] || kind="fast-ship"
   mkdir -p "$(dirname "$log")" 2>/dev/null || return 0
-  printf 'fast-ship %s repo=%s pr=%s head=%s merge_sha=%s reason=%s\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$repo" "$1" "$2" "$3" "$4" >>"$log" 2>/dev/null || true
+  if [ -n "${7:-}" ]; then
+    printf '%s %s repo=%s pr=%s head=%s merge_sha=%s lane=%s verifier_mode=%s verifier_model=%s reason=%s\n' \
+      "$kind" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$repo" "$1" "$2" "$3" "$4" "${5:-cross-family}" "${6:-unknown}" "$7" >>"$log" 2>/dev/null || true
+  else
+    printf '%s %s repo=%s pr=%s head=%s merge_sha=%s lane=%s verifier_mode=%s verifier_model=%s\n' \
+      "$kind" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$repo" "$1" "$2" "$3" "$4" "${5:-cross-family}" "${6:-unknown}" >>"$log" 2>/dev/null || true
+  fi
 }
 
 # Issues the PR body closes, one "#n" or "owner/repo#n" per line. Empty when it closes none.
@@ -1705,6 +1756,7 @@ generated)
   [ -n "$src_pass_agent" ] || refuse "$verdict_from has no passing Verdict for its merged head $src_head$([ "$src_edited" -eq 0 ] || echo "; $src_edited edited or minimized PASS ignored, post a fresh Verdict")"
   [ "$src_fail" = false ] || refuse "$verdict_from has a FAIL Verdict for its merged head"
   same_pair_gate "$(jq -r .body <<<"$src")" "$src_pass_agent" "$src_pass_model" "$verdict_from" "$src_pass_tag"
+  set_audit_verifier "$(jq -r .body <<<"$src")" "$src_pass_agent" "$src_pass_model" "$src_pass_tag"
   echo "ship: generated team copies, Verdict from $verdict_from"
   ;;
 mechanical)
@@ -1727,6 +1779,8 @@ mechanical)
   review=$(cold_review_at_head) || refuse "cannot read Review comments on PR $pr"
   [ "$review" = PASS ] \
     || refuse "--mechanical needs a cold 'Review: PASS head=$head model=<name>' as the newest Review at that head (found: $review)"
+  read -r rev_a rev_m <<<"$(cold_review_meta_at_head)"
+  set_audit_verifier "$pr_body" "$rev_a" "$rev_m" ""
   echo "ship: mechanical lane, Verdict not required"
   ;;
 docs|small|low_risk_fast_ship)
@@ -1739,13 +1793,16 @@ docs|small|low_risk_fast_ship)
   [ "$verdict_head" = "$head" ] || verdict_status=""
   [ "$verdict_status" != FAIL ] || refuse "newest Verdict on PR $pr is FAIL at head ${head:0:12}"
   case "$review" in
-    PASS) ;;
+    PASS)
+      read -r rev_a rev_m <<<"$(cold_review_meta_at_head)"
+      set_audit_verifier "$pr_body" "$rev_a" "$rev_m" "" ;;
     FAIL) refuse "newest Review on PR $pr is FAIL at head ${head:0:12}" ;;
     *)
       case "$verdict_status" in
         PASS|PASS+NOTES)
           [ -n "$v_agent" ] || refuse "Verdict on PR $pr does not record the verifier agent and model; post it with post-verdict.sh --agent <agent> --model <model>"
-          same_pair_gate "$pr_body" "$v_agent" "$v_model" "PR $pr" "$v_tag" "$diff" ;;
+          same_pair_gate "$pr_body" "$v_agent" "$v_model" "PR $pr" "$v_tag" "$diff"
+          set_audit_verifier "$pr_body" "$v_agent" "$v_model" "$v_tag" ;;
         *) refuse "$([ "$lane" = small ] && echo "$lane_why" || echo docs only) PR $pr needs a cold 'Review: PASS head=$head model=<name>' comment or a Verdict: PASS at that head (no Verdict: PASS found there; Review: PASS model=none is not a cold review)" ;;
       esac ;;
   esac
@@ -1761,6 +1818,7 @@ verdict)
   esac
   [ -n "$v_agent" ] || refuse "Verdict on PR $pr does not record the verifier agent and model; post it with post-verdict.sh --agent <agent> --model <model>"
   same_pair_gate "$pr_body" "$v_agent" "$v_model" "PR $pr" "$v_tag" "$diff"
+  set_audit_verifier "$pr_body" "$v_agent" "$v_model" "$v_tag"
   [ "$verdict_status" != "PASS+NOTES" ] || check_pass_notes_addressed "$verdict_idx" "Verdict on PR $pr"
 
   # Verdict head equals current head, or git patch-id --stable of merge-base(origin/main, head)..head matches.
@@ -1859,7 +1917,7 @@ final=$(jq "
 merge_sha=$(jq -r '.mergeCommit.oid // empty' <<<"$final")
 [ -n "$merge_sha" ] || refuse "MERGED read-back for PR $pr has no merge commit"
 echo "shipped PR $pr as $merge_sha"
-[ -z "$fast_ship_reason" ] || record_fast_ship_audit "$pr" "$head" "$merge_sha" "$fast_ship_reason"
+record_ship_audit "$pr" "$head" "$merge_sha" "$lane" "$audit_verifier_mode" "$audit_verifier_model" "$fast_ship_reason"
 clear_in_progress_after_merge "$closing_refs"
 post_merge_schema_hook "$pr" "$merge_sha" "$head" "$files"
 if [ "$repo" = "${SHIP_FLEET_PULL_REPO:-mingster/dotfiles}" ]; then

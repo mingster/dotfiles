@@ -1,0 +1,1 @@
+- feat(verifier): add Option A risk-aware verifier routing (`--risk low|high`) and quality monitoring canary telemetry across `usage-gate.py`, `fleet-watch.py`, `pr-review.sh`, `ship.sh`, and `team-audit-metrics.ts` (#3671).

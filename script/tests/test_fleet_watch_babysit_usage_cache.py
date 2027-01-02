@@ -229,7 +229,7 @@ class BabysitUsageCacheTest(unittest.TestCase):
             })
 
         fw.begin_pass_counts()
-        blocked_res = fw.pick_role('qa-sdet', run=fake_run, avoid_family='gemini', avoid_model='gemini-4-neon-high')
+        blocked_res = fw.pick_role('qa-sdet', run=fake_run, avoid_family='gemini', avoid_model='gemini-4-neon-high', risk='low')
         self.assertIsNone(blocked_res.get('selected'))
         # Distinct avoid_family -> succeeds independently
         claude_builder_verifier = fw.pick_role('qa-sdet', run=fake_run, avoid_family='claude', avoid_model='opus')

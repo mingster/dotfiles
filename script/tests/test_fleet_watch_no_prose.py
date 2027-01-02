@@ -40,6 +40,8 @@ REPO = 'acme/dots'
 NOW = 1_700_000_000.0
 VALID_BODY = (
     'Grill approved: owner 2026-12-29\n'
+    'Cause: owner-request\n'
+    'Evidence: owner approved fixture 2026-12-29\n'
     '\n'
     '## Allowed files\n'
     '- src/feature.py\n'
@@ -483,7 +485,7 @@ class IssueLabelGateR13Tests(unittest.TestCase):
             self.assertNotIn('issue edit', log_file.read_text())
 
     def test_adding_ready_for_agent_fails_closed_on_brief_lint_failure(self):
-        bad_body = 'Short issue with no Acceptance, Out of scope, Allowed files, or Verify.'
+        bad_body = 'Cause: owner-request\nEvidence: owner approved fixture 2026-12-29\n\nShort issue with no Acceptance, Out of scope, Allowed files, or Verify.'
         view = {'body': bad_body, 'labels': [{'name': 'needs-triage'}, {'name': 'P1'}]}
         with tempfile.TemporaryDirectory() as tmp:
             env, log_file = self._setup_fake_gh(Path(tmp), view_json=json.dumps(view))
