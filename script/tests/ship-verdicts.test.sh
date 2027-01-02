@@ -428,6 +428,42 @@ else
   bad "a role=secops-finops Verdict does not waive an uncovered Review FAIL" "rc=$SHIP_RC out=$SHIP_OUT"
 fi
 
+# #3581: a Verdict with same-family-different-model at the end of its first line answers a Review FAIL,
+# while any other trailing word on the Verdict line is not accepted.
+mf_pr_add 1783 feat-review-fail-tagged-verdict "Body"
+h1783=$(jq -r .headRefOid "$MF_GH_DIR/pr-1783.json")
+mf_self_review 1783 "$h1783" claude/sonnet
+set_checks 1783 "$green_checks"
+gh pr comment 1783 --repo example/repo --body "Review: FAIL head=$h1783 model=gemini" >/dev/null
+gh pr comment 1783 --repo example/repo --body "Review: PASS head=$h1783 model=opus" >/dev/null
+gh pr comment 1783 --repo example/repo --body "Verdict: PASS head=$h1783 verifier=ctx_verifier author=ctx_author agent=claude model=opus same-family-different-model
+
+> Review: FAIL head=$h1783 model=gemini
+Does not hold: covered by the cart test." >/dev/null
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1783
+if [ "$SHIP_RC" -eq 0 ] && grep -q "gh pr merge 1783 --repo example/repo --squash --match-head-commit $h1783" "$MF_GH_LOG"; then
+  ok "a Verdict tagged same-family-different-model on its first line answers a Review FAIL"
+else
+  bad "a Verdict tagged same-family-different-model on its first line answers a Review FAIL" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+h1784=$(code_head 1784 feat-review-fail-extra-word-verdict)
+gh pr comment 1784 --repo example/repo --body "Review: FAIL head=$h1784 model=gemini" >/dev/null
+post_verdict 1784 PASS "$h1784"
+gh pr comment 1784 --repo example/repo --body "Verdict: PASS head=$h1784 verifier=ctx_verifier author=ctx_author agent=claude model=opus extra-word
+
+> Review: FAIL head=$h1784 model=gemini
+Does not hold: covered by the cart test." >/dev/null
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1784
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "Review: FAIL at head ${h1784:0:12}" <<<"$SHIP_OUT" \
+  && ! grep -q "pr merge" "$MF_GH_LOG"; then
+  ok "a Verdict with any other extra word at the end of its first line does not answer a Review FAIL"
+else
+  bad "a Verdict with any other extra word at the end of its first line does not answer a Review FAIL" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
 # #2142: a PR that needs secops merges only with a role=secops-finops Verdict at its head.
 so_n=2100
 so_case() { # <body> [path]: opens a PR, ready except for Verdicts; sets so_pr, so_head
@@ -967,6 +1003,53 @@ Checked locally:
 run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: before Checked locally: label adds no false positive (counts 1)" refused 'PASS+NOTES has 1 note(s), only 0 addressed'
 gh pr comment "$so_pr" --repo example/repo --body "verified safe: retry limit bounded to 3" >/dev/null
 run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: before Checked locally: label merges after 1 answer" merged
+
+# #3581: a bare Note: followed by a fenced code block (with or without a blank line) counts as a note alongside another note.
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Note: first
+
+Note:
+\`\`\`sh
+echo check-exit-code
+\`\`\`" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "Note: first + bare Note: with code block (no blank line) counts 2 notes" refused 'PASS+NOTES has 2 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: first note checked" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "Note: first + bare Note: with code block refuses while second note has no answer" refused 'PASS+NOTES has 2 note(s), only 1 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: code note checked" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "Note: first + bare Note: with code block merges after both answers" merged
+
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Note: first
+
+Note:
+
+\`\`\`sh
+echo check-exit-code
+\`\`\`" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "Note: first + bare Note: + blank line + code block counts 2 notes" refused 'PASS+NOTES has 2 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: first note checked" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "Note: first + bare Note: + blank line + code block refuses while second note has no answer" refused 'PASS+NOTES has 2 note(s), only 1 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: code note checked" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "Note: first + bare Note: + blank line + code block merges after both answers" merged
+
+so_case "Body"
+gh pr comment "$so_pr" --repo example/repo --body "Verdict: PASS+NOTES head=$so_head verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+Note: first
+
+Note:
+
+## Evidence
+\`\`\`sh
+echo local-run
+\`\`\`" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: before ## Evidence heading and code block adds no false positive (counts 1)" refused 'PASS+NOTES has 1 note(s), only 0 addressed'
+gh pr comment "$so_pr" --repo example/repo --body "verified safe: first note checked" >/dev/null
+run_ship --repo example/repo --pr "$so_pr"; so_expect "bare Note: before ## Evidence heading and code block merges after 1 answer" merged
 
 # #3331: low_risk_fast_ship lane accepts copy-only and docs-only PRs with Checks: PASS + cross-family Review: PASS,
 # logs the fast-ship reason to SHIP_AUDIT_LOG, and fails closed on high-risk paths, same-family reviews, or missing Checks: PASS.
