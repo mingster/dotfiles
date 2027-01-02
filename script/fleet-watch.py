@@ -30,6 +30,7 @@ import functools
 import hashlib
 import http.client
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -12779,8 +12780,7 @@ def refill_nothing_left_notices(
                     continue
             except (TypeError, ValueError):
                 pass
-        has_open = isinstance(open_rows_by_repo, dict) and repo in open_rows_by_repo
-        rows = open_rows_by_repo.get(repo) if has_open else []
+        rows = open_rows_by_repo.get(repo) if isinstance(open_rows_by_repo, dict) else None
         if isinstance(rows, list):
             owner_rows = sorted(
                 (
@@ -16947,7 +16947,7 @@ def _usage_gate_argv():
 
 def _pick_role_cache_key(
     role, avoid_family=None, tier=None, avoid_provider=None, sensitive=False,
-    host=None, skip_model=None, run=None,
+    host=None, skip_model=None, run=None, avoid_model=None,
 ):
     """Normalized per-pass cache key for pick_role (#3365).
 
@@ -16963,6 +16963,7 @@ def _pick_role_cache_key(
         run_key,
         str(role or ''),
         str(avoid_family or ''),
+        str(avoid_model or ''),
         str(tier or ''),
         str(avoid_provider or ''),
         bool(sensitive),
@@ -16971,12 +16972,32 @@ def _pick_role_cache_key(
     )
 
 
-def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_provider=None, sensitive=False, no_ui=False, host=None, skip_model=None):
+def _call_pick_compat(pick_fn, role, kwargs):
+    """Call pick_fn(role, **kwargs), dropping optional kwargs older test stubs omit (never dropping host)."""
+    if not kwargs:
+        return pick_fn(role)
+    try:
+        params = inspect.signature(pick_fn).parameters
+    except (TypeError, ValueError):
+        return pick_fn(role, **kwargs)
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return pick_fn(role, **kwargs)
+    accepted = {
+        name for name, p in params.items()
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    if 'host' in kwargs and 'host' not in accepted:
+        raise TypeError("pick_fn does not accept 'host'")
+    filtered = {k: v for k, v in kwargs.items() if k in accepted}
+    return pick_fn(role, **filtered) if filtered else pick_fn(role)
+
+
+def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_provider=None, sensitive=False, no_ui=False, host=None, skip_model=None, avoid_model=None):
     cache = _PASS.pick_cache if _PASS is not None else None
     cache_key = None
     if cache is not None:
         cache_key = _pick_role_cache_key(
-            role, avoid_family=avoid_family, tier=tier, avoid_provider=avoid_provider,
+            role, avoid_family=avoid_family, avoid_model=avoid_model, tier=tier, avoid_provider=avoid_provider,
             sensitive=sensitive, host=host, skip_model=skip_model, run=run,
         )
         if cache_key in cache:
@@ -16984,6 +17005,8 @@ def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_prov
     command = _usage_gate_argv() + ['pick', '--role', role, '--json', '--auto']
     if avoid_family:
         command += ['--avoid-family', avoid_family]
+    if avoid_model:
+        command += ['--avoid-model', avoid_model]
     if avoid_provider:
         command += ['--avoid-provider', avoid_provider]
     if tier:
@@ -17197,20 +17220,23 @@ def find_remote_agy_verifier(
         agy_usable = _sibling('agy_signin_for_watch', 'agy-signin.py').usable
     except Exception:
         agy_usable = lambda _agent, _host, _cfg=None: True  # noqa: E731
+    avoid_model = avoid[1] if avoid and len(avoid) >= 2 and avoid[1] else None
     options = []
     aborted = False
     for idx, rhost in enumerate(remotes):
         if probe_budget_exceeded is not None and probe_budget_exceeded():
             aborted = True
             break
+        call_kw = {
+            'avoid_family': avoid_family,
+            'avoid_provider': avoid_provider,
+            'no_ui': no_ui,
+            'host': rhost,
+        }
+        if avoid_model:
+            call_kw['avoid_model'] = avoid_model
         try:
-            remote_picked = pick_fn(
-                role,
-                avoid_family=avoid_family,
-                avoid_provider=avoid_provider,
-                no_ui=no_ui,
-                host=rhost,
-            )
+            remote_picked = _call_pick_compat(pick_fn, role, call_kw)
         except TypeError:
             return None
         chosen = choose_pick(remote_picked, avoid=avoid, avoid_providers=avoid_providers)
@@ -17263,6 +17289,13 @@ def _builder_claude_model(model, avoid):
     return _sibling('usage_gate_family', 'usage-gate.py').same_claude_model(model, avoid[1])
 
 
+def _builder_gemini_model(model, avoid):
+    """True when model is the builder's Gemini model by name, from usage-gate.py's matcher."""
+    if not avoid:
+        return False
+    return _sibling('usage_gate_family', 'usage-gate.py').same_gemini_model(model, avoid[1])
+
+
 def _same_agent_model(agent, model, avoid):
     """True for the builder pair, or for the same model family from the shared map."""
     if not avoid:
@@ -17302,7 +17335,9 @@ def choose_pick(data, avoid=None, avoid_providers=()):
             continue
         if agent.lower() == 'claude' and candidate.get('verdict') == 'allowed':
             claude_allowed = True
-        if _exact_pair(agent, model, avoid) or (agent.lower() == 'claude' and _builder_claude_model(model, avoid)):
+        if (_exact_pair(agent, model, avoid)
+                or (agent.lower() == 'claude' and _builder_claude_model(model, avoid))
+                or (_avoid_family((agent, model)) == 'gemini' and _builder_gemini_model(model, avoid))):
             continue
         if candidate.get('same_family_fallback'):
             if fallback is None:
@@ -19782,11 +19817,12 @@ def babysit_pass(
             return True
         builder = builder_pair(pr_row, workers)
         avoid_fam = _avoid_family(builder) if builder else None
-        if not _pick_is_cached('reviewer', avoid_fam) and probe_budget_exceeded():
+        avoid_mod = builder[1] if builder and len(builder) >= 2 and builder[1] else None
+        if not _pick_is_cached('reviewer', avoid_fam, avoid_model=avoid_mod) and probe_budget_exceeded():
             lines.append(_babysit_line(repo_name, number, head, 'skip', 'review-retry-probe-budget'))
             log_bits.append('review_retry_probe_budget=%s' % number)
             return True
-        picked = cached_pick('reviewer', avoid_fam)
+        picked = cached_pick('reviewer', avoid_fam, avoid_model=avoid_mod)
         chosen = choose_pick(picked, avoid=builder)
         if not chosen:
             lines.append(_babysit_line(repo_name, number, head, 'skip', 'review-no-reviewer'))
@@ -19859,24 +19895,26 @@ def babysit_pass(
             return True
         return False
 
-    def _pick_is_cached(role, avoid_family=None, avoid_provider=None, host=None):
-        key = (role, avoid_family or '', avoid_provider or '', host or '')
+    def _pick_is_cached(role, avoid_family=None, avoid_provider=None, host=None, avoid_model=None):
+        key = (role, avoid_family or '', avoid_model or '', avoid_provider or '', host or '')
         if key in picks:
             return True
         if pick is pick_role and _PASS is not None:
             rkey = _pick_role_cache_key(
-                role, avoid_family=avoid_family, avoid_provider=avoid_provider, host=host,
+                role, avoid_family=avoid_family, avoid_model=avoid_model, avoid_provider=avoid_provider, host=host,
             )
             return rkey in _PASS.pick_cache
         return False
 
-    def cached_pick(role, avoid_family=None, avoid_provider=None, no_ui=False, host=None):
+    def cached_pick(role, avoid_family=None, avoid_provider=None, no_ui=False, host=None, avoid_model=None):
         # no_ui is normalized out because usage-gate.py pick ignores --no-ui since #3055 (#3365).
-        key = (role, avoid_family or '', avoid_provider or '', host or '')
+        key = (role, avoid_family or '', avoid_model or '', avoid_provider or '', host or '')
         if key not in picks:
             kwargs = {}
             if avoid_family:
                 kwargs['avoid_family'] = avoid_family
+            if avoid_model:
+                kwargs['avoid_model'] = avoid_model
             if avoid_provider:
                 kwargs['avoid_provider'] = avoid_provider
             if no_ui:
@@ -19886,23 +19924,12 @@ def babysit_pass(
             was_pass_cached = (
                 pick is pick_role and _PASS is not None
                 and _pick_role_cache_key(
-                    role, avoid_family=avoid_family, avoid_provider=avoid_provider, host=host,
+                    role, avoid_family=avoid_family, avoid_model=avoid_model, avoid_provider=avoid_provider, host=host,
                 ) in _PASS.pick_cache
             )
             t0 = time.time()
             try:
-                picks[key] = pick(role, **kwargs) if kwargs else pick(role)
-            except TypeError:
-                if 'host' in kwargs:
-                    raise
-                if 'no_ui' in kwargs:
-                    kwargs.pop('no_ui')
-                    try:
-                        picks[key] = pick(role, **kwargs) if kwargs else pick(role)
-                    except TypeError:
-                        picks[key] = pick(role)
-                else:
-                    picks[key] = pick(role)
+                picks[key] = _call_pick_compat(pick, role, kwargs)
             finally:
                 if not was_pass_cached:
                     dt = time.time() - t0
@@ -20660,6 +20687,7 @@ def babysit_pass(
                                 % (repo, number, head[:8], builder[0], builder[1]))
         avoid = builder if kind == 'verifier' else None
         avoid_fam = _avoid_family(avoid) if avoid else None
+        avoid_mod = avoid[1] if avoid and len(avoid) >= 2 and avoid[1] else None
         if kind == 'verifier' and not avoid_fam:
             lines.append(_babysit_line(repo, number, head, 'skip', 'unknown-builder-family'))
             log_bits.append('unknown_builder=%s' % number)
@@ -20678,14 +20706,14 @@ def babysit_pass(
         avoid_prov = 'grok' if 'grok' in avoid_providers else None
         no_ui = kind == 'verifier' and not pr_needs_browser(repo, pr_row)
         remote_host = None
-        if not _pick_is_cached(role, avoid_fam, avoid_prov) and probe_budget_exceeded():
+        if not _pick_is_cached(role, avoid_fam, avoid_prov, avoid_model=avoid_mod) and probe_budget_exceeded():
             lines.append(_babysit_line(repo, number, head, 'skip', 'probe-budget'))
             log_bits.append('babysit_probe_budget=%s' % number)
             continue
-        picked = cached_pick(role, avoid_fam, avoid_prov, no_ui=no_ui)
+        picked = cached_pick(role, avoid_fam, avoid_prov, no_ui=no_ui, avoid_model=avoid_mod)
         chosen = choose_pick(picked, avoid=avoid, avoid_providers=avoid_providers)
         local_only = False
-        local_agy = kind == 'verifier' and bool(chosen) and chosen[0] == 'antigravity' and not chosen[2]
+        local_agy = kind == 'verifier' and bool(chosen) and chosen[0] == 'antigravity'
         ask_remotes = kind == 'verifier' and (local_agy or not chosen or chosen[2] == 'same-family-different-model')
         if ask_remotes and repo not in mapped_remotes:
             mapped_remotes[repo] = [h for h in _remote_fleet_hosts(config) if _host_maps_repo(config, h, repo)]
@@ -20719,6 +20747,8 @@ def babysit_pass(
                         log_bits.append('verifier_host_fail=%s' % number)
                         count_refused('usage_gate')
                         continue
+            elif remote_hit is None and not chosen and not probe_budget_exceeded():
+                remote_hit = remote_verifier(same_family=True)
             if remote_hit is not None:
                 _ra, _rm, _rt, picked, remote_host = remote_hit
                 chosen = (_ra, _rm, _rt)
@@ -20761,6 +20791,7 @@ def babysit_pass(
                 continue
         headroom = _pick_headroom(picked)
         if kind == 'verifier' and standing_cfg['enabled'] and agent == 'antigravity' \
+                and not tag and not _same_agent_model(standing_cfg['agent'], standing_cfg['model'], builder) \
                 and (local_agy or not remote_host) and (repo, number) not in standing_failed:
             flush_verifier_wave()
             routed = standing_route(
