@@ -1564,6 +1564,9 @@ for f in web/src/app/i18n/locales/en/translation.json locales/tw/translation.jso
   if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2714: $f issue body without a Sales line fails (ec=$ec, out=$out)"; fi
 done
 for line in 'Sales reviewed: Yes (bot:sales-agent 2026-12-30)' 'Sales reviewed: Yes (sales-marketing 2026-12-20)' \
+  'Sales reviewed: Yes (bot:sales-agent 2027-01-02, wording approved)' \
+  'Sales reviewed: Yes (bot:sales-agent 2027-01-02, no changes needed)' \
+  'Sales reviewed: Yes (bot:sales-agent 2027-01-02, approved without changes)' \
   '- **Sales reviewed:** Yes (bot:sales-agent)' 'Sales reviewed: exempt (single-locale owner verbatim only)' \
   'Sales reviewed: exempt (pure logic fix, zero UI or wording change)' 'Sales reviewed: exempt (僅限繁中原文)'; do
   s2714 web/locales/en/translation.json "$line"
@@ -1573,9 +1576,19 @@ for line in 'Sales reviewed: Yes (bot:sales-agent 2026-12-30)' 'Sales reviewed: 
   g_run
   if [ "$ec" -eq 1 ] && [ "$out" = "$app_ui_msg" ]; then ok; else bad "3182: '$line' cannot bypass UX review for App UI (ec=$ec, out=$out)"; fi
 done
-# 3291: wording/locale briefs reject self-stamped Sales reviewed: lines (e.g. owner or coordinator hand-translated) and placeholders.
+# 3291, 3639: wording/locale briefs reject self-stamped Sales reviewed: lines, placeholders, and pending or negated Yes (...) lines.
 for line in 'Sales reviewed: owner 2026-12-30' 'Sales reviewed: Yes (coordinator hand-translated)' \
   'Sales reviewed: Yes (owner 2026-12-30)' 'Sales reviewed: Yes' 'Sales reviewed: bot:sales-agent' \
+  'Sales reviewed: Yes (bot:sales-agent pending)' 'Sales reviewed: Yes (not sent to bot:sales-agent)' \
+  'Sales reviewed: Yes (sales-marketing pending)' 'Sales reviewed: Yes (not sent to sales-marketing)' \
+  'Sales reviewed: Yes (bot:sales-agent TBD)' 'Sales reviewed: Yes (bot:sales-agent todo)' \
+  'Sales reviewed: Yes (bot:sales-agent to-do)' 'Sales reviewed: Yes (waiting on bot:sales-agent)' \
+  'Sales reviewed: Yes (awaiting bot:sales-agent)' 'Sales reviewed: Yes (bot:sales-agent not yet)' \
+  'Sales reviewed: Yes (never sent to bot:sales-agent)' 'Sales reviewed: Yes (skipped bot:sales-agent)' \
+  'Sales reviewed: Yes (unreviewed by bot:sales-agent)' 'Sales reviewed: Yes (needs bot:sales-agent)' \
+  'Sales reviewed: Yes (bot:sales-agent needed)' 'Sales reviewed: Yes (no review from bot:sales-agent)' \
+  'Sales reviewed: Yes (without bot:sales-agent)' 'Sales reviewed: Yes (bot:sales-agent) pending' \
+  'Sales reviewed: Yes (bot:sales-agent n/a)' \
   'Sales reviewed: exempt' 'Sales reviewed: exempt ()' 'Sales reviewed: exempt (TBD)' 'Sales reviewed: exempt (pending)' \
   'Sales reviewed: No' 'Sales reviewed: TBD' '```\nSales reviewed: Yes (bot:sales-agent 2026-12-30)\n```'; do
   s2714 web/locales/en/translation.json "$line"
