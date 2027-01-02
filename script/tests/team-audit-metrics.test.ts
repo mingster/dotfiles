@@ -374,6 +374,66 @@ test("commentDetectors catches duplicate Checks: PASS, allowed-files test bounce
   expect(m.mechanical_redesign_kills).toBe("1");
 });
 
+test("commentDetectors ignores SHIP REFUSED mentions while Verdict: PASS+NOTES and Verdict: FAIL still count", () => {
+  const sha = "c".repeat(40);
+  const prose = commentDetectors([
+    {
+      createdAt: "2026-12-30T00:01:00Z",
+      body: `Review: PASS head=${sha} model=opus\nNote: SHIP REFUSED is only printed to stdout.\nTouched script/tests/foo.test.ts outside Allowed files.\nRedesign due: none`,
+    },
+    {
+      createdAt: "2026-12-30T00:02:00Z",
+      body: `Verdict: PASS head=${sha}\nNo SHIP REFUSED occurred. Touched script/tests/bar.test.ts outside Allowed files.`,
+    },
+    {
+      createdAt: "2026-12-30T00:03:00Z",
+      body: "Discussion: SHIP REFUSED when mechanical redesign refused earlier.",
+    },
+  ]);
+  expect(prose).toEqual({
+    reviewFailCount: 0,
+    duplicateChecksPassMax: 0,
+    allowedFilesTestBounces: 0,
+    mechanicalRedesignKills: 0,
+  });
+
+  // Negative path: Verdict: FAIL still triggers detectors and Verdict: PASS+NOTES / FAIL still count in toPr + metrics.
+  const verdictFail = commentDetectors([
+    {
+      createdAt: "2026-12-30T00:04:00Z",
+      body: `Verdict: FAIL head=${sha}\nTouched script/tests/foo.test.ts outside Allowed files\nRedesign due: mechanical fix broke seed`,
+    },
+  ]);
+  expect(verdictFail).toEqual({
+    reviewFailCount: 0,
+    duplicateChecksPassMax: 0,
+    allowedFilesTestBounces: 1,
+    mechanicalRedesignKills: 1,
+  });
+
+  const makeRaw = (number: number, verdictBody: string) => ({
+    number,
+    title: `pr ${number}`,
+    mergedAt: "2026-12-30T01:00:00Z",
+    createdAt: "2026-12-30T00:00:00Z",
+    labels: { nodes: [] },
+    commits: { nodes: [] },
+    closingIssuesReferences: { nodes: [] },
+    body: "Builder: agent=antigravity model=gemini-4-neon-high\n",
+    comments: {
+      nodes: [{ createdAt: "2026-12-30T00:30:00Z", body: verdictBody }],
+    },
+  });
+  const passNotesPr = toPr(makeRaw(21, `Verdict: PASS+NOTES head=${sha} verifier=v1 author=b1`));
+  const failPr = toPr(makeRaw(22, `Verdict: FAIL head=${sha} verifier=v1 author=b1`));
+  expect(passNotesPr.firstVerdict).toBe("PASS+NOTES");
+  expect(passNotesPr.verdictPassAt).toBe("2026-12-30T00:30:00Z");
+  expect(failPr.firstVerdict).toBe("FAIL");
+  expect(failPr.verdictPassAt).toBeNull();
+  const m = computeMetrics({ now: "2026-12-30T02:00:00Z", prs: [passNotesPr, failPr], issues: [] }, 7);
+  expect(m.first_pass_verdict_rate).toBe("agent=antigravity model=gemini-4-neon-high:0.5/2");
+});
+
 test("p0_overlap_downstream_starvation flags waiting unblocker P0 only when wait >20m and overlap is non-shared", () => {
   const at = (m: number) => new Date(Date.parse("2026-12-30T00:00:00Z") + m * 60000).toISOString();
   const m = computeMetrics({

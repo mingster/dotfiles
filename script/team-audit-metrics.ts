@@ -85,7 +85,6 @@ const HEAD_RE = /\bhead=([0-9a-f]{7,40})\b/i;
 const REVIEW_FAIL_RE = /^Review:\s*FAIL\b/;
 const VERDICT_FAIL_RE = /^Verdict:\s*FAIL\b/;
 const CHECKS_PASS_RE = /^Checks:\s*PASS\b/;
-const SHIP_REFUSED_RE = /\bSHIP REFUSED\b/;
 const ALLOWED_FILES_BOUNCE_RE = /(?:\b(?:outside|not\s+in|not\s+covered\s+by|missing\s+from|exceeds?|violat(?:es?|ed)|omitted\s+from)\b[\s\S]{0,40}\ballowed\s+files\b|\ballowed\s+files\b[\s\S]{0,40}\b(?:bounce[sd]?|reject(?:ed|s)?|refuse[sd]?|block(?:ed|s)?|out\s+of\s+scope|missing|omits?|lacks?)\b)/i;
 const TEST_SEED_PATH_RE = /(?:^|[\s/`'"(])(?:tests?|specs?|seeds?|fixtures?)(?:\/|\b)|\.test\.|\.spec\.|_test\.|\btest_[A-Za-z0-9_]+/i;
 const REDESIGN_DUE_PATTERN = "^Redesign due:";
@@ -201,7 +200,7 @@ export function commentDetectors(comments: { createdAt: string; body: string | n
   for (const c of comments) {
     const body = c.body ?? "";
     const first = body.split("\n")[0].trim();
-    const isFailOrRefuse = REVIEW_FAIL_RE.test(first) || VERDICT_FAIL_RE.test(first) || SHIP_REFUSED_RE.test(body);
+    const isFail = REVIEW_FAIL_RE.test(first) || VERDICT_FAIL_RE.test(first);
     if (REVIEW_FAIL_RE.test(first)) reviewFailCount += 1;
     if (CHECKS_PASS_RE.test(first)) {
       const hm = first.match(HEAD_RE);
@@ -210,11 +209,11 @@ export function commentDetectors(comments: { createdAt: string; body: string | n
         checksPassCounts.set(key, (checksPassCounts.get(key) ?? 0) + 1);
       }
     }
-    const isPassOnly = /^(?:Review|Checks|Verdict):\s*PASS\b/.test(first) && !SHIP_REFUSED_RE.test(body);
+    const isPassOnly = /^(?:Review|Checks|Verdict):\s*PASS\b/.test(first);
     if (!isPassOnly && TEST_SEED_PATH_RE.test(body) && ALLOWED_FILES_BOUNCE_RE.test(body)) {
       allowedFilesTestBounces += 1;
     }
-    const isKillComment = isFailOrRefuse || KILL_COMMENT_SIGNAL_RE.test(body);
+    const isKillComment = isFail || KILL_COMMENT_SIGNAL_RE.test(body);
     if (!isPassOnly && isKillComment && MECHANICAL_REDESIGN_KILL_RE.test(body)) {
       mechanicalRedesignKills += 1;
     }

@@ -62,7 +62,6 @@ CHECKS_FAIL_RE = re.compile(r"^Checks:\s*FAIL\b")
 VERDICT_PASS_NOTES_RE = re.compile(r"^Verdict:\s*PASS\+NOTES\b")
 VERDICT_PASS_RE = re.compile(r"^Verdict:\s*PASS(?:\+NOTES)?\b")
 VERDICT_FAIL_RE = re.compile(r"^Verdict:\s*FAIL\b")
-SHIP_REFUSED_RE = re.compile(r"\bSHIP REFUSED\b")
 
 # 2026-11-28 owner waiver (#2061): role files, model-routing.md, and docs/agents/ merge on passing Verdict.
 # Owner-only/protected paths are never waived.
@@ -462,8 +461,6 @@ def _analyze_merged_pr_comments(pr, comments):
             had_verdict_bounce = True
         elif VERDICT_PASS_RE.match(first_line) or VERDICT_FAIL_RE.match(first_line):
             had_verdict = True
-        if SHIP_REFUSED_RE.search(body):
-            had_verdict_bounce = True
         if ts is None:
             continue
         if merged_at is not None and ts > merged_at:
@@ -487,7 +484,7 @@ def _analyze_merged_pr_comments(pr, comments):
         last_gate = max(gate_times)
         if merged_at >= last_gate:
             stages["last_gate_to_merge"] = (merged_at - last_gate).total_seconds() / 60.0
-    return stages, had_checks_fail, (had_verdict or had_verdict_bounce), had_verdict_bounce
+    return stages, had_checks_fail, had_verdict, had_verdict_bounce
 
 
 def _open_pr_awaiting_close(pr, comments, now):
@@ -545,22 +542,21 @@ def _analyze_pr_comments_detectors(comments, cutoff=None):
     for ts, first_line, body, head_sha in _sorted_comments(comments):
         if cutoff is not None and ts is not None and ts > cutoff:
             continue
-        is_fail_or_refuse = bool(
+        is_fail = bool(
             REVIEW_FAIL_RE.match(first_line)
             or VERDICT_FAIL_RE.match(first_line)
-            or SHIP_REFUSED_RE.search(body)
         )
         if REVIEW_FAIL_RE.match(first_line):
             review_fail_count += 1
         if CHECKS_PASS_RE.match(first_line) and head_sha:
             norm_line = re.sub(r"\s+", " ", first_line.strip())
             checks_pass_counts[(head_sha.lower(), norm_line)] += 1
-        is_pass_only = bool(re.match(r"^(?:Review|Checks|Verdict):\s*PASS\b", first_line) and not SHIP_REFUSED_RE.search(body))
+        is_pass_only = bool(re.match(r"^(?:Review|Checks|Verdict):\s*PASS\b", first_line))
         if not allowed_bounce and TEST_SEED_PATH_RE.search(body) and not is_pass_only:
             if ALLOWED_FILES_BOUNCE_RE.search(body):
                 allowed_bounce = first_line[:140] or "allowed-files test/seed bounce"
         if not mechanical_kill and not is_pass_only:
-            is_kill_comment = is_fail_or_refuse or bool(KILL_COMMENT_SIGNAL_RE.search(body))
+            is_kill_comment = is_fail or bool(KILL_COMMENT_SIGNAL_RE.search(body))
             if is_kill_comment and MECHANICAL_REDESIGN_KILL_RE.search(body):
                 mechanical_kill = first_line[:140] or "mechanical redesign kill"
     dup_by_sha = {}
@@ -967,22 +963,44 @@ def read_github(repos, now, config=None, gh_budget=None, fast_bottleneck=False):
     comment_error = ""
     budget_hit = False
 
+    def _record_p0_cycle_breach(row, state, cycle_min, review_fails):
+        if not _is_p0_pr(row, issue_labels_by_url):
+            return
+        slow = cycle_min is not None and cycle_min > P0_CYCLE_TIME_LIMIT_MINUTES
+        reworked = review_fails is not None and review_fails > P0_REVIEW_REWORK_LIMIT
+        if slow or reworked:
+            result.p0_cycle_breaches.append({
+                **row,
+                "state": state,
+                "cycle_minutes": cycle_min,
+                "review_fails": review_fails,
+            })
+
     def _scan_merged():
         nonlocal comment_error, budget_hit
-        for idx, row in enumerate(merged_candidates):
+        for row in merged_candidates:
+            merged_at = parse_time(row.get("mergedAt"))
+            created_at = parse_time(row.get("createdAt"))
+            cycle_min = (
+                (merged_at - created_at).total_seconds() / 60.0
+                if (created_at is not None and merged_at is not None and merged_at >= created_at)
+                else None
+            )
+            comments = None
             if budget_hit:
-                result.stage_skipped += len(merged_candidates) - idx
-                break
-            try:
-                comments = gh_api_comments(row["repo"], row["number"], deadline, budget)
-            except _BudgetExhausted as exc:
-                comment_error = str(exc)
-                budget_hit = True
-                result.stage_skipped += len(merged_candidates) - idx
-                break
-            except RuntimeError as exc:
-                comment_error = str(exc)
                 result.stage_skipped += 1
+            else:
+                try:
+                    comments = gh_api_comments(row["repo"], row["number"], deadline, budget)
+                except _BudgetExhausted as exc:
+                    comment_error = str(exc)
+                    budget_hit = True
+                    result.stage_skipped += 1
+                except RuntimeError as exc:
+                    comment_error = str(exc)
+                    result.stage_skipped += 1
+            if comments is None:
+                _record_p0_cycle_breach(row, "merged", cycle_min, None)
                 continue
             result.stage_sampled += 1
             stages, had_checks_fail, had_verdict, had_verdict_bounce = _analyze_merged_pr_comments(row, comments)
@@ -1001,18 +1019,8 @@ def read_github(repos, now, config=None, gh_budget=None, fast_bottleneck=False):
             if had_verdict_bounce:
                 result.verdict_bounce_prs += 1
 
-            merged_at = parse_time(row.get("mergedAt"))
-            created_at = parse_time(row.get("createdAt"))
             review_fails, dup_checks, allowed_bounce, mech_kill = _analyze_pr_comments_detectors(comments, cutoff=merged_at)
-            cycle_min = (merged_at - created_at).total_seconds() / 60.0 if (created_at is not None and merged_at is not None and merged_at >= created_at) else None
-            if _is_p0_pr(row, issue_labels_by_url):
-                if (cycle_min is not None and cycle_min > P0_CYCLE_TIME_LIMIT_MINUTES) or review_fails > P0_REVIEW_REWORK_LIMIT:
-                    result.p0_cycle_breaches.append({
-                        **row,
-                        "state": "merged",
-                        "cycle_minutes": cycle_min,
-                        "review_fails": review_fails,
-                    })
+            _record_p0_cycle_breach(row, "merged", cycle_min, review_fails)
             if dup_checks:
                 sha, count = dup_checks[0]
                 result.duplicate_head_checks.append({**row, "head_sha": sha, "count": count})
@@ -1023,20 +1031,23 @@ def read_github(repos, now, config=None, gh_budget=None, fast_bottleneck=False):
 
     def _scan_open():
         nonlocal comment_error, budget_hit
-        for idx, row in enumerate(open_candidates):
+        for row in open_candidates:
+            age_min = row.get("_age_minutes")
+            comments = None
             if budget_hit:
-                result.awaiting_close_skipped += len(open_candidates) - idx
-                break
-            try:
-                comments = gh_api_comments(row["repo"], row["number"], deadline, budget)
-            except _BudgetExhausted as exc:
-                comment_error = str(exc)
-                budget_hit = True
-                result.awaiting_close_skipped += len(open_candidates) - idx
-                break
-            except RuntimeError as exc:
-                comment_error = str(exc)
                 result.awaiting_close_skipped += 1
+            else:
+                try:
+                    comments = gh_api_comments(row["repo"], row["number"], deadline, budget)
+                except _BudgetExhausted as exc:
+                    comment_error = str(exc)
+                    budget_hit = True
+                    result.awaiting_close_skipped += 1
+                except RuntimeError as exc:
+                    comment_error = str(exc)
+                    result.awaiting_close_skipped += 1
+            if comments is None:
+                _record_p0_cycle_breach(row, "open", age_min, None)
                 continue
             result.awaiting_close_checked += 1
             if row.get("mergeable") != "CONFLICTING":
@@ -1045,15 +1056,7 @@ def read_github(repos, now, config=None, gh_budget=None, fast_bottleneck=False):
                     result.open_prs_awaiting_close.append({**row, "idle_minutes": idle_minutes})
 
             review_fails, dup_checks, allowed_bounce, mech_kill = _analyze_pr_comments_detectors(comments)
-            age_min = row.get("_age_minutes")
-            if _is_p0_pr(row, issue_labels_by_url):
-                if (age_min is not None and age_min > P0_CYCLE_TIME_LIMIT_MINUTES) or review_fails > P0_REVIEW_REWORK_LIMIT:
-                    result.p0_cycle_breaches.append({
-                        **row,
-                        "state": "open",
-                        "cycle_minutes": age_min,
-                        "review_fails": review_fails,
-                    })
+            _record_p0_cycle_breach(row, "open", age_min, review_fails)
             if dup_checks:
                 sha, count = dup_checks[0]
                 result.duplicate_head_checks.append({**row, "head_sha": sha, "count": count})
@@ -1112,6 +1115,11 @@ def filed_count(filed, github, repos):
     return f"at least {len(filed)}" if filed and github.read == 0 else github_count(filed, github, repos)
 
 
+def _fmt_review_fails(row):
+    count = row.get("review_fails")
+    return f"{'unknown' if count is None else count} review FAIL"
+
+
 def bottlenecks(audit, github, repos, worker_startup=None, ready_floor=None):
     """(name, evidence, remedy) for each bottleneck seen today, in BOTTLENECKS order."""
     floor = READY_FLOOR if ready_floor is None else ready_floor
@@ -1155,7 +1163,7 @@ def bottlenecks(audit, github, repos, worker_startup=None, ready_floor=None):
     if github.verdict_prs > 0 and (github.verdict_bounce_prs / github.verdict_prs) >= VERDICT_BOUNCE_RATE:
         pct = round(100 * github.verdict_bounce_prs / github.verdict_prs)
         tail_reasons.append(
-            f"PASS+NOTES/SHIP REFUSED bounces on {github.verdict_bounce_prs}/{github.verdict_prs} Verdict PRs ({pct}%)"
+            f"PASS+NOTES bounces on {github.verdict_bounce_prs}/{github.verdict_prs} Verdict PRs ({pct}%)"
         )
     if tail_reasons:
         found.append((
@@ -1176,7 +1184,7 @@ def bottlenecks(audit, github, repos, worker_startup=None, ready_floor=None):
         ))
     if github.p0_cycle_breaches:
         shown = ", ".join(
-            f"{link(row)} ({int(row['cycle_minutes']) if row.get('cycle_minutes') is not None else '?'}m, {row['review_fails']} review FAIL)"
+            f"{link(row)} ({int(row['cycle_minutes']) if row.get('cycle_minutes') is not None else '?'}m, {_fmt_review_fails(row)})"
             for row in github.p0_cycle_breaches[:TOP_BACKLOG]
         )
         found.append((
@@ -1263,7 +1271,7 @@ def collect_actionable_bottlenecks(audit, github):
             2,
             f"p0_cycle_time:{row['repo']}#{row['number']}",
             "p0_cycle_time",
-            f"{row['repo']}#{row['number']} ({row.get('state', 'pr')}, {dur}, {row['review_fails']} review FAIL)",
+            f"{row['repo']}#{row['number']} ({row.get('state', 'pr')}, {dur}, {_fmt_review_fails(row)})",
             "express-lane the P0 PR and cut unnecessary rework rounds",
         ))
     for row in github.mechanical_redesign_kills:
@@ -1393,7 +1401,7 @@ def pr_stage_lines(github):
         )
         out.append(
             f"PR bounces (24h): Checks: FAIL {github.checks_fail_prs}/{github.stage_sampled} PRs, "
-            f"PASS+NOTES/SHIP REFUSED {github.verdict_bounce_prs}/{github.verdict_prs} Verdict PRs."
+            f"PASS+NOTES {github.verdict_bounce_prs}/{github.verdict_prs} Verdict PRs."
         )
     if github.conflicts_read == 0:
         out.append("Open PRs awaiting close (>10m): unknown, open PRs could not be read.")
