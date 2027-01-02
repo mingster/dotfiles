@@ -579,7 +579,7 @@ advance_origin "$repo1_bare" "proc-parent-advance"
 repo1_tip=$(git --git-dir="$repo1_bare" rev-parse refs/heads/main)
 set +e
 out=$(
-  p=$(sh -c 'echo $PPID')
+  p=$(exec sh -c 'echo $PPID')
   mkdir -p "$proc_parent/$p/fd"
   ln -s "$real_repo1" "$proc_parent/$p/cwd"
   ln -s / "$proc_parent/$p/root"
@@ -624,7 +624,7 @@ repo1_tip=$(git --git-dir="$repo1_bare" rev-parse refs/heads/main)
 rm -f "$tmp/self-pid" "$tmp/self-parent-pid"
 set +e
 out=$(
-  p=$(sh -c 'echo $PPID')
+  p=$(exec sh -c 'echo $PPID')
   printf '%s\n' "$p" >"$tmp/self-parent-pid"
   exec env -u FLEET_PULL_CONFIG TEST_FLEET_PULL_PARENT="$p" HOME="$test_home" FLEET_PULL_LSOF="$self_lsof" FLEET_PULL_PROC_ROOT="$proc_self" AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1
 )
@@ -801,6 +801,128 @@ if [ "$(uname -s)" = Linux ]; then
   else
     bad "real Linux /proc should rescue and update free checkout (ec=$ec_free): $out_free"
   fi
+fi
+
+# 3u. /proc find closed-file race: vanished fd on a live pid still checks cwd and listed fds; vanished pid is skipped; other find errors fail closed (#3602)
+proc_race="$tmp/proc-find-race"
+mkdir -p "$proc_race/123/fd" "$proc_race/789/fd"
+ln -s "$real_elsewhere" "$proc_race/123/cwd"
+ln -s / "$proc_race/123/root"
+ln -s "$real_elsewhere/other.txt" "$proc_race/123/fd/0"
+
+proc_race_bin="$tmp/proc-find-race-bin"
+mkdir -p "$proc_race_bin"
+cat >"$proc_race_bin/find" <<EOS
+#!/usr/bin/env bash
+if [ "\$1" = "$proc_race/789/fd" ]; then
+  case "\${FAKE_FIND_RACE_MODE:-}" in
+    vanished-fd-only)
+      echo "find: \$1/99: No such file or directory" >&2
+      exit 1 ;;
+    vanished-fd-with-listed)
+      printf '%s\0' "\$1/1"
+      echo "find: \$1/99: No such file or directory" >&2
+      exit 1 ;;
+    pid-gone)
+      rm -rf "$proc_race/789"
+      echo "find: \$1: No such file or directory" >&2
+      exit 1 ;;
+    mixed-error)
+      printf '%s\0' "\$1/1"
+      echo "find: \$1/99: No such file or directory" >&2
+      echo "find: \$1: Input/output error" >&2
+      exit 1 ;;
+    silent-error)
+      exit 1 ;;
+  esac
+fi
+exec "$real_find" "\$@"
+EOS
+chmod +x "$proc_race_bin/find"
+
+# 3u-1: live pid with cwd inside checkout and find reporting one vanished fd still counts as held open
+ln -sfn "$real_repo1" "$proc_race/789/cwd"
+ln -sfn / "$proc_race/789/root"
+ln -sfn "$real_elsewhere/other.txt" "$proc_race/789/fd/1"
+echo proc-find-race-cwd >>"$repo1/file.txt"
+advance_origin "$repo1_bare" "proc-find-race-advance"
+head_before=$(git -C "$repo1" rev-parse HEAD)
+set +e
+out=$(PATH="$proc_race_bin:$PATH" FAKE_FIND_RACE_MODE=vanished-fd-only HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" FLEET_PULL_PROC_ROOT="$proc_race" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+if [ "$ec" -ne 0 ] && grep -qF "fail local $repo1 (held open)" <<<"$out" \
+  && [ "$(git -C "$repo1" rev-parse HEAD)" = "$head_before" ] \
+  && grep -q "proc-find-race-cwd" "$repo1/file.txt"; then
+  ok "proc fallback still checks cwd when find reports one vanished fd on a live pid"
+else
+  bad "proc fallback missed cwd after find vanished-fd error on live pid (ec=$ec): $out"
+fi
+
+# 3u-2: live pid with cwd elsewhere and an already-listed fd inside checkout still counts as held open
+ln -sfn "$real_elsewhere" "$proc_race/789/cwd"
+ln -sfn "$real_repo1/file.txt" "$proc_race/789/fd/1"
+echo proc-find-race-fd >>"$repo1/file.txt"
+head_before=$(git -C "$repo1" rev-parse HEAD)
+set +e
+out=$(PATH="$proc_race_bin:$PATH" FAKE_FIND_RACE_MODE=vanished-fd-with-listed HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" FLEET_PULL_PROC_ROOT="$proc_race" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+if [ "$ec" -ne 0 ] && grep -qF "fail local $repo1 (held open)" <<<"$out" \
+  && [ "$(git -C "$repo1" rev-parse HEAD)" = "$head_before" ] \
+  && grep -q "proc-find-race-fd" "$repo1/file.txt"; then
+  ok "proc fallback still checks already-listed fds when find reports one vanished fd on a live pid"
+else
+  bad "proc fallback missed listed fd after find vanished-fd error on live pid (ec=$ec): $out"
+fi
+
+# 3u-3: negative path: other find errors (mixed with vanished-fd, or silent failure) still fail closed and keep local changes
+echo proc-find-race-err >>"$repo1/file.txt"
+head_before=$(git -C "$repo1" rev-parse HEAD)
+race_err_ok=1
+for rmode in mixed-error silent-error; do
+  set +e
+  out=$(PATH="$proc_race_bin:$PATH" FAKE_FIND_RACE_MODE="$rmode" HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" FLEET_PULL_PROC_ROOT="$proc_race" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+  ec=$?
+  set -e
+  if [ "$ec" -eq 0 ] || ! grep -q "open-file check failed" <<<"$out" \
+    || ! grep -q "lsof" <<<"$out" || ! grep -q "/proc" <<<"$out" \
+    || [ "$(git -C "$repo1" rev-parse HEAD)" != "$head_before" ] \
+    || ! grep -q "proc-find-race-err" "$repo1/file.txt"; then
+    bad "proc find mode $rmode should fail closed leaving checkout untouched (ec=$ec): $out"
+    race_err_ok=0
+  fi
+done
+[ "$race_err_ok" -eq 1 ] && ok "proc fallback fails closed on non-skippable or silent find errors"
+
+# 3u-4: live pid outside checkout with a vanished fd does not false-positive and allows update
+ln -sfn "$real_elsewhere/other.txt" "$proc_race/789/fd/1"
+echo proc-find-race-free >>"$repo1/file.txt"
+repo1_tip=$(git --git-dir="$repo1_bare" rev-parse refs/heads/main)
+set +e
+out=$(PATH="$proc_race_bin:$PATH" FAKE_FIND_RACE_MODE=vanished-fd-with-listed HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" FLEET_PULL_PROC_ROOT="$proc_race" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ "$(git -C "$repo1" rev-parse HEAD)" = "$repo1_tip" ] \
+  && [ -z "$(git -C "$repo1" status --porcelain)" ]; then
+  ok "proc fallback updates checkout when live pid with vanished fd holds nothing inside checkout"
+else
+  bad "proc fallback should allow update when live pid with vanished fd is outside checkout (ec=$ec): $out"
+fi
+
+# 3u-5: when the process itself vanishes during find, it is skipped and checkout updates cleanly
+echo proc-find-pid-gone >>"$repo1/file.txt"
+advance_origin "$repo1_bare" "proc-find-pid-gone-advance"
+repo1_tip=$(git --git-dir="$repo1_bare" rev-parse refs/heads/main)
+set +e
+out=$(PATH="$proc_race_bin:$PATH" FAKE_FIND_RACE_MODE=pid-gone HOME="$test_home" FLEET_PULL_LSOF="$tmp/no-such-lsof" FLEET_PULL_PROC_ROOT="$proc_race" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ "$(git -C "$repo1" rev-parse HEAD)" = "$repo1_tip" ] \
+  && [ -z "$(git -C "$repo1" status --porcelain)" ] && [ ! -d "$proc_race/789" ]; then
+  ok "proc fallback skips a process that vanishes during find"
+else
+  bad "proc fallback should skip process that vanishes during find (ec=$ec): $out"
 fi
 
 # 4. Diverged checkout exits non-zero and names host and repo
