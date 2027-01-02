@@ -63,6 +63,14 @@ prints `remote-heavy: wait cap of Ns reached, not admitted:` with the holder and
 exits 75, which `head-checks.sh` posts as `Checks: INFRA`. A `--fetch` copy runs
 after the lock is released.
 
+**Remote setup failure.** When `remote-heavy.sh` fails before the remote command
+starts (for example a dropped ssh connection or a bundle fetch whose base commit
+is missing on the remote checkout), it prints `remote-heavy: remote setup failed`
+and exits 255. `head-checks.sh` posts that as `Checks: INFRA` with
+`Result: host fault`, saying the database step did not run and is not a verdict
+on the code (#3641). A remote command that itself exits 255 without that line
+stays a `Checks: FAIL`.
+
 **Browser port lock.** Projects serve browser tests on `127.0.0.1:3001`, so
 `head-checks.sh` runs one browser step at a time per host, across check slots and
 repos (#2881). A step counts when its checks line names `playwright`,

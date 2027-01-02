@@ -1165,6 +1165,13 @@ while IFS= read -r command || [ -n "$command" ]; do
           rm -f "$output"
           exit 1
         fi
+        # Exit 255 with "remote-heavy: remote setup failed" means remote-heavy.sh failed before the command started (#3641).
+        if [ "$status" -eq 255 ] && LC_ALL=C grep -qxF 'remote-heavy: remote setup failed' "$output"; then
+          check_result=INFRA
+          printf 'Result: host fault; remote setup on the database host (%s) failed, so the database step did not run. Not a verdict on the code; rerun Checks.\nDuration: %ss\n' "$db_remote_host" "$((SECONDS - started))" >> "$log"
+          rm -f "$output"
+          exit 1
+        fi
       fi
       # A light-only host refuses a heavy step (heavy-gate exit 3): the step never ran, so this host gave no verdict (#2148).
       if [ "$status" -eq 3 ] && grep -q '^heavy-gate: refused: .* is a light-only host' "$output"; then
