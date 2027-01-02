@@ -743,6 +743,19 @@ review_run_invoke() {
     line=$(sed -E 's/sk-ant-[A-Za-z0-9_-]+/[redacted]/g' <<<"$line")
     printf '%s' "${line:0:200}"
   }
+  # #3588: true when claude output is a real sign-in or Keychain failure, not a review answer that quotes those words.
+  _pr_review_is_claude_auth_error() { # <stdout> <stderr>
+    local out=${1:-} err=${2:-} trimmed non_empty_lines
+    local auth_re='not logged in|please run /login|user interaction is not allowed|seckeychain'
+    if [ -n "$err" ] && grep -qiE "$auth_re" <<<"$err"; then
+      return 0
+    fi
+    trimmed=$(sed -e '/^[[:space:]]*$/d' <<<"$out")
+    [ -n "$trimmed" ] || return 1
+    non_empty_lines=$(wc -l <<<"$trimmed" | tr -d ' ')
+    [ "$non_empty_lines" -le 4 ] && [ "${#trimmed}" -le 240 ] || return 1
+    grep -qiE '^[[:space:]]*([^"'\''`]*(:|\.|·|-)[[:space:]]+)?((you are |claude( code)? is )?not logged in|please run /login)([[:space:]]*(:|\.|!|·|-|\(|$)|[[:space:]]+to[[:space:]])|^[[:space:]]*[^"'\''`]*(user interaction is not allowed|seckeychain)[^"'\''`]*$' <<<"$trimmed"
+  }
   # #2534: REVIEW_RUN_ARGS is the pick's cli_args, the model and effort flags this provider's CLI takes, passed as is.
   local args=("${REVIEW_RUN_ARGS[@]}")
   if [ -n "${REVIEW_RUN_HOST:-}" ]; then
@@ -775,7 +788,7 @@ review_run_invoke() {
     fi
     if [ "$REVIEW_RUN_AGENT" = "claude" ] \
       && ! grep -qE '^[[:space:]]*(>|#+)?[[:space:]]*[*_`]*Review:[*_`]*[[:space:]]*[*_`]*(PASS|FAIL)[*_`]*[[:space:]]*$' <<<"$out" \
-      && grep -qiE 'not logged in|please run /login|user interaction is not allowed|seckeychain' <<<"$out"$'\n'"$err_text"; then
+      && _pr_review_is_claude_auth_error "$out" "$err_text"; then
       echo "pr-review: remote host $REVIEW_RUN_HOST failed claude auth over SSH (macOS Keychain unavailable or not logged in); skipping host" >&2
       [ "$status" -ne 0 ] && [ "$status" -ne 75 ] && [ "$status" -ne 76 ] || status=1
       return "$status"
@@ -821,7 +834,7 @@ review_run_invoke() {
         fi
         if grep -qE '^[[:space:]]*(>|#+)?[[:space:]]*[*_`]*Review:[*_`]*[[:space:]]*[*_`]*(PASS|FAIL)[*_`]*[[:space:]]*$' <<<"$cout"; then
           has_verdict=1
-        elif grep -qiE 'not logged in|please run /login|user interaction is not allowed|seckeychain' <<<"$cout"$'\n'"$cerr_text"; then
+        elif _pr_review_is_claude_auth_error "$cout" "$cerr_text"; then
           auth_failed=1
         fi
         [ "$has_verdict" -eq 0 ] && { [ "$cstatus" -ne 0 ] || [ "$auth_failed" -eq 1 ]; } || break
@@ -831,7 +844,11 @@ review_run_invoke() {
         # without any token after a login or quota error, or after any failure within a minute. The only caller runs this
         # function in a subshell, so the unset stays here.
         token_failed=0
-        ! grep -qiE "$_pr_review_login_re" <<<"$cout"$'\n'"$cerr_text" || token_failed=1
+        if [ "$auth_failed" -eq 1 ] || grep -qiE "$_pr_review_login_re" <<<"$cerr_text"; then
+          token_failed=1
+        elif [ "${#cout}" -le 240 ] && grep -qiE "$_pr_review_login_re" <<<"$cout"; then
+          token_failed=1
+        fi
         [ "$token_failed" -eq 1 ] || [ $(($(date +%s) - started)) -lt 60 ] || break
         echo "pr-review: local claude with headless-oauth.env failed (exit $cstatus): $reason; retrying once with the default login" >&2
         if [ "$token_failed" -eq 0 ]; then
@@ -1079,8 +1096,19 @@ post_gate_comment() {
     echo "pr-review: could not read comments to deduplicate ${label} failure on $repo#$pr" >&2
     return 0
   fi
-  if jq -se --arg m "$marker" \
-    'any(.[][]?; (.body // "" | split("\n")[0] | sub("\r$"; "") | ascii_downcase) == $m)' \
+  # #3588: stay silent only while the newest gate failure for this head has no newer Review on the same commit.
+  if jq -se --arg m "$marker" --arg h "$head_lc" '
+    [.[][]?]
+    | to_entries
+    | sort_by([(.value.created_at // ""), .key])
+    | reduce .[].value as $c (
+        false;
+        (($c.body // "" | split("\n")[0] // "") | sub("\r$"; "") | ascii_downcase) as $line |
+        if $line == $m then true
+        elif ($line | test("^review: (pass|fail)(\\s|$)") and ([splits("\\s+")] | any(. == ("head=" + $h)))) then false
+        else .
+        end
+      )' \
     <<<"$existing_raw" >/dev/null 2>&1; then
     return 0
   fi
