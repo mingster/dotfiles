@@ -931,6 +931,11 @@ def extract_single_note_items(seq):
     for raw, kind in iter_with_fences(seq):
         if kind == "bullet_body":
             continue
+        if kind == "open":
+            if cur is not None and not cur_has_body:
+                cur_has_body = True
+            flush()
+            continue
         if kind != "text":
             flush()
             continue
@@ -1083,7 +1088,7 @@ review_fail_blocks_merge() {
         | select(.r == "FAIL" or .cold)
       ] as $rows
     | ([ $cs[] | (.body | split("\n")) as $ls
-         | ($ls[0] | capture("^Verdict: (?<res>PASS\\+NOTES|PASS|FAIL) head=[0-9a-f]{40} verifier=[a-zA-Z0-9_-]+ author=[a-zA-Z0-9_-]+( agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+)?$")?) as $m
+         | ($ls[0] | capture("^Verdict: (?<res>PASS\\+NOTES|PASS|FAIL) head=[0-9a-f]{40} verifier=[a-zA-Z0-9_-]+ author=[a-zA-Z0-9_-]+( agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+)?( same-family-different-model)?$")?) as $m
          | select($m != null and (.flagged | not or $m.res == "FAIL"))
          | . + {ls: $ls}] | last) as $v
     | ($v != null and $lane == "verdict" and ($v.flagged | not)
