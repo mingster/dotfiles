@@ -229,10 +229,10 @@ class BabysitUsageCacheTest(unittest.TestCase):
             })
 
         fw.begin_pass_counts()
-        blocked_res = fw.pick_role('qa-sdet', run=fake_run, avoid_family='gemini')
+        blocked_res = fw.pick_role('qa-sdet', run=fake_run, avoid_family='gemini', avoid_model='gemini-4-neon-high')
         self.assertIsNone(blocked_res.get('selected'))
         # Distinct avoid_family -> succeeds independently
-        claude_builder_verifier = fw.pick_role('qa-sdet', run=fake_run, avoid_family='claude')
+        claude_builder_verifier = fw.pick_role('qa-sdet', run=fake_run, avoid_family='claude', avoid_model='opus')
         self.assertEqual(claude_builder_verifier['selected']['provider'], 'antigravity')
         # Distinct role -> succeeds independently
         builder_pick = fw.pick_role('fullstack-dev', run=fake_run)
@@ -376,6 +376,29 @@ class BabysitUsageCacheTest(unittest.TestCase):
 
         fw.pick_role('qa-sdet', run=fake_run, avoid_family='gemini')
         self.assertEqual(len(calls), 2)
+
+    def test_distinct_avoid_models_do_not_share_pick_cache(self):
+        """Two picks in one pass with different avoid_model values never share one cached entry (#3604)."""
+        calls = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            avoid_model = cmd[cmd.index('--avoid-model') + 1] if '--avoid-model' in cmd else ''
+            other = 'gemini-helium-high' if 'neon' in avoid_model else 'gemini-4-neon-high'
+            cand = {
+                'provider': 'antigravity', 'model': other, 'verdict': 'allowed',
+                'excluded_family': True, 'eligible': False, 'same_family_fallback': True,
+            }
+            return _proc(0, {'role': 'qa-sdet', 'selected': cand, 'candidates': [cand]})
+
+        fw.begin_pass_counts()
+        r1 = fw.pick_role('qa-sdet', run=fake_run, avoid_family='gemini', avoid_model='gemini-4-neon-high')
+        r2 = fw.pick_role('qa-sdet', run=fake_run, avoid_family='gemini', avoid_model='gemini-helium-high')
+        r3 = fw.pick_role('qa-sdet', run=fake_run, avoid_family='gemini', avoid_model='gemini-4-neon-high')
+        self.assertEqual(len(calls), 2, calls)
+        self.assertEqual(r1['selected']['model'], 'gemini-helium-high')
+        self.assertEqual(r2['selected']['model'], 'gemini-4-neon-high')
+        self.assertEqual(r3['selected']['model'], 'gemini-helium-high')
 
 
 if __name__ == '__main__':

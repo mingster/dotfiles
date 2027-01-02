@@ -140,5 +140,282 @@ class VerifierPlacementTest(unittest.TestCase):
         self.assertFalse({'--on', '--local-only'} & set(started[0]))
 
 
+class GeminiSameFamilyFallbackTest(unittest.TestCase):
+    """#3604: verifier and reviewer-retry picks pass --avoid-model so Gemini authors fall back when Claude is blocked."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='fw-gemini-fallback-')
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        env = mock.patch.dict(os.environ, {'AGY_UNAVAILABLE_STATE': str(self.tmp / 'agy-unavailable.json')})
+        env.start()
+        self.addCleanup(env.stop)
+        fw.USAGE_GATE_REFUSALS.clear()
+        fw.USAGE_GATE_CALLS[0] = 0
+        fw._PASS = None
+        fw.end_pass_clock()
+        self.addCleanup(self._cleanup_pass)
+
+    def _cleanup_pass(self):
+        fw._PASS = None
+        fw.end_pass_clock()
+
+    def _cfg(self, remotes=()):
+        root = self.tmp / 'repo'
+        root.mkdir(exist_ok=True)
+        host_caps = {'coord': 4}
+        order = ['coord']
+        for host in remotes:
+            host_caps[host] = 4
+            order.append(host)
+        return {
+            'local_host': 'coord',
+            'host_caps': host_caps,
+            'worker_placement': {'order': order},
+            'babysit': {
+                'enabled': True, 'repos': ['o/r'], 'startup': str(self.tmp / 'worker-startup.sh'),
+                'run': 'run_1', 'from_terminal': 'term_1', 'repo_roots': {'o/r': str(root)},
+            },
+        }
+
+    def _pr(self, number, model, review_passed=True):
+        comments = [{'body': f'Review: PASS head={HEAD} model=claude-opus-5-5-high'}] if review_passed else []
+        return {
+            'number': number, 'state': 'OPEN', 'isDraft': False, 'headRefOid': HEAD,
+            'headRefName': f'feat-{number}', 'title': f'feat {number}',
+            'body': f'Builder: agent=antigravity model={model}', 'labels': [],
+            'files': [{'path': 'script/a.py'}], 'comments': comments,
+            'statusCheckRollup': [{'name': 'head-checks', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}],
+        }
+
+    def _fake_gate_run(self, calls, claude_allowed=False, force_same_model=False):
+        import json
+        import subprocess
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            role = cmd[cmd.index('--role') + 1]
+            avoid_family = cmd[cmd.index('--avoid-family') + 1] if '--avoid-family' in cmd else None
+            avoid_model = cmd[cmd.index('--avoid-model') + 1] if '--avoid-model' in cmd else None
+            if claude_allowed:
+                payload = {
+                    'role': role,
+                    'selected': {'provider': 'claude', 'model': 'opus', 'verdict': 'allowed', 'headroom': 55.0, 'eligible': True},
+                    'candidates': [
+                        {'provider': 'claude', 'model': 'opus', 'verdict': 'allowed', 'headroom': 55.0, 'eligible': True},
+                        {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'verdict': 'allowed', 'headroom': 80.0,
+                         'excluded_family': True, 'eligible': False},
+                    ],
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr='')
+            blocked_claude = {'provider': 'claude', 'model': 'opus', 'verdict': 'blocked', 'reason': 'weekly cap', 'eligible': False}
+            if avoid_family == 'gemini' and avoid_model:
+                if force_same_model:
+                    other = avoid_model
+                elif 'neon' in avoid_model.lower():
+                    other = 'gemini-helium-high'
+                else:
+                    other = 'gemini-4-neon-high'
+                fallback = {
+                    'provider': 'antigravity', 'model': other, 'verdict': 'allowed', 'headroom': 80.0,
+                    'excluded_family': True, 'eligible': False, 'same_family_fallback': True,
+                }
+                payload = {'role': role, 'selected': fallback, 'candidates': [blocked_claude, fallback]}
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr='')
+            payload = {'role': role, 'selected': None, 'candidates': [blocked_claude]}
+            return subprocess.CompletedProcess(cmd, 3, stdout=json.dumps(payload), stderr='')
+
+        return fake_run
+
+    def test_neon_pr_with_claude_blocked_passes_avoid_model_and_starts_helium_tagged(self):
+        calls, started, briefs = [], [], []
+        fake_run = self._fake_gate_run(calls, claude_allowed=False)
+
+        def start(cmd):
+            started.append(cmd)
+            briefs.append(Path(cmd[cmd.index('--spec') + 1]).read_text())
+            return fw.BabysitStartResult(0, '', 'dsp_1')
+
+        fw.begin_pass_counts()
+        with mock.patch.object(fw, 'head_checks_status', return_value='SUCCESS'), \
+                mock.patch.object(fw, 'rework_needed_at_head', return_value=False), \
+                mock.patch.object(fw, 'review_passed_at_head', return_value=True), \
+                mock.patch.object(fw, 'pr_open_now', return_value='OPEN'), \
+                mock.patch.object(fw, 'pr_needs_browser', return_value=False), \
+                mock.patch.object(fw, 'body_gate_blocks_verifier', return_value=False), \
+                mock.patch.object(fw, 'live_verifier_for_pr', return_value=False):
+            _notices, lines, bits = fw.babysit_pass(
+                self._cfg(), {}, [], dry_run=False, now=time.time(),
+                pr_fetch=lambda _repo: [self._pr(42, 'gemini-4-neon-high')],
+                pick=lambda role, **kw: fw.pick_role(role, run=fake_run, **kw),
+                start_worker=start,
+                owner_check=lambda *_a, **_kw: '',
+                sibling_fetch=lambda _cfg: [],
+            )
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn('--avoid-family', calls[0])
+        self.assertIn('--avoid-model', calls[0])
+        self.assertEqual(calls[0][calls[0].index('--avoid-model') + 1], 'gemini-4-neon-high')
+        self.assertEqual(len(started), 1, (lines, bits))
+        cmd = started[0]
+        self.assertEqual((cmd[cmd.index('--agent') + 1], cmd[cmd.index('--model') + 1]),
+                         ('antigravity', 'gemini-helium-high'))
+        self.assertIn('Tag the Verdict same-family-different-model', briefs[0])
+
+    def test_reviewer_retry_pick_passes_avoid_model_and_reruns_with_helium(self):
+        calls, reruns = [], []
+        fake_run = self._fake_gate_run(calls, claude_allowed=False)
+        failed_run = {
+            'databaseId': 9901, 'status': 'completed', 'conclusion': 'failure',
+            'headSha': HEAD, 'headBranch': 'feat-42', 'result': 'no_reviewer',
+        }
+        fw.begin_pass_counts()
+        with mock.patch.object(fw, 'head_checks_status', return_value='SUCCESS'), \
+                mock.patch.object(fw, 'rework_needed_at_head', return_value=False), \
+                mock.patch.object(fw, 'review_passed_at_head', return_value=False), \
+                mock.patch.object(fw, 'pr_needs_browser', return_value=False), \
+                mock.patch.object(fw, 'body_gate_blocks_verifier', return_value=False), \
+                mock.patch.object(fw, 'live_verifier_for_pr', return_value=False):
+            _notices, lines, bits = fw.babysit_pass(
+                self._cfg(), {}, [], dry_run=False, now=time.time(),
+                pr_fetch=lambda _repo: [self._pr(42, 'gemini-4-neon-high', review_passed=False)],
+                runner_fetch=lambda _repo: {'runners': [{'status': 'online', 'labels': [{'name': 'review'}]}]},
+                review_runs_fetch=lambda _repo: [failed_run],
+                run_rerun=lambda cmd: reruns.append(cmd) or 0,
+                pick=lambda role, **kw: fw.pick_role(role, run=fake_run, **kw),
+                start_worker=lambda _cmd: fw.BabysitStartResult(0, '', 'dsp_1'),
+                owner_check=lambda *_a, **_kw: '',
+                sibling_fetch=lambda _cfg: [],
+            )
+        self.assertEqual(len(calls), 1, (calls, lines, bits))
+        self.assertEqual(calls[0][calls[0].index('--role') + 1], 'reviewer')
+        self.assertEqual(calls[0][calls[0].index('--avoid-family') + 1], 'gemini')
+        self.assertIn('--avoid-model', calls[0])
+        self.assertEqual(calls[0][calls[0].index('--avoid-model') + 1], 'gemini-4-neon-high')
+        self.assertEqual(len(reruns), 1, (lines, bits))
+        self.assertTrue(any('reviewer=antigravity/gemini-helium-high' in line for line in lines), lines)
+
+    def test_two_prs_by_different_gemini_models_do_not_share_one_saved_pick(self):
+        calls, started, briefs = [], [], []
+        fake_run = self._fake_gate_run(calls, claude_allowed=False)
+
+        def start(cmd):
+            started.append(cmd)
+            briefs.append(Path(cmd[cmd.index('--spec') + 1]).read_text())
+            return fw.BabysitStartResult(0, '', f'dsp_{len(started)}')
+
+        fw.begin_pass_counts()
+        with mock.patch.object(fw, 'head_checks_status', return_value='SUCCESS'), \
+                mock.patch.object(fw, 'rework_needed_at_head', return_value=False), \
+                mock.patch.object(fw, 'review_passed_at_head', return_value=True), \
+                mock.patch.object(fw, 'pr_open_now', return_value='OPEN'), \
+                mock.patch.object(fw, 'pr_needs_browser', return_value=False), \
+                mock.patch.object(fw, 'body_gate_blocks_verifier', return_value=False), \
+                mock.patch.object(fw, 'live_verifier_for_pr', return_value=False):
+            _notices, lines, bits = fw.babysit_pass(
+                self._cfg(), {}, [], dry_run=False, now=time.time(),
+                pr_fetch=lambda _repo: [
+                    self._pr(42, 'gemini-4-neon-high'),
+                    self._pr(43, 'gemini-helium-high'),
+                ],
+                pick=lambda role, **kw: fw.pick_role(role, run=fake_run, **kw),
+                start_worker=start,
+                owner_check=lambda *_a, **_kw: '',
+                sibling_fetch=lambda _cfg: [],
+            )
+        self.assertEqual(len(calls), 2, calls)
+        seen_avoid_models = [c[c.index('--avoid-model') + 1] for c in calls if '--avoid-model' in c]
+        self.assertEqual(seen_avoid_models, ['gemini-4-neon-high', 'gemini-helium-high'])
+        self.assertEqual(len(started), 2, (lines, bits))
+        by_name = {cmd[cmd.index('--name') + 1]: cmd[cmd.index('--model') + 1] for cmd in started}
+        self.assertEqual(by_name, {'verify-42': 'gemini-helium-high', 'verify-43': 'gemini-4-neon-high'})
+        for brief in briefs:
+            self.assertIn('Tag the Verdict same-family-different-model', brief)
+
+    def test_negative_model_never_verifies_own_pr_and_claude_still_wins(self):
+        # 1. A fallback naming the builder's own Gemini model (exact or variant) is refused.
+        calls, started = [], []
+        same_run = self._fake_gate_run(calls, claude_allowed=False, force_same_model=True)
+        fw.begin_pass_counts()
+        with mock.patch.object(fw, 'head_checks_status', return_value='SUCCESS'), \
+                mock.patch.object(fw, 'rework_needed_at_head', return_value=False), \
+                mock.patch.object(fw, 'review_passed_at_head', return_value=True), \
+                mock.patch.object(fw, 'pr_open_now', return_value='OPEN'), \
+                mock.patch.object(fw, 'pr_needs_browser', return_value=False), \
+                mock.patch.object(fw, 'body_gate_blocks_verifier', return_value=False), \
+                mock.patch.object(fw, 'live_verifier_for_pr', return_value=False):
+            _notices, lines, bits = fw.babysit_pass(
+                self._cfg(), {}, [], dry_run=False, now=time.time(),
+                pr_fetch=lambda _repo: [self._pr(42, 'gemini-4-neon-high')],
+                pick=lambda role, **kw: fw.pick_role(role, run=same_run, **kw),
+                start_worker=lambda cmd: started.append(cmd) or fw.BabysitStartResult(0, '', 'dsp_1'),
+                owner_check=lambda *_a, **_kw: '',
+                sibling_fetch=lambda _cfg: [],
+            )
+        self.assertEqual(started, [], (lines, bits))
+        self.assertTrue(any('no-pick' in line for line in lines), lines)
+        self.assertIsNone(fw.choose_pick(
+            {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-low', 'verdict': 'allowed',
+                          'same_family_fallback': True, 'eligible': False}},
+            avoid=('antigravity', 'gemini-4-neon-high'),
+        ))
+
+        # 2. When Claude has room, Claude still wins with no same-family-different-model tag.
+        calls_cl, started_cl, briefs_cl = [], [], []
+        claude_run = self._fake_gate_run(calls_cl, claude_allowed=True)
+
+        def start_cl(cmd):
+            started_cl.append(cmd)
+            briefs_cl.append(Path(cmd[cmd.index('--spec') + 1]).read_text())
+            return fw.BabysitStartResult(0, '', 'dsp_cl')
+
+        fw.begin_pass_counts()
+        with mock.patch.object(fw, 'head_checks_status', return_value='SUCCESS'), \
+                mock.patch.object(fw, 'rework_needed_at_head', return_value=False), \
+                mock.patch.object(fw, 'review_passed_at_head', return_value=True), \
+                mock.patch.object(fw, 'pr_open_now', return_value='OPEN'), \
+                mock.patch.object(fw, 'pr_needs_browser', return_value=False), \
+                mock.patch.object(fw, 'body_gate_blocks_verifier', return_value=False), \
+                mock.patch.object(fw, 'live_verifier_for_pr', return_value=False):
+            _notices, lines, bits = fw.babysit_pass(
+                self._cfg(), {}, [], dry_run=False, now=time.time(),
+                pr_fetch=lambda _repo: [self._pr(42, 'gemini-4-neon-high')],
+                pick=lambda role, **kw: fw.pick_role(role, run=claude_run, **kw),
+                start_worker=start_cl,
+                owner_check=lambda *_a, **_kw: '',
+                sibling_fetch=lambda _cfg: [],
+            )
+        self.assertEqual(len(started_cl), 1, (lines, bits))
+        self.assertEqual((started_cl[0][started_cl[0].index('--agent') + 1],
+                          started_cl[0][started_cl[0].index('--model') + 1]),
+                         ('claude', 'opus'))
+        self.assertNotIn('same-family-different-model', briefs_cl[0])
+
+        # 3. Standing verifier (gemini-4-neon-high) is skipped when falling back to gemini-helium-high.
+        calls_st, started_st, routed_st = [], [], []
+        st_run = self._fake_gate_run(calls_st, claude_allowed=False)
+        fw.begin_pass_counts()
+        with mock.patch.object(fw, 'standing_settings', return_value={**fw.STANDING_DEFAULTS, 'enabled': True, 'hosts': ['hostb']}), \
+                mock.patch.object(fw, 'standing_route', side_effect=lambda *a, **_kw: routed_st.append(a) or 'assigned'), \
+                mock.patch.object(fw, 'head_checks_status', return_value='SUCCESS'), \
+                mock.patch.object(fw, 'rework_needed_at_head', return_value=False), \
+                mock.patch.object(fw, 'review_passed_at_head', return_value=True), \
+                mock.patch.object(fw, 'pr_open_now', return_value='OPEN'), \
+                mock.patch.object(fw, 'pr_needs_browser', return_value=False), \
+                mock.patch.object(fw, 'body_gate_blocks_verifier', return_value=False), \
+                mock.patch.object(fw, 'live_verifier_for_pr', return_value=False):
+            fw.babysit_pass(
+                self._cfg(), {}, [], dry_run=False, now=time.time(),
+                pr_fetch=lambda _repo: [self._pr(42, 'gemini-4-neon-high')],
+                pick=lambda role, **kw: fw.pick_role(role, run=st_run, **kw),
+                start_worker=lambda cmd: started_st.append(cmd) or fw.BabysitStartResult(0, '', 'dsp_st'),
+                owner_check=lambda *_a, **_kw: '',
+                sibling_fetch=lambda _cfg: [],
+            )
+        self.assertEqual(routed_st, [])
+        self.assertEqual(len(started_st), 1)
+        self.assertEqual(started_st[0][started_st[0].index('--model') + 1], 'gemini-helium-high')
+
+
 if __name__ == '__main__':
     unittest.main()

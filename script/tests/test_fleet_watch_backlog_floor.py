@@ -685,5 +685,57 @@ class FreeSlots(unittest.TestCase):
         )
 
 
+class RefillNothingLeftNoticeOpenRows(unittest.TestCase):
+    """#3604: refill_nothing_left_notices reports unreadable when open issues were not read, and none only when read."""
+
+    def _cfg_and_state(self):
+        cfg = scan_config('/work/app')
+        cfg['work_order'] = {}
+        cfg['issue_scan'].update({'repos': [REPO], 'repo_roots': {REPO: '/work/app'}})
+        state = {
+            'issue_scan_backlog_sweep_exhausted': {
+                REPO: {'count': 2, 'at': NOW - 60, 'dispatch_id': 'ctx_2'},
+            },
+        }
+        return cfg, state
+
+    def test_missing_or_unreadable_open_rows_reports_unreadable_not_none(self):
+        for label, open_rows_by_repo in (
+            ('empty_map', {}),
+            ('none_map', None),
+            ('failed_read', {REPO: None}),
+        ):
+            with self.subTest(case=label):
+                cfg, state = self._cfg_and_state()
+                notices = fw.refill_nothing_left_notices(
+                    cfg, state, NOW, ready_count=0, open_rows_by_repo=open_rows_by_repo,
+                )
+                self.assertEqual(len(notices), 1, notices)
+                text = str(notices[0])
+                self.assertIn('owner to ask (unreadable):', text)
+                self.assertIn('blocked (unreadable):', text)
+                self.assertNotIn('(none)', text)
+
+    def test_read_repo_with_no_owner_or_blocked_issues_still_reports_none(self):
+        unrelated = {
+            'number': 77, 'state': 'OPEN', 'title': 'Unrelated', 'body': '',
+            'labels': [{'name': 'ready-for-agent'}],
+        }
+        for label, open_rows_by_repo in (
+            ('empty_list', {REPO: []}),
+            ('other_labels_only', {REPO: [unrelated]}),
+        ):
+            with self.subTest(case=label):
+                cfg, state = self._cfg_and_state()
+                notices = fw.refill_nothing_left_notices(
+                    cfg, state, NOW, ready_count=0, open_rows_by_repo=open_rows_by_repo,
+                )
+                self.assertEqual(len(notices), 1, notices)
+                text = str(notices[0])
+                self.assertIn('owner to ask (none):', text)
+                self.assertIn('blocked (none):', text)
+                self.assertNotIn('(unreadable)', text)
+
+
 if __name__ == '__main__':
     unittest.main()
