@@ -561,6 +561,7 @@ class GhRestTest(unittest.TestCase):
         self.assertEqual(len(err_lines), 1)
         self.assertTrue(err_lines[0].startswith("gh-rest: "), f"unexpected stderr: {err_lines[0]!r}")
         self.assertNotIn(self.TOKEN, err.getvalue())
+        self.assertIn("[REDACTED]", err.getvalue())
 
     def test_unwritable_cache_dir_returns_200_data_with_short_redacted_warning(self) -> None:
         path = "/repos/acme/demo/issues/64"
@@ -591,41 +592,42 @@ class GhRestTest(unittest.TestCase):
             ro_dir = Path(self.tmp.name) / f"ro-{self.TOKEN}"
             ro_dir.mkdir()
             ro_dir.chmod(0o555)
-            self.addCleanup(ro_dir.chmod, 0o755)
+            try:
+                client_ro = gh_rest.GitHubRestClient(
+                    api_base=self.api_base,
+                    cache_dir=ro_dir,
+                    token=self.TOKEN,
+                    timeout=5.0,
+                )
+                err_ro = io.StringIO()
+                with redirect_stderr(err_ro):
+                    got_ro = client_ro.get_issue("acme/demo", 64)
+                self.assertEqual(got_ro, expected)
+                ro_lines = err_ro.getvalue().splitlines()
+                self.assertEqual(len(ro_lines), 1)
+                self.assertTrue(ro_lines[0].startswith("gh-rest: "), f"unexpected warning: {ro_lines[0]!r}")
+                self.assertNotIn(self.TOKEN, err_ro.getvalue())
+                self.assertIn("[REDACTED]", err_ro.getvalue())
 
-            client_ro = gh_rest.GitHubRestClient(
-                api_base=self.api_base,
-                cache_dir=ro_dir,
-                token=self.TOKEN,
-                timeout=5.0,
-            )
-            err_ro = io.StringIO()
-            with redirect_stderr(err_ro):
-                got_ro = client_ro.get_issue("acme/demo", 64)
-            self.assertEqual(got_ro, expected)
-            ro_lines = err_ro.getvalue().splitlines()
-            self.assertEqual(len(ro_lines), 1)
-            self.assertTrue(ro_lines[0].startswith("gh-rest: "), f"unexpected warning: {ro_lines[0]!r}")
-            self.assertNotIn(self.TOKEN, err_ro.getvalue())
-            self.assertIn("[REDACTED]", err_ro.getvalue())
-
-            # CLI form also returns 0 with valid JSON on stdout and one short redacted warning on stderr.
-            env = {
-                "GH_REST_API_BASE": self.api_base,
-                "GH_REST_CACHE_DIR": str(ro_dir),
-                "GH_TOKEN": self.TOKEN,
-            }
-            with mock.patch.dict(os.environ, env, clear=False):
-                out_cli, err_cli = io.StringIO(), io.StringIO()
-                with redirect_stdout(out_cli), redirect_stderr(err_cli):
-                    rc = gh_rest.main(["get-issue", "--repo", "acme/demo", "--number", "64"])
-            self.assertEqual(rc, 0)
-            self.assertEqual(json.loads(out_cli.getvalue()), expected)
-            cli_lines = err_cli.getvalue().splitlines()
-            self.assertEqual(len(cli_lines), 1)
-            self.assertTrue(cli_lines[0].startswith("gh-rest: "), f"unexpected warning: {cli_lines[0]!r}")
-            self.assertNotIn(self.TOKEN, err_cli.getvalue())
-            self.assertIn("[REDACTED]", err_cli.getvalue())
+                # CLI form also returns 0 with valid JSON on stdout and one short redacted warning on stderr.
+                env = {
+                    "GH_REST_API_BASE": self.api_base,
+                    "GH_REST_CACHE_DIR": str(ro_dir),
+                    "GH_TOKEN": self.TOKEN,
+                }
+                with mock.patch.dict(os.environ, env, clear=False):
+                    out_cli, err_cli = io.StringIO(), io.StringIO()
+                    with redirect_stdout(out_cli), redirect_stderr(err_cli):
+                        rc = gh_rest.main(["get-issue", "--repo", "acme/demo", "--number", "64"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(out_cli.getvalue()), expected)
+                cli_lines = err_cli.getvalue().splitlines()
+                self.assertEqual(len(cli_lines), 1)
+                self.assertTrue(cli_lines[0].startswith("gh-rest: "), f"unexpected warning: {cli_lines[0]!r}")
+                self.assertNotIn(self.TOKEN, err_cli.getvalue())
+                self.assertIn("[REDACTED]", err_cli.getvalue())
+            finally:
+                ro_dir.chmod(0o755)
 
 
 if __name__ == "__main__":
