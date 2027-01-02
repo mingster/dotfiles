@@ -1,0 +1,1 @@
+* `debian/system_setup.sh` and `arch/system_setup.sh`: `has_scoped_ssh_rule` now ignores outbound (`OUT`) and forwarded (`FWD`) UFW rules for port 22 or `OpenSSH`, so setup still adds an inbound SSH allow rule before enabling `default deny incoming` (#3632).

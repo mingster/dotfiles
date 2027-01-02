@@ -401,21 +401,30 @@ has_scoped_ssh_rule() {
   [ -n "$status_out" ] || return 1
   awk '
     {
-      if ($0 ~ /^(22(\/tcp)?|OpenSSH)([[:space:]]+\(v6\))?[[:space:]]+LIMIT([[:space:]]+IN)?[[:space:]]+/) {
-        sub(/^(22(\/tcp)?|OpenSSH)([[:space:]]+\(v6\))?[[:space:]]+LIMIT([[:space:]]+IN)?[[:space:]]+/, "")
-        sub(/[[:space:]]*(#.*)?$/, "")
-        if ($0 != "") {
-          found = 1
-          exit 0
-        }
+      if ($0 !~ /^(22(\/tcp)?|OpenSSH)([[:space:]]+\(v6\))?[[:space:]]+(LIMIT|ALLOW)[[:space:]]+/) {
+        next
       }
-      if ($0 ~ /^(22(\/tcp)?|OpenSSH)([[:space:]]+\(v6\))?[[:space:]]+ALLOW([[:space:]]+IN)?[[:space:]]+/) {
-        sub(/^(22(\/tcp)?|OpenSSH)([[:space:]]+\(v6\))?[[:space:]]+ALLOW([[:space:]]+IN)?[[:space:]]+/, "")
-        sub(/[[:space:]]*(#.*)?$/, "")
-        if ($0 != "" && $0 != "Anywhere" && $0 != "Anywhere (v6)" && $0 != "0.0.0.0/0" && $0 != "::/0") {
-          found = 1
-          exit 0
-        }
+      sub(/^(22(\/tcp)?|OpenSSH)([[:space:]]+\(v6\))?[[:space:]]+/, "")
+      action = ($0 ~ /^LIMIT/) ? "LIMIT" : "ALLOW"
+      sub(/^(LIMIT|ALLOW)[[:space:]]+/, "")
+      sub(/[[:space:]]*(#.*)?$/, "")
+      if ($0 == "OUT" || $0 == "FWD" || $0 ~ /^(OUT|FWD)[[:space:]]/) {
+        next
+      }
+      if ($0 == "IN") {
+        next
+      }
+      sub(/^IN[[:space:]]+/, "")
+      if ($0 == "") {
+        next
+      }
+      if (action == "LIMIT") {
+        found = 1
+        exit 0
+      }
+      if ($0 != "Anywhere" && $0 != "Anywhere (v6)" && $0 != "0.0.0.0/0" && $0 != "::/0") {
+        found = 1
+        exit 0
       }
     }
     END { exit(found ? 0 : 1) }
