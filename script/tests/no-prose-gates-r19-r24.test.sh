@@ -576,6 +576,33 @@ printf 'test("modal", () => {});\n' > "$ux_repo/web/e2e/regression/ux-invariants
 out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD 2>&1); rc=$?
 expect_pass "R22b: check-ux-scar passes Modal.tsx fix with added ux-12-modal.spec.ts" "" "$rc" "$out"
 
+# #3635: Conventional-commit breaking-change '!' titles and subjects count as bugfixes; feat(ui)!: does not.
+"$MF_REAL_GIT" -C "$ux_repo" checkout -q -B fix-breaking-title "$ux_base"
+printf 'export const Modal = () => <header />;\n' > "$ux_repo/web/src/components/Modal.tsx"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "modal update"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD --title 'fix(ui)!: x' 2>&1); rc=$?
+expect_fail "R22b: check-ux-scar refuses fix(ui)!: x UI diff with no regression test" "UX-scar: exempt" "$rc" "$out"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD --title 'fix!: x' 2>&1); rc=$?
+expect_fail "R22b: check-ux-scar refuses fix!: x UI diff with no regression test" "UX-scar: exempt" "$rc" "$out"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD --title 'hotfix(ui)!: x' 2>&1); rc=$?
+expect_fail "R22b: check-ux-scar refuses hotfix(ui)!: x UI diff with no regression test" "UX-scar: exempt" "$rc" "$out"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD --title 'feat(ui)!: x' 2>&1); rc=$?
+expect_pass "R22b: check-ux-scar does not treat feat(ui)!: x as a bugfix" "not a UI/UX bugfix" "$rc" "$out"
+
+"$MF_REAL_GIT" -C "$ux_repo" checkout -q -B fix-breaking-commit "$ux_base"
+printf 'export const Modal = () => <footer />;\n' > "$ux_repo/web/src/components/Modal.tsx"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "fix(ui)!: x"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD 2>&1); rc=$?
+expect_fail "R22b: check-ux-scar refuses fix(ui)!: commit subject with no regression test" "UX-scar: exempt" "$rc" "$out"
+mkdir -p "$ux_repo/web/e2e/regression/ux-invariants"
+printf 'test("modal", () => {});\n' > "$ux_repo/web/e2e/regression/ux-invariants/ux-3635-modal-breaking.spec.ts"
+"$MF_REAL_GIT" -C "$ux_repo" add .
+"$MF_REAL_GIT" -C "$ux_repo" commit -qm "test(ux): add ux-3635-modal-breaking.spec.ts"
+out=$(bash "$here/check-ux-scar.sh" --repo "$ux_repo" --base "$ux_base" --head HEAD --title 'fix(ui)!: x' 2>&1); rc=$?
+expect_pass "R22b: check-ux-scar passes fix(ui)!: x once regression test is added" "ux-3635-modal-breaking.spec.ts" "$rc" "$out"
+
 # ==============================================================================
 # R22c: head-checks.sh wiring of check-intent-roots.sh and check-ux-scar.sh
 # ==============================================================================
