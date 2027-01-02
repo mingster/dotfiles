@@ -1421,6 +1421,7 @@ def reconcile_no_sender_terminal(checks, log_meta, term_rows, la_healthy, la_sta
     """Track terminal_was_absent/prev_handles across runs and clear no_sender_terminal only on verified transition."""
     state_changed = False
     cleared_logs = set()
+    full_cleared_logs = set()
     ts_iso = now_iso()
 
     for name, lm in log_meta.items():
@@ -1454,7 +1455,7 @@ def reconcile_no_sender_terminal(checks, log_meta, term_rows, la_healthy, la_sta
                 same_inode = (prev_err_inode is None) or (prev_err_inode == cur_err_inode)
                 no_newer_error = (prev_err_end is not None) and (cur_err_end is not None) and same_inode and (cur_err_end == prev_err_end)
                 if had_transition and la_ok and no_newer_error:
-                    other_faults = bool(lm.get("other_fault_patterns"))
+                    blocking_other = bool(lm.get("blocking_other_fault_patterns"))
                     record_log_recovery(
                         log_offsets,
                         name,
@@ -1463,10 +1464,12 @@ def reconcile_no_sender_terminal(checks, log_meta, term_rows, la_healthy, la_sta
                         lm["inode"],
                         ts_iso,
                         "terminal_recovered",
-                        pattern_only=("no_sender_terminal" if other_faults else None),
+                        pattern_only=("no_sender_terminal" if blocking_other else None),
                     )
                     log_terminal_state[name] = {"was_absent": False, "prev_handles": handles, "last_error_end": None, "last_error_inode": None}
                     cleared_logs.add(name)
+                    if not blocking_other:
+                        full_cleared_logs.add(name)
                     state_changed = True
                 else:
                     # Preserve was_absent and prev_handles across non-clearing runs so recovery never latches.
@@ -1481,7 +1484,9 @@ def reconcile_no_sender_terminal(checks, log_meta, term_rows, la_healthy, la_sta
                 state_changed = True
 
     if cleared_logs:
-        checks = remove_cleared_no_sender_checks(checks, cleared_logs, log_meta)
+        checks = remove_cleared_no_sender_checks(
+            checks, cleared_logs, log_meta, full_cleared_logs=full_cleared_logs
+        )
     return checks, state_changed
 
 
