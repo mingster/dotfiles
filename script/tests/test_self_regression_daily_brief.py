@@ -1373,7 +1373,7 @@ class DailyBriefTest(unittest.TestCase):
 
         # Budget exhaustion during comment reads still reports slow merged and open P0 PRs as unknown.
         self.github({
-            "sleep_api": 0.3,
+            "sleep_api": 1.2,
             "mingster/dotfiles": {
                 "pr merged": [
                     {"number": 861, "title": "fix(p0): budget merged", "url": "https://example.test/pull/861",
@@ -1387,7 +1387,9 @@ class DailyBriefTest(unittest.TestCase):
                 ],
             },
         })
-        cap_budget = self.section(self.brief(CLEAN, SELF_REGRESSION_GH_BUDGET="0.1"), "Fleet capacity and bottlenecks")
+        text_budget = self.brief(CLEAN, SELF_REGRESSION_GH_BUDGET="1.0")
+        self.assertIn("limit for gh was used up", self.section(text_budget, "Degraded mode"))
+        cap_budget = self.section(text_budget, "Fleet capacity and bottlenecks")
         self.assertIn("p0_cycle_time=2", cap_budget)
         self.assertIn("fix(p0): budget merged (45m, unknown review FAIL)", cap_budget)
         self.assertIn("fix(p0): budget open (50m, unknown review FAIL)", cap_budget)

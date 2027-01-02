@@ -1,0 +1,1 @@
+- fix(metrics): remove `SHIP REFUSED` comment matching from `script/self-regression-daily-brief.py` and `script/team-audit-metrics.ts` (no script posts that text on PRs), update daily brief bounce labels to `PASS+NOTES`, and report P0 PRs over 30 minutes with `unknown review FAIL` when PR comments cannot be read (#3586).
