@@ -304,10 +304,47 @@ echo "struct Model {}" >"$TMP/parity-repo/ios/App/Model.swift"
 gp add -A; gp commit -m "add ios model"
 : >"$TMP/bun.log"
 out=$(PATH="$PATH_WITH_BUN" bash "$SCRIPT" --repo-dir "$TMP/parity-repo" "$TMP/parity-bad.md" 2>&1); rc=$?
-if [ "$rc" -eq 0 ] && [ ! -s "$TMP/bun.log" ]; then
+if [ "$rc" -eq 0 ] && [ -z "$out" ] && [ ! -s "$TMP/bun.log" ]; then
   ok "mobile diff in repo without check-mobile-parity.ts skips without invoking bun"
 else
   bad "no parity script (rc=$rc, out=$out, bun=$(cat "$TMP/bun.log"))"
+fi
+
+# #3636: a repo without check-mobile-parity.ts prints nothing new on missing bun, missing merge base, or failed git diff.
+real_git=$(command -v git)
+mkdir -p "$TMP/git-diff-fail"
+cat >"$TMP/git-diff-fail/git" <<EOS
+#!/usr/bin/env bash
+case " \$* " in
+  *" diff --name-only "*) exit 1 ;;
+esac
+exec "$real_git" "\$@"
+EOS
+chmod +x "$TMP/git-diff-fail/git"
+
+PATH="$PATH_NO_BUN" bash "$SCRIPT" --repo-dir "$TMP/parity-repo" "$TMP/parity-bad.md" >"$TMP/p.out" 2>"$TMP/p.err"; rc=$?
+if [ "$rc" -eq 0 ] && [ ! -s "$TMP/p.out" ] && [ ! -s "$TMP/p.err" ]; then
+  ok "repo without check-mobile-parity.ts prints nothing new when bun is missing"
+else
+  bad "no parity script + no bun (rc=$rc, out=$(cat "$TMP/p.out"), err=$(cat "$TMP/p.err"))"
+fi
+
+PATH="$TMP/git-diff-fail:$PATH_WITH_BUN" bash "$SCRIPT" --repo-dir "$TMP/parity-repo" "$TMP/parity-bad.md" >"$TMP/p.out" 2>"$TMP/p.err"; rc=$?
+if [ "$rc" -eq 0 ] && [ ! -s "$TMP/p.out" ] && [ ! -s "$TMP/p.err" ]; then
+  ok "repo without check-mobile-parity.ts prints nothing new when git diff fails"
+else
+  bad "no parity script + git diff fail (rc=$rc, out=$(cat "$TMP/p.out"), err=$(cat "$TMP/p.err"))"
+fi
+
+git init -q -b main "$TMP/no-parity-nobase"
+echo "base" >"$TMP/no-parity-nobase/a.txt"
+git -C "$TMP/no-parity-nobase" -c user.name=t -c user.email=t@example.test add -A >/dev/null 2>&1
+git -C "$TMP/no-parity-nobase" -c user.name=t -c user.email=t@example.test commit -m base >/dev/null 2>&1
+PATH="$PATH_WITH_BUN" bash "$SCRIPT" --repo-dir "$TMP/no-parity-nobase" "$TMP/parity-bad.md" >"$TMP/p.out" 2>"$TMP/p.err"; rc=$?
+if [ "$rc" -eq 0 ] && [ ! -s "$TMP/p.out" ] && [ ! -s "$TMP/p.err" ]; then
+  ok "repo without check-mobile-parity.ts prints nothing new when merge base is missing"
+else
+  bad "no parity script + no merge base (rc=$rc, out=$(cat "$TMP/p.out"), err=$(cat "$TMP/p.err"))"
 fi
 
 # Negative path 2: checker present, diff touches only unrelated files -> skips without invoking bun.
@@ -318,7 +355,7 @@ echo "updated" >>"$TMP/parity-repo/docs/notes.md"
 gp add -A; gp commit -m "docs only"
 : >"$TMP/bun.log"
 out=$(PATH="$PATH_WITH_BUN" bash "$SCRIPT" --repo-dir "$TMP/parity-repo" "$TMP/parity-bad.md" 2>&1); rc=$?
-if [ "$rc" -eq 0 ] && [ ! -s "$TMP/bun.log" ]; then
+if [ "$rc" -eq 0 ] && [ -z "$out" ] && [ ! -s "$TMP/bun.log" ]; then
   ok "unrelated diff with check-mobile-parity.ts skips without invoking bun"
 else
   bad "unrelated diff (rc=$rc, out=$out, bun=$(cat "$TMP/bun.log"))"
@@ -357,9 +394,42 @@ else
   bad "subdir repo-dir (rc=$rc, out=$out)"
 fi
 
-# Negative path 3: bun absent from PATH skips cleanly.
-out=$(PATH="$PATH_NO_BUN" bash "$SCRIPT" --repo-dir "$TMP/parity-repo" "$TMP/parity-bad.md" 2>&1); rc=$?
-[ "$rc" -eq 0 ] && ok "missing bun skips mobile-parity check cleanly" || bad "no bun (rc=$rc, out=$out)"
+# #3636: in a repo with check-mobile-parity.ts, missing bun, missing merge base, or failed git diff
+# prints one line on stderr saying mobile parity did not run and why, without changing the exit code.
+PATH="$PATH_NO_BUN" bash "$SCRIPT" --repo-dir "$TMP/parity-repo" "$TMP/parity-bad.md" >"$TMP/p.out" 2>"$TMP/p.err"; rc=$?
+err_lines=$(wc -l <"$TMP/p.err" | tr -d ' ')
+if [ "$rc" -eq 0 ] && [ ! -s "$TMP/p.out" ] && [ "$err_lines" -eq 1 ] \
+  && grep -qi 'mobile parity' "$TMP/p.err" && grep -qi 'skipped' "$TMP/p.err" && grep -qi 'bun' "$TMP/p.err"; then
+  ok "missing bun in parity repo prints one stderr notice and keeps exit 0"
+else
+  bad "no bun notice (rc=$rc, lines=$err_lines, out=$(cat "$TMP/p.out"), err=$(cat "$TMP/p.err"))"
+fi
+
+git init -q -b main "$TMP/parity-nobase"
+mkdir -p "$TMP/parity-nobase/bin" "$TMP/parity-nobase/ios/App"
+echo "// stub" >"$TMP/parity-nobase/bin/check-mobile-parity.ts"
+echo "struct Model {}" >"$TMP/parity-nobase/ios/App/Model.swift"
+git -C "$TMP/parity-nobase" -c user.name=t -c user.email=t@example.test add -A >/dev/null 2>&1
+git -C "$TMP/parity-nobase" -c user.name=t -c user.email=t@example.test commit -m base >/dev/null 2>&1
+: >"$TMP/bun.log"
+PATH="$PATH_WITH_BUN" bash "$SCRIPT" --repo-dir "$TMP/parity-nobase" "$TMP/parity-bad.md" >"$TMP/p.out" 2>"$TMP/p.err"; rc=$?
+err_lines=$(wc -l <"$TMP/p.err" | tr -d ' ')
+if [ "$rc" -eq 0 ] && [ ! -s "$TMP/p.out" ] && [ "$err_lines" -eq 1 ] && [ ! -s "$TMP/bun.log" ] \
+  && grep -qi 'mobile parity' "$TMP/p.err" && grep -qi 'skipped' "$TMP/p.err" && grep -qi 'merge base' "$TMP/p.err"; then
+  ok "missing merge base in parity repo prints one stderr notice and keeps exit 0"
+else
+  bad "no merge base notice (rc=$rc, lines=$err_lines, out=$(cat "$TMP/p.out"), err=$(cat "$TMP/p.err"))"
+fi
+
+: >"$TMP/bun.log"
+PATH="$TMP/git-diff-fail:$PATH_WITH_BUN" /bin/bash "$SCRIPT" --repo-dir "$TMP/parity-repo" "$TMP/parity-bad.md" >"$TMP/p.out" 2>"$TMP/p.err"; rc=$?
+err_lines=$(wc -l <"$TMP/p.err" | tr -d ' ')
+if [ "$rc" -eq 0 ] && [ ! -s "$TMP/p.out" ] && [ "$err_lines" -eq 1 ] && [ ! -s "$TMP/bun.log" ] \
+  && grep -qi 'mobile parity' "$TMP/p.err" && grep -qi 'skipped' "$TMP/p.err" && grep -qi 'git diff' "$TMP/p.err"; then
+  ok "failed git diff in parity repo prints one stderr notice and keeps exit 0 (/bin/bash)"
+else
+  bad "git diff fail notice (rc=$rc, lines=$err_lines, out=$(cat "$TMP/p.out"), err=$(cat "$TMP/p.err"))"
+fi
 
 # Fallback layout web/bin/check-mobile-parity.ts + Store Admin path (web/src/actions/storeAdmin/*).
 gp checkout -b store-admin origin/main
