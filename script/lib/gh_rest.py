@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -294,7 +295,7 @@ class GitHubRestClient:
                 err_body = b""
                 try:
                     err_body = exc.read()
-                except OSError:
+                except (OSError, http.client.HTTPException):
                     pass
                 detail = _extract_error_detail(err_body)
                 msg = f"HTTP {exc.code} for {redact(url, secrets)}"
@@ -306,10 +307,11 @@ class GitHubRestClient:
                     exc.close()
                 except OSError:
                     pass
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
+            detail = " ".join(redact(str(reason), secrets).splitlines()) or type(exc).__name__
             raise GhRestError(
-                f"network error for {redact(url, secrets)}: {redact(str(reason), secrets)}"
+                f"network error for {redact(url, secrets)}: {detail}"
             ) from exc
 
         if status != 200:
@@ -326,7 +328,11 @@ class GitHubRestClient:
             entry: dict[str, Any] = {"etag": etag, "body": body}
             if next_url:
                 entry["next_url"] = next_url
-            _write_cache_atomic(self.cache_dir, key, entry)
+            try:
+                _write_cache_atomic(self.cache_dir, key, entry)
+            except OSError as exc:
+                detail = " ".join(redact(str(exc), secrets).splitlines()) or type(exc).__name__
+                print(f"gh-rest: warning: cache write failed: {detail}", file=sys.stderr)
         elif cached is not None:
             _remove_cache(cache_path)
 

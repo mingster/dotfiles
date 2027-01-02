@@ -854,15 +854,15 @@ launchagent_classify() { # <label> <list status> <print text>
     echo "launchagent P1 $label: crash loop, state spawn scheduled"
     return 0
   fi
-  if [ -n "$sig" ]; then
+  if [ "$state" != "running" ] && [ -n "$sig" ]; then
     fail_desc="signal $sig"
-  elif [ "$nexit" -lt 0 ]; then
+  elif [ "$state" != "running" ] && [ "$nexit" -lt 0 ]; then
     fail_desc="signal ${nexit#-}"
   elif [ "$nexit" -gt 0 ]; then
     if [ "$nexit" -ne 1 ] || ! launchagent_is_fleet_health "$label"; then
       fail_desc="exit $nexit"
     fi
-  elif [ -z "$exitc" ]; then
+  elif [ "$state" != "running" ] && [ -z "$exitc" ]; then
     case $status in
       -[0-9]*)
         case ${status#-} in *[!0-9]*) ;; *) fail_desc="signal ${status#-}" ;; esac ;;
@@ -1055,7 +1055,7 @@ FUTURE_SKEW = 60
 SAFE_METHOD_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 SAFE_EMAIL_RE = re.compile(r"^[^\s@<>()]+@[^\s@<>()]+$")
 SAFE_SUBJECT_RE = re.compile(r"^[A-Za-z0-9._:@|/+-]{1,128}$")
-SECRET_LIKE_RE = re.compile(r"(?:gh[a-z]_|github_pat_|sk-|xox[a-z]-|AKIA|AIza|ya29\.|1//|eyJ|bearer\s+)", re.I)
+SECRET_LIKE_RE = re.compile(r"^(?:gh[a-z]_|github_pat_|sk-|xox[a-z]-|AKIA|AIza|ya29\.|1//|eyJ|bearer\s+)", re.I)
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
 
 def parse_epoch(raw):
@@ -1607,9 +1607,9 @@ def load_disk_thresholds(config):
             key = host_name.lower()
             cur_p0, cur_p1 = overrides.get(key, (DISK_P0_GB, DISK_P1_GB))
             if "disk_p0_gb" in entry:
-                cur_p0 = positive_gb(entry.get("disk_p0_gb"), DISK_P0_GB)
+                cur_p0 = positive_gb(entry.get("disk_p0_gb"), cur_p0)
             if "disk_p1_gb" in entry:
-                cur_p1 = positive_gb(entry.get("disk_p1_gb"), DISK_P1_GB)
+                cur_p1 = positive_gb(entry.get("disk_p1_gb"), cur_p1)
             overrides[key] = (cur_p0, cur_p1)
     return overrides
 
@@ -3341,6 +3341,10 @@ def finite_num(val):
     return fval if math.isfinite(fval) else None
 
 
+def attempted_heal_count(heals):
+    return sum(1 for h in heals if h.get("status") in ("healed", "failed"))
+
+
 def build_history_snapshot(hosts, heals, ts, at_iso):
     """Compact sanitized snapshot for rolling 7-day trends (no emails, tokens, or org IDs)."""
     snap_hosts = {}
@@ -3370,7 +3374,7 @@ def build_history_snapshot(hosts, heals, ts, at_iso):
     return {
         "ts": round(float(ts), 1),
         "at": at_iso,
-        "heal_count": len(heals),
+        "heal_count": attempted_heal_count(heals),
         "healed_count": sum(1 for h in heals if h.get("status") == "healed"),
         "hosts": snap_hosts,
     }
@@ -3416,7 +3420,7 @@ def trend_lines(prior_entries, hosts, heals, cur_ts):
     if not prior_entries:
         return ["No prior history."]
     span_days = max(0.0, (cur_ts - prior_entries[0]["ts"]) / 86400.0)
-    cur_attempted = len(heals) if AUTO_HEAL else 0
+    cur_attempted = attempted_heal_count(heals) if AUTO_HEAL else 0
     cur_healed = sum(1 for h in heals if h.get("status") == "healed") if AUTO_HEAL else 0
     prior_attempted = sum(int(finite_num(e.get("heal_count")) or 0) for e in prior_entries)
     prior_healed = sum(int(finite_num(e.get("healed_count")) or 0) for e in prior_entries)

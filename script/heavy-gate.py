@@ -1335,33 +1335,16 @@ ENV_SPLIT_OPTIONS = {'-S', '--split-string'}
 
 
 def shell_script(command):
-    """The script of a `sh -c <script>` command (after optional env and KEY=VAL words), else None."""
-    i = 0
-    if command[:1] and os.path.basename(command[0]) == 'env':
-        i = 1
-        while i < len(command) and command[i].startswith('-'):
-            option = command[i]
-            if option in ENV_SPLIT_OPTIONS and i + 1 < len(command):
-                try:
-                    return shell_script(['env', *shlex.split(command[i + 1]), *command[i + 2:]])
-                except ValueError:
-                    return None
-            i += 2 if option in ENV_VALUE_OPTIONS else 1
-    while i < len(command) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', command[i]):
-        i += 1
-    if i >= len(command) or os.path.basename(command[i]) not in SHELLS:
-        return None
-    j = i + 1
-    while j < len(command):
-        option = command[j]
-        if option.startswith('--'):
-            j += 2 if option in SHELL_VALUE_OPTIONS else 1
-            continue
-        if option[:1] not in ('-', '+'):
+    """The script of a `sh -c <script>` command (after optional wrappers and KEY=VAL words), else None."""
+    idx = _shell_script_index(command)
+    if idx is not None:
+        return command[idx]
+    split_idx = _env_split_option_index(command)
+    if split_idx is not None:
+        try:
+            return shell_script(['env', *shlex.split(command[split_idx + 1]), *command[split_idx + 2:]])
+        except ValueError:
             return None
-        if 'c' in option[1:]:
-            return command[j + 1] if j + 1 < len(command) else None
-        j += 2 if 'o' in option[1:] else 1
     return None
 
 
@@ -1562,33 +1545,47 @@ def skip_options(words):
 ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=.*')
 # Wrappers that run the next word as the command: their options, and the options among them that take a value.
 WRAPPERS = {'env': ENV_VALUE_OPTIONS, 'command': set(), 'exec': set(), 'nohup': set(), 'time': set(),
-            'nice': {'-n'}, 'timeout': {'-s', '--signal', '-k', '--kill-after'}}
+            'nice': {'-n', '--adjustment'}, 'timeout': {'-s', '--signal', '-k', '--kill-after'}}
 
 
 # Shell reserved words that may come before the command of a simple command.
 RESERVED_PREFIXES = {'if', 'then', 'else', 'elif', 'do', 'while', 'until', '{', '!'}
 
 
-def command_word(words):
-    """Index of the word a simple command runs, past leading VAR=val words and transparent wrappers, else None."""
+def _unwrap_command(words, *, allow_reserved=True):
+    """Return (cmd_index, env_split_index) past leading VAR=val words and transparent wrappers.
+
+    When `env -S`/`--split-string` is reached before a non-wrapper command, returns (None, split_opt_index)
+    when followed by its value, else (None, None)."""
     i = 0
     while i < len(words):
         word = words[i]
         if ASSIGNMENT.fullmatch(word):
             i += 1
             continue
-        if word in RESERVED_PREFIXES:
+        if allow_reserved and word in RESERVED_PREFIXES:
             i += 1
             continue
         name = os.path.basename(word)
         if name not in WRAPPERS:
-            return i
+            return i, None
         i += 1
         while i < len(words) and (words[i].startswith('-') or (name == 'env' and ASSIGNMENT.fullmatch(words[i]))):
-            i += 2 if words[i] in WRAPPERS[name] else 1
+            option = words[i]
+            if option == '--':
+                i += 1
+                break
+            if name == 'env' and option in ENV_SPLIT_OPTIONS:
+                return None, (i if i + 1 < len(words) else None)
+            i += 2 if option in WRAPPERS[name] else 1
         if name == 'timeout' and i < len(words):
             i += 1  # skip timeout's positional duration argument
-    return None
+    return None, None
+
+
+def command_word(words):
+    """Index of the word a simple command runs, past leading VAR=val words and transparent wrappers, else None."""
+    return _unwrap_command(words)[0]
 
 
 def bun_full_suite(words):
@@ -1690,35 +1687,20 @@ def bun_test_parallel_cap(load_per_core=None, free_memory_pct=None, active_slots
 
 
 def _env_split_option_index(command):
-    """Index of `-S`/`--split-string` on a leading `env` command when followed by its value, else None."""
-    if not command or os.path.basename(command[0]) != 'env':
-        return None
-    i = 1
-    while i < len(command) and command[i].startswith('-'):
-        option = command[i]
-        if option in ENV_SPLIT_OPTIONS:
-            return i if i + 1 < len(command) else None
-        i += 2 if option in ENV_VALUE_OPTIONS else 1
-    return None
+    """Index of `-S`/`--split-string` on a leading `env` command (past transparent wrappers) when followed by its value, else None."""
+    return _unwrap_command(command, allow_reserved=False)[1]
 
 
 def _shell_script_index(command):
-    """Index of the script argument in a `sh -c <script>` command (after optional env and KEY=VAL words), else None."""
-    i = 0
-    if command[:1] and os.path.basename(command[0]) == 'env':
-        i = 1
-        while i < len(command) and command[i].startswith('-'):
-            option = command[i]
-            if option in ENV_SPLIT_OPTIONS:
-                return None
-            i += 2 if option in ENV_VALUE_OPTIONS else 1
-    while i < len(command) and ASSIGNMENT.fullmatch(command[i]):
-        i += 1
-    if i >= len(command) or os.path.basename(command[i]) not in SHELLS:
+    """Index of the script argument in a `sh -c <script>` command (after optional wrappers and KEY=VAL words), else None."""
+    i = _unwrap_command(command, allow_reserved=False)[0]
+    if i is None or os.path.basename(command[i]) not in SHELLS:
         return None
     j = i + 1
     while j < len(command):
         option = command[j]
+        if option == '--':
+            return None
         if option.startswith('--'):
             j += 2 if option in SHELL_VALUE_OPTIONS else 1
             continue
@@ -2181,11 +2163,11 @@ def cap_bun_test_command(command, cap=None, *, exclude_token=None, extra_active_
     return words
 
 
-XCRUN_VALUE_OPTIONS = {'--sdk', '--toolchain'}
+XCRUN_VALUE_OPTIONS = {'-sdk', '--sdk', '-toolchain', '--toolchain'}
 XCRUN_QUERY_OPTIONS = {
-    '-f', '--find', '--show-sdk-path', '--show-sdk-version', '--show-sdk-build-version',
+    '-f', '-find', '--find', '--show-sdk-path', '--show-sdk-version', '--show-sdk-build-version',
     '--show-sdk-platform-path', '--show-sdk-platform-version', '--show-sdk-platform-build-version',
-    '-h', '--help', '--version',
+    '--show-toolchain-path', '-h', '-help', '--help', '-version', '--version',
 }
 XCODEBUILD_TEST_ACTIONS = {'test', 'test-without-building'}
 XCODEBUILD_VALUE_FLAGS = {

@@ -592,7 +592,12 @@ def _load_payload_and_samples(args):
     starts_path = args.starts_log if args.starts_log is not None else _worker_durations().log_path()
     started_rows = _worker_durations().read(starts_path)
     if args.input is not None:
-        payload = json.loads(sys.stdin.read()) if args.input == '-' else load_json_file(args.input)
+        if args.input == '-':
+            if sys.stdin.isatty():
+                raise ValueError('--input - requires piped stdin (stdin is a terminal); pass --input <path> or pipe JSON')
+            payload = json.loads(sys.stdin.read())
+        else:
+            payload = load_json_file(args.input)
         repo = None
     else:
         payload = fetch_merged_prs(args.repo, limit=args.limit)

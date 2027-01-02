@@ -1418,16 +1418,23 @@ def _active_antigravity_account_key(now=None):
         agy = (data or {}).get("antigravity")
         if isinstance(agy, dict) and agy.get("accounts"):
             accts = [a for a in agy["accounts"] if isinstance(a, dict)]
-            active_id = agy.get("activeAccountId") or agy.get("selectedAccountId")
+            raw_active_id = agy.get("activeAccountId") or agy.get("selectedAccountId")
+            active_id = raw_active_id.strip() if isinstance(raw_active_id, str) and raw_active_id.strip() else None
             current = agy.get("currentAccount") if isinstance(agy.get("currentAccount"), dict) else {}
-            matched = next((a for a in accts if active_id and a.get("id") == active_id), None)
-            if matched is None and current.get("email"):
-                cur_em = _agy_norm_email(current.get("email"))
+            cur_sub = current.get("subject").strip() if isinstance(current.get("subject"), str) and current.get("subject").strip() else None
+            cur_em = _agy_norm_email(current.get("email"))
+            matched = next(
+                (a for a in accts if active_id and isinstance(a.get("id"), str) and a.get("id").strip() == active_id),
+                None,
+            )
+            if matched is None and cur_em:
                 matched = next((a for a in accts if _agy_norm_email(a.get("email")) == cur_em), None)
-            if matched:
-                return antigravity_account_key(matched.get("subject") or current.get("subject"),
-                                               matched.get("email") or current.get("email"))
-            return antigravity_account_key(current.get("subject"), current.get("email"))
+            if matched is not None:
+                m_sub = matched.get("subject").strip() if isinstance(matched.get("subject"), str) and matched.get("subject").strip() else None
+                m_em = _agy_norm_email(matched.get("email"))
+                same_email = bool(m_em and cur_em and m_em == cur_em)
+                return antigravity_account_key(m_sub or (cur_sub if same_email else None), m_em)
+            return antigravity_account_key(cur_sub, cur_em)
     except Exception:
         pass
     _st, _pools, identity, _obs = _read_agy_telemetry_file(

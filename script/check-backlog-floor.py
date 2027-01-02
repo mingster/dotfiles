@@ -102,6 +102,32 @@ class CheckerError(RuntimeError):
     """Raised for any operational error that must exit 2."""
 
 
+class GitHubNotFoundError(CheckerError):
+    """Raised when gh api returns HTTP 404 for a requested object."""
+
+
+_NOT_FOUND_404_RE = re.compile(r"\b404\s+not\s+found\b", re.I)
+_HTTP_STATUS_RE = re.compile(r"\bhttp(?:/\S+)?\s+(\d{3})\b", re.I)
+
+
+def _is_gh_not_found(stderr: str, stdout: str) -> bool:
+    err_text = (stderr or "").strip()
+    out_text = (stdout or "").strip()
+    statuses = _HTTP_STATUS_RE.findall(f"{err_text}\n{out_text}")
+    if statuses:
+        return all(code == "404" for code in statuses)
+    if _NOT_FOUND_404_RE.search(err_text) or _NOT_FOUND_404_RE.search(out_text):
+        return True
+    if out_text:
+        try:
+            payload = json.loads(out_text)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict) and str(payload.get("status") or "").strip() == "404":
+            return True
+    return False
+
+
 def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
@@ -345,9 +371,10 @@ def gh_api_object(
     )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
-        raise CheckerError(
-            f"gh api failed for {context}: {err or f'exit {proc.returncode}'}"
-        )
+        msg = f"gh api failed for {context}: {err or f'exit {proc.returncode}'}"
+        if _is_gh_not_found(proc.stderr or "", proc.stdout or ""):
+            raise GitHubNotFoundError(msg)
+        raise CheckerError(msg)
     try:
         data = json.loads(proc.stdout or "")
     except ValueError as exc:
@@ -382,11 +409,14 @@ def fetch_blocker_state(
     repo: str, number: int, run: Callable[..., Any] = subprocess.run
 ) -> str:
     """Return OPEN, CLOSED, MERGED, CLOSED_UNMERGED, or UNKNOWN for an issue or PR."""
-    data = gh_api_object(
-        f"repos/{repo}/issues/{number}",
-        context=f"{repo}#{number}",
-        run=run,
-    )
+    try:
+        data = gh_api_object(
+            f"repos/{repo}/issues/{number}",
+            context=f"{repo}#{number}",
+            run=run,
+        )
+    except GitHubNotFoundError:
+        return "UNKNOWN"
     state = _non_empty_str(data.get("state")).upper()
     if state == "OPEN":
         return "OPEN"
@@ -395,11 +425,14 @@ def fetch_blocker_state(
         if state == "CLOSED":
             if "merged_at" in pr_meta:
                 return "MERGED" if pr_meta.get("merged_at") else "CLOSED_UNMERGED"
-            pr_data = gh_api_object(
-                f"repos/{repo}/pulls/{number}",
-                context=f"{repo} pull #{number}",
-                run=run,
-            )
+            try:
+                pr_data = gh_api_object(
+                    f"repos/{repo}/pulls/{number}",
+                    context=f"{repo} pull #{number}",
+                    run=run,
+                )
+            except GitHubNotFoundError:
+                return "UNKNOWN"
             if pr_data.get("merged") is True or bool(pr_data.get("merged_at")):
                 return "MERGED"
             return "CLOSED_UNMERGED"
@@ -956,6 +989,7 @@ def analyze_backlog(
     stale_in_progress: list[dict[str, Any]] = []
     unlabeled_ready: list[dict[str, Any]] = []
     newly_unblockable: list[dict[str, Any]] = []
+    missing_blockers: list[dict[str, Any]] = []
     excluded_counts = {
         "excluded_label": 0,
         "hold_label": 0,
@@ -1021,11 +1055,20 @@ def analyze_backlog(
                     excluded_counts["still_blocked"] += 1
                     continue
                 states = []
+                missing_refs = []
                 for ref in refs:
                     key = (ref[0].lower(), ref[1])
                     if key not in blocker_cache:
                         blocker_cache[key] = blocker_state(ref[0], ref[1])
-                    states.append(blocker_cache[key])
+                    st = blocker_cache[key]
+                    states.append(st)
+                    if st == "UNKNOWN":
+                        missing_refs.append(ref)
+                if missing_refs:
+                    missing_blockers.append({
+                        **entry,
+                        "blockers": [_format_blocker(r, repo) for r in missing_refs],
+                    })
                 if all(st in ("CLOSED", "MERGED") for st in states):
                     newly_unblockable.append({
                         **entry,
@@ -1049,6 +1092,7 @@ def analyze_backlog(
         "stale_in_progress": stale_in_progress,
         "unlabeled_ready_candidates": unlabeled_ready,
         "newly_unblockable": newly_unblockable,
+        "missing_blockers": missing_blockers,
         "excluded_counts": excluded_counts,
         "total_gaps": total_gaps,
     }
@@ -1074,6 +1118,14 @@ def format_report(report: dict[str, Any]) -> str:
                 extra = f" [closed: {', '.join(item['closed_blockers'])}]"
             lines.append(
                 f"  {item['repo']}#{item['number']}{extra}  {item['title']}"
+            )
+    missing_blockers = report.get("missing_blockers") or []
+    if missing_blockers:
+        lines.append(f"missing_blockers ({len(missing_blockers)}):")
+        for item in missing_blockers:
+            lines.append(
+                f"  {item['repo']}#{item['number']} "
+                f"[not found: {', '.join(item['blockers'])}]  {item['title']}"
             )
     return "\n".join(lines)
 

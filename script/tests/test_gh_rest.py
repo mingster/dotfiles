@@ -43,6 +43,7 @@ class _StubState:
         etag: str | None = None,
         link: str | None = None,
         headers: dict[str, str] | None = None,
+        truncate_at: int | None = None,
     ) -> None:
         with self.lock:
             self.routes[path_and_query] = {
@@ -52,6 +53,7 @@ class _StubState:
                 "etag": etag,
                 "link": link,
                 "headers": dict(headers or {}),
+                "truncate_at": truncate_at,
             }
 
 
@@ -107,6 +109,12 @@ def _make_handler(state: _StubState):
                 if not k.startswith("X-Omit-"):
                     self.send_header(k, v)
             self.end_headers()
+            truncate_at = route.get("truncate_at")
+            if truncate_at is not None:
+                self.wfile.write(payload[:truncate_at])
+                self.wfile.flush()
+                self.close_connection = True
+                return
             self.wfile.write(payload)
 
     return Handler
@@ -476,6 +484,150 @@ class GhRestTest(unittest.TestCase):
                 rc2 = gh_rest.main(["get-issue", "--repo", "../bad", "--number", "9"])
             self.assertEqual(rc2, 2)
             self.assertIn("invalid repo slug", err2.getvalue())
+
+    def test_cut_reply_raises_gh_rest_error_never_caches_or_returns_stale_or_leaks_token(self) -> None:
+        # Cold cache: a cut 200 reply raises GhRestError and writes nothing to the cache.
+        cold_path = "/repos/acme/demo/issues/61"
+        self.state.set_route(
+            cold_path,
+            status=200,
+            etag='"cut-1"',
+            body={"number": 61, "title": "complete reply body", "secret": self.TOKEN},
+            truncate_at=12,
+        )
+        client = self._client()
+        with self.assertRaises(gh_rest.GhRestError) as ctx:
+            client.get_issue("acme/demo", 61)
+        self.assertNotIn(self.TOKEN, str(ctx.exception))
+        self.assertEqual(list(self.cache_dir.glob("*.json")), [])
+        self.assertEqual(list(self.cache_dir.glob("*.tmp")), [])
+
+        # Warm cache: a cut 200 reply raises GhRestError, never returns the older cached answer,
+        # and leaves the cached entry unchanged without saving partial data.
+        warm_path = "/repos/acme/demo/issues/62"
+        self.state.set_route(warm_path, status=200, etag='"old-1"', body={"number": 62, "title": "old cached"})
+        self.assertEqual(client.get_issue("acme/demo", 62)["title"], "old cached")
+        cache_file = self.cache_dir / f"{gh_rest.cache_key_for_url(f'{self.api_base}{warm_path}')}.json"
+        before_cache = cache_file.read_text(encoding="utf-8")
+
+        self.state.set_route(
+            warm_path,
+            status=200,
+            etag='"new-cut"',
+            body={"number": 62, "title": "new body cut short"},
+            truncate_at=10,
+        )
+        with self.assertRaises(gh_rest.GhRestError) as ctx2:
+            client.get_issue("acme/demo", 62)
+        self.assertNotIn(self.TOKEN, str(ctx2.exception))
+        self.assertEqual(cache_file.read_text(encoding="utf-8"), before_cache)
+        self.assertEqual(list(self.cache_dir.glob("*.tmp")), [])
+
+        # Cut HTTP error body still raises GhRestError with status code instead of IncompleteRead.
+        err_path = "/repos/acme/demo/issues/63"
+        self.state.set_route(
+            err_path,
+            status=502,
+            body={"message": f"upstream failure for {self.TOKEN}"},
+            truncate_at=8,
+        )
+        with self.assertRaises(gh_rest.GhRestError) as ctx3:
+            client.get_issue("acme/demo", 63)
+        self.assertEqual(ctx3.exception.status, 502)
+        self.assertNotIn(self.TOKEN, str(ctx3.exception))
+
+        # CLI form prints one gh-rest: line, exits 1, and scrubs the token even if present in URL.
+        query = f"repo:acme/demo {self.TOKEN}"
+        search_path = f"/search/issues?{urllib.parse.urlencode([('q', query), ('per_page', '100')])}"
+        self.state.set_route(
+            search_path,
+            status=200,
+            etag='"cut-search"',
+            body={"total_count": 1, "items": [{"number": 1, "title": "cut search payload"}]},
+            truncate_at=10,
+        )
+        env = {
+            "GH_REST_API_BASE": self.api_base,
+            "GH_REST_CACHE_DIR": str(self.cache_dir),
+            "GH_TOKEN": self.TOKEN,
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = gh_rest.main(["search-issues", "--query", query])
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.getvalue(), "")
+        err_lines = err.getvalue().splitlines()
+        self.assertEqual(len(err_lines), 1)
+        self.assertTrue(err_lines[0].startswith("gh-rest: "), f"unexpected stderr: {err_lines[0]!r}")
+        self.assertNotIn(self.TOKEN, err.getvalue())
+        self.assertIn("[REDACTED]", err.getvalue())
+
+    def test_unwritable_cache_dir_returns_200_data_with_short_redacted_warning(self) -> None:
+        path = "/repos/acme/demo/issues/64"
+        expected = {"number": 64, "title": "live answer"}
+        self.state.set_route(path, status=200, etag='"ok-64"', body=expected)
+
+        # File blocking cache_dir path fails mkdir with FileExistsError (even when running as root).
+        blocker = Path(self.tmp.name) / f"blocker-{self.TOKEN}"
+        blocker.write_text("not a dir", encoding="utf-8")
+        client_blocker = gh_rest.GitHubRestClient(
+            api_base=self.api_base,
+            cache_dir=blocker,
+            token=self.TOKEN,
+            timeout=5.0,
+        )
+        err_blocker = io.StringIO()
+        with redirect_stderr(err_blocker):
+            got = client_blocker.get_issue("acme/demo", 64)
+        self.assertEqual(got, expected)
+        blocker_lines = err_blocker.getvalue().splitlines()
+        self.assertEqual(len(blocker_lines), 1)
+        self.assertTrue(blocker_lines[0].startswith("gh-rest: "), f"unexpected warning: {blocker_lines[0]!r}")
+        self.assertNotIn(self.TOKEN, err_blocker.getvalue())
+        self.assertIn("[REDACTED]", err_blocker.getvalue())
+
+        # Read-only cache directory fails _write_cache_atomic with PermissionError on non-root hosts.
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            ro_dir = Path(self.tmp.name) / f"ro-{self.TOKEN}"
+            ro_dir.mkdir()
+            ro_dir.chmod(0o555)
+            try:
+                client_ro = gh_rest.GitHubRestClient(
+                    api_base=self.api_base,
+                    cache_dir=ro_dir,
+                    token=self.TOKEN,
+                    timeout=5.0,
+                )
+                err_ro = io.StringIO()
+                with redirect_stderr(err_ro):
+                    got_ro = client_ro.get_issue("acme/demo", 64)
+                self.assertEqual(got_ro, expected)
+                ro_lines = err_ro.getvalue().splitlines()
+                self.assertEqual(len(ro_lines), 1)
+                self.assertTrue(ro_lines[0].startswith("gh-rest: "), f"unexpected warning: {ro_lines[0]!r}")
+                self.assertNotIn(self.TOKEN, err_ro.getvalue())
+                self.assertIn("[REDACTED]", err_ro.getvalue())
+
+                # CLI form also returns 0 with valid JSON on stdout and one short redacted warning on stderr.
+                env = {
+                    "GH_REST_API_BASE": self.api_base,
+                    "GH_REST_CACHE_DIR": str(ro_dir),
+                    "GH_TOKEN": self.TOKEN,
+                }
+                with mock.patch.dict(os.environ, env, clear=False):
+                    out_cli, err_cli = io.StringIO(), io.StringIO()
+                    with redirect_stdout(out_cli), redirect_stderr(err_cli):
+                        rc = gh_rest.main(["get-issue", "--repo", "acme/demo", "--number", "64"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(out_cli.getvalue()), expected)
+                cli_lines = err_cli.getvalue().splitlines()
+                self.assertEqual(len(cli_lines), 1)
+                self.assertTrue(cli_lines[0].startswith("gh-rest: "), f"unexpected warning: {cli_lines[0]!r}")
+                self.assertNotIn(self.TOKEN, err_cli.getvalue())
+                self.assertIn("[REDACTED]", err_cli.getvalue())
+            finally:
+                ro_dir.chmod(0o755)
 
 
 if __name__ == "__main__":

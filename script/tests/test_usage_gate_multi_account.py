@@ -1117,5 +1117,146 @@ class InactiveResetAndSwitchingTest(unittest.TestCase):
             self.assertFalse(os.path.exists(cache_path))
 
 
+class ActiveAntigravityAccountKeyTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.banner_path = os.path.join(self.tmp.name, "antigravity-banners.json")
+        self.missing_telemetry = os.path.join(self.tmp.name, "missing-host-telemetry.json")
+
+    def _patch_env(self):
+        return mock.patch.dict(
+            os.environ, {"HOST_TELEMETRY_FILE": self.missing_telemetry}, clear=False
+        )
+
+    def test_active_without_subject_and_other_current_account_returns_active_email(self):
+        receipt = {
+            "antigravity": {
+                "activeAccountId": "acct-a",
+                "accounts": [
+                    {"id": "acct-a", "email": "a@x.test", "subject": None},
+                    {"id": "acct-b", "email": "b@x.test", "subject": "sub-b"},
+                ],
+                "currentAccount": {"email": "b@x.test", "subject": "sub-b"},
+            }
+        }
+        with self._patch_env(), mock.patch.object(ug, "_orca_list", return_value=receipt):
+            self.assertEqual(ug._active_antigravity_account_key(NOW), "a@x.test")
+            ug._block_pool("gemini-pro", FUT, NOW, path=self.banner_path)
+
+        with open(self.banner_path, encoding="utf-8") as f:
+            doc = json.load(f)
+        self.assertEqual(doc, {"accounts": {"a@x.test": {"gemini-pro": FUT}}})
+        self.assertEqual(ug.read_banners(NOW, path=self.banner_path, account_key="a@x.test"), {"gemini-pro": FUT})
+        self.assertEqual(ug.read_banners(NOW, path=self.banner_path, account_key="sub-b"), {})
+
+    def test_active_whitespace_subject_or_emailless_current_never_borrows_other_subject(self):
+        for label, acct_sub, cur in (
+            ("whitespace_subject", "   ", {"email": "b@x.test", "subject": "sub-b"}),
+            ("current_missing_email", None, {"email": None, "subject": "sub-b"}),
+        ):
+            with self.subTest(case=label):
+                receipt = {
+                    "antigravity": {
+                        "activeAccountId": "acct-a",
+                        "accounts": [
+                            {"id": "acct-a", "email": "a@x.test", "subject": acct_sub},
+                            {"id": "acct-b", "email": "b@x.test", "subject": "sub-b"},
+                        ],
+                        "currentAccount": cur,
+                    }
+                }
+                with self._patch_env(), mock.patch.object(ug, "_orca_list", return_value=receipt):
+                    self.assertEqual(ug._active_antigravity_account_key(NOW), "a@x.test")
+
+    def test_active_and_current_same_account_uses_current_subject(self):
+        for label, acct_sub in (("none_subject", None), ("whitespace_subject", "   ")):
+            with self.subTest(case=label):
+                banner_path = os.path.join(self.tmp.name, f"banners-{label}.json")
+                receipt = {
+                    "antigravity": {
+                        "activeAccountId": "acct-a",
+                        "accounts": [
+                            {"id": "acct-a", "email": "a@x.test", "subject": acct_sub},
+                            {"id": "acct-b", "email": "b@x.test", "subject": "sub-b"},
+                        ],
+                        "currentAccount": {"email": "A@X.TEST", "subject": "sub-a"},
+                    }
+                }
+                with self._patch_env(), mock.patch.object(ug, "_orca_list", return_value=receipt):
+                    self.assertEqual(ug._active_antigravity_account_key(NOW), "sub-a")
+                    ug._block_pool("gemini-pro", FUT, NOW, path=banner_path)
+                with open(banner_path, encoding="utf-8") as f:
+                    doc = json.load(f)
+                self.assertEqual(doc, {"accounts": {"sub-a": {"gemini-pro": FUT}}})
+
+    def test_no_active_account_matches_existing_behavior_without_blocking_other_account(self):
+        no_active_receipt = {
+            "antigravity": {
+                "activeAccountId": None,
+                "accounts": [{"id": "acct-b", "email": "b@x.test", "subject": "sub-b"}],
+                "currentAccount": {},
+            }
+        }
+        with self._patch_env(), mock.patch.object(ug, "_orca_list", return_value=no_active_receipt):
+            self.assertIsNone(ug._active_antigravity_account_key(NOW))
+            ug._block_pool("gemini-pro", FUT, NOW, path=self.banner_path)
+        with open(self.banner_path, encoding="utf-8") as f:
+            doc = json.load(f)
+        self.assertEqual(doc, {"gemini-pro": FUT})
+        self.assertNotIn("accounts", doc)
+
+        whitespace_email_receipt = {
+            "antigravity": {
+                "activeAccountId": None,
+                "accounts": [{"id": "acct-b", "email": None, "subject": "sub-b"}],
+                "currentAccount": {"email": "   ", "subject": None},
+            }
+        }
+        ws_banner = os.path.join(self.tmp.name, "banners-ws.json")
+        with self._patch_env(), mock.patch.object(ug, "_orca_list", return_value=whitespace_email_receipt):
+            self.assertIsNone(ug._active_antigravity_account_key(NOW))
+            ug._block_pool("gemini-pro", FUT, NOW, path=ws_banner)
+        with open(ws_banner, encoding="utf-8") as f:
+            ws_doc = json.load(f)
+        self.assertEqual(ws_doc, {"gemini-pro": FUT})
+        self.assertNotIn("accounts", ws_doc)
+
+        empty_identity_active = {
+            "antigravity": {
+                "activeAccountId": "acct-a",
+                "accounts": [
+                    {"id": "acct-a", "email": None, "subject": None},
+                    {"id": "acct-b", "email": "b@x.test", "subject": "sub-b"},
+                ],
+                "currentAccount": {"email": "b@x.test", "subject": "sub-b"},
+            }
+        }
+        empty_id_banner = os.path.join(self.tmp.name, "banners-empty-id.json")
+        with self._patch_env(), mock.patch.object(ug, "_orca_list", return_value=empty_identity_active):
+            self.assertIsNone(ug._active_antigravity_account_key(NOW))
+            ug._block_pool("gemini-pro", FUT, NOW, path=empty_id_banner)
+        with open(empty_id_banner, encoding="utf-8") as f:
+            empty_doc = json.load(f)
+        self.assertEqual(empty_doc, {"gemini-pro": FUT})
+        self.assertNotIn("accounts", empty_doc)
+
+        current_only_receipt = {
+            "antigravity": {
+                "activeAccountId": None,
+                "accounts": [{"id": "acct-b", "email": "b@x.test", "subject": "sub-b"}],
+                "currentAccount": {"email": "b@x.test", "subject": "sub-b"},
+            }
+        }
+        with self._patch_env(), mock.patch.object(ug, "_orca_list", return_value=current_only_receipt):
+            self.assertEqual(ug._active_antigravity_account_key(NOW), "sub-b")
+
+        empty_accounts_receipt = {
+            "antigravity": {"activeAccountId": None, "accounts": [], "currentAccount": {}}
+        }
+        with self._patch_env(), mock.patch.object(ug, "_orca_list", return_value=empty_accounts_receipt):
+            self.assertIsNone(ug._active_antigravity_account_key(NOW))
+
+
 if __name__ == "__main__":
     unittest.main()

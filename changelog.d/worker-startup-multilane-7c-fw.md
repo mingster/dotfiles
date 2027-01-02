@@ -1,0 +1,1 @@
+Fix `script/tests/worker-startup-multilane.test.sh` case `7c-fw` so its inline AST loader provides `re` and compiles `_OVERLAP_CHECK_ERROR_RE` alongside `transient_overlap_refusal` and `start_gate_refusal`, and verify non-transient refusals still return `False` (#3574).
