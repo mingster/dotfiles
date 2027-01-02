@@ -7,9 +7,9 @@ repos (via repo_roots in fleet-watch config) and enforces seven hard SLOs:
   2. Cold review duration and duplicate same-family review detection
   3. Body-gate bounce rate (target 0%) and parked rework count (target 0)
   4. Backlog supply floor (unassigned ready-for-agent < work_order.ready_floor, default 12, when merged tickets.md exist)
-  5. size:S review trigger (end to end > 30m asks for a structured review) (#3012)
+  5. size:S review trigger (> 20% of checked size:S PRs over 30m, min 5 samples) (#3012, #3548)
   6. Checks latency (push to Checks: PASS, median > 6m or p95 > 12m) (#3012)
-  7. CI churn (runs per merged PR, pushes after a full PASS, cancelled runs) (#3012)
+  7. CI churn (runs per merged PR, pushes after a full PASS > 2% of merged PRs, cancelled runs) (#3012, #3549)
 
 Supports --check (human + JSON report, exit non-zero on breach), --weekly
 (7-day rolling median report), and --file-regressions (idempotently files a
@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 CLAIM_LABEL = "status:\u9032\u884c\u4e2d"
@@ -71,10 +72,12 @@ GH_LIMIT = 200
 FETCH_WORKERS = 8  # gh calls in flight at once
 
 SIZE_S_REVIEW_MINUTES = 30.0
+MAX_SIZE_S_OVER_LIMIT_SHARE = 0.2
 CHECKS_MEDIAN_LIMIT_MINUTES = 6.0
 CHECKS_P95_LIMIT_MINUTES = 12.0
 MAX_CHECKS_RUNS_PER_PR = 2.0
 MAX_CANCELLED_SHARE = 0.25
+MAX_PUSH_AFTER_PASS_SHARE = 0.02
 RECENT_HOURS = 24  # how far back merged PRs, passes and runs count as recent
 MIN_RATE_SAMPLES = 5  # below this a median, average or share is reported but never alerts
 CHECKS_WORKFLOW = "checks.yml"
@@ -1062,9 +1065,14 @@ def _first_passes(pr: dict, label: str) -> dict[str, dt.datetime]:
     return first
 
 
+def _share_over_limit(count: int, total: int, limit: float) -> bool:
+    """True when total meets MIN_RATE_SAMPLES and count/total is strictly over limit."""
+    return total >= MIN_RATE_SAMPLES and Fraction(count, total) > Fraction(str(limit))
+
+
 def _evaluate_size_s_review(recent_prs: list[dict], now: dt.datetime) -> dict:
     checked = 0
-    breaches: list[dict] = []
+    late: list[dict] = []
     for pr in recent_prs:
         created = _parse_ts(pr.get("createdAt"))
         if created is None or _pr_size(pr) != "S":
@@ -1076,7 +1084,7 @@ def _evaluate_size_s_review(recent_prs: list[dict], now: dt.datetime) -> dict:
             ended = max((r[0] for r in _receipts(pr) if r[3] == pr.get("headRefOid")), default=now)
         minutes = (ended - created).total_seconds() / 60.0
         if minutes > SIZE_S_REVIEW_MINUTES:
-            breaches.append({
+            late.append({
                 "kind": "size_s_over_limit",
                 "repo": pr.get("repo", ""),
                 "pr": pr.get("number"),
@@ -1089,7 +1097,9 @@ def _evaluate_size_s_review(recent_prs: list[dict], now: dt.datetime) -> dict:
                 "checks_runs": _checks_run_count(pr),
                 "review_checklist": REVIEW_CHECKLIST,
             })
-    breaches.sort(key=lambda b: -b["minutes"])
+    late.sort(key=lambda b: -b["minutes"])
+    share = len(late) / checked if checked else 0.0
+    breaches = late if _share_over_limit(len(late), checked, MAX_SIZE_S_OVER_LIMIT_SHARE) else []
     return {
         "id": "size_s_review",
         "name": "size:S structured review trigger",
@@ -1098,8 +1108,12 @@ def _evaluate_size_s_review(recent_prs: list[dict], now: dt.datetime) -> dict:
         "metrics": {
             "size_s_prs_checked": checked,
             "limit_minutes": SIZE_S_REVIEW_MINUTES,
+            "over_limit_count": len(late),
+            "over_limit_share": round(share, 4),
+            "over_limit_share_limit": MAX_SIZE_S_OVER_LIMIT_SHARE,
             "breach_count": len(breaches),
         },
+        "late_prs": late,
         "breaches": breaches,
     }
 
@@ -1166,7 +1180,8 @@ def _evaluate_ci_churn(recent_prs: list[dict], checks_runs: list[dict], now: dt.
     cutoff = now - dt.timedelta(hours=RECENT_HOURS)
     breaches: list[dict] = []
 
-    counts = [n for n in (_checks_run_count(pr) for pr in recent_prs if pr.get("mergedAt")) if n]
+    merged_prs = [pr for pr in recent_prs if _parse_ts(pr.get("mergedAt")) is not None]
+    counts = [n for n in (_checks_run_count(pr) for pr in merged_prs) if n]
     average = round(statistics.mean(counts), 2) if counts else None
     if len(counts) >= MIN_RATE_SAMPLES and statistics.mean(counts) > MAX_CHECKS_RUNS_PER_PR:
         breaches.append({"kind": "checks_runs_per_pr", "average": average, "limit": MAX_CHECKS_RUNS_PER_PR, "merged_prs": len(counts)})
@@ -1181,21 +1196,28 @@ def _evaluate_ci_churn(recent_prs: list[dict], checks_runs: list[dict], now: dt.
         breaches.append({"kind": "cancelled_runs", "cancelled": cancelled, "runs": len(finished), "limit_share": MAX_CANCELLED_SHARE})
 
     wasted = [push for pr in recent_prs for push in _pushes_after_full_pass(pr)]
-    breaches.extend(wasted)
+    merged_count = len(merged_prs)
+    push_share = len(wasted) / merged_count if merged_count else 0.0
+    if _share_over_limit(len(wasted), merged_count, MAX_PUSH_AFTER_PASS_SHARE):
+        breaches.extend(wasted)
     return {
         "id": "ci_churn",
         "name": "CI churn and pushes after a full PASS",
         "status": "BREACH" if breaches else "PASS",
         "severity": SLO_SEVERITY["ci_churn"],
         "metrics": {
+            "merged_prs": merged_count,
             "merged_prs_with_checks": len(counts),
             "average_checks_runs": average,
             "average_limit": MAX_CHECKS_RUNS_PER_PR,
             "pushes_after_full_pass": len(wasted),
+            "pushes_after_full_pass_share": round(push_share, 4),
+            "pushes_after_full_pass_share_limit": MAX_PUSH_AFTER_PASS_SHARE,
             "finished_runs": len(finished),
             "cancelled_share": round(share, 4),
             "cancelled_share_limit": MAX_CANCELLED_SHARE,
         },
+        "pushes_after_full_pass": wasted,
         "breaches": breaches,
     }
 
@@ -1434,7 +1456,10 @@ def file_regressions(
             if slo["status"] == "PASS":
                 streaks[slo_id] = 0
                 if is_review:
-                    state["reviewed_prs"] = []
+                    known = state.get("reviewed_prs")
+                    known = known if isinstance(known, list) else []
+                    late_keys = {f"{b['repo']}#{b['pr']}" for b in slo.get("late_prs") or []}
+                    state["reviewed_prs"] = [key for key in known if key in late_keys]
                 continue
             streak = int(streaks.get(slo_id, 0)) + 1
             streaks[slo_id] = streak
@@ -1505,6 +1530,14 @@ def file_regressions(
     return actions
 
 
+def _human_report_items(slo: dict) -> list[dict]:
+    items = list(slo["breaches"])
+    for key, kind in (("late_prs", "size_s_over_limit"), ("pushes_after_full_pass", "push_after_full_pass")):
+        if slo.get(key) and not any(item.get("kind") == kind for item in items):
+            items.extend(slo[key])
+    return items
+
+
 def format_human_check(report: dict, actions: list[dict] | None = None) -> str:
     lines = [f"Pipeline SLA ({report['checked_at']}): {'PASS' if report['ok'] else 'BREACH'}"]
     for slo in report["slos"]:
@@ -1512,8 +1545,8 @@ def format_human_check(report: dict, actions: list[dict] | None = None) -> str:
             f"  [{slo['status']}] {slo['id']} ({slo['severity']}): "
             f"{slo['name']} metrics={json.dumps(slo['metrics'], sort_keys=True)}"
         )
-        for breach in slo["breaches"][:5]:
-            lines.append(f"    - {json.dumps(breach, sort_keys=True)}")
+        for item in _human_report_items(slo)[:5]:
+            lines.append(f"    - {json.dumps(item, sort_keys=True)}")
     if actions:
         lines.append("Regression actions:")
         for action in actions:
