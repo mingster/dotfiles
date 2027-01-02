@@ -1619,12 +1619,21 @@ rh_touch "$f/rh_freshlk/.local/state/agent-team/fresh-job.lock" "$rh_fresh"
 setup_real_repo rh_corrupt repo
 printf 'corrupt-head-not-a-ref\n' > "$f/rh_corrupt/repo/.git/HEAD"
 
-# Permanent *.json.lock sidecar (unheld, old mtime) -> must NOT flag.
+# Permanent *.json.lock sidecar and antigravity-switch.lock (empty, unheld, old mtime) -> must NOT flag.
 setup_real_repo rh_sidecar repo
+mkdir -p "$f/rh_sidecar/.claude/state/usage-gate"
 : > "$f/rh_sidecar/.claude/state/fleet-watch.state.json.lock"
 rh_touch "$f/rh_sidecar/.claude/state/fleet-watch.state.json.lock" "$((rh_now - 86400 * 3))"
 : > "$f/rh_sidecar/.local/state/agent-team/fleet-health-state.json.lock"
 rh_touch "$f/rh_sidecar/.local/state/agent-team/fleet-health-state.json.lock" "$((rh_now - 86400 * 3))"
+: > "$f/rh_sidecar/.claude/state/usage-gate/antigravity-switch.lock"
+rh_touch "$f/rh_sidecar/.claude/state/usage-gate/antigravity-switch.lock" "$((rh_now - 86400 * 3))"
+cp "$root/.gitignore" "$f/rh_sidecar/repo/.gitignore"
+"$real_git" -C "$f/rh_sidecar/repo" add .gitignore >/dev/null 2>&1
+"$real_git" -C "$f/rh_sidecar/repo" commit -m gitignore >/dev/null 2>&1
+"$real_git" -C "$f/rh_sidecar/repo" push origin main >/dev/null 2>&1
+mkdir -p "$f/rh_sidecar/repo/arch/bin"
+printf 'partial-archive' > "$f/rh_sidecar/repo/arch/bin/.new.tar.gz"
 
 # Actively-held permanent *.json.lock sidecar AND actively flock-held non-sidecar lock (old mtime) -> must NOT flap P2!
 setup_real_repo rh_held repo
@@ -2196,6 +2205,125 @@ USAGE_GATE_FLEET_PAUSES="$p3449_untagged_pause" USAGE_GATE_RUNTIME_PAUSES="" \
 [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3454 untagged pause should suppress all hosts (got $rc)"; }
 [ -z "$(alerts)" ] || fail "3454 untagged pause left alerts: $(alerts)"
 said "paused_handled: claude wk"
+
+# --- Issue #3554: agy_probe stays visible across fast and deep runs after restored=false even when all readings are fresh.
+p3554_ug_state="$tmp/p3554-ug-state"
+p3554_fh_state="$tmp/p3554-fh-state.json"
+p3554_deep_state="$tmp/p3554-deep-state.json"
+p3554_log="$tmp/p3554-probe.log"
+p3554_reply="$tmp/p3554-reply.json"
+p3554_rc="$tmp/p3554-reply.rc"
+p3554_seed="$tmp/p3554-seed-fresh"
+mkdir -p "$p3554_ug_state"
+healthy agyprobe_h
+mkdir -p "$f/agyprobe_h/.local/state/agent-team"
+python3 - "$f/agyprobe_h/.local/state/agent-team/host-telemetry.json" "$p3225_now" "$p3225_iso" "$p3225_fut" <<'PY'
+import json, sys
+path, now_s, iso, fut = sys.argv[1:]
+json.dump({
+    "schema": 1,
+    "generated_at": iso,
+    "generated_at_epoch": int(float(now_s) - 30),
+    "agy": {
+        "installed": True,
+        "signed_in": True,
+        "account_subject": "sub-3554-a",
+        "account_key": "sub-3554-a",
+        "saved_account_keys": ["sub-3554-a", "sub-3554-b"],
+        "pools": {"gemini-pro": {"weekly_remaining_pct": 85, "weekly_resets_at": fut}},
+        "usage_ok": True,
+    },
+    "claude": {"installed": True, "logged_in": True, "auth_method": "claude.ai", "expires_at": None},
+    "orca": {"alive": True, "version": "1.0.0", "checked_at": iso},
+}, open(path, "w"))
+PY
+cat > "$tmp/p3554-usage-gate" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = show ]; then
+  printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"org_uuid":"org-test","source":"ssh:agyprobe_h","carried":false}\n'
+  exit 0
+fi
+if [ "\${1:-}" = probe-agy ]; then
+  printf '%s\n' "\$*" >> "$p3554_log"
+  if [ -f "$p3554_seed" ]; then
+    python3 -c 'import json,sys; json.dump({"sub-3554-b":{"gemini-pro":{"pct":20.0,"resets_at":float(sys.argv[2])+86400,"observed_at":float(sys.argv[2])-30}}}, open(sys.argv[1],"w"))' \
+      "$p3554_ug_state/antigravity-accounts.last-good.json" "$p3225_now"
+    rm -f "$p3554_seed"
+  fi
+  cat "$p3554_reply"
+  exit "\$(cat "$p3554_rc")"
+fi
+exit 0
+EOF
+chmod +x "$tmp/p3554-usage-gate"
+p3554_run() {
+  USAGE_GATE_STATE="$p3554_ug_state" USAGE_GATE_FLEET_PAUSES="" USAGE_GATE_RUNTIME_PAUSES="" \
+    FLEET_HEALTH_USAGE_GATE="$tmp/p3554-usage-gate" \
+    FLEET_HEALTH_HOSTS="agyprobe_h" FLEET_HEALTH_NOW="$p3225_now" run "$@"
+}
+
+# Run 1 (fast): secondary account is read (becoming fresh) while restore fails -> P2 agy_probe appears.
+: > "$p3554_log"
+: > "$p3554_seed"
+printf '{"host":"agyprobe_h","probed":[{"account_key":"sub-3554-b","status":"ok"},{"account_key":"sub-3554-a","status":"restore_failed"}],"skipped":null,"restored":false}\n' > "$p3554_reply"
+echo 1 > "$p3554_rc"
+p3554_run --tier fast --state "$p3554_fh_state"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3554 run 1 fast exited $rc"; }
+[ "$(wc -l < "$p3554_log" | tr -d ' ')" = 1 ] || fail "3554 run 1 expected 1 probe call"
+grep -Fq '"name": "agy_probe"' "$tmp/out/fleet-health-fast.json" || fail "3554 run 1 missing agy_probe row"
+
+# Run 2 (fast): every account reading is now fresh, yet restored=false still keeps P2 agy_probe visible.
+: > "$p3554_log"
+printf '{"host":"agyprobe_h","probed":[],"skipped":"switch recovery pending","restored":false}\n' > "$p3554_reply"
+echo 1 > "$p3554_rc"
+p3554_run --tier fast --state "$p3554_fh_state"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3554 run 2 fast exited $rc"; }
+[ "$(wc -l < "$p3554_log" | tr -d ' ')" = 1 ] || fail "3554 run 2 did not re-probe unrestored host when readings are fresh"
+grep -Fq '"name": "agy_probe"' "$tmp/out/fleet-health-fast.json" || fail "3554 run 2 dropped agy_probe row while still unrestored"
+
+# Run 3 (deep): deep tier also re-probes and keeps P2 agy_probe visible while all readings are fresh.
+: > "$p3554_log"
+p3554_run --tier deep --state "$p3554_fh_state"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3554 run 3 deep exited $rc"; }
+[ "$(wc -l < "$p3554_log" | tr -d ' ')" = 1 ] || fail "3554 run 3 deep did not re-probe unrestored host"
+grep -Fq '"name": "agy_probe"' "$tmp/out/fleet-health-daily.json" || fail "3554 run 3 deep dropped agy_probe row"
+
+# Run 3b (fast): an SSH transport failure (skipped=ssh failed, restored=true) must NOT clear agy_probe.
+: > "$p3554_log"
+printf '{"host":"agyprobe_h","probed":[],"skipped":"ssh failed (TimeoutExpired)","restored":true}\n' > "$p3554_reply"
+echo 0 > "$p3554_rc"
+p3554_run --tier fast --state "$p3554_fh_state"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3554 run 3b ssh-failed exited $rc"; }
+grep -Fq '"name": "agy_probe"' "$tmp/out/fleet-health-fast.json" || fail "3554 run 3b cleared agy_probe on unverified ssh skip"
+
+# Run 4 (fast): host answers restored=true -> agy_probe row clears.
+: > "$p3554_log"
+printf '{"host":"agyprobe_h","probed":[],"skipped":"all accounts fresh","restored":true}\n' > "$p3554_reply"
+echo 0 > "$p3554_rc"
+p3554_run --tier fast --state "$p3554_fh_state"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3554 run 4 recovery exited $rc"; }
+[ "$(wc -l < "$p3554_log" | tr -d ' ')" = 1 ] || fail "3554 run 4 expected 1 probe call"
+if grep -Fq '"name": "agy_probe"' "$tmp/out/fleet-health-fast.json"; then fail "3554 run 4 kept agy_probe after restored=true"; fi
+
+# Run 5 (fast) & Run 6 (deep): no unrestored host and every reading fresh -> no probe runs.
+: > "$p3554_log"
+p3554_run --tier fast --state "$p3554_fh_state"
+p3554_run --tier deep --state "$p3554_fh_state"
+[ ! -s "$p3554_log" ] || { cat "$p3554_log" >&2; fail "3554 ran probe-agy when no host was unrestored and all readings were fresh"; }
+
+# Deep-only persistence: a deep run (without --auto-heal or --alert) persists restored=false for the next deep run.
+rm -f "$p3554_ug_state/antigravity-accounts.last-good.json" "$p3554_deep_state"
+: > "$p3554_log"
+: > "$p3554_seed"
+printf '{"host":"agyprobe_h","probed":[{"account_key":"sub-3554-b","status":"ok"}],"skipped":null,"restored":false}\n' > "$p3554_reply"
+echo 1 > "$p3554_rc"
+p3554_run --tier deep --state "$p3554_deep_state"
+grep -Fq '"name": "agy_probe"' "$tmp/out/fleet-health-daily.json" || fail "3554 deep run 1 missing agy_probe"
+: > "$p3554_log"
+printf '{"host":"agyprobe_h","probed":[],"skipped":"switch recovery pending","restored":false}\n' > "$p3554_reply"
+p3554_run --tier deep --state "$p3554_deep_state"
+[ "$(wc -l < "$p3554_log" | tr -d ' ')" = 1 ] || fail "3554 deep run 2 did not re-probe unrestored host"
+grep -Fq '"name": "agy_probe"' "$tmp/out/fleet-health-daily.json" || fail "3554 deep run 2 dropped agy_probe"
 
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
