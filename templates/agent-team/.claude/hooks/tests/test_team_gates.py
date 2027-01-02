@@ -993,7 +993,7 @@ class WorkerBrief(Gate):
         self.assertAllowed(f"{self.NOTES}{self.START} --spec - <<'EOF'\n{self.REVIEW}EOF")
 
     def test_unreadable_brief_falls_back_to_the_whole_command(self):
-        self.assertDenied(f"echo fullstack-dev #6936; {self.START} --spec missing.md", "could not be read")
+        self.assertDenied(f"echo fullstack-dev '#6936'; {self.START} --spec missing.md", "could not be read")
 
 
 class OwningLead(Gate):
