@@ -1124,3 +1124,50 @@ case46_owner_decisions_roles_select_rules_test() {
 }
 
 case46_owner_decisions_roles_select_rules_test
+
+# #3603: pm-skill-wiring.test.sh checks rules in five more team files, so changes to any of them must run it.
+case47_pm_skill_wiring_files_select_wiring_test() {
+  local out path t f
+  out=$(list_selector_output templates/agent-team/.claude/agents/architect-pm.md)
+  for t in pm-skill-wiring owner-decisions-rules role-word-budget release-guard-rules template-doc-claims no-project-names script-docs-coverage; do
+    grep -Fxq "Selected: script/tests/$t.test.sh" <<<"$out" \
+      || fail "case47 architect-pm.md must select $t.test.sh: $out"
+  done
+  for f in "$root"/script/tests/agent-team-cases-*.test.sh; do
+    [ -e "$f" ] || continue
+    grep -Fxq "Selected: script/tests/$(basename "$f")" <<<"$out" \
+      || fail "case47 architect-pm.md must still select $(basename "$f"): $out"
+  done
+  grep -Fq 'Fallback:' <<<"$out" && fail "case47 architect-pm.md must not fall back: $out"
+
+  for path in \
+    templates/agent-team/docs/agents/architect-pm-work.md \
+    templates/agent-team/docs/agents/elon-dispatch.md \
+    templates/agent-team/docs/agents/triage-worker-brief.md \
+    templates/agent-team/docs/agents/fail-to-pm-brief.md; do
+    out=$(list_selector_output "$path")
+    for t in pm-skill-wiring check-agent-guide role-word-budget release-guard-rules template-doc-claims no-project-names script-docs-coverage; do
+      grep -Fxq "Selected: script/tests/$t.test.sh" <<<"$out" \
+        || fail "case47 $path must select $t.test.sh: $out"
+    done
+    for f in "$root"/script/tests/agent-team-cases-*.test.sh; do
+      [ -e "$f" ] || continue
+      grep -Fxq "Selected: script/tests/$(basename "$f")" <<<"$out" \
+        || fail "case47 $path must still select $(basename "$f"): $out"
+    done
+    grep -Fq 'Fallback:' <<<"$out" && fail "case47 $path must not fall back: $out"
+  done
+
+  # Negative paths: team files that pm-skill-wiring.test.sh does not read must not select it.
+  for path in \
+    templates/agent-team/.claude/agents/release-manager.md \
+    templates/agent-team/docs/agents/team.md; do
+    out=$(list_selector_output "$path")
+    grep -Fq 'pm-skill-wiring.test.sh' <<<"$out" \
+      && fail "case47 $path must not select pm-skill-wiring.test.sh: $out"
+    grep -Fq 'Fallback:' <<<"$out" && fail "case47 $path must not fall back: $out"
+  done
+  ok "case47 all five team files select pm-skill-wiring.test.sh and unrelated team files do not"
+}
+
+case47_pm_skill_wiring_files_select_wiring_test
