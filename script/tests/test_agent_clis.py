@@ -95,10 +95,14 @@ EOS
             self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.home / 'vendor-log').read_text().splitlines(),
                          ['claude', 'agy', 'grok'])
-        for cli in ('claude', 'agent', 'cursor-agent', 'agy'):
+        for cli in ('claude', 'agent', 'cursor-agent', 'agy', '.new.tar.gz'):
             result = subprocess.run(['git', '-C', str(self.repo), 'check-ignore', 'arch/bin/' + cli],
                                     capture_output=True)
             self.assertEqual(result.returncode, 0, cli)
+        (self.repo / 'arch/bin/.new.tar.gz').write_bytes(b'partial')
+        status = subprocess.run(['git', '-C', str(self.repo), 'status', '--porcelain', '--', 'arch/bin'],
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(status.stdout.strip(), '')
         result = subprocess.run(['git', '-C', str(self.repo), 'check-ignore', 'arch/bin/custom-helper'],
                                 capture_output=True)
         self.assertEqual(result.returncode, 1)
