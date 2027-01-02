@@ -1214,7 +1214,7 @@ class IssueLabelGateOverlap(unittest.TestCase):
             )
 
     def test_refuses_overlap_with_inflight_issue_and_names_blocker(self):
-        body = '## Allowed files\n- src/shared.ts\n'
+        body = 'Cause: user-bug\nEvidence: overlap fixture repro\n\n## Allowed files\n- src/shared.ts\n'
         r = self._run_gate(
             {'body': body, 'labels': [{'name': 'P1'}]},
             [{'number': 55, 'body': body, 'labels': [{'name': 'status:進行中'}]}],
@@ -1227,7 +1227,7 @@ class IssueLabelGateOverlap(unittest.TestCase):
         self.assertIn("do not use 'blocked' for file overlap alone", r.stderr)
 
     def test_refuses_overlap_with_ready_for_agent_issue_and_names_blocker(self):
-        body = '## Allowed files\n- src/queue.ts\n'
+        body = 'Cause: user-bug\nEvidence: overlap fixture repro\n\n## Allowed files\n- src/queue.ts\n'
         r = self._run_gate(
             {'body': body, 'labels': [{'name': 'P1'}]},
             [],
@@ -1240,7 +1240,7 @@ class IssueLabelGateOverlap(unittest.TestCase):
         self.assertIn("do not use 'blocked' for file overlap alone", r.stderr)
 
     def test_fails_closed_when_ready_list_fails(self):
-        body = '## Allowed files\n- src/unique.ts\n'
+        body = 'Cause: user-bug\nEvidence: overlap fixture repro\n\n## Allowed files\n- src/unique.ts\n'
         r = self._run_gate(
             {'body': body, 'labels': [{'name': 'P1'}]},
             [],

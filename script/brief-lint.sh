@@ -1192,6 +1192,34 @@ PY
   fi
 fi
 
+# #3668: Layer 3 dispatch backstop for --issue-body --labels ...ready-for-agent... (cross-provider Cause/Evidence + P3 gate).
+if [ "$need_refs" -eq 0 ] && [ -n "$labels" ]; then
+  norm_labels=",$(printf '%s' "$labels" | tr -d '[:space:]'),"
+  case "$norm_labels" in
+    *,ready-for-agent,*)
+      intake_py="$lint_here/lib/issue_intake_gate.py"
+      intake_py_bin=""
+      for cand in "${PYTHON:-}" python3; do
+        [ -n "$cand" ] && command -v "$cand" >/dev/null 2>&1 && "$cand" -c '' >/dev/null 2>&1 && { intake_py_bin=$cand; break; }
+      done
+      if [ ! -f "$intake_py" ] || [ -z "$intake_py_bin" ]; then
+        echo "brief-lint: issue_intake_gate.py could not run (missing validator or python3)"
+        lint_rc=1
+      else
+        intake_args=(--lint-only --labels "$labels")
+        if [ -n "${BRIEF_LINT_ISSUE_JSON:-}" ] && [ -f "${BRIEF_LINT_ISSUE_JSON}" ]; then
+          intake_args+=(--issue-json "$BRIEF_LINT_ISSUE_JSON")
+        else
+          intake_args+=(--body-file "$file")
+        fi
+        [ -z "${BRIEF_LINT_REPO:-}" ] || intake_args+=(--repo "$BRIEF_LINT_REPO")
+        [ -z "${BRIEF_LINT_ISSUE:-}" ] || intake_args+=(--issue "$BRIEF_LINT_ISSUE")
+        "$intake_py_bin" "$intake_py" "${intake_args[@]}" || lint_rc=1
+      fi
+      ;;
+  esac
+fi
+
 # Warn when a builder brief lets the worker edit an owner gated path. Tokens split without globbing, \r stripped.
 warn_owner_paths() {
   [ -r "$file" ] && [ -r "$lint_here/lib/protected-paths.sh" ] || return 0

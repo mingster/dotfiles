@@ -26,7 +26,11 @@ export GH_LOG="$tmp/gh.log" GH_ISSUES="$tmp/issues.json" GH_ISSUE_VIEW="$tmp/iss
 run() { # [args...] ; sets out and ec
   : >"$GH_LOG"
   set +e
-  out=$(PATH="$tmp/bin:$PATH" bash "$script" --repo acme/dots "$@" 2>"$tmp/err")
+  out=$(env -u ORCA_TERMINAL_HANDLE -u ORCA_DISPATCH_ID -u WORKER_ROLE PATH="$tmp/bin:$PATH" \
+    FLEET_WATCH_STATE="$tmp/fleet-watch-elon.json" \
+    ELON_APPROVALS_LEDGER="$tmp/elon-approvals.tsv" \
+    OWNER_ASKS_LOG="$tmp/owner-asks.md" \
+    bash "$script" --repo acme/dots "$@" 2>"$tmp/err")
   ec=$?
   set -e
 }
@@ -136,7 +140,7 @@ esac
 EOF
 chmod +x "$tmp/bin/gh"
 export GH_READY_ISSUES="$tmp/ready-issues.json"
-printf '%s\n' '{"number":50,"body":"Task.\n\n## Acceptance\n- [ ] ok\n\n## Out of scope\n- none\n\n## Verify\n- echo ok\n\n## Allowed files\n- web/src/app/i18n/locales/{en,jp}/customer.json\n","labels":[{"name":"needs-triage"},{"name":"P2"}]}' >"$GH_ISSUE_VIEW"
+printf '%s\n' '{"number":50,"body":"Task.\nCause: user-bug\nEvidence: repro at locale test\n\n## Acceptance\n- [ ] ok\n\n## Out of scope\n- none\n\n## Verify\n- echo ok\n\n## Allowed files\n- web/src/app/i18n/locales/{en,jp}/customer.json\n","labels":[{"name":"needs-triage"},{"name":"P2"}],"comments":[]}' >"$GH_ISSUE_VIEW"
 printf '%s\n' '[{"number":51,"body":"## Allowed files\n- web/src/app/i18n/locales/jp/customer.json\n","labels":[{"name":"ready-for-agent"}]}]' >"$GH_READY_ISSUES"
 run --issue 50 --add-label ready-for-agent
 [ "$ec" = 1 ] && grep -q 'overlaps #51' "$tmp/err" && ok || bad "brace overlap with ready-for-agent #51 must refuse ($ec) $(cat "$tmp/err")"
@@ -145,6 +149,104 @@ printf '%s\n' '[{"number":52,"body":"## Allowed files\n- web/src/app/i18n/locale
 run --issue 50 --add-label ready-for-agent
 ! grep -q 'overlaps #52' "$tmp/err" && ok || bad "disjoint locale glob #52 must not overlap ($(cat "$tmp/err"))"
 rm -f "$GH_READY_ISSUES"
+
+# #3668: Intake contract, verify-gate-actor.py spoofing refusal, PM P3 gate (1A, 3A), and elon-approve-issue.sh ledger.
+cat >"$tmp/fleet-watch-elon.json" <<'JSON'
+{"runs":[{"id":"run_coord","coordinator_handle":"term_coord_live"}]}
+JSON
+rm -f "$tmp/elon-approvals.tsv" "$tmp/owner-asks.md"
+valid_brief_body() {
+  local extra=${1:-}
+  printf 'Task.\n%s\n## Acceptance\n- [ ] ok\n- [ ] negative case rejected\n\n## Out of scope\n- none\n\n## Allowed files\n- docs/sample.md\n\nGrill approved: fixture\n\n## Verify\n- bash script/checks-local.sh\n' "$extra"
+}
+write_issue_view() {
+  local num=$1 prio=$2 body=$3 title=${4:-"feat(core): demo"} comments=${5:-"[]"}
+  python3 - "$GH_ISSUE_VIEW" "$num" "$prio" "$body" "$title" "$comments" <<'PY'
+import json, sys
+path, num, prio, body, title, comments_s = sys.argv[1:7]
+data = {
+    "number": int(num),
+    "title": title,
+    "body": body,
+    "labels": [{"name": "needs-triage"}, {"name": prio}],
+    "comments": json.loads(comments_s),
+}
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(data, fh)
+PY
+}
+run_as() { # <handle> <dispatch_id> [args...]
+  local handle=$1 did=$2; shift 2
+  : >"$GH_LOG"
+  set +e
+  out=$(env -u ORCA_TERMINAL_HANDLE -u ORCA_DISPATCH_ID -u WORKER_ROLE \
+    ${handle:+ORCA_TERMINAL_HANDLE="$handle"} \
+    ${did:+ORCA_DISPATCH_ID="$did"} \
+    PATH="$tmp/bin:$PATH" \
+    FLEET_WATCH_STATE="$tmp/fleet-watch-elon.json" \
+    ELON_APPROVALS_LEDGER="$tmp/elon-approvals.tsv" \
+    ELON_APPROVAL_DATE="2027-01-02" \
+    OWNER_ASKS_LOG="$tmp/owner-asks.md" \
+    bash "$script" --repo acme/dots "$@" 2>"$tmp/err")
+  ec=$?
+  set -e
+}
+
+# Missing Cause: rejected
+write_issue_view 60 P2 "$(valid_brief_body '')"
+run_as "term_agy_pm" "" --issue 60 --add-label ready-for-agent
+[ "$ec" = 1 ] && grep -qi 'Cause:' "$tmp/err" && ok || bad "3668: missing Cause must refuse ($ec) $(cat "$tmp/err")"
+
+# Review: PASS evidence rejected for PM
+write_issue_view 61 P2 "$(valid_brief_body $'Cause: user-bug\nEvidence: Review: PASS note on PR #12')"
+run_as "term_agy_pm" "" --issue 61 --add-label ready-for-agent
+[ "$ec" = 1 ] && grep -qi 'review-note' "$tmp/err" && ok || bad "3668: Review: PASS evidence must refuse ($ec) $(cat "$tmp/err")"
+
+# Valid P2 user-bug allowed for PM
+write_issue_view 62 P2 "$(valid_brief_body $'Cause: user-bug\nEvidence: repro in test.sh:4')"
+run_as "term_agy_pm" "" --issue 62 --add-label ready-for-agent
+[ "$ec" = 0 ] && ok || bad "3668: valid P2 user-bug must pass for PM ($ec) $(cat "$tmp/err")"
+
+# Antigravity PM spoofing --actor owner or --actor coordinator is rejected
+run_as "term_agy_pm" "" --issue 62 --add-label ready-for-agent --actor owner
+[ "$ec" = 1 ] && grep -q 'refusing --actor owner' "$tmp/err" && ok || bad "3668: PM spoofing --actor owner must refuse ($ec) $(cat "$tmp/err")"
+run_as "term_agy_pm" "" --issue 62 --add-label ready-for-agent --actor coordinator
+[ "$ec" = 1 ] && grep -q 'refusing --actor coordinator' "$tmp/err" && ok || bad "3668: PM spoofing --actor coordinator must refuse ($ec) $(cat "$tmp/err")"
+
+# Decision 1A: P3 + Cause: accepted-spec with docs/intent/ allowed for PM
+write_issue_view 63 P3 "$(valid_brief_body $'Cause: accepted-spec\nEvidence: docs/intent/2027-01-02-x/spec.md')"
+run_as "term_agy_pm" "" --issue 63 --add-label ready-for-agent
+[ "$ec" = 0 ] && ok || bad "3668: P3 accepted-spec (1A) must pass for PM ($ec) $(cat "$tmp/err")"
+
+# P3 non-spec bug rejected for PM even when PM edits Elon-approved: into body
+write_issue_view 64 P3 "$(valid_brief_body $'Cause: user-bug\nEvidence: repro in script/x.sh:5\nElon-approved: 2027-01-02 (self-stamped)')"
+run_as "term_agy_pm" "" --issue 64 --add-label ready-for-agent
+[ "$ec" = 1 ] && grep -qi 'P3' "$tmp/err" && ok || bad "3668: P3 with self-stamped Elon-approved must refuse for PM ($ec) $(cat "$tmp/err")"
+
+# Once Elon records approval via elon-approve-issue.sh (3A), PM promotion succeeds
+env -u ORCA_DISPATCH_ID -u WORKER_ROLE ORCA_TERMINAL_HANDLE="term_coord_live" \
+  FLEET_WATCH_STATE="$tmp/fleet-watch-elon.json" \
+  ELON_APPROVALS_LEDGER="$tmp/elon-approvals.tsv" \
+  ELON_APPROVAL_DATE="2027-01-02" \
+  bash "$here/../elon-approve-issue.sh" acme/dots 64 "approved in daily batch" >/dev/null
+run_as "term_agy_pm" "" --issue 64 --add-label ready-for-agent
+[ "$ec" = 0 ] && ok || bad "3668: P3 with ledger approval (3A) must pass for PM ($ec) $(cat "$tmp/err")"
+
+# P3 non-spec bug allowed for PM when verified by owner-authored comment
+write_issue_view 65 P3 "$(valid_brief_body $'Cause: user-bug\nEvidence: repro in script/x.sh:8')" "fix(core): minor" '[{"author":{"login":"acme"},"body":"Owner-approved: 2027-01-02"}]'
+run_as "term_agy_pm" "" --issue 65 --add-label ready-for-agent
+[ "$ec" = 0 ] && ok || bad "3668: P3 with owner-authored comment must pass for PM ($ec) $(cat "$tmp/err")"
+
+# Verified coordinator can promote P3 directly and --apply auto-records approval in ledger
+write_issue_view 66 P3 "$(valid_brief_body $'Cause: user-bug\nEvidence: repro in script/x.sh:9')"
+run_as "term_coord_live" "" --apply --issue 66 --add-label ready-for-agent
+[ "$ec" = 0 ] && ok || bad "3668: coordinator promoting P3 must pass ($ec) $(cat "$tmp/err")"
+grep -q '^acme/dots#66	' "$tmp/elon-approvals.tsv" && ok || bad "3668: coordinator --apply on P3 must auto-record ledger ($(cat "$tmp/elon-approvals.tsv" 2>/dev/null || true))"
+
+# Speculative refactor (P2, Cause: user-bug) rejected for PM
+write_issue_view 67 P2 "$(valid_brief_body $'Cause: user-bug\nEvidence: script/foo.sh:10')" "refactor(gate): simplify loop"
+run_as "term_agy_pm" "" --issue 67 --add-label ready-for-agent
+[ "$ec" = 1 ] && grep -qi 'refactor' "$tmp/err" && ok || bad "3668: speculative refactor must refuse for PM ($ec) $(cat "$tmp/err")"
 
 # A failed gh call in repo sweep mode never blocks work.
 GH_FAIL=1 run --apply

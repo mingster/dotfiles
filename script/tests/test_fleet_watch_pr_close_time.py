@@ -621,7 +621,7 @@ class CleanupFollowupsTests(unittest.TestCase):
             root = Path(tmp)
             bin_dir = root / 'bin'
             bin_dir.mkdir()
-            body = '## Allowed files\n- src/shared.py\n'
+            body = 'Cause: user-bug\nEvidence: overlap fixture repro\n\n## Allowed files\n- src/shared.py\n'
             (root / 'issue.json').write_text(json.dumps({'body': body, 'labels': [{'name': 'P1'}]}))
             (root / 'inflight.json').write_text(json.dumps([
                 {'number': 55, 'body': body, 'labels': [{'name': 'status:進行中'}]},

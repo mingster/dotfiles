@@ -703,6 +703,8 @@ def build_body(domain, fp, short_key, severity, detail, checked_at, strike_num, 
         )
     return (
         f"{intro}\n\n"
+        f"Cause: incident\n"
+        f"Evidence: automated team-audit regression {fp} ({checked_at})\n"
         f"Domain: `{domain}`\n"
         f"Fingerprint: `{fp}`\n"
         f"Size: S\n\n"

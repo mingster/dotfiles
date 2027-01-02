@@ -1453,7 +1453,7 @@ if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2518: xcodebuild test ou
 # 2434. Guardrails on a build brief: catch-all roots, a failure-path criterion for guarded paths, size:L, more than 8 files.
 set +e
 g2434() { # <allowed lines> [acceptance item] [extra lines] [type/role head]
-  printf '%bRefs #2434\n\n## Acceptance\n- [ ] %s\n\n## Out of scope\nNothing.\n\n## Allowed files\n%b\n\n%b\nGrill approved: fixture\n\n## Verify\n`bash script/checks-local.sh`\n' \
+  printf '%bRefs #2434\nCause: user-bug\nEvidence: repro in script/tests/brief-lint.test.sh\n\n## Acceptance\n- [ ] %s\n\n## Out of scope\nNothing.\n\n## Allowed files\n%b\n\n%b\nGrill approved: fixture\n\n## Verify\n`bash script/checks-local.sh`\n' \
     "${4:-}" "${2:-it works.}" "$1" "${3:-}" >"$tmp/g2434.md"
 }
 g_run() { out=$(bash "$lint" "$@" "$tmp/g2434.md" 2>"$tmp/g2434.err"); ec=$?; err=$(cat "$tmp/g2434.err"); }
@@ -1887,6 +1887,77 @@ out=$(bash "$lint" "$tmp/s3133.md" 2>&1); ec=$?
 set -e
 if [ "$ec" -eq 1 ] && [[ "$out" == "brief-lint: ad-hoc scratch path (~/orca/briefs) outside ~/.cache/agent-team/"* ]]; then ok
 else bad "3133: bolded ad-hoc path should fail cleanly (ec=$ec, out=$out)"; fi
+
+# #3668: Layer 3 dispatch backstop for --issue-body --labels ...ready-for-agent...
+write_3668() {
+  local extra=${1:-} grill=${2:-fixture}
+  cat >"$tmp/i3668.md" <<EOF
+$extra
+## Acceptance
+- [ ] works cleanly
+
+## Out of scope
+Unrelated files.
+
+## Allowed files
+- docs/a.md
+
+Grill approved: $grill
+
+## Verify
+bash script/checks-local.sh
+EOF
+}
+run_3668() {
+  local lbls=$1
+  set +e
+  out=$(env -u ORCA_TERMINAL_HANDLE -u ORCA_DISPATCH_ID -u WORKER_ROLE \
+    ELON_APPROVALS_LEDGER="$tmp/ledger-3668.tsv" \
+    bash "$lint" --issue-body --labels "$lbls" "$tmp/i3668.md" 2>&1)
+  ec=$?
+  set -e
+}
+rm -f "$tmp/ledger-3668.tsv"
+
+# Missing Cause: fails on ready-for-agent, skipped on needs-triage
+write_3668 ''
+run_3668 'ready-for-agent,P2'
+if [ "$ec" -eq 1 ] && [[ "$out" == *"Cause:"* ]]; then ok
+else bad "3668: ready-for-agent missing Cause must fail (ec=$ec, out=$out)"; fi
+run_3668 'needs-triage,P2'
+if [ "$ec" -eq 0 ]; then ok
+else bad "3668: needs-triage is not blocked by ready-for-agent backstop (ec=$ec, out=$out)"; fi
+
+# Review: PASS evidence fails on ready-for-agent
+write_3668 $'Cause: user-bug\nEvidence: Review: PASS note on PR #99'
+run_3668 'ready-for-agent,P2'
+if [ "$ec" -eq 1 ] && [[ "$out" == *"review-note"* ]]; then ok
+else bad "3668: Review: PASS evidence must fail (ec=$ec, out=$out)"; fi
+
+# P3 + Cause: accepted-spec passes (1A); P3 non-spec fails even with body-stamped Elon-approved:
+write_3668 $'Cause: accepted-spec\nEvidence: docs/intent/2027-01-02-x/spec.md'
+run_3668 'ready-for-agent,P3'
+if [ "$ec" -eq 0 ]; then ok
+else bad "3668: P3 accepted-spec (1A) must pass (ec=$ec, out=$out)"; fi
+
+write_3668 $'Refs acme/dots#88\nCause: user-bug\nEvidence: repro in docs/a.md\nElon-approved: 2027-01-02 (fake)'
+run_3668 'ready-for-agent,P3'
+if [ "$ec" -eq 1 ] && [[ "$out" == *"P3"* ]]; then ok
+else bad "3668: P3 with self-stamped Elon-approved must fail without ledger (ec=$ec, out=$out)"; fi
+
+# Recording acme/dots#88 in ledger lets it pass Layer 3 backstop
+printf 'acme/dots#88\t2027-01-02\tapproved in daily batch\n' >"$tmp/ledger-3668.tsv"
+run_3668 'ready-for-agent,P3'
+if [ "$ec" -eq 0 ]; then ok
+else bad "3668: P3 with verified ledger entry must pass Layer 3 (ec=$ec, out=$out)"; fi
+
+# Canned main-red / red-gate / rework briefs are exempt from intake backstop
+for canned in 'main-red auto-file rule (coordinator)' 'red-gate auto-file rule (coordinator)' 'fleet-watch rework of PR #7'; do
+  write_3668 '' "$canned"
+  run_3668 'ready-for-agent,P1'
+  if [ "$ec" -eq 0 ]; then ok
+  else bad "3668: canned brief '$canned' must be exempt (ec=$ec, out=$out)"; fi
+done
 
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

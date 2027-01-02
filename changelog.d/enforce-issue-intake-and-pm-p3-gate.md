@@ -1,0 +1,1 @@
+- Enforce the `Cause:` and `Evidence:` intake contract and PM `P3` promotion gate across all providers (`script/lib/issue_intake_gate.py`, `script/lib/verify-gate-actor.py`, `script/elon-approve-issue.sh`, `script/issue-label-gate.sh`, `script/brief-lint.sh`, and `templates/agent-team/.claude/hooks/rule-checks.py`, #3668).
