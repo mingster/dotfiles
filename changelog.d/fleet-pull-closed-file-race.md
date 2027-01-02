@@ -1,0 +1,1 @@
+* `script/fleet-pull.sh`: in `scan_proc_open_files`, keep checking `$pid/cwd`, `$pid/root`, and already-listed fds when `find "$pid/fd"` hits a skippable error on a live process, skipping the process only when `$pid` itself is gone (#3602).
