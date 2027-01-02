@@ -979,7 +979,7 @@ def _check_orca_agy_snapshot(result, expected_id, expected_aliases, check_now, p
     agy = (result or {}).get("antigravity")
     if not isinstance(agy, dict):
         return "retry", None, "missing antigravity block from orca"
-    saved = _parse_saved_agy_accounts(agy.get("accounts") or [])
+    saved = _parse_saved_agy_accounts(agy.get("accounts") or [], agy.get("currentAccount"))
     matched_acct = _match_agy_saved_account(saved, account_id=expected_id)
     eff_aliases = set(expected_aliases or set())
     if matched_acct:
@@ -1433,7 +1433,13 @@ def _active_antigravity_account_key(now=None):
                 m_sub = matched.get("subject").strip() if isinstance(matched.get("subject"), str) and matched.get("subject").strip() else None
                 m_em = _agy_norm_email(matched.get("email"))
                 same_email = bool(m_em and cur_em and m_em == cur_em)
-                return antigravity_account_key(m_sub or (cur_sub if same_email else None), m_em)
+                explicit_subs = {
+                    a.get("subject").strip()
+                    for a in accts
+                    if isinstance(a.get("subject"), str) and a.get("subject").strip()
+                }
+                usable_cur_sub = cur_sub if (same_email and cur_sub and cur_sub not in explicit_subs) else None
+                return antigravity_account_key(m_sub or usable_cur_sub, m_em)
             return antigravity_account_key(cur_sub, cur_em)
     except Exception:
         pass
@@ -1459,17 +1465,26 @@ def _match_agy_saved_account(saved, account_id=None, subject=None, email=None, a
     return None
 
 
-def _parse_saved_agy_accounts(raw_accounts):
+def _parse_saved_agy_accounts(raw_accounts, current_account=None):
     """Normalize Orca antigravity.accounts rows into [{id, subject, email, account_key, aliases}]."""
+    rows = [acct for acct in (raw_accounts or ()) if isinstance(acct, dict)]
+    cur = current_account if isinstance(current_account, dict) else {}
+    cur_sub = cur.get("subject").strip() if isinstance(cur.get("subject"), str) and cur.get("subject").strip() else None
+    cur_em = _agy_norm_email(cur.get("email"))
+    explicit_subs = {
+        acct.get("subject").strip()
+        for acct in rows
+        if isinstance(acct.get("subject"), str) and acct.get("subject").strip()
+    }
     saved = []
-    for acct in raw_accounts:
-        if not isinstance(acct, dict):
-            continue
+    for acct in rows:
         acct_id = acct.get("id")
         if not isinstance(acct_id, str) or not acct_id.strip():
             continue
         sub = acct.get("subject").strip() if isinstance(acct.get("subject"), str) and acct.get("subject").strip() else None
         em = _agy_norm_email(acct.get("email"))
+        if sub is None and cur_sub and em and cur_em and em == cur_em and cur_sub not in explicit_subs:
+            sub = cur_sub
         key = antigravity_account_key(sub, em)
         if not key:
             continue
@@ -1496,7 +1511,7 @@ def orca_antigravity_accounts(now=None):
         agy_block = (result or {}).get("antigravity")
         if not isinstance(agy_block, dict) or not isinstance(agy_block.get("accounts"), list):
             return None
-        saved = _parse_saved_agy_accounts(agy_block["accounts"])
+        saved = _parse_saved_agy_accounts(agy_block["accounts"], agy_block.get("currentAccount"))
         if not saved:
             return None
 
@@ -1568,7 +1583,11 @@ def orca_antigravity_accounts(now=None):
                 _merge_agy_pool_readings(raw_pools[matched["account_key"]], peer_pools)
 
         broken_keys = set(switch_state["broken_accounts"])
-        good_pools = carry_antigravity_account_readings(raw_pools, now=now, drop_keys=broken_keys)
+        effective_broken = set(broken_keys)
+        for entry in saved:
+            if entry["aliases"] & broken_keys:
+                effective_broken.add(entry["account_key"])
+        good_pools = carry_antigravity_account_readings(raw_pools, now=now, drop_keys=effective_broken)
 
         accounts_out, others, unread = [], [], []
         for entry in saved:
@@ -1577,7 +1596,7 @@ def orca_antigravity_accounts(now=None):
             for pool_name, resets in read_banners(now, account_key=entry["aliases"]).items():
                 pools[pool_name] = {"pct": 100.0, "resets_at": resets, "observed_at": now, "source": "banner"}
             is_active = key == active_key
-            is_broken = key in broken_keys
+            is_broken = key in effective_broken
             row = {
                 "id": entry["id"], "account_key": key, "email": entry["email"],
                 "subject": entry["subject"], "aliases": entry["aliases"],
@@ -1610,7 +1629,7 @@ def orca_antigravity_accounts(now=None):
             "accounts": accounts_out,
             "others": others,
             "unread": unread,
-            "auth_broken": broken_keys,
+            "auth_broken": effective_broken,
         }
     except Exception:
         return None
@@ -1694,7 +1713,7 @@ def _confirm_active_agy_account_id():
         agy = (result or {}).get("antigravity")
         if not isinstance(agy, dict):
             return False, None
-        saved = _parse_saved_agy_accounts(agy.get("accounts") or [])
+        saved = _parse_saved_agy_accounts(agy.get("accounts") or [], agy.get("currentAccount"))
         current = agy.get("currentAccount") if isinstance(agy.get("currentAccount"), dict) else {}
         active_id = agy.get("activeAccountId") or agy.get("selectedAccountId")
         matched = _match_agy_saved_account(
@@ -2714,7 +2733,7 @@ def _ingest_agy_orca_accounts(entries, now):
     agy_block = (result or {}).get("antigravity")
     if not isinstance(agy_block, dict) or not isinstance(agy_block.get("accounts"), list):
         return active_meta
-    saved = _parse_saved_agy_accounts(agy_block["accounts"])
+    saved = _parse_saved_agy_accounts(agy_block["accounts"], agy_block.get("currentAccount"))
     for acct in saved:
         bucket = _agy_registry_upsert(
             entries, subject=acct["subject"], email=acct["email"],

@@ -1,0 +1,1 @@
+Fixed `_parse_saved_agy_accounts` in `script/usage-gate.py` so saved Antigravity accounts that have only an email inherit the matching `currentAccount` subject and find quota blocks stored under that subject (#3599).

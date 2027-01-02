@@ -1440,6 +1440,7 @@ class SavedAntigravityBlockLookupTest(unittest.TestCase):
         with open(collision_banner, "w", encoding="utf-8") as f:
             json.dump({"accounts": {"sub-b": {"gemini-pro": FUT}}}, f)
         with self._patch_ctx(collision_receipt, banner_path=collision_banner):
+            self.assertEqual(ug._active_antigravity_account_key(NOW), "a@x.test")
             accts_col = ug.orca_antigravity_accounts(now=NOW)
         acct_a_col = next(a for a in accts_col["accounts"] if a["id"] == "acct-a")
         self.assertEqual(acct_a_col["account_key"], "a@x.test")
