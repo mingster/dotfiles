@@ -31,7 +31,7 @@ FAKE
 for tool in brew bun; do printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/bin/$tool"; done
 chmod +x "$tmp/bin/"*
 
-unset AGENT_SCRATCH_ROOT NODE_MODULES_STORE NODE_MODULES_STORE_RETIRED_MINUTES WRAP_UP_DAILY_SCRATCH_DAYS WRAP_UP_DAILY_RETIRED_DAYS WRAP_UP_LSOF
+unset AGENT_SCRATCH_ROOT NODE_MODULES_STORE NODE_MODULES_STORE_RETIRED_MINUTES WRAP_UP_DAILY_SCRATCH_DAYS WRAP_UP_DAILY_RETIRED_DAYS WRAP_UP_LSOF WRAP_UP_GEMINI_CLI_DIR WRAP_UP_GEMINI_TTL_DAYS
 export FAKE_DIR="$tmp" PATH="$tmp/bin:$PATH" HOME="$tmp/home" ORCA_CLI_COMMAND="$tmp/bin/orca" ORCA_TERMINAL_HANDLE=t-own
 export WRAP_UP_STATE_DIR="$tmp/state" WRAP_UP_DAILY_LOG="$tmp/round.log" WRAP_UP_EXTRA_BIN='' WRAP_UP_ORCA_APP_BIN="$tmp/no-app"
 export WRAP_UP_WORKSPACES_ROOT="$tmp/workspaces" AGENT_STATE_DIR="$tmp/agent-state" WRAP_UP_LOW_DISK_GB=0
@@ -300,6 +300,38 @@ daily
 check 'symlinked scratch root refused' test -f "$tmp/real-scratch/tmp/old.txt"
 check 'symlinked legacy screenshots root refused' test -f "$tmp/real-legacy-shots/repo/1/phone.png"
 check 'detail log explains symlink refusal' grep -Fq "is a link" "$tmp/round-detail.log"
+
+# 4. SQLite .db / -wal / -shm files are kept or removed as one set (#3589).
+rm -rf "$scratch" "$HOME/.claude/state/screenshots" "$HOME/.gemini"
+conv_dir="$HOME/.gemini/antigravity-cli/conversations"
+mkdir -p "$conv_dir"
+make_sqlite_set() {
+  local name=$1 db_days=$2 wal_days=$3 shm_days=$4
+  echo db > "$conv_dir/$name.db"
+  echo wal > "$conv_dir/$name.db-wal"
+  echo shm > "$conv_dir/$name.db-shm"
+  ago_days "$db_days" "$conv_dir/$name.db"
+  ago_days "$wal_days" "$conv_dir/$name.db-wal"
+  ago_days "$shm_days" "$conv_dir/$name.db-shm"
+}
+make_sqlite_set recent-db 2 15 15
+make_sqlite_set recent-wal 15 2 15
+make_sqlite_set recent-shm 15 15 2
+make_sqlite_set open-db 15 15 15
+make_sqlite_set open-wal 15 15 15
+make_sqlite_set open-shm 15 15 15
+make_sqlite_set stale-all 15 15 15
+
+FAKE_LSOF_OPEN="$conv_dir/open-db.db"$'\n'"$conv_dir/open-wal.db-wal"$'\n'"$conv_dir/open-shm.db-shm" daily
+
+for name in recent-db recent-wal recent-shm open-db open-wal open-shm; do
+  check "sqlite $name keeps .db" test -f "$conv_dir/$name.db"
+  check "sqlite $name keeps -wal" test -f "$conv_dir/$name.db-wal"
+  check "sqlite $name keeps -shm" test -f "$conv_dir/$name.db-shm"
+done
+check 'sqlite stale-all removes .db' test ! -e "$conv_dir/stale-all.db"
+check 'sqlite stale-all removes -wal' test ! -e "$conv_dir/stale-all.db-wal"
+check 'sqlite stale-all removes -shm' test ! -e "$conv_dir/stale-all.db-shm"
 
 echo "wrap-up scratch: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]
