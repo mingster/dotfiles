@@ -266,7 +266,7 @@ Alerting does not depend on Elon or local SMTP.
 ### What it checks
 
 * Every configured support LaunchAgent is loaded and running (or exited `0` when `require_running` is `false`). An unloaded required plist is P1. When `require_running` is omitted in config, `script/support-bot-health.sh` inspects the plist and auto-detects `StartInterval` or `StartCalendarInterval` jobs, defaulting `require_running` to `false` for periodic jobs and `true` for continuous daemons (an explicit `"require_running": true` or `false` in config always wins).
-* The last `50` lines (configurable via `tail_lines`, capped at the last 256 KiB even from a saved offset) of each log file after its saved recovery byte offset for fatal patterns (`pass failed`, `no_sender_terminal`, `password authentication failed`, `returned error: 401`, `alert mail failed`, `operator_not_configured`, `Send authorization required`) and staleness beyond `max_age_seconds`. Saved cursors snap to the last complete newline boundary and reset cleanly to `0` on log truncation or inode rotation. Raw log lines are never printed.
+* The last `50` lines (configurable via `tail_lines`, capped at the last 256 KiB even from a saved offset) of each log file after its saved recovery byte offset for fatal patterns (`pass failed`, `no_sender_terminal`, `password authentication failed`, `returned error: 401`, `alert mail failed`, `operator_not_configured`, `Send authorization required`) and staleness beyond `max_age_seconds`. For `pass failed`, a line ending in `<n> in a row` with `n` below `3` (1 or 2) is ignored; a count of `3` or more, or a `pass failed` line with no count, raises `P1` as usual, and any other fatal pattern on the same line still fires from the first line. Saved cursors snap to the last complete newline boundary and reset cleanly to `0` on log truncation or inode rotation. Raw log lines are never printed.
 * Required Orca sender terminals appear in `orca terminal list --json`.
 * Required macOS Keychain service names exist via `security find-generic-password -s <service>` without `-w` or `-g` (presence only, output discarded).
 * Configured `SOUL.md` files match their repo source. A missing or unreadable file is `P1`. Different content (`soul_drift`) is an internal `P2` notice in plain words, without hashes (see Bot rule drift below).
@@ -436,7 +436,7 @@ Tests: `python3 script/tests/health-alert.test.py`, `bash script/tests/support-b
 
 ## Local host auth and quota telemetry
 
-`script/host-telemetry.sh` runs locally inside each host's GUI session (unlocked keychain) every 5 minutes and atomically writes sanitized JSON (`0600`) to `~/.local/state/agent-team/host-telemetry.json` (issue #3080). It never writes tokens, passwords, raw credential strings, or email addresses.
+`script/host-telemetry.sh` runs locally inside each host's GUI session (unlocked keychain) every 5 minutes and atomically writes sanitized JSON (`0600`) to `~/.local/state/agent-team/host-telemetry.json` (issue #3080). It never writes tokens, passwords, or raw credential strings. Antigravity account fields (including `account_email`) are read only from `orca account list --json`.
 
 * `agy`: `signed_in`, redacted `account_id_hash` (12 character SHA-256 prefix), and parsed `agy usage` TSV windows (`weekly_remaining_pct`, `weekly_resets_at`, `five_hour_remaining_pct`, `five_hour_resets_at`) per pool.
 * `claude`: `logged_in`, `auth_method`, and `expires_at` from `claude auth status`.

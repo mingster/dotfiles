@@ -1694,4 +1694,137 @@ assert lo.get("offset", 0) == 0, lo
 PY
 no_leak 3379-offset-on-heal
 
+# --- Issue #3555: pass failed streak filter (< 3 in a row ignored for pass failed only).
+# 1. Three door_unreachable lines ending in "1 in a row" (and "2 in a row") report ok with no P1.
+reset_fake
+rm -f "$tmp/state/state.json"
+printf 'support-ticket: pass failed, door_unreachable, 1 in a row\nsupport-ticket: pass failed, door_unreachable, 1 in a row\nsupport-ticket: pass failed, door_unreachable, 1 in a row\n' > "$FAKE_STATE/logs/relay-streak.log"
+touch_epoch "$FAKE_STATE/logs/relay-streak.log" "$SUPPORT_BOT_HEALTH_NOW"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "logs": [
+    {"name": "relay-streak", "path": "$FAKE_STATE/logs/relay-streak.log", "max_age_seconds": 900, "tail_lines": 50}
+  ]
+}
+EOF
+run_check --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3555-below3: three 1-in-a-row lines should exit 0 (got $rc)"; }
+python3 - "$tmp/stdout" <<'PY' || fail "3555-below3: expected healthy log check with zero faults"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["status"] == "healthy", d
+assert d["faults"] == [], d["faults"]
+assert [(c["kind"], c["target"], c["level"]) for c in d["checks"]] == [("log", "relay-streak", "ok")], d["checks"]
+PY
+
+printf 'support-ticket: pass failed, door_unreachable, 2 in a row\n' >> "$FAKE_STATE/logs/relay-streak.log"
+touch_epoch "$FAKE_STATE/logs/relay-streak.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3555-2inrow: 2 in a row should exit 0 (got $rc)"; }
+
+# 2. A line ending in "3 in a row" raises P1 pass failed.
+printf 'support-ticket: pass failed, door_unreachable, 3 in a row\n' >> "$FAKE_STATE/logs/relay-streak.log"
+touch_epoch "$FAKE_STATE/logs/relay-streak.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3555-3inrow: 3 in a row should exit 1 (got $rc)"; }
+python3 - "$tmp/stdout" <<'PY' || fail "3555-3inrow: expected exactly one P1 pass failed fault"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert [(f["level"], f["code"]) for f in d["faults"]] == [("P1", "pass failed")], d["faults"]
+assert "(1x in last 50 lines)" in d["faults"][0]["detail"], d["faults"]
+PY
+
+# 3. A pass failed line with no count (or invalid 0/-1 count) still raises P1 on the first line.
+for line in "support-ticket: pass failed, door_unreachable" "support-ticket: pass failed, door_unreachable, 0 in a row" "support-ticket: pass failed, door_unreachable, -1 in a row"; do
+  printf '%s\n' "$line" > "$FAKE_STATE/logs/relay-streak.log"
+  touch_epoch "$FAKE_STATE/logs/relay-streak.log" "$SUPPORT_BOT_HEALTH_NOW"
+  run_check --json
+  [ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3555-nocount ($line): should exit 1 (got $rc)"; }
+  grep -Fq '"code": "pass failed"' "$tmp/stdout" || fail "3555-nocount ($line): missing pass failed fault"
+done
+
+# 4. Negative path: "pass failed, no_sender_terminal, 1 in a row" still raises no_sender_terminal (not pass failed).
+printf 'support-ticket: pass failed, no_sender_terminal, 1 in a row\n' > "$FAKE_STATE/logs/relay-streak.log"
+touch_epoch "$FAKE_STATE/logs/relay-streak.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3555-nst-1inrow: should exit 1 (got $rc)"; }
+python3 - "$tmp/stdout" <<'PY' || fail "3555-nst-1inrow: expected only no_sender_terminal fault"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert [(f["level"], f["code"]) for f in d["faults"]] == [("P1", "no_sender_terminal")], d["faults"]
+PY
+
+# 5. Negative path: another fatal pattern beside a 1-in-a-row line still raises P1.
+printf 'support-ticket: pass failed, door_unreachable, 1 in a row\npassword authentication failed\n' > "$FAKE_STATE/logs/relay-streak.log"
+touch_epoch "$FAKE_STATE/logs/relay-streak.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3555-cooccur: should exit 1 (got $rc)"; }
+python3 - "$tmp/stdout" <<'PY' || fail "3555-cooccur: expected only password authentication failed fault"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert [(f["level"], f["code"]) for f in d["faults"]] == [("P1", "password authentication failed")], d["faults"]
+PY
+
+# 6. Post-heal recovery check applies the same filter: a 1-in-a-row line appended during heal does not block recovery,
+#    while a 3-in-a-row line appended during heal keeps pass failed P1 and holds log-wide offset at 0.
+reset_fake
+rm -f "$tmp/state/state.json"
+printf '100 0 com.example.support-ticket-relay\n' > "$FAKE_STATE/launchctl.list"
+printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.support-ticket-relay"
+printf 'support-ticket: pass failed, no_sender_terminal, 1 in a row\n' > "$FAKE_STATE/logs/ticket-relay.log"
+touch_epoch "$FAKE_STATE/logs/ticket-relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "launchagents": [
+    {"label": "com.example.support-ticket-relay", "require_running": true}
+  ],
+  "logs": [
+    {"name": "support-ticket-relay", "path": "$FAKE_STATE/logs/ticket-relay.log", "max_age_seconds": 900, "tail_lines": 50, "sender_terminal": "app-support-relay", "launchagent": "com.example.support-ticket-relay"}
+  ],
+  "terminals": [
+    {"name": "app-support-relay", "worktree": "path:/tmp/example", "launchagent": "com.example.support-ticket-relay"}
+  ]
+}
+EOF
+cat > "$tmp/bin/orca-append-1inrow" <<'EOF'
+#!/usr/bin/env bash
+rc=0
+"$FAKE_ORIG_ORCA" "$@" || rc=$?
+if [ "$1 $2" = "terminal create" ] && [ "$rc" = 0 ]; then
+  printf 'support-ticket: pass failed, door_unreachable, 1 in a row\n' >> "$FAKE_APPEND_LOG"
+fi
+exit "$rc"
+EOF
+chmod +x "$tmp/bin/orca-append-1inrow"
+FAKE_ORIG_ORCA="$tmp/bin/orca" FAKE_APPEND_LOG="$FAKE_STATE/logs/ticket-relay.log" SUPPORT_BOT_HEALTH_ORCA="$tmp/bin/orca-append-1inrow" run_check --auto-heal --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3555-heal-1inrow: transient 1 in a row during heal should not block recovery (got $rc)"; }
+
+reset_fake
+rm -f "$tmp/state/state.json"
+printf '100 0 com.example.support-ticket-relay\n' > "$FAKE_STATE/launchctl.list"
+printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.support-ticket-relay"
+printf 'support-ticket: pass failed, no_sender_terminal, 1 in a row\n' > "$FAKE_STATE/logs/ticket-relay.log"
+touch_epoch "$FAKE_STATE/logs/ticket-relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+cat > "$tmp/bin/orca-append-3inrow" <<'EOF'
+#!/usr/bin/env bash
+rc=0
+"$FAKE_ORIG_ORCA" "$@" || rc=$?
+if [ "$1 $2" = "terminal create" ] && [ "$rc" = 0 ]; then
+  printf 'support-ticket: pass failed, door_unreachable, 3 in a row\n' >> "$FAKE_APPEND_LOG"
+fi
+exit "$rc"
+EOF
+chmod +x "$tmp/bin/orca-append-3inrow"
+FAKE_ORIG_ORCA="$tmp/bin/orca" FAKE_APPEND_LOG="$FAKE_STATE/logs/ticket-relay.log" SUPPORT_BOT_HEALTH_ORCA="$tmp/bin/orca-append-3inrow" run_check --auto-heal --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3555-heal-3inrow: 3 in a row during heal must keep pass failed P1 (got $rc)"; }
+grep -Fq '"code": "pass failed"' "$tmp/stdout" || fail "3555-heal-3inrow: missing pass failed P1"
+python3 - "$tmp/state/state.json" <<'PY' || fail "3555-heal-3inrow: log-wide offset must stay 0"
+import json, sys
+lo = json.load(open(sys.argv[1])).get("log_offsets", {}).get("support-ticket-relay", {})
+assert lo.get("offset", 0) == 0, lo
+PY
+no_leak 3555-pass-failed-streak
+
 echo "PASS: support-bot-health"
