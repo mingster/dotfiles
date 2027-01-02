@@ -191,7 +191,7 @@ printf '%s\n' "$out"
 case "$out" in *"Orca app not installed"*) exit 4 ;; esac
 status=$(bash "$installer" --status 2>&1)
 bad=
-for name in fleet-watch board-sweep team-audit-daily team-audit-weekly fleet-toolchain daily-program-1900; do
+for name in fleet-watch board-sweep team-audit-daily team-audit-weekly self-regression-bottleneck fleet-toolchain daily-program-1900; do
   printf '%s\n' "$status" | grep -qx "$name: disabled" || bad="$bad $name"
 done
 [ -z "$bad" ] || { echo "not shown as disabled after the install:$bad"; exit 1; }
