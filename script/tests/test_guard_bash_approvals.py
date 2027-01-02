@@ -236,5 +236,156 @@ class SeveralFiles(ApprovalCase):
         self.denied(SSH, f"is for `promote {SHA}`")
 
 
+class ElonApprovePromote(ApprovalCase):
+    """#3613: opt-in coordinator-only `owner-approve.sh promote` after explicit owner chat approval."""
+    config = {**COMPONENTS, "elon_can_approve_promote": True}
+
+    def setUp(self):
+        super().setUp()
+        self.env.pop("ORCA_DISPATCH_ID", None)
+        self.env.pop("WORKER_ROLE", None)
+        self.transcript = None
+        self.set_brief("/elon\nOwner approved promote in chat.\n")
+
+    def set_brief(self, text):
+        path = os.path.join(self.home, "transcript.jsonl")
+        with open(path, "w") as fh:
+            fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
+        self.transcript = path
+
+    def set_config(self, cfg):
+        with open(self.env["GUARD_CONFIG"], "w") as fh:
+            json.dump(cfg, fh)
+
+    def reason(self, command):
+        payload = {"tool_name": "Bash", "cwd": self.home, "tool_input": {"command": command}}
+        if self.transcript:
+            payload["transcript_path"] = self.transcript
+        run = subprocess.run([sys.executable, HOOK], input=json.dumps(payload), capture_output=True, text=True, env=self.env)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        if not run.stdout.strip():
+            return None
+        out = json.loads(run.stdout)["hookSpecificOutput"]
+        self.assertEqual(out["permissionDecision"], "deny")
+        return out["permissionDecisionReason"]
+
+    def test_coordinator_promote_allowed_when_opted_in(self):
+        self.allowed(
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA}",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA} --schema",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA} --schema --apply",
+            f"ELON_OWNER_APPROVED=1 op/bin/owner-approve.sh promote web {SHA}",
+            f"ELON_OWNER_APPROVED=1 op/bin/owner-approve.sh promote player {SHA} --schema --apply",
+            f"bin/owner-approve.sh promote {SHA}",
+        )
+        self.transcript = None
+        self.env["WORKER_ROLE"] = "coordinator"
+        self.allowed(f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA}")
+        self.env["WORKER_ROLE"] = "elon"
+        self.allowed(f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA}")
+
+    def test_opt_in_must_be_strict_boolean_true(self):
+        cmd = f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA}"
+        for cfg in (
+            COMPONENTS,
+            {**COMPONENTS, "elon_can_approve_promote": False},
+            {**COMPONENTS, "elon_can_approve_promote": 1},
+            {**COMPONENTS, "elon_can_approve_promote": "true"},
+            {**COMPONENTS, "elon_can_approve_promote": None},
+            {**COMPONENTS, "elon_can_approve_promote": [True]},
+        ):
+            with self.subTest(cfg=cfg.get("elon_can_approve_promote")):
+                self.set_config(cfg)
+                self.denied(cmd, "is the owner's own approval")
+        with open(self.env["GUARD_CONFIG"], "w") as fh:
+            fh.write("{not-valid-json")
+        self.denied(cmd, "is the owner's own approval")
+
+    def test_workers_and_unidentified_sessions_are_denied(self):
+        cmd = f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA}"
+        self.env["ORCA_DISPATCH_ID"] = "ctx_worker123"
+        self.denied(cmd, "is the owner's own approval")
+        self.env.pop("ORCA_DISPATCH_ID")
+
+        self.env["WORKER_ROLE"] = "release-manager"
+        self.denied(cmd, "is the owner's own approval")
+        self.env.pop("WORKER_ROLE")
+
+        for brief in (
+            "Worker role: release-manager\nRefs #1\n",
+            "Worker role: elon\nRefs #1\n",
+            "You are a dispatched worker.\n=== TASK ===\nWorker role: fullstack-dev\n",
+            "You are a dispatched worker.\nFollow .claude/agents/elon.md\n",
+            "# release-manager - deploy\n\nRole: release-manager\n",
+        ):
+            with self.subTest(brief=brief):
+                self.set_brief(brief)
+                self.denied(cmd, "is the owner's own approval")
+
+        self.transcript = None
+        self.denied(cmd, "is the owner's own approval")
+
+    def test_non_promote_scopes_and_bad_args_are_denied(self):
+        for cmd in (
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh rollback {SHA}",
+            "ELON_OWNER_APPROVED=1 bin/owner-approve.sh host",
+            "ELON_OWNER_APPROVED=1 bin/owner-approve.sh force-push main",
+            "ELON_OWNER_APPROVED=1 bin/owner-approve.sh sysadmin",
+            "ELON_OWNER_APPROVED=1 bin/owner-approve.sh setup-secret",
+            "ELON_OWNER_APPROVED=1 bin/owner-approve.sh merge 2",
+            "ELON_OWNER_APPROVED=1 bin/owner-approve.sh asc-submit",
+            "ELON_OWNER_APPROVED=1 bin/owner-approve.sh play-submit",
+            "ELON_OWNER_APPROVED=1 bin/owner-approve.sh status",
+            "ELON_OWNER_APPROVED=1 bin/owner-approve.sh revoke",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA} --apply",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA} --schema --schema",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA} --schema --apply --apply",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA} --ttl 3600",
+            "ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote HEAD",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA[:12]}",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA.upper()}",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote nope {SHA}",
+            "ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote web",
+            "ELON_OWNER_APPROVED=1 bin/owner-approve.sh",
+        ):
+            with self.subTest(cmd=cmd):
+                self.denied(cmd, "is the owner's own approval")
+
+    def test_wrappers_extra_env_pipes_redirects_and_approval_writes_are_denied(self):
+        for cmd in (
+            f"bash -c 'ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA}'",
+            f"sh bin/owner-approve.sh promote {SHA}",
+            f"python3 bin/owner-approve.sh promote {SHA}",
+            f"env ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA}",
+            f"sudo ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA}",
+            f"ELON_OWNER_APPROVED=0 bin/owner-approve.sh promote {SHA}",
+            f"FOO=1 ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA}",
+            f"ELON_OWNER_APPROVED=1 HOME=/tmp bin/owner-approve.sh promote {SHA}",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA} | cat",
+            f"echo y | ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA}",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA} > /tmp/out",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA} > /dev/null",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA} < /dev/null",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA} && echo ok",
+            f"cd /tmp && ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA}",
+            f"cat $(ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA})",
+        ):
+            with self.subTest(cmd=cmd):
+                self.denied(cmd, "is the owner's own approval")
+
+        for cmd in (
+            f"echo '{{}}' > {self.approval}",
+            f"cp /tmp/x {self.approval}",
+            f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA} > {self.approval}",
+        ):
+            with self.subTest(cmd=cmd):
+                self.denied(cmd, "owner's")
+
+    def test_component_arg_requires_configured_components(self):
+        self.set_config({**SINGLE_APP, "elon_can_approve_promote": True})
+        self.allowed(f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote {SHA}")
+        self.denied(f"ELON_OWNER_APPROVED=1 bin/owner-approve.sh promote web {SHA}", "is the owner's own approval")
+
+
 if __name__ == "__main__":
     unittest.main()
