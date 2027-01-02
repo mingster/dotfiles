@@ -1,0 +1,1 @@
+usage-gate: `local_antigravity_session` now skips `node` flags before checking whether the script is an Antigravity session, so `node --no-warnings /path/antigravity-cli` stops `probe-agy` from switching accounts under a live session. `parse_claude_pool_limit` now caps parsed reset times at 32 days and falls back to the default 1 hour cooldown on far-future timestamps (#3637).

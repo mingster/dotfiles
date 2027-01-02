@@ -154,6 +154,7 @@ GROK_WEEKLY_RE = re.compile(r"^[^\w]{0,6}you(?:'ve| have)? hit your weekly limit
 GROK_WEEKLY_MAX_LINE = 100
 GROK_WEEKLY_COOLDOWN = 7 * 86400  # the screen names no reset time, so the block covers a full week
 CLAUDE_POOL_COOLDOWN_DEFAULT_SEC = 3600  # bounded 1h cooldown when a limit error omits resetsAt
+CLAUDE_POOL_COOLDOWN_MAX_SEC = 32 * 86400  # longest real limit window is a monthly spend limit (~31d)
 CLAUDE_POOL_LIMIT_PATTERNS = (
     (re.compile(r"\bmonthly\s+spend\s+limit\b", re.I), "monthly spend limit"),
     (re.compile(r"\busageLimitReached\b|\busage\s+limit\s+reached\b", re.I), "usageLimitReached"),
@@ -205,6 +206,13 @@ AGY_SWITCH_COOLDOWN_SEC = 300.0
 AGY_AUTH_BROKEN_TTL_SEC = 3600.0
 AGY_PROBE_BACKOFF_SEC = 3600.0  # probe-agy leaves an account alone this long after a probe that read nothing
 AGY_SESSION_NAMES = ("agy", "antigravity-cli")
+_NODE_BIN_NAMES = frozenset({"node", "nodejs"})
+_NODE_EVAL_FLAGS = frozenset({"-e", "--eval", "-p", "--print"})
+_NODE_VALUE_FLAGS = frozenset({
+    "-r", "--require", "--import", "--loader", "--experimental-loader",
+    "-C", "--conditions", "--env-file", "--env-file-if-exists",
+    "--input-type", "--redirect-warnings", "--diagnostic-dir", "--title",
+})
 AGY_SELECT_TIMEOUT_SEC = 4.5
 AGY_VERIFY_TIMEOUT_SEC = 5.0
 AGY_ROLLBACK_VERIFY_TIMEOUT_SEC = 4.0
@@ -2221,7 +2229,8 @@ def parse_claude_pool_limit(text, now=None):
     """Parse a Claude spend/rate limit error into (until_epoch, canonical_reason), or None.
 
     Accepts explicit resetsAt / resets_at (ISO or epoch/ms), 'resets at <ISO>', or 'resets in Nd Nh Nm'.
-    Falls back to a bounded CLAUDE_POOL_COOLDOWN_DEFAULT_SEC when no future reset time is present.
+    Falls back to a bounded CLAUDE_POOL_COOLDOWN_DEFAULT_SEC when no future reset time is present
+    or the parsed reset time exceeds CLAUDE_POOL_COOLDOWN_MAX_SEC.
     Never returns raw error text (only canonical labels).
     """
     now = time.time() if now is None else now
@@ -2234,6 +2243,7 @@ def parse_claude_pool_limit(text, now=None):
             break
     if matched_reason is None:
         return None
+    max_until = now + CLAUDE_POOL_COOLDOWN_MAX_SEC
     until = None
     key_match = CLAUDE_RESETS_KEY_RE.search(text)
     if key_match:
@@ -2251,8 +2261,10 @@ def parse_claude_pool_limit(text, now=None):
         in_match = CLAUDE_RESETS_IN_RE.search(text)
         if in_match and any(in_match.groups()):
             days, hours, minutes = (int(g or 0) for g in in_match.groups())
-            until = now + days * 86400 + hours * 3600 + minutes * 60
-    if until is None or not math.isfinite(until) or until <= now:
+            delta = days * 86400 + hours * 3600 + minutes * 60
+            if 0 < delta <= CLAUDE_POOL_COOLDOWN_MAX_SEC:
+                until = now + delta
+    if until is None or not math.isfinite(until) or until <= now or until > max_until:
         until = now + CLAUDE_POOL_COOLDOWN_DEFAULT_SEC
     return until, matched_reason
 
@@ -3260,6 +3272,32 @@ def _coordinator_run_here():
     return not isinstance(runs, list) or bool(runs)
 
 
+def _is_antigravity_process_argv(argv):
+    """True when argv runs an Antigravity binary directly or as the script of `node`."""
+    if not argv:
+        return False
+    if any(os.path.basename(word) in AGY_SESSION_NAMES for word in argv[:2]):
+        return True
+    if os.path.basename(argv[0]) not in _NODE_BIN_NAMES:
+        return False
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            i += 1
+            break
+        if arg in _NODE_EVAL_FLAGS or arg.startswith(("--eval=", "--print=")):
+            return False
+        if arg in _NODE_VALUE_FLAGS:
+            i += 2
+            continue
+        if arg.startswith("-") and arg != "-":
+            i += 1
+            continue
+        break
+    return i < len(argv) and os.path.basename(argv[i]) in AGY_SESSION_NAMES
+
+
 def local_antigravity_session():
     """Why switching the Antigravity account on this host would break a live session, else None.
     A switch restarts the local Antigravity server: it ends every agy session here and fences the
@@ -3273,8 +3311,7 @@ def local_antigravity_session():
     if done.returncode != 0:
         return "antigravity process state unreadable"
     for line in done.stdout.splitlines():
-        # The program, or the script an interpreter runs (`node /path/antigravity-cli`).
-        if any(os.path.basename(word) in AGY_SESSION_NAMES for word in line.split()[1:3]):
+        if _is_antigravity_process_argv(line.split()[1:]):
             return "active antigravity process running"
     return None
 
