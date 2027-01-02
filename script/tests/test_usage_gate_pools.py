@@ -875,6 +875,321 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
         self.assertEqual(selected, [])
         self.assertEqual(res["skipped"], "active antigravity workers running")
 
+    def test_probe_stops_when_agy_session_appears_before_lock(self):
+        idle = "  1 /sbin/launchd\n"
+        agy = "42230 /Users/o/.local/bin/agy --model gemini-4-neon-high\n"
+        ps_reads = [(0, idle), (0, agy)]
+        selected = []
+
+        def fake_run(args, **kwargs):
+            if args[0] == "ps":
+                rc, out = ps_reads.pop(0) if ps_reads else (0, agy)
+                return mock.Mock(returncode=rc, stdout=out, stderr="")
+            selected.append(args[-1])
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with self._real_session_check(coordinator_runs=[]), \
+                mock.patch.object(self.ug, "_orca_list", return_value=self._orca_two_agy()), \
+                mock.patch.object(self.ug, "live_workers", return_value=[]), \
+                mock.patch.object(self.ug.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(self.ug, "this_host", return_value="miniu"):
+            res = self.ug.probe_stale_antigravity_accounts(now=self.now, live_clock=False)
+
+        self.assertEqual(selected, [])
+        self.assertEqual(res["probed"], [])
+        self.assertEqual(res["skipped"], "active antigravity process running")
+        self.assertTrue(res["restored"])
+
+    def test_probe_stops_before_next_candidate_when_agy_session_appears(self):
+        agy_3_sub = "119999999999999999999"
+        accounts = [
+            {"id": "acct-1", "email": "alpha.owner@example.test", "subject": self.AGY_1_SUB},
+            {"id": "acct-2", "email": "beta.owner@example.test", "subject": self.AGY_2_SUB},
+            {"id": "acct-3", "email": "gamma.owner@example.test", "subject": agy_3_sub},
+        ]
+        active = ["acct-1"]
+        selected = []
+        idle = "  1 /sbin/launchd\n"
+        agy = "42230 /Users/o/.local/bin/agy --model gemini-4-neon-high\n"
+        session_live = [False]
+
+        def fake_orca_list(timeout=5):
+            act = next(a for a in accounts if a["id"] == active[0])
+            rl_act = _orca_agy_rl(
+                status="ok", gemini_used=35.0, claude_used=60.0,
+                updated_ms=int(self.now * 1000), reset_ms=int(self.fut * 1000),
+                account_id=act["id"], email=act["email"],
+            )
+            rl_none = _orca_agy_rl(status="not-read")
+            return {
+                "claude": {"accounts": []},
+                "antigravity": {
+                    "accounts": accounts,
+                    "activeAccountId": active[0],
+                    "selectedAccountId": active[0],
+                    "currentAccount": {"email": act["email"], "subject": act["subject"]},
+                    "chatAgySignedOut": False,
+                },
+                "rateLimits": {
+                    "antigravity": rl_act,
+                    "antigravityAccounts": [
+                        {
+                            "accountId": a["id"], "email": a["email"], "active": a["id"] == active[0],
+                            "rateLimits": rl_act if a["id"] == active[0] else rl_none,
+                        }
+                        for a in accounts
+                    ],
+                },
+            }
+
+        def fake_run(args, **kwargs):
+            if args[0] == "ps":
+                return mock.Mock(returncode=0, stdout=agy if session_live[0] else idle, stderr="")
+            self.assertEqual(args[:5], ["orca", "account", "select", "--agent", "antigravity"])
+            target = args[-1]
+            selected.append(target)
+            active[0] = target
+            if target == "acct-1":
+                session_live[0] = True
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with self._real_session_check(coordinator_runs=[]), \
+                mock.patch.object(self.ug, "_orca_list", side_effect=fake_orca_list), \
+                mock.patch.object(self.ug, "live_workers", return_value=[]), \
+                mock.patch.object(self.ug, "AGY_ROLLBACK_VERIFY_TIMEOUT_SEC", 0), \
+                mock.patch.object(self.ug.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(self.ug, "this_host", return_value="miniu"):
+            res = self.ug.probe_stale_antigravity_accounts(now=self.now, live_clock=False)
+
+        self.assertEqual(selected, ["acct-2", "acct-1"])
+        self.assertEqual(active[0], "acct-1")
+        self.assertTrue(res["restored"])
+        self.assertEqual(res["skipped"], "active antigravity process running")
+        self.assertEqual([item["account_key"] for item in res["probed"]], [self.AGY_2_SUB])
+
+    def test_corrupt_or_unreadable_coordinator_config_counts_as_coordinator(self):
+        idle = (0, "  1 /sbin/launchd\n")
+        config = self.tmp / "coord-check.json"
+
+        def cleanup_config():
+            if config.is_dir():
+                shutil.rmtree(config)
+            elif config.exists():
+                config.chmod(0o600)
+                config.unlink()
+
+        bad_cases = [("truncated json", '{"runs": ['), ("non-dict json", "[]"), ("directory", None)]
+        if os.geteuid() != 0:
+            bad_cases.append(("unreadable file", "chmod0"))
+        for label, payload in bad_cases:
+            with self.subTest(case=label):
+                cleanup_config()
+                if payload is None:
+                    config.mkdir()
+                elif payload == "chmod0":
+                    config.write_text('{"runs": []}', encoding="utf-8")
+                    config.chmod(0o000)
+                else:
+                    config.write_text(payload, encoding="utf-8")
+                try:
+                    with mock.patch.object(self.ug, "local_antigravity_session", self.real_agy_session), \
+                            mock.patch.dict(os.environ, {"FLEET_WATCH_COORDINATOR_CONFIG": str(config)}):
+                        os.environ.pop("ORCA_TERMINAL_HANDLE", None)
+                        self.assertTrue(self.ug._coordinator_run_here())
+                        res, selected, _state = self._probe_local(ps=idle)
+                    self.assertEqual(selected, [])
+                    self.assertEqual(res["skipped"], "coordinator session bound to this host")
+                    self.assertTrue(res["restored"])
+                finally:
+                    cleanup_config()
+
+        # Negative path: a missing config file is not a coordinator host, so an idle host still probes.
+        with mock.patch.object(self.ug, "local_antigravity_session", self.real_agy_session), \
+                mock.patch.dict(os.environ, {"FLEET_WATCH_COORDINATOR_CONFIG": str(config)}):
+            os.environ.pop("ORCA_TERMINAL_HANDLE", None)
+            self.assertFalse(self.ug._coordinator_run_here())
+            res, selected, _state = self._probe_local(ps=idle)
+        self.assertEqual(selected, ["acct-2", "acct-1"])
+        self.assertEqual(res["probed"][0]["status"], "ok")
+        self.assertTrue(res["restored"])
+
+    def test_unopenable_switch_lock_blocks_with_lock_error_not_switch_in_progress(self):
+        not_a_dir = self.tmp / "state-is-a-file"
+        not_a_dir.write_text("not a directory", encoding="utf-8")
+        with mock.patch.object(self.ug, "STATE", str(not_a_dir)), \
+                mock.patch.dict(os.environ, {"USAGE_GATE_STATE": str(not_a_dir)}):
+            self.assertFalse(self.ug._agy_switch_lock_busy())
+
+            with mock.patch.object(self.ug, "_orca_list", return_value=self._orca_two_agy()), \
+                    mock.patch.object(self.ug, "live_workers", return_value=[]), \
+                    mock.patch.object(self.ug.subprocess, "run") as run_mock, \
+                    mock.patch.object(self.ug, "this_host", return_value="miniu"):
+                probe_res = self.ug.probe_stale_antigravity_accounts(now=self.now, live_clock=False)
+            run_mock.assert_not_called()
+            self.assertEqual(probe_res["probed"], [])
+            self.assertTrue(probe_res["restored"])
+            self.assertIn("could not be opened", probe_res["skipped"].lower())
+            self.assertNotIn("switch in progress", probe_res["skipped"].lower())
+
+            buf_check = io.StringIO()
+            with mock.patch.object(self.ug, "_orca_list", return_value=self._orca_two_agy()), \
+                    mock.patch.object(self.ug, "live_workers", return_value=[]), \
+                    mock.patch.object(self.ug.subprocess, "run") as run_mock2, \
+                    contextlib.redirect_stdout(buf_check):
+                rc_check = self.ug.main(["check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--json"])
+            run_mock2.assert_not_called()
+            self.assertEqual(rc_check, 3)
+            check_doc = json.loads(buf_check.getvalue())
+            self.assertEqual(check_doc["verdict"], "blocked")
+            self.assertIn("could not be opened", check_doc["reason"].lower())
+            self.assertNotIn("switch in progress", check_doc["reason"].lower())
+            self.assertFalse(check_doc.get("switch_in_progress"))
+
+            buf_show = io.StringIO()
+            with mock.patch.object(self.ug, "_orca_list", return_value=self._orca_two_agy()), \
+                    mock.patch.object(self.ug, "live_workers", return_value=[]), \
+                    contextlib.redirect_stdout(buf_show):
+                self.ug.main(["show", "--provider", "antigravity", "--json"])
+            show_rows = json.loads(buf_show.getvalue())
+            self.assertTrue(show_rows)
+            for row in show_rows:
+                self.assertEqual(row["verdict"], "blocked")
+                self.assertIn("could not be opened", row["reason"].lower())
+                self.assertNotIn("switch in progress", row["reason"].lower())
+                self.assertFalse(row.get("switch_in_progress"))
+
+            exhausted = self._orca_two_agy(
+                rl_active=_orca_agy_rl(
+                    status="ok", gemini_used=95.0, claude_used=100.0,
+                    updated_ms=int((self.now - 60) * 1000), reset_ms=int(self.fut * 1000),
+                    account_id="acct-1", email="alpha.owner@example.test",
+                ),
+            )
+            with mock.patch.object(self.ug, "_orca_list", return_value=exhausted), \
+                    mock.patch.object(self.ug, "live_workers", return_value=[]), \
+                    mock.patch.object(self.ug.subprocess, "run") as run_mock_sw:
+                accts = self.ug.orca_antigravity_accounts(now=self.now)
+                sw_res = self.ug.maybe_switch_antigravity_account(
+                    "gemini-pro", ceiling=90.0, now=self.now, accounts=accts, live_clock=False,
+                )
+            run_mock_sw.assert_not_called()
+            self.assertIsInstance(sw_res, dict)
+            self.assertTrue(sw_res.get("switch_lock_error"))
+            self.assertFalse(sw_res.get("switch_in_progress"))
+
+            pending = {"pending_switch": {"from_id": "acct-1", "to_id": "acct-2", "started_at": self.now - 60}}
+            with mock.patch.object(self.ug, "_load_agy_switch_state", return_value=pending), \
+                    mock.patch.object(self.ug, "live_workers", return_value=[]):
+                rec_res = self.ug._recover_agy_switch_state(self.now, allow_switch=True, live_clock=False)
+            self.assertEqual(rec_res["verdict"], "blocked")
+            self.assertIn("could not be opened", rec_res["reason"].lower())
+            self.assertNotIn("switch in progress", rec_res["reason"].lower())
+            self.assertFalse(rec_res.get("switch_in_progress"))
+
+        # Negative path: a lock held by another process still reports switch in progress.
+        lock_path = self.state / "antigravity-switch.lock"
+        holder = subprocess.Popen(
+            [
+                sys.executable, "-c",
+                "import fcntl, sys; fh = open(sys.argv[1], 'a'); "
+                "fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB); "
+                "print('locked', flush=True); sys.stdin.read()",
+                str(lock_path),
+            ],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "locked")
+            self.assertTrue(self.ug._agy_switch_lock_busy())
+            with mock.patch.object(self.ug, "_orca_list", return_value=self._orca_two_agy()), \
+                    mock.patch.object(self.ug, "live_workers", return_value=[]), \
+                    mock.patch.object(self.ug.subprocess, "run") as run_mock3:
+                busy_probe = self.ug.probe_stale_antigravity_accounts(now=self.now, live_clock=False)
+            run_mock3.assert_not_called()
+            self.assertEqual(busy_probe["skipped"], "switch in progress")
+            self.assertTrue(busy_probe["restored"])
+
+            buf_busy = io.StringIO()
+            with contextlib.redirect_stdout(buf_busy):
+                rc_busy = self.ug.main(["check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--json"])
+            self.assertEqual(rc_busy, 3)
+            busy_doc = json.loads(buf_busy.getvalue())
+            self.assertEqual(busy_doc["verdict"], "blocked")
+            self.assertIn("switch in progress", busy_doc["reason"].lower())
+            self.assertTrue(busy_doc.get("switch_in_progress"))
+        finally:
+            if holder.stdin:
+                holder.stdin.close()
+            holder.wait(timeout=5)
+            if holder.stdout:
+                holder.stdout.close()
+            if holder.stderr:
+                holder.stderr.close()
+
+        # Once the other process releases the lock, an idle host probes and restores cleanly.
+        res, selected, _state = self._probe_local()
+        self.assertEqual(selected, ["acct-2", "acct-1"])
+        self.assertEqual(res["probed"][0]["status"], "ok")
+        self.assertTrue(res["restored"])
+
+    def test_remote_switch_lock_error_keeps_sticky_remote_state(self):
+        # Seed a healthy cached reading for miniu AND a sticky remote state record.
+        _write_json(
+            self.state / "hosts" / "miniu" / "antigravity-quota.json",
+            _agy_quota_doc(
+                self.now - 30, self.fut_iso, gemini_rem=80, claude_rem=50,
+                email="beta.owner@example.test", subject=self.AGY_2_SUB, host="miniu",
+            ),
+        )
+        rstate_path = self.state / "hosts" / "miniu" / "antigravity-remote-state.json"
+        _write_json(rstate_path, {
+            "status": "rollback_failed",
+            "recorded_at": self.now - 60,
+            "reason": "prior rollback failed",
+        })
+        not_a_dir = self.tmp / "remote-state-file"
+        not_a_dir.write_text("not a directory", encoding="utf-8")
+
+        fake_bin = self.tmp / "remote-ssh-bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        ssh_stub = fake_bin / "ssh"
+        ssh_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            f'USAGE_GATE_STATE="{not_a_dir}" USAGE_GATE_CONFIG="{self.config_path}" '
+            f'exec "{sys.executable}" "{UG_PATH}" check --provider antigravity --model gemini-4-neon-high --json\n',
+            encoding="utf-8",
+        )
+        os.chmod(ssh_stub, 0o755)
+
+        buf1 = io.StringIO()
+        with mock.patch.dict(os.environ, {"USAGE_GATE_SSH": str(ssh_stub)}), \
+                mock.patch.object(self.ug, "this_host", return_value="bluedevil"), \
+                mock.patch.object(self.ug, "live_workers", return_value=[]), \
+                contextlib.redirect_stdout(buf1):
+            rc1 = self.ug.main([
+                "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "miniu", "--json",
+            ])
+        self.assertEqual(rc1, 3)
+        res1 = json.loads(buf1.getvalue())
+        self.assertEqual(res1["verdict"], "blocked")
+        self.assertTrue(res1.get("switch_lock_error"))
+        self.assertIn("could not be opened", res1["reason"].lower())
+        self.assertNotIn("switch in progress", res1["reason"].lower())
+        self.assertTrue(rstate_path.is_file(), "sticky remote state must not be cleared on switch_lock_error")
+
+        # Next check (even with switching disabled so cached healthy quota would otherwise allow) must stay blocked.
+        buf2 = io.StringIO()
+        with mock.patch.dict(os.environ, {"USAGE_GATE_SSH": str(ssh_stub), "USAGE_GATE_NO_SWITCH": "1"}), \
+                mock.patch.object(self.ug, "this_host", return_value="bluedevil"), \
+                mock.patch.object(self.ug, "live_workers", return_value=[]), \
+                contextlib.redirect_stdout(buf2):
+            rc2 = self.ug.main([
+                "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "miniu", "--json",
+            ])
+        self.assertEqual(rc2, 3)
+        res2 = json.loads(buf2.getvalue())
+        self.assertEqual(res2["verdict"], "blocked")
+
     def test_replaced_reader_never_reads_live_host_telemetry(self):
         _write_json(self.local_tele, {
             "schema": 1,

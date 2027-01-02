@@ -94,7 +94,7 @@ On macOS, claude_credentials() prefers the Keychain entry over the credentials f
 falls back to a same-org peer when SSH fails; account_mismatch is set when resets_at
 disagrees with same-org peers by >3600s (#2843).
 """
-import argparse, contextlib, hashlib, re, json, math, os, shlex, shutil, socket, subprocess, sys, tempfile, time
+import argparse, contextlib, errno, hashlib, re, json, math, os, shlex, shutil, socket, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 try:
@@ -575,29 +575,46 @@ def _agy_switch_lock_path():
     return os.path.join(STATE, "antigravity-switch.lock")
 
 
+class _AgySwitchLockState:
+    __slots__ = ("acquired", "busy", "error")
+
+    def __init__(self, acquired, busy=False, error=None):
+        self.acquired = acquired
+        self.busy = busy
+        self.error = error
+
+    def __bool__(self):
+        return self.acquired
+
+
 @contextlib.contextmanager
 def _agy_switch_lock(exclusive=True):
     """Non-blocking flock serializing local Antigravity account switches and recovery."""
     if fcntl is None:
-        yield True
+        yield _AgySwitchLockState(True)
         return
     lock_path = _agy_switch_lock_path()
-    handle = None
     mode = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
     try:
         os.makedirs(os.path.dirname(os.path.abspath(lock_path)) or ".", exist_ok=True)
         handle = open(lock_path, "a", encoding="utf-8")
-        fcntl.flock(handle.fileno(), mode)
-    except OSError:
-        if handle is not None:
-            try:
-                handle.close()
-            except OSError:
-                pass
-        yield False
+    except OSError as exc:
+        yield _AgySwitchLockState(False, error=f"could not be opened: {exc.strerror or type(exc).__name__}")
         return
     try:
-        yield True
+        fcntl.flock(handle.fileno(), mode)
+    except OSError as exc:
+        try:
+            handle.close()
+        except OSError:
+            pass
+        if isinstance(exc, BlockingIOError) or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            yield _AgySwitchLockState(False, busy=True)
+        else:
+            yield _AgySwitchLockState(False, error=f"could not be locked: {exc.strerror or type(exc).__name__}")
+        return
+    try:
+        yield _AgySwitchLockState(True)
     finally:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
@@ -611,8 +628,8 @@ def _agy_switch_lock(exclusive=True):
 
 def _agy_switch_lock_busy():
     """True when another process holds the exclusive Antigravity switch lock."""
-    with _agy_switch_lock(exclusive=False) as locked:
-        return not locked
+    with _agy_switch_lock(exclusive=False) as lock:
+        return lock.busy
 
 
 def _agy_switch_busy_result(pool=None):
@@ -625,6 +642,29 @@ def _agy_switch_busy_result(pool=None):
         "reading_age_min": None,
         "switch_in_progress": True,
     }
+
+
+def _agy_switch_lock_error_result(error=None, pool=None):
+    provider = "antigravity" + ("/" + pool if pool else "")
+    reason = f"antigravity switch lock {error}" if error else "antigravity switch lock could not be opened"
+    return {
+        "provider": provider,
+        "verdict": "blocked",
+        "reason": reason,
+        "source": _agy_switch_lock_path(),
+        "reading_age_min": None,
+        "switch_lock_error": True,
+    }
+
+
+def _agy_switch_lock_blocked_result(lock, pool=None):
+    return _agy_switch_busy_result(pool=pool) if lock.busy else _agy_switch_lock_error_result(lock.error, pool=pool)
+
+
+def _agy_switch_lock_skip_reason(lock):
+    if lock.busy:
+        return "switch in progress"
+    return f"switch lock {lock.error}" if lock.error else "switch lock could not be opened"
 
 
 def _agy_pending_blocked_result(ps, pool=None):
@@ -1070,9 +1110,9 @@ def _recover_agy_switch_state(now, allow_switch=True, live_clock=True):
     live = live_workers("antigravity")
     if live is None or len(live) > 0:
         return _agy_rollback_blocked_result(rb) if rb else _agy_pending_blocked_result(ps)
-    with _agy_switch_lock(exclusive=True) as locked:
-        if not locked:
-            return _agy_switch_busy_result()
+    with _agy_switch_lock(exclusive=True) as lock:
+        if not lock:
+            return _agy_switch_lock_blocked_result(lock)
         sw_state = _load_agy_switch_state(now)
         rb = sw_state.get("rollback_failed")
         ps = sw_state.get("pending_switch")
@@ -1855,9 +1895,11 @@ def maybe_switch_antigravity_account(pool, ceiling=None, now=None, host=None, ac
               f"live worker(s) active", file=sys.stderr)
         return None
 
-    with _agy_switch_lock(exclusive=True) as locked:
-        if not locked:
-            return {"switch_in_progress": True}
+    with _agy_switch_lock(exclusive=True) as lock:
+        if not lock:
+            if lock.busy:
+                return {"switch_in_progress": True}
+            return {"switch_lock_error": lock.error or "cannot open lock"}
         sw_state = _load_agy_switch_state(now)
         if sw_state.get("rollback_failed"):
             if not _maybe_recover_agy_rollback_failed(sw_state["rollback_failed"], now, allow_switch=True, live_clock=live_clock):
@@ -3158,14 +3200,21 @@ def _record_agy_probe_backoff(account_key, now):
 
 
 def _coordinator_run_here():
-    """True when this host holds the fleet-watch coordinator config with a run in it."""
+    """True when this host holds a coordinator config with a run in it, or an unreadable/corrupt config."""
     path = os.environ.get("FLEET_WATCH_COORDINATOR_CONFIG") or HOME + "/.claude/state/fleet-watch-elon.json"
     try:
         with open(path, encoding="utf-8") as handle:
             config = json.load(handle)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return False
-    return isinstance(config, dict) and isinstance(config.get("runs"), list) and bool(config["runs"])
+    except (OSError, ValueError):
+        return True
+    if not isinstance(config, dict):
+        return True
+    runs = config.get("runs")
+    if runs is None:
+        return False
+    return not isinstance(runs, list) or bool(runs)
 
 
 def local_antigravity_session():
@@ -3198,9 +3247,9 @@ def probe_stale_antigravity_accounts(now=None, max_age_min=60.0, host=None, live
     remote = remote_host(host) if host else None
     if remote:
         return _probe_remote_antigravity_accounts(remote, max_age_min, now, live_clock=live_clock)
-    with _agy_switch_lock(exclusive=False) as locked:
-        if not locked:
-            return {"host": this_host(), "probed": [], "skipped": "switch in progress", "restored": True}
+    with _agy_switch_lock(exclusive=False) as lock:
+        if not lock:
+            return {"host": this_host(), "probed": [], "skipped": _agy_switch_lock_skip_reason(lock), "restored": True}
         sw_state = _load_agy_switch_state(now)
         if sw_state.get("rollback_failed") or sw_state.get("pending_switch"):
             return {"host": this_host(), "probed": [], "skipped": "switch recovery pending", "restored": False}
@@ -3228,17 +3277,22 @@ def probe_stale_antigravity_accounts(now=None, max_age_min=60.0, host=None, live
     )
     probed = []
     restored = True
-    with _agy_switch_lock(exclusive=True) as locked:
-        if not locked:
-            return {"host": this_host(), "probed": [], "skipped": "switch in progress", "restored": True}
+    with _agy_switch_lock(exclusive=True) as lock:
+        if not lock:
+            return {"host": this_host(), "probed": [], "skipped": _agy_switch_lock_skip_reason(lock), "restored": True}
         sw_state = _load_agy_switch_state(now)
         if sw_state.get("rollback_failed") or sw_state.get("pending_switch"):
             return {"host": this_host(), "probed": [], "skipped": "switch recovery pending", "restored": False}
-        ACTIVE_WORKERS.clear()  # the list read before the lock may miss a worker that started since
-        live_again = live_workers("antigravity")
-        if live_again is None or len(live_again) > 0:
-            return {"host": this_host(), "probed": [], "skipped": "active antigravity workers running", "restored": True}
         for cand in candidates:
+            session = local_antigravity_session()
+            if session:
+                return {"host": this_host(), "probed": probed, "skipped": session, "restored": restored}
+            ACTIVE_WORKERS.clear()  # the list read before the lock may miss a worker that started since
+            live_again = live_workers("antigravity")
+            if live_again is None:
+                return {"host": this_host(), "probed": probed, "skipped": "worker state unreadable", "restored": restored}
+            if len(live_again) > 0:
+                return {"host": this_host(), "probed": probed, "skipped": "active antigravity workers running", "restored": restored}
             sw_state = _load_agy_switch_state(now)
             sw_state["pending_switch"] = {
                 "from_id": active_id, "from_key": active_key,
@@ -5242,8 +5296,8 @@ def _remote_antigravity_switch(remote, ceiling, now, live_clock, model=None, rol
         _save_remote_agy_state(remote, rb_state)
         return {**remote_res, "provider": "antigravity", "host": remote, "verdict": "blocked",
                 "rollback_failed": True, "source": source}
-    if (remote_res.get("switch_in_progress") or remote_res.get("pending_switch")
-            or remote_res.get("blind")
+    if (remote_res.get("switch_in_progress") or remote_res.get("switch_lock_error")
+            or remote_res.get("pending_switch") or remote_res.get("blind")
             or remote_res.get("verdict") not in ("allowed", "blocked")):
         dirty_state = {
             "status": "in_flight",
@@ -5563,8 +5617,9 @@ def _run_antigravity(ceiling, now, live_clock, per_worker=None, model=None, host
     allow_switch = bool(allow_switch) and os.environ.get("USAGE_GATE_NO_SWITCH") != "1"
     remote = remote_host(host) if host else None
     if not remote:
-        if _agy_switch_lock_busy():
-            return _agy_switch_busy_result()
+        with _agy_switch_lock(exclusive=False) as lock:
+            if not lock:
+                return _agy_switch_lock_blocked_result(lock)
         recovery_block = _recover_agy_switch_state(now, allow_switch=allow_switch, live_clock=live_clock)
         if recovery_block is not None:
             return recovery_block
@@ -5657,6 +5712,8 @@ def _run_antigravity(ceiling, now, live_clock, per_worker=None, model=None, host
         )
         if isinstance(switched, dict) and switched.get("switch_in_progress"):
             return _agy_switch_busy_result()
+        if isinstance(switched, dict) and switched.get("switch_lock_error"):
+            return _agy_switch_lock_error_result(switched["switch_lock_error"])
         if isinstance(switched, dict) and switched.get("rollback_failed"):
             return _agy_rollback_blocked_result(switched)
         if switched:
@@ -6890,11 +6947,16 @@ def _cmd_probe_agy(a):
     if a.json:
         print(json.dumps(result))
     else:
+        probed = result.get("probed") or []
+        ok_n = sum(1 for item in probed if item.get("status") == "ok")
         if result.get("skipped"):
-            print(f"probe-agy ({result.get('host')}): skipped ({result['skipped']})")
+            if probed:
+                print(f"probe-agy ({result.get('host')}): probed {len(probed)} account(s), "
+                      f"{ok_n} refreshed, stopped ({result['skipped']}), restored={result.get('restored')}")
+            else:
+                print(f"probe-agy ({result.get('host')}): skipped ({result['skipped']})")
         else:
-            ok_n = sum(1 for item in result.get("probed") or [] if item.get("status") == "ok")
-            print(f"probe-agy ({result.get('host')}): probed {len(result.get('probed') or [])} account(s), "
+            print(f"probe-agy ({result.get('host')}): probed {len(probed)} account(s), "
                   f"{ok_n} refreshed, restored={result.get('restored')}")
     return 0 if result.get("restored", True) else 1
 
@@ -7036,10 +7098,11 @@ def main(argv=None):
             now = time.time()
             remote = remote_host(target_host) if target_host else None
             if not remote:
-                if _agy_switch_lock_busy():
-                    for pool in ("claude", "gemini-flash", "gemini-pro"):
-                        out.append(_agy_switch_busy_result(pool=pool))
-                    continue
+                with _agy_switch_lock(exclusive=False) as lock:
+                    if not lock:
+                        for pool in ("claude", "gemini-flash", "gemini-pro"):
+                            out.append(_agy_switch_lock_blocked_result(lock, pool=pool))
+                        continue
                 sw_state = _load_agy_switch_state(now)
                 rb = sw_state.get("rollback_failed")
                 ps = sw_state.get("pending_switch")
