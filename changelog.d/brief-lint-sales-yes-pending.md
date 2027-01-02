@@ -1,0 +1,1 @@
+- `script/brief-lint.sh` now refuses `Sales reviewed: Yes (...)` lines that contain pending, placeholder, or negation wording (such as `Yes (bot:sales-agent pending)` or `Yes (not sent to bot:sales-agent)`) and updates its header comment to state that wording files require `Sales reviewed:` (#3639).

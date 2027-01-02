@@ -52,10 +52,11 @@
 #   - an Allowed files entry that is a whole catch-all root (changelog.d/, web/src/actions/, web/src/lib/, script/) fails;
 #   - a guarded Allowed files path (script/, bin/, check-*, auth, oauth, security, parser, guard) needs a failure-path Acceptance item;
 #   - more than 8 non-test files gets a "brief-lint: warning:" line on stderr (exit code unchanged).
-# #2714, on the same build briefs: an Allowed files entry that is a UI file (.tsx, a screen, component or view .swift or .kt,
-# a web/src/app or components folder; tests and api/ do not count) or a wording file (locales/ JSON, translation.json,
-# marketing.json, .xcstrings, strings.xml) needs a line "Sales reviewed: Yes (...)", "Sales reviewed: exempt (<reason>)",
-# "UX reviewed: Yes (...)", "UX reviewed: exempt (<reason>)" or "UI-MOCKUP: PASS".
+# #2714, #3182, #3291, on the same build briefs: an Allowed files entry that is a UI file (.tsx, a screen, component or view
+# .swift or .kt, a web/src/app or components folder; tests and api/ do not count) needs "UX reviewed: Yes (...)",
+# "UX reviewed: exempt (<reason>)" or "UI-MOCKUP: PASS". A wording file (locales/, translation.json, marketing.json,
+# .xcstrings, strings*.xml) needs "Sales reviewed: Yes (...bot:sales-agent...)", "Sales reviewed: Yes (...sales-marketing...)"
+# (refusing pending, tbd, or negated lines) or "Sales reviewed: exempt (<reason>)".
 # --issue-body checks it only when --labels has ready-for-agent and role:dev, role:growth or role:ux.
 # #2716: with --issue-body, an Allowed files path under web/src/app/storeAdmin or web/src/actions/storeAdmin that is not a test
 # needs a line "Mobile parity: paired #<n>", "Mobile parity: deferred #<n>" or "Mobile parity: web-only (<reason>)".
@@ -79,9 +80,10 @@
 #   Context/Out of scope fail closed; DELTA walk briefs exceeding scope cap emit a warning on stderr.
 #   R17: a brief adding a new Store Admin route requires all 5 Store Admin route registry files in Allowed files;
 #   when the target repo has .agents/brief-lint-extra.sh, brief-lint.sh runs it and fails closed on non-zero exit.
-# #3291: wording/locale briefs (locales/, .xcstrings, strings*.xml, translation.json, marketing.json) require
-#   "Sales reviewed: Yes (...bot:sales-agent...)" / "Sales reviewed: Yes (...sales-marketing...)" or
-#   "Sales reviewed: exempt (<reason>)"; self-stamped lines such as "Sales reviewed: owner ..." fail closed.
+# #3291, #3639: wording/locale briefs (locales/, .xcstrings, strings*.xml, translation.json, marketing.json) require
+#   "Sales reviewed: Yes (...bot:sales-agent...)" / "Sales reviewed: Yes (...sales-marketing...)" (refusing pending, tbd,
+#   or negated lines such as "not sent to ...") or "Sales reviewed: exempt (<reason>)"; self-stamped lines such as
+#   "Sales reviewed: owner ..." fail closed.
 # Usage: brief-lint.sh [--issue-body [--labels <csv>]] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
 set -euo pipefail
 
@@ -483,10 +485,11 @@ function ux_review_line(line,    v) {
   return (v != "" && v != "exempt" && v !~ /^(no|not|none|n a|tbd|todo|pending)( |$)/)
 }
 
-# #2714, #3182 (R15), #3291 Sales review line (valid for wording/locale files, never bypasses App UI review).
+# #2714, #3182 (R15), #3291, #3639 Sales review line (valid for wording/locale files, never bypasses App UI review).
 # Requires "Sales reviewed: Yes (...bot:sales-agent...)" / "Sales reviewed: Yes (...sales-marketing...)"
-# or "Sales reviewed: exempt (<reason>)". Rejects self-stamped lines such as "Sales reviewed: owner ...".
-function sales_only_line(line,    raw, inner, clean) {
+# without pending, placeholder, or negation wording, or "Sales reviewed: exempt (<reason>)".
+# Rejects self-stamped lines such as "Sales reviewed: owner ...".
+function sales_only_line(line,    raw, inner, rest, clean) {
   gsub(/[*`]/, "", line)
   sub(/^[[:space:]]*(-[[:space:]]+)?/, "", line)
   if (line !~ /^Sales reviewed:/) return 0
@@ -497,7 +500,15 @@ function sales_only_line(line,    raw, inner, clean) {
     inner = raw
     sub(/^yes[[:space:]]*\(/, "", inner)
     sub(/\)[^)]*$/, "", inner)
-    return (inner ~ /(^|[^a-z0-9_:-])(bot:sales-agent|sales-marketing)([^a-z0-9_:-]|$)/)
+    if (inner !~ /(^|[^a-z0-9_:-])(bot:sales-agent|sales-marketing)([^a-z0-9_:-]|$)/) return 0
+    rest = raw
+    sub(/^yes[[:space:]]*/, "", rest)
+    if (rest ~ /(^|[^a-z0-9])(pending|tbd|todo|to-do|awaiting|waiting|unreviewed|unapproved|skipped|bypassed|not|never|cannot|can\047t|cant|couldn\047t|couldnt|didn\047t|didnt|don\047t|dont|hasn\047t|hasnt|haven\047t|havent|won\047t|wont)([^a-z0-9]|$)/) return 0
+    if (rest ~ /(^|[^a-z0-9])n\/a([^a-z0-9]|$)/) return 0
+    if (rest ~ /(^|[^a-z0-9])(no|without)[[:space:]]+(review|sales|bot:sales-agent|sales-marketing|sign-?off|approval|response|reply)([^a-z0-9]|$)/) return 0
+    if (rest ~ /(^|[^a-z0-9])(needs?|requires?|missing|blocked)([[:space:]]+(on|by|from))?[[:space:]]+(review|sales|bot:sales-agent|sales-marketing)([^a-z0-9]|$)/) return 0
+    if (rest ~ /(^|[^a-z0-9])(bot:sales-agent|sales-marketing|review)[[:space:]:,-]+(review[[:space:]]+)?(needed|required|missing)([^a-z0-9]|$)/) return 0
+    return 1
   }
   if (raw ~ /^exempt[[:space:]]*\(.*\)/) {
     inner = raw
