@@ -602,10 +602,11 @@ class DailyBriefTest(unittest.TestCase):
             "LastGate->Merge median 10m / P90 15m (n=3).",
             cap,
         )
-        self.assertIn("PR bounces (24h): Checks: FAIL 1/3 PRs, PASS+NOTES/SHIP REFUSED 1/3 Verdict PRs.", cap)
+        self.assertIn("PR bounces (24h): Checks: FAIL 1/3 PRs, PASS+NOTES 1/3 Verdict PRs.", cap)
         self.assertIn("`pr_merge_tail_slow`", cap)
         self.assertIn("LastGate->Merge median 10m, P90 15m (n=3)", cap)
-        self.assertIn("PASS+NOTES/SHIP REFUSED bounces on 1/3 Verdict PRs (33%)", cap)
+        self.assertIn("PASS+NOTES bounces on 1/3 Verdict PRs (33%)", cap)
+        self.assertNotIn("SHIP REFUSED", cap)
 
         # Bounce-only trigger: fast merge tail (2m) but >=30% Verdict bounces still surfaces pr_merge_tail_slow.
         self.github({
@@ -628,7 +629,8 @@ class DailyBriefTest(unittest.TestCase):
         })
         cap_bounce = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
         self.assertIn("`pr_merge_tail_slow`", cap_bounce)
-        self.assertIn("PASS+NOTES/SHIP REFUSED bounces on 1/2 Verdict PRs (50%)", cap_bounce)
+        self.assertIn("PASS+NOTES bounces on 1/2 Verdict PRs (50%)", cap_bounce)
+        self.assertNotIn("SHIP REFUSED", cap_bounce)
 
         # Clean fast merge tail (2m) with 0 bounces: does not surface pr_merge_tail_slow.
         self.github({
@@ -1247,6 +1249,148 @@ class DailyBriefTest(unittest.TestCase):
         self.assertIn("backlog_floor", proc.stderr)
         cap = self.section(self.latest.read_text(), "Fleet capacity and bottlenecks")
         self.assertIn("Full capacity needs ready-for-agent at 12 or more.", cap)
+
+    def test_ship_refused_prose_does_not_count_while_verdict_pass_notes_and_fail_still_count(self):
+        mins_ago = lambda m: (NOW - dt.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        sha = "e" * 40
+        # Comments mentioning SHIP REFUSED in prose must not count as refusals, bounces, or detector hits.
+        self.github({
+            "mingster/dotfiles": {
+                "pr merged": [
+                    {"number": 731, "title": "fix: prose ship refused", "url": "https://example.test/pull/731",
+                     "createdAt": mins_ago(40), "mergedAt": mins_ago(18), "closingIssuesReferences": []},
+                    {"number": 732, "title": "fix: discussion ship refused", "url": "https://example.test/pull/732",
+                     "createdAt": mins_ago(35), "mergedAt": mins_ago(13), "closingIssuesReferences": []},
+                ],
+            },
+            "comments": {
+                "mingster/dotfiles#731": [
+                    {
+                        "created_at": mins_ago(25),
+                        "body": (
+                            f"Review: PASS head={sha} model=opus\n"
+                            "Note: post-verdict prints SHIP REFUSED to the terminal only.\n"
+                            "Touched script/tests/foo.test.ts outside Allowed files.\n"
+                            "Redesign due: none"
+                        ),
+                    },
+                    {"created_at": mins_ago(20), "body": f"Verdict: PASS head={sha} verifier=v1 author=b1"},
+                ],
+                "mingster/dotfiles#732": [
+                    {
+                        "created_at": mins_ago(20),
+                        "body": "Discussion: SHIP REFUSED when mechanical redesign refused earlier.",
+                    },
+                ],
+            },
+        })
+        cap_prose = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
+        self.assertIn("PR bounces (24h): Checks: FAIL 0/2 PRs, PASS+NOTES 0/1 Verdict PRs.", cap_prose)
+        self.assertNotIn("`pr_merge_tail_slow`", cap_prose)
+        self.assertNotIn("SHIP REFUSED", cap_prose)
+        self.assertIn("allowed_files_test_bounces=0", cap_prose)
+        self.assertIn("mechanical_redesign_kills=0", cap_prose)
+
+        # Negative path: Verdict: PASS+NOTES and Verdict: FAIL still count as today.
+        self.github({
+            "mingster/dotfiles": {
+                "pr merged": [
+                    {"number": 733, "title": "fix: verdict fail then pass", "url": "https://example.test/pull/733",
+                     "createdAt": mins_ago(40), "mergedAt": mins_ago(18), "closingIssuesReferences": []},
+                    {"number": 734, "title": "fix: verdict pass notes", "url": "https://example.test/pull/734",
+                     "createdAt": mins_ago(35), "mergedAt": mins_ago(13), "closingIssuesReferences": []},
+                ],
+            },
+            "comments": {
+                "mingster/dotfiles#733": [
+                    {
+                        "created_at": mins_ago(25),
+                        "body": (
+                            f"Verdict: FAIL head={sha} verifier=v1 author=b1\n"
+                            "Touched script/tests/foo.test.ts outside Allowed files\n"
+                            "Redesign due: mechanical fix broke seed assumptions"
+                        ),
+                    },
+                    {"created_at": mins_ago(20), "body": f"Verdict: PASS head={sha} verifier=v1 author=b1"},
+                ],
+                "mingster/dotfiles#734": [
+                    {"created_at": mins_ago(15), "body": f"Verdict: PASS+NOTES head={sha} verifier=v2 author=b2"},
+                ],
+            },
+        })
+        cap_verdicts = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
+        self.assertIn("PR bounces (24h): Checks: FAIL 0/2 PRs, PASS+NOTES 1/2 Verdict PRs.", cap_verdicts)
+        self.assertIn("`pr_merge_tail_slow`", cap_verdicts)
+        self.assertIn("PASS+NOTES bounces on 1/2 Verdict PRs (50%)", cap_verdicts)
+        self.assertIn("allowed_files_test_bounces=1", cap_verdicts)
+        self.assertIn("mechanical_redesign_kills=1", cap_verdicts)
+
+    def test_slow_p0_prs_reported_with_unknown_reviews_when_comments_cannot_be_read(self):
+        mins_ago = lambda m: (NOW - dt.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.github({
+            "fail_api": [
+                "mingster/dotfiles#851",
+                "mingster/dotfiles#852",
+                "mingster/dotfiles#853",
+            ],
+            "mingster/dotfiles": {
+                "pr merged": [
+                    {"number": 851, "title": "fix(p0): slow unread merged", "url": "https://example.test/pull/851",
+                     "createdAt": mins_ago(90), "mergedAt": mins_ago(45), "labels": [{"name": "P0"}],
+                     "closingIssuesReferences": []},
+                    {"number": 853, "title": "fix(p0): fast unread merged", "url": "https://example.test/pull/853",
+                     "createdAt": mins_ago(50), "mergedAt": mins_ago(30), "labels": [{"name": "P0"}],
+                     "closingIssuesReferences": []},
+                    {"number": 854, "title": "fix(p0): slow readable merged", "url": "https://example.test/pull/854",
+                     "createdAt": mins_ago(80), "mergedAt": mins_ago(40), "labels": [{"name": "P0"}],
+                     "closingIssuesReferences": []},
+                ],
+                "pr open": [
+                    {"number": 852, "title": "fix(p0): slow unread open", "url": "https://example.test/pull/852",
+                     "headRefName": "dev/852", "mergeable": "MERGEABLE", "createdAt": mins_ago(50),
+                     "isDraft": False, "labels": [{"name": "P0"}], "closingIssuesReferences": []},
+                ],
+            },
+            "comments": {
+                "mingster/dotfiles#854": [],
+            },
+        })
+        cap = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
+        self.assertIn("p0_cycle_time=3", cap)
+        self.assertIn("[mingster/dotfiles#851](https://example.test/pull/851) fix(p0): slow unread merged (45m, unknown review FAIL)", cap)
+        self.assertIn("[mingster/dotfiles#852](https://example.test/pull/852) fix(p0): slow unread open (50m, unknown review FAIL)", cap)
+        self.assertIn("[mingster/dotfiles#854](https://example.test/pull/854) fix(p0): slow readable merged (40m, 0 review FAIL)", cap)
+        self.assertNotIn("pull/853", cap)
+
+        state_path = self.home / "alerts-unread-p0.json"
+        out = self._run_bottleneck_check(NOW, state_path)
+        self.assertEqual(out, "bottlenecks=3 new=3 escalation=sent")
+        call = json.loads(self.call.read_text())
+        option = dict(zip(call[2::2], call[3::2]))
+        self.assertIn("mingster/dotfiles#851 (merged, 45m, unknown review FAIL)", option["--body"])
+        self.assertIn("mingster/dotfiles#852 (open, 50m, unknown review FAIL)", option["--body"])
+        self.assertIn("mingster/dotfiles#854 (merged, 40m, 0 review FAIL)", option["--body"])
+
+        # Budget exhaustion during comment reads still reports slow merged and open P0 PRs as unknown.
+        self.github({
+            "sleep_api": 0.3,
+            "mingster/dotfiles": {
+                "pr merged": [
+                    {"number": 861, "title": "fix(p0): budget merged", "url": "https://example.test/pull/861",
+                     "createdAt": mins_ago(90), "mergedAt": mins_ago(45), "labels": [{"name": "P0"}],
+                     "closingIssuesReferences": []},
+                ],
+                "pr open": [
+                    {"number": 862, "title": "fix(p0): budget open", "url": "https://example.test/pull/862",
+                     "headRefName": "dev/862", "mergeable": "MERGEABLE", "createdAt": mins_ago(50),
+                     "isDraft": False, "labels": [{"name": "P0"}], "closingIssuesReferences": []},
+                ],
+            },
+        })
+        cap_budget = self.section(self.brief(CLEAN, SELF_REGRESSION_GH_BUDGET="0.1"), "Fleet capacity and bottlenecks")
+        self.assertIn("p0_cycle_time=2", cap_budget)
+        self.assertIn("fix(p0): budget merged (45m, unknown review FAIL)", cap_budget)
+        self.assertIn("fix(p0): budget open (50m, unknown review FAIL)", cap_budget)
 
 
 if __name__ == "__main__":
