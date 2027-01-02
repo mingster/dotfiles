@@ -182,9 +182,12 @@ map_file() {
       add_if_exists "script/tests/checks-sharding.test.sh"
       ;;
   esac
-  # These files have a size limit in pm-skill-wiring.test.sh (#3492). Its own case, so they keep their tests below.
+  # pm-skill-wiring.test.sh checks rules and size limits in these files (#3492, #3603). Its own case, so they keep their tests below.
   case "$path" in
-    templates/agent-team/.claude/agents/elon.md|templates/agent-team/.claude/agents/support-csm.md|templates/agent-team/.claude/agents/sales-marketing.md|templates/agent-team/.claude/agents/muggle.md)
+    templates/agent-team/.claude/agents/architect-pm.md|templates/agent-team/.claude/agents/elon.md|templates/agent-team/.claude/agents/support-csm.md|templates/agent-team/.claude/agents/sales-marketing.md|templates/agent-team/.claude/agents/muggle.md)
+      add_if_exists "script/tests/pm-skill-wiring.test.sh"
+      ;;
+    templates/agent-team/docs/agents/architect-pm-work.md|templates/agent-team/docs/agents/elon-dispatch.md|templates/agent-team/docs/agents/triage-worker-brief.md|templates/agent-team/docs/agents/fail-to-pm-brief.md)
       add_if_exists "script/tests/pm-skill-wiring.test.sh"
       ;;
     docs/agents/support-bot-core.md)
