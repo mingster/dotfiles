@@ -9,7 +9,7 @@ set -euo pipefail
 # Resolve once: a later cd breaks a relative BASH_SOURCE.
 PR_REVIEW_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
-REVIEW_MODEL_STRONG='^\.github/|^\.claude/hooks/|^\.orca/|^script/usage-gate\.py|^script/heavy-gate|^script/head-checks|^script/(coordinator-publication|fleet-watch|post-verdict|ship|pr-review)\.sh'
+REVIEW_MODEL_STRONG='^\.github/|^\.claude/hooks/|^\.orca/|^script/usage-gate\.py|^script/fleet-watch\.py|^script/heavy-gate|^script/head-checks|^script/(coordinator-publication|fleet-watch|post-verdict|ship|pr-review)\.sh'
 REVIEW_MODEL_PROTECTED_EXTRA='(^|/)(auth|authn|authz|oauth|schema|migrations?|hooks?|gates?)(/|$|\.)|(^|/)(pr-body-gate|usage-gate|heavy-gate|head-checks|money-paths|protected-paths)'
 # shellcheck source=lib/money-paths.sh
 . "$PR_REVIEW_DIR/lib/money-paths.sh"

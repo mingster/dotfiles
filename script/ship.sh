@@ -1506,7 +1506,7 @@ cold_review_meta_at_head() {
          m: ([$line | capture("(^| )model=(?<m>[^ ]+)") | .m][0] // ""),
          f: ((.includesCreatedEdit // false) or (.isMinimized // false))}
       | select(.r == "FAIL" or .f == false)] | last // {r: "none", a: "-", m: ""}
-    | if .r == "PASS" and (.m != "" and .m != "none") then "\(.a) \(.m)" else "- -" end' <<<"$info"
+    | if .r == "PASS" and (.m != "" and .m != "none" and .m != "carried") then "\(.a) \(.m)" else "- -" end' <<<"$info"
 }
 
 audit_verifier_mode="cross-family"

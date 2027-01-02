@@ -811,6 +811,7 @@ export function toPr(p: RawPr): Pr {
       ? { number: issue.number, readyAt: ready?.createdAt ?? null, reopened: events.some((e) => e.__typename === "ReopenedEvent"), ...(issue.labels ? { labels: issue.labels.nodes.map((l) => l.name) } : {}) }
       : null,
     createdAt: p.createdAt,
+    ...(p.body ? { body: p.body } : {}),
     size: sizeOf(issue?.labels?.nodes.map((l) => l.name) ?? []),
     ...passTimes(p.comments?.nodes ?? []),
     ...builderAndVerdict(p),

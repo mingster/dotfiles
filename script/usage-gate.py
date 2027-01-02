@@ -6842,8 +6842,8 @@ _VERIFIER_HIGH_RISK_RE = re.compile(
     r"|(?:^|/)docker-compose(?:\.[^/]*)?$"
     r"|(?:^|/)hooks(?:/|$)"
     r"|^docs/intent/|^docs/agents/(?:elon-dispatch|team)\.md$|^templates/agent-team/"
-    r"|^script/(?:usage-gate\.py|heavy-gate|head-checks|pr-body-gate\.py|agent-team\.sh|agent-hooks/guard\.sh|guard-)"
-    r"|^script/(?:coordinator-publication|fleet-watch|post-verdict|ship|pr-review|pr-review-gates)\.sh"
+    r"|^script/(?:usage-gate\.py|fleet-watch\.py|heavy-gate|head-checks|pr-body-gate\.py|agent-team\.sh|agent-hooks/guard\.sh|guard-)"
+    r"|^script/(?:coordinator-publication|fleet-watch|post-verdict|ship|pr-review)\.sh"
     r"|^script/lib/(?:money-paths|protected-paths|pr-review-gates)\.sh"
     r"|(?:^|/)bin/owner-approve\.sh$|\.rules$|(?:^|/)\.env",
     re.I,
@@ -6857,8 +6857,8 @@ _VERIFIER_REVIEW_HIGH_RISK_RE = re.compile(
     r"|(?:^|/)docker-compose(?:\.[^/]*)?$"
     r"|(?:^|/)hooks(?:/|$)"
     r"|^docs/intent/|^docs/agents/(?:elon-dispatch|team)\.md$|^templates/agent-team/"
-    r"|^script/(?:usage-gate\.py|heavy-gate|head-checks|pr-body-gate\.py|agent-team\.sh|agent-hooks/guard\.sh|guard-)"
-    r"|^script/(?:coordinator-publication|fleet-watch|post-verdict|ship|pr-review|pr-review-gates)\.sh"
+    r"|^script/(?:usage-gate\.py|fleet-watch\.py|heavy-gate|head-checks|pr-body-gate\.py|agent-team\.sh|agent-hooks/guard\.sh|guard-)"
+    r"|^script/(?:coordinator-publication|fleet-watch|post-verdict|ship|pr-review)\.sh"
     r"|^script/lib/(?:money-paths|protected-paths|pr-review-gates)\.sh"
     r"|(?:^|/)bin/owner-approve\.sh$|\.rules$|(?:^|/)\.env",
     re.I,

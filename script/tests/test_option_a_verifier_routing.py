@@ -259,12 +259,14 @@ class UsageGateOptionATest(unittest.TestCase):
             ("schema path", {"labels": ["size:S"], "paths": ["prisma/schema.prisma"], "size": "S"}),
             ("hooks path", {"labels": ["size:S"], "paths": [".claude/hooks/guard.sh"], "size": "S"}),
             ("protected ship.sh", {"labels": ["size:M"], "paths": ["script/ship.sh"], "size": "M"}),
+            ("protected fleet-watch.py", {"labels": ["size:M"], "paths": ["script/fleet-watch.py"], "size": "M"}),
         ]
         for label, kwargs in high_cases:
             with self.subTest(case=label):
                 risk, reasons = ug.classify_verifier_risk(**kwargs)
                 self.assertEqual(risk, "high", (label, reasons))
                 self.assertTrue(reasons)
+        self.assertTrue(ug.is_high_risk_review_path("script/fleet-watch.py"))
 
 
 class FleetWatchOptionARoutingTest(unittest.TestCase):
@@ -698,6 +700,33 @@ class CanaryMetricsTest(unittest.TestCase):
         m_3x = self._run_metrics({"now": now_iso, "prs": same_3x + cross_20, "issues": []})
         self.assertEqual(m_3x["verifier_canary_rollback_alert"], "true")
         self.assertEqual(m_3x["verifier_canary_alert_reasons"], "followup_defect_rate_exceeded")
+
+    def test_topr_preserves_body_for_72h_followup_defect_detection(self):
+        probe = (
+            'import { computeMetrics, toPr } from "./script/team-audit-metrics.ts";\n'
+            'const pr1 = toPr({\n'
+            '  number: 501, title: "feat: card", mergedAt: "2027-01-01T10:00:00Z",\n'
+            '  body: "Builder: agent=antigravity model=gemini-helium-high\\n",\n'
+            '  labels: { nodes: [] }, commits: { nodes: [] }, closingIssuesReferences: { nodes: [] },\n'
+            '  comments: { nodes: [{ createdAt: "2027-01-01T09:50:00Z",\n'
+            '    body: "Verdict: PASS head=" + "a".repeat(40) + " verifier=v author=a agent=antigravity model=gemini-4-neon-high\\nTag: same-family-different-model" }] },\n'
+            '});\n'
+            'const pr2 = toPr({\n'
+            '  number: 502, title: "fix: restore card layout", mergedAt: "2027-01-02T08:00:00Z",\n'
+            '  body: "Reverts #501 after layout regression\\nBuilder: agent=antigravity model=gemini-helium-high\\n",\n'
+            '  labels: { nodes: [{ name: "bug" }] }, commits: { nodes: [] }, closingIssuesReferences: { nodes: [] },\n'
+            '  comments: { nodes: [{ createdAt: "2027-01-02T07:50:00Z",\n'
+            '    body: "Verdict: PASS head=" + "b".repeat(40) + " verifier=v author=a agent=claude model=opus" }] },\n'
+            '});\n'
+            'const m = computeMetrics({ now: "2027-01-02T12:00:00Z", prs: [pr1, pr2], issues: [] }, 7);\n'
+            'console.log(JSON.stringify({ body: pr2.body, rate: m.same_family_72h_followup_defect_rate, alert: m.verifier_canary_rollback_alert }));\n'
+        )
+        proc = subprocess.run(["bun", "-e", probe], cwd=str(ROOT_DIR), capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout.strip())
+        self.assertIn("Reverts #501", out["body"])
+        self.assertEqual(out["rate"], "1")
+        self.assertEqual(out["alert"], "true")
 
 
 if __name__ == "__main__":
