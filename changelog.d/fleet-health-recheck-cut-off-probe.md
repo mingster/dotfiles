@@ -1,0 +1,1 @@
+Fleet health: script/fleet-health-check.sh now remembers and rechecks a host whose first Antigravity account probe is cut off (such as an SSH timeout or unreadable reply) while still probing other hosts, and clears it once a later probe confirms restore.
