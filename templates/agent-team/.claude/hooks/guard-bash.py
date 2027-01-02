@@ -521,34 +521,145 @@ def load_guard_config(start_dir):
 
 KEYWORD_BREAK = re.compile(r"(?:do|then|else|elif|!|time(?:[ \t]+-p)?)(?=[\s;&|(){]|\Z)")
 COMMENT_BEFORE = " \t\n;&|()<>"
+CASE_WORD = re.compile(r"(?:case|esac)(?=[\s;&|()<>]|\Z)")
+
+
+def _iter_shell(text, join_cont=False):
+    """Yield (kind, start, end) slices across `text`, tracking quotes (`'`, `"`, `$'`, `` ` ``) and `$(...)`/`${...}`
+    nesting so `join_continuations`, `segments`, and `strip_comment` share one lexical scanner. `kind` is `"top"` for
+    an unquoted top-level char, `"comment"` for a top-level `#` comment to `\n`, or `"text"` for everything else."""
+    quote, stack, case_depth, word_start, i, n = None, [], [], True, 0, len(text)
+    while i < n:
+        c = text[i]
+        if quote == "'":
+            yield ("text", i, i + 1)
+            if c == "'":
+                quote = None
+            word_start, i = False, i + 1
+            continue
+        if quote == "$'":
+            step = 2 if c == "\\" and i + 1 < n else 1
+            yield ("text", i, i + step)
+            if step == 1 and c == "'":
+                quote = None
+            word_start, i = False, i + step
+            continue
+        if quote == "`":
+            if c == "\\" and i + 1 < n:
+                if join_cont and text[i + 1] == "\n":
+                    i += 2
+                    continue
+                yield ("text", i, i + 2)
+                word_start, i = False, i + 2
+                continue
+            yield ("text", i, i + 1)
+            if c == "`":
+                _, quote, case_depth = stack.pop()
+            word_start, i = False, i + 1
+            continue
+        if quote == '"':
+            if c == "\\" and i + 1 < n:
+                if join_cont and text[i + 1] == "\n":
+                    i += 2
+                    continue
+                yield ("text", i, i + 2)
+                word_start, i = False, i + 2
+                continue
+            if c == "`":
+                stack.append(("`", quote, case_depth))
+                quote, case_depth, word_start = "`", [], False
+                yield ("text", i, i + 1)
+                i += 1
+                continue
+            if c == "$" and i + 1 < n and text[i + 1] in "({":
+                kind = "$(" if text[i + 1] == "(" else '"${'
+                stack.append((kind, quote, case_depth))
+                quote, case_depth, word_start = None, [], kind == "$("
+                yield ("text", i, i + 2)
+                i += 2
+                continue
+            yield ("text", i, i + 1)
+            if c == '"':
+                quote = None
+            word_start, i = False, i + 1
+            continue
+        top = not stack
+        in_param = bool(stack and stack[-1][0] in ("${", '"${'))
+        in_dquoted_param = bool(stack and stack[-1][0] == '"${')
+        if c == "\\" and i + 1 < n:
+            if join_cont and text[i + 1] == "\n":
+                i += 2
+                continue
+            yield ("text", i, i + 2)
+            word_start, i = False, i + 2
+            continue
+        if c == "#" and word_start and not in_param:
+            end = text.find("\n", i)
+            end = n if end == -1 else end
+            yield ("comment" if top else "text", i, end)
+            word_start, i = False, end
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "'" and not in_dquoted_param:
+            quote = "$'"
+            yield ("text", i, i + 2)
+            word_start, i = False, i + 2
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] in "({":
+            kind = "$(" if text[i + 1] == "(" else ('"${' if in_dquoted_param else "${")
+            stack.append((kind, quote, case_depth))
+            quote, case_depth, word_start = None, [], kind == "$("
+            yield ("text", i, i + 2)
+            i += 2
+            continue
+        if c == "`":
+            stack.append(("`", quote, case_depth))
+            quote, case_depth, word_start = "`", [], False
+            yield ("text", i, i + 1)
+            i += 1
+            continue
+        if c == '"' or (c == "'" and not in_dquoted_param):
+            quote = c
+            yield ("text", i, i + 1)
+            word_start, i = False, i + 1
+            continue
+        if in_param:
+            if c == "}":
+                _, quote, case_depth = stack.pop()
+            yield ("text", i, i + 1)
+            word_start, i = False, i + 1
+            continue
+        if stack:
+            if word_start and c in "ce":
+                m = CASE_WORD.match(text, i)
+                if m:
+                    if m[0] == "case":
+                        case_depth.append(len(stack))
+                    elif case_depth:
+                        case_depth.pop()
+                    yield ("text", i, m.end())
+                    word_start, i = False, m.end()
+                    continue
+            if c == "(":
+                stack.append(("(", quote, case_depth))
+                yield ("text", i, i + 1)
+                word_start, i = True, i + 1
+                continue
+            if c == ")":
+                if case_depth and len(stack) == case_depth[-1]:
+                    yield ("text", i, i + 1)
+                    word_start, i = True, i + 1
+                    continue
+                kind, quote, case_depth = stack.pop()
+                yield ("text", i, i + 1)
+                word_start, i = (kind == "("), i + 1
+                continue
+        yield ("top" if top else "text", i, i + 1)
+        word_start, i = (c in COMMENT_BEFORE), i + 1
 
 
 def join_continuations(command):
     """Drop a backslash newline outside single quotes and comments, as bash does before it parses."""
-    out, quote, i = [], None, 0
-    while i < len(command):
-        c = command[i]
-        if not quote and c == "#" and (not out or (len(out[-1]) == 1 and out[-1] in COMMENT_BEFORE)):
-            end = command.find("\n", i)
-            if end == -1:
-                out.append(command[i:])
-                break
-            out.append(command[i:end])
-            i = end
-            continue
-        if c == "\\" and i + 1 < len(command) and quote != "'":
-            if command[i + 1] != "\n":
-                out.append(c + command[i + 1])
-            i += 2
-            continue
-        if quote:
-            if c == quote:
-                quote = None
-        elif c in "'\"":
-            quote = c
-        out.append(c)
-        i += 1
-    return "".join(out)
+    return "".join(command[s:e] for _, s, e in _iter_shell(command, join_cont=True))
 
 
 GH_PLACEHOLDER = re.compile(r"\{(?:owner|repo|branch)\}")  # `gh api` fills these in; they are not shell groups
@@ -558,76 +669,37 @@ def segments(command):
     """Split a command line on control operators, keeping quoted text intact. A keyword that starts a command
     (do, then, else, elif, !, time [-p]) is a break too, so a command after it is judged as its own segment (#1810)."""
     command = join_continuations(command)
-    out, buf, quote, i = [], [], None, 0
-    while i < len(command):
-        c = command[i]
-        if not quote and not "".join(buf).strip() and not c.isspace():
-            keyword = KEYWORD_BREAK.match(command, i)
-            if keyword:
+    out, buf, skip_until = [], [], 0
+    for kind, start, end in _iter_shell(command):
+        if end <= skip_until:
+            continue
+        if kind == "top":
+            c = command[start]
+            if not "".join(buf).strip() and not c.isspace():
+                keyword = KEYWORD_BREAK.match(command, start)
+                if keyword:
+                    out.append("".join(buf))
+                    buf = []
+                    skip_until = keyword.end()
+                    continue
+            if c == "{" and GH_PLACEHOLDER.match(command, start):
+                close = command.index("}", start) + 1
+                buf.append(command[start:close])
+                skip_until = close
+                continue
+            if c in ";|&\n" or (c in "({" and not "".join(buf).strip()) or c in ")}":
                 out.append("".join(buf))
                 buf = []
-                i = keyword.end()
                 continue
-        if quote:
-            buf.append(c)
-            if c == "\\" and quote == '"' and i + 1 < len(command):
-                buf.append(command[i + 1])
-                i += 1
-            elif c == quote:
-                quote = None
-        elif c == "#" and (
-            (len(buf[-1]) == 1 and buf[-1] in COMMENT_BEFORE) if buf else (i == 0 or command[i - 1] in COMMENT_BEFORE)
-        ):
-            end = command.find("\n", i)
-            if end == -1:
-                buf.append(command[i:])
-                break
-            buf.append(command[i:end])
-            i = end
-            continue
-        elif c in "'\"":
-            quote = c
-            buf.append(c)
-        elif c == "\\" and i + 1 < len(command):
-            buf.append(c + command[i + 1])
-            i += 1
-        elif c == "{" and GH_PLACEHOLDER.match(command, i):
-            end = command.index("}", i)
-            buf.append(command[i:end + 1])
-            i = end
-        elif c in ";|&\n" or (c in "({" and not "".join(buf).strip()):
-            out.append("".join(buf))
-            buf = []
-        elif c in ")}" and not quote:
-            out.append("".join(buf))
-            buf = []
-        else:
-            buf.append(c)
-        i += 1
+        buf.append(command[start:end])
     out.append("".join(buf))
     return [s.strip() for s in out if s.strip()]
 
 
 def strip_comment(segment):
-    quote, escaped, i = None, False, 0
-    while i < len(segment):
-        c = segment[i]
-        if quote:
-            if c == "\\" and quote == '"':
-                i += 1
-            elif c == quote:
-                quote = None
-            escaped = False
-        elif c in "'\"":
-            quote, escaped = c, False
-        elif c == "\\":
-            i += 1
-            escaped = True
-        elif c == "#" and not escaped and (i == 0 or segment[i - 1] in COMMENT_BEFORE):
-            return segment[:i]
-        else:
-            escaped = False
-        i += 1
+    for kind, start, _ in _iter_shell(segment):
+        if kind == "comment":
+            return segment[:start]
     return segment
 
 

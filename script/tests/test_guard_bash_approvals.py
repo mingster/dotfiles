@@ -400,6 +400,10 @@ class ElonApprovePromote(ApprovalCase):
             'ls # "unclosed\nbin/owner-approve.sh host',
             "# don't\nbin/owner-approve.sh host",
             "ls # comment \\\nbin/owner-approve.sh host",
+            'gh pr comment 5 --body "$(printf "fix #12")"; bin/owner-approve.sh host',
+            "echo ${x:- #}; bin/owner-approve.sh host",
+            "echo $'a\\'b # '; bin/owner-approve.sh host",
+            'echo "${x:-it\'s}"; bin/owner-approve.sh host',
         ):
             with self.subTest(cmd=cmd):
                 self.denied(cmd, "is the owner's own approval")

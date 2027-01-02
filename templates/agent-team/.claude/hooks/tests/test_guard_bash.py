@@ -1360,6 +1360,19 @@ class CommentLineSplitting(GuardTest):
             ("echo \\# plain; echo SECOND", ["echo \\# plain", "echo SECOND"]),
             ("echo \\;# plain; echo SECOND", ["echo \\;# plain", "echo SECOND"]),
             ("echo foo\\\n#bar; echo SECOND", ["echo foo#bar", "echo SECOND"]),
+            ('echo "$(echo "fix #12")"; pkill -f node', ['echo "$(echo "fix #12")"', "pkill -f node"]),
+            ('echo "$(echo "$(echo " #")")"; echo SECOND', ['echo "$(echo "$(echo " #")")"', "echo SECOND"]),
+            ("echo ${x:- #}; pkill -f node", ["echo ${x:- #}", "pkill -f node"]),
+            ('echo "${x:- #}"; pkill -f node', ['echo "${x:- #}"', "pkill -f node"]),
+            ('echo "${x:-"a } # b"}"; echo SECOND', ['echo "${x:-"a } # b"}"', "echo SECOND"]),
+            ('echo "${x:-it\'s}"; echo SECOND', ['echo "${x:-it\'s}"', "echo SECOND"]),
+            ('echo "${x:-${y:-it\'s}}"; pkill -f node', ['echo "${x:-${y:-it\'s}}"', "pkill -f node"]),
+            ("echo $'a\\'b # '; echo SECOND", ["echo $'a\\'b # '", "echo SECOND"]),
+            ('echo "`echo \\"fix #12\\"`"; echo SECOND', ['echo "`echo \\"fix #12\\"`"', "echo SECOND"]),
+            ('echo `echo "fix #12"`; echo SECOND', ['echo `echo "fix #12"`', "echo SECOND"]),
+            ('echo "$(echo "a" # it\'s\n)"; echo SECOND', ['echo "$(echo "a" # it\'s\n)"', "echo SECOND"]),
+            ('echo "$(case x in a) echo "fix #12";; esac)"; echo SECOND',
+             ['echo "$(case x in a) echo "fix #12";; esac)"', "echo SECOND"]),
         )
         for command, expected in cases:
             with self.subTest(command=command):
@@ -1372,10 +1385,23 @@ class CommentLineSplitting(GuardTest):
             'ls # "unclosed\nbin/owner-approve.sh host',
             "ls # comment \\\nbin/owner-approve.sh host",
             "ls;# it's\nbin/owner-approve.sh host",
+            'gh pr comment 5 --body "$(printf "fix #12")"; bin/owner-approve.sh host',
+            "echo $'a\\'b # '; bin/owner-approve.sh host",
+            'echo "${x:-it\'s}"; bin/owner-approve.sh host',
+            'echo "$(echo "a" # it\'s\n)"; bin/owner-approve.sh host',
         ):
             with self.subTest(command=command):
                 self.assertDenied(command, "is the owner's own approval")
-        self.assertDenied("ls # it's\npkill -f node", "lsof -ti tcp:<port> -sTCP:LISTEN")
+        for command in (
+            "ls # it's\npkill -f node",
+            'echo "$(echo "fix #12")"; pkill -f node',
+            "echo ${x:- #}; pkill -f node",
+            'echo "${x:- #}"; pkill -f node',
+            'echo "`echo \\"fix #12\\"`"; pkill -f node',
+            'echo "$(case x in a) echo "fix #12";; esac)"; pkill -f node',
+        ):
+            with self.subTest(pattern_kill=command):
+                self.assertDenied(command, "lsof -ti tcp:<port> -sTCP:LISTEN")
         for command in (
             "ls # it's\necho SECOND",
             "echo 'a # b'\necho SECOND",

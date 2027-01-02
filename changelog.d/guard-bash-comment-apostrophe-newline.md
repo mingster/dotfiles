@@ -1,1 +1,1 @@
-* `guard-bash.py`: treat unquoted `#` comments to end of line as comment text in `segments()` and `join_continuations()`, so quotes or trailing backslashes in a comment never swallow the next line's command (#3621).
+* `guard-bash.py`: share one lexical scanner across `join_continuations()`, `segments()`, and `strip_comment()` that tracks quotes (`'`, `"`, `$'`, backticks) and `$(...)`/`${...}` nesting, so unquoted `#` comments stop at `\n` without hiding the next line while `#` inside nested quotes or parameter expansions stays ordinary text (#3621).
