@@ -120,9 +120,10 @@ path_link_under_home() {
 }
 
 du_kb() {
-  local kb
-  kb=$("$du_bin" -sk "$1" 2>/dev/null | awk 'NR == 1 { print $1 }') || kb=0
-  case "$kb" in ''|*[!0-9]*) echo 0 ;; *) echo "$((10#$kb))" ;; esac
+  local out kb
+  out=$("$du_bin" -sk "$1" 2>/dev/null) || return 1
+  IFS=$' \t' read -r kb _ <<< "$out" || true
+  case "$kb" in ''|*[!0-9]*) return 1 ;; *) echo "$((10#$kb))" ;; esac
 }
 
 # True when nothing in <dir> changed within the last <mins> minutes (never follows symlinks; unreadable = active).
@@ -205,7 +206,10 @@ prune_derived_data() {
       continue
     fi
     [ -d "$entry" ] || continue
-    kb=$(du_kb "$entry")
+    if ! kb=$(du_kb "$entry"); then
+      echo "skip DerivedData $entry: could not measure size"
+      continue
+    fi
     if dir_quiet_for_mins "$entry" "$idle_mins"; then
       if [ "$dry" = 1 ]; then
         echo "[dry-run] would remove stale DerivedData $entry (${kb} KB, idle >=${dd_idle_hours}h)"
@@ -340,7 +344,10 @@ prune_simulators() {
       continue
     fi
     [ -d "$dev_dir" ] || continue
-    kb=$(du_kb "$dev_dir")
+    if ! kb=$(du_kb "$dev_dir"); then
+      echo "skip simulator $name ($udid): could not measure size"
+      continue
+    fi
     [ "$kb" -gt "$sim_cap_kb" ] || continue
     if [ "$dry" = 1 ]; then
       echo "[dry-run] would erase simulator $name ($udid) (${kb} KB > ${sim_cap_label})"

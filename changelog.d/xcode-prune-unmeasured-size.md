@@ -1,0 +1,1 @@
+- `script/prune-xcode-daily.sh`: `du_kb` now returns non-zero when `du` fails or prints a non-numeric size, so unmeasurable simulators and DerivedData folders log a skip line naming the entry instead of being treated as 0 KB (#3587).

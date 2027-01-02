@@ -72,15 +72,20 @@ case "$*" in
 esac
 EOF
 
-# Fake du: reads "<path>\t<kb>" lines from FAKE_DU_MAP, defaults to 100 KB if unlisted.
+# Fake du: reads "<path>\t<kb>[\t<rc>]" lines from FAKE_DU_MAP, defaults to 100 KB (exit 0) if unlisted.
 cat > "$tmp/bin/du" <<'EOF'
 #!/usr/bin/env bash
 target="${@: -1}"
 if [ -n "${FAKE_DU_MAP:-}" ] && [ -f "$FAKE_DU_MAP" ]; then
-  val=$(awk -F'\t' -v t="$target" '$1 == t { print $2; found = 1; exit } END { if (!found) print "" }' "$FAKE_DU_MAP")
-  if [ -n "$val" ]; then
-    printf '%s\t%s\n' "$val" "$target"
-    exit 0
+  match=$(awk -F'\t' -v t="$target" '
+    $1 == t { print $2 "\t" (NF >= 3 && $3 != "" ? $3 : 0); found = 1; exit }
+    END { if (!found) exit 1 }
+  ' "$FAKE_DU_MAP" || true)
+  if [ -n "$match" ]; then
+    val=${match%%$'\t'*}
+    rc=${match#*$'\t'}
+    [ -z "$val" ] || printf '%s\t%s\n' "$val" "$target"
+    exit "$rc"
   fi
 fi
 printf '100\t%s\n' "$target"
@@ -136,6 +141,10 @@ run_prune() {
 
 set_du_gb() { # <path> <gb>
   printf '%s\t%s\n' "$1" "$(( $2 * 1048576 ))" >> "$FAKE_DU_MAP"
+}
+
+set_du_raw() { # <path> <kb_or_text> <rc>
+  printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$FAKE_DU_MAP"
 }
 
 seed_standard_fixture() {
@@ -412,7 +421,50 @@ run_prune
 check 'malformed device JSON exits 1' test "$rc" -eq 1
 check 'malformed device JSON erases no simulators and deletes no runtimes' bash -c '! grep -qE "^simctl (erase|runtime delete)" "$1"' _ "$FAKE_XCRUN_LOG"
 
-# 8. wrap-up.sh --daily wiring (apply, --dry-run, and spent budget)
+# 8. Unreadable du size logs simulator/DerivedData skip, does not erase/remove it, and still prunes readable ones (#3587)
+reset_fixture
+mkdir -p "$XCODE_DERIVED_DATA_DIR/DD-UNREADABLE" "$XCODE_DERIVED_DATA_DIR/DD-STALE"
+set_age_hours 30 "$XCODE_DERIVED_DATA_DIR/DD-UNREADABLE" "$XCODE_DERIVED_DATA_DIR/DD-STALE"
+set_du_raw "$XCODE_DERIVED_DATA_DIR/DD-UNREADABLE" '' 1
+set_du_gb "$XCODE_DERIVED_DATA_DIR/DD-STALE" 4
+
+mkdir -p "$CORE_SIM_DEVICES_DIR/SIM-UNREADABLE" "$CORE_SIM_DEVICES_DIR/SIM-NONNUM" "$CORE_SIM_DEVICES_DIR/SIM-READABLE-BIG"
+set_du_raw "$CORE_SIM_DEVICES_DIR/SIM-UNREADABLE" "$((18 * 1048576))" 1
+set_du_raw "$CORE_SIM_DEVICES_DIR/SIM-NONNUM" 'err' 0
+set_du_gb "$CORE_SIM_DEVICES_DIR/SIM-READABLE-BIG" 18
+
+cat > "$FAKE_DEVICES_FILE" <<'EOF'
+{
+  "devices": {
+    "com.apple.CoreSimulator.SimRuntime.iOS-27-3": [
+      {"udid": "SIM-UNREADABLE", "name": "iPhone 17 Unreadable", "state": "Shutdown"},
+      {"udid": "SIM-NONNUM", "name": "iPhone 17 NonNum", "state": "Shutdown"},
+      {"udid": "SIM-READABLE-BIG", "name": "iPhone 17 Readable", "state": "Shutdown"}
+    ]
+  }
+}
+EOF
+
+run_prune --dry-run
+check 'dry-run with unmeasurable simulator exits 0' test "$rc" -eq 0
+check 'dry-run logs unmeasurable simulator' has 'skip simulator iPhone 17 Unreadable (SIM-UNREADABLE): could not measure size'
+check 'dry-run logs non-numeric du simulator' has 'skip simulator iPhone 17 NonNum (SIM-NONNUM): could not measure size'
+check 'dry-run still plans erase for readable oversized simulator' has '[dry-run] would erase simulator iPhone 17 Readable (SIM-READABLE-BIG)'
+check 'dry-run logs unmeasurable DerivedData' has "skip DerivedData $XCODE_DERIVED_DATA_DIR/DD-UNREADABLE: could not measure size"
+
+: > "$FAKE_XCRUN_LOG"
+run_prune
+check 'apply with unmeasurable simulator exits 0' test "$rc" -eq 0
+check 'apply logs unmeasurable simulator' has 'skip simulator iPhone 17 Unreadable (SIM-UNREADABLE): could not measure size'
+check 'apply logs non-numeric du simulator' has 'skip simulator iPhone 17 NonNum (SIM-NONNUM): could not measure size'
+check 'unmeasurable simulator is not erased' bash -c '! grep -qxF "simctl erase SIM-UNREADABLE" "$1"' _ "$FAKE_XCRUN_LOG"
+check 'non-numeric du simulator is not erased' bash -c '! grep -qxF "simctl erase SIM-NONNUM" "$1"' _ "$FAKE_XCRUN_LOG"
+check 'readable oversized simulator is still erased' grep -qxF 'simctl erase SIM-READABLE-BIG' "$FAKE_XCRUN_LOG"
+check 'unmeasurable DerivedData is logged and preserved' test -d "$XCODE_DERIVED_DATA_DIR/DD-UNREADABLE"
+check 'unmeasurable DerivedData logs could not measure' has "skip DerivedData $XCODE_DERIVED_DATA_DIR/DD-UNREADABLE: could not measure size"
+check 'readable stale DerivedData is still removed' test ! -e "$XCODE_DERIVED_DATA_DIR/DD-STALE"
+
+# 9. wrap-up.sh --daily wiring (apply, --dry-run, and spent budget)
 wu="$tmp/wrap-up-daily"
 mkdir -p "$wu/bin" "$wu/home" "$wu/state" "$wu/logs" "$wu/agent-state" "$wu/scripts"
 printf 'coordinator other-host\n' > "$wu/agent-state/coordinator.conf"
