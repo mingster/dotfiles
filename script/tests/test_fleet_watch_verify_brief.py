@@ -107,7 +107,8 @@ class VerifyBrief(unittest.TestCase):
                 for root in (self.present, self.absent):
                     text = self.verifier_text(root, row, standing=standing)
                     body = verify_body(text)
-                    self.assertNotIn('checks-local.sh', text)
+                    self.assertNotIn('checks-local.sh', body)
+                    self.assertIn('NEVER rerun `checks-local.sh`', text)
                     self.assertNotIn('check-pr-body.sh', text)
                     self.assertNotIn('gh pr create', text)
                     self.assertIn('Role: qa-sdet', text)

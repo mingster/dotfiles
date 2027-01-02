@@ -11,8 +11,16 @@ PR_BODY_RULE = """Before `gh pr create`, or `gh pr edit` with a new body, run bo
 - `bash bin/check-pr-body.sh <body file>` from the repo root, when the repo has that file
 """
 
+# Hard guardrail for qa-sdet verifiers (#3672): stop 20-80 min redundant full-suite reruns on green heads.
+QA_VERIFIER_CHECKS_GUARDRAIL = (
+    'Verifier hard guardrail: when `Checks: PASS` already exists at the exact PR head SHA, '
+    'NEVER rerun `checks-local.sh`, full lint, or full `tsc`. '
+    'Run only targeted tests for the changed behavior plus real behavior or UI proof.\n'
+)
+
 MUGGLE_ROLES = frozenset({'muggle'})
 READ_ONLY_ROLES = frozenset({'qa-sdet', 'ux-uat', 'muggle', 'release-manager'})
+QA_VERIFIER_ROLES = frozenset({'qa-sdet'})
 WORKER_LINE_RE = re.compile(r'^Read (?:.+/)?poteto-mode/worker\.md before anything else\.$')
 SKILL_BULLET_RE = re.compile(r'^-\s+.*poteto-mode/SKILL\.md\s*$')
 ADAPTER_BULLET_RE = re.compile(r'^-\s+.*ORCA-ADAPTER\.md\s*$')
@@ -68,7 +76,15 @@ def _is_read_only_role(role):
     return (role or '').strip().lower() in READ_ONLY_ROLES
 
 
-def _maybe_append_pr_body_rule(text, role):
+def _is_qa_verifier_role(role):
+    return (role or '').strip().lower() in QA_VERIFIER_ROLES
+
+
+def _maybe_append_role_rules(text, role):
+    if _is_qa_verifier_role(role):
+        if QA_VERIFIER_CHECKS_GUARDRAIL in text:
+            return text
+        return text.rstrip('\n') + '\n\n' + QA_VERIFIER_CHECKS_GUARDRAIL
     if _is_read_only_role(role) or PR_BODY_RULE in text:
         return text
     return text.rstrip('\n') + '\n\n' + PR_BODY_RULE
@@ -161,6 +177,8 @@ def block(role, home=None, dotfiles=None, repo=None):
     if role_file:
         lines.append('- %s' % role_file)
     header = '\n'.join(lines) + '\n'
+    if _is_qa_verifier_role(role):
+        return header + '\n' + QA_VERIFIER_CHECKS_GUARDRAIL
     if _is_read_only_role(role):
         return header
     return header + '\n' + PR_BODY_RULE
@@ -176,10 +194,10 @@ def prepend(text, role, home=None, dotfiles=None, repo=None):
     )
     _require_kickoff_files(worker, poteto, adapter, resolved_home, resolved_dotfiles, repo)
     if _has_worker_kickoff_line(text):
-        return _maybe_append_pr_body_rule(text, role)
+        return _maybe_append_role_rules(text, role)
     if _has_skill_header(text):
         result = _worker_line(worker) + '\n\n' + text
-        return _maybe_append_pr_body_rule(result, role)
+        return _maybe_append_role_rules(result, role)
     return block(role, home=home, dotfiles=dotfiles, repo=repo) + '\n' + text
 
 
