@@ -1777,5 +1777,92 @@ class FastPrDrain3458Tests(unittest.TestCase):
         self.assertNotIn(' - ', snippet)
 
 
+class RemoteSameFamilyVerifier3630Tests(unittest.TestCase):
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+
+    def test_same_family_true_asks_remote_when_only_skipped_same_family_candidates_locally(self):
+        cfg = {
+            'local_host': 'coord',
+            'host_caps': {'coord': 2, 'hostb': 2},
+            'worker_placement': {'order': ['coord', 'hostb']},
+        }
+        avoid = ('antigravity', 'gemini-4-neon-high')
+        remote_reply = {
+            'selected': {
+                'provider': 'antigravity', 'model': 'gemini-helium-high',
+                'verdict': 'allowed', 'headroom': 70.0, 'eligible': False,
+                'excluded_family': True, 'same_family_fallback': True,
+            },
+            'candidates': [],
+        }
+        cases = [
+            ('same_family_fallback_only', {'selected': None, 'candidates': [
+                {'provider': 'antigravity', 'model': 'gemini-helium-high',
+                 'verdict': 'blocked', 'headroom': 0.0, 'eligible': False,
+                 'excluded_family': True, 'same_family_fallback': True},
+            ]}),
+            ('excluded_family_other_model_only', {'selected': None, 'candidates': [
+                {'provider': 'antigravity', 'model': 'gemini-helium-high',
+                 'verdict': 'blocked', 'headroom': 0.0, 'eligible': False,
+                 'excluded_family': True},
+            ]}),
+        ]
+        for label, local_picked in cases:
+            with self.subTest(case=label):
+                asked_sf = []
+
+                def fake_pick_sf(role, avoid_family=None, avoid_provider=None, no_ui=False, host=None, avoid_model=None):
+                    asked_sf.append(host)
+                    return remote_reply
+
+                hit = fw.find_remote_agy_verifier(
+                    cfg, 'qa-sdet', 'gemini', None, True, avoid, set(), fake_pick_sf,
+                    local_picked=local_picked, check_live_pauses=False, same_family=True,
+                )
+                self.assertEqual(asked_sf, ['hostb'])
+                self.assertIsNotNone(hit)
+                self.assertEqual((hit[0], hit[1], hit[2], hit[4]),
+                                 ('antigravity', 'gemini-helium-high', 'same-family-different-model', 'hostb'))
+
+                asked_cross = []
+
+                def fake_pick_cross(role, avoid_family=None, avoid_provider=None, no_ui=False, host=None, avoid_model=None):
+                    asked_cross.append(host)
+                    return remote_reply
+
+                miss = fw.find_remote_agy_verifier(
+                    cfg, 'qa-sdet', 'gemini', None, True, avoid, set(), fake_pick_cross,
+                    local_picked=local_picked, check_live_pauses=False, same_family=False,
+                )
+                self.assertEqual(asked_cross, [])
+                self.assertIsNone(miss)
+
+    def test_same_family_true_unreadable_remote_returns_none(self):
+        cfg = {
+            'local_host': 'coord',
+            'host_caps': {'coord': 2, 'hostb': 2},
+            'worker_placement': {'order': ['coord', 'hostb']},
+        }
+        avoid = ('antigravity', 'gemini-4-neon-high')
+        local_picked = {'selected': None, 'candidates': [
+            {'provider': 'antigravity', 'model': 'gemini-helium-high',
+             'verdict': 'blocked', 'headroom': 0.0, 'eligible': False,
+             'excluded_family': True, 'same_family_fallback': True},
+        ]}
+        asked = []
+
+        def unreadable_pick(role, avoid_family=None, avoid_provider=None, no_ui=False, host=None, avoid_model=None):
+            asked.append(host)
+            return None
+
+        hit = fw.find_remote_agy_verifier(
+            cfg, 'qa-sdet', 'gemini', None, True, avoid, set(), unreadable_pick,
+            local_picked=local_picked, check_live_pauses=False, same_family=True,
+        )
+        self.assertEqual(asked, ['hostb'])
+        self.assertIsNone(hit)
+
+
 if __name__ == '__main__':
     unittest.main()

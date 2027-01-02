@@ -151,6 +151,36 @@ class OwnerGrillTrigger(unittest.TestCase):
         self.assertEqual(notices_with_prefix(n3, 'HIGH grill-owner-needed:'), [], n3)
         self.assertNotIn(REPO, state.get('owner_grill_reminded') or {})
 
+    def test_waiting_on_bold_before_colon_counts_and_empty_value_does_not(self):
+        for body in (
+            '**Waiting on**: Acme',
+            '- **Waiting on**: Acme',
+            '**Waiting on:** Acme',
+            '- **Waiting on:** Acme',
+        ):
+            with self.subTest(waiting=body):
+                self.assertTrue(fw._issue_waiting_on_outside(make_open(120, ('owner', 'P1'), body)))
+
+        for body in (
+            'Waiting on:',
+            'Waiting on:   ',
+            '**Waiting on:**',
+            '**Waiting on**:',
+            '- **Waiting on**:   ',
+        ):
+            with self.subTest(not_waiting=body):
+                self.assertFalse(fw._issue_waiting_on_outside(make_open(121, ('owner', 'P1'), body)))
+
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        ready_rows = [make_ready(1)]
+        outside = make_open(122, ('owner', 'P1'), '- **Waiting on**: Acme')
+        empty_wait = make_open(123, ('owner', 'P1'), '**Waiting on**:   ')
+        notices, _bits = run_scan(ready_rows, [outside, empty_wait], state, now=NOW)
+        grill = notices_with_prefix(notices, 'HIGH grill-owner-needed:')
+        self.assertEqual(len(grill), 1, notices)
+        self.assertIn('#123', grill[0])
+        self.assertNotIn('#122', grill[0])
+
 
 class UxSalesUnblockTrigger(unittest.TestCase):
     def setUp(self):
@@ -301,6 +331,28 @@ class UxSalesUnblockTrigger(unittest.TestCase):
         self.assertEqual(len(fetched), limit)
         self.assertNotIn(500, fetched)
         self.assertEqual(notices_with_prefix(n_cap, 'unblock-ux-sales:'), [], n_cap)
+
+    def test_sales_reviewed_trailing_note_passes_and_pending_inside_parens_fails(self):
+        self.assertTrue(fw._sales_reviewed_value_ok('Yes (bot:sales-agent 2026-12-30), tw ok'))
+        for bad in (
+            'Yes (bot:sales-agent pending)',
+            'Yes (bot:sales-agent TBD)',
+            'Yes (sales-marketing todo)',
+            'Yes (bot:sales-agent needed)',
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(fw._sales_reviewed_value_ok(bad))
+
+        ok_issue = make_open(
+            510, ('needs-triage', 'P1'),
+            'UX reviewed: exempt (copy only)\nSales reviewed: Yes (bot:sales-agent 2026-12-30), tw ok',
+        )
+        pending_issue = make_open(
+            511, ('needs-triage', 'P1'),
+            'UX reviewed: exempt (copy only)\nSales reviewed: Yes (bot:sales-agent pending)',
+        )
+        self.assertFalse(fw.issue_waiting_on_ux_or_sales(ok_issue))
+        self.assertTrue(fw.issue_waiting_on_ux_or_sales(pending_issue))
 
 
 class NegativePaths(unittest.TestCase):

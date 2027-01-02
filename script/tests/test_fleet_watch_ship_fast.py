@@ -363,5 +363,112 @@ class StaleMainChecksRerun(unittest.TestCase):
             self.assertEqual(hc_rev, [], bits_rev)
 
 
+class PassNotesAndTaggedVerdict3630(unittest.TestCase):
+    def _pr_with_comments(self, comments):
+        row = verified_pr(number=36, head=HEAD, verdict_at=NOW)
+        row['comments'] = list(comments)
+        return row
+
+    def test_bare_note_with_body_and_second_note_counts_two(self):
+        body = (
+            'Verdict: PASS+NOTES head=%s verifier=ctx_v author=ctx_a agent=claude model=opus\n\n'
+            'Note:\n'
+            'foo text on next line\n'
+            'Note: bar\n'
+        ) % HEAD
+        self.assertEqual(len(fw._pass_notes_unaddressed_lines(body)), 2)
+
+        pr = self._pr_with_comments([
+            {'body': body, 'createdAt': iso_at(NOW)},
+            {'body': 'verified safe: first note checked', 'createdAt': iso_at(NOW + 10)},
+        ])
+        self.assertTrue(fw.pr_has_unaddressed_pass_notes(pr))
+        pr['comments'].append({'body': 'verified safe: second note checked', 'createdAt': iso_at(NOW + 20)})
+        self.assertFalse(fw.pr_has_unaddressed_pass_notes(pr))
+
+    def test_bare_note_with_code_block_counts_one_and_matches_ship(self):
+        lone_code = (
+            'Verdict: PASS+NOTES head=%s verifier=ctx_v author=ctx_a agent=claude model=opus\n\n'
+            'Note:\n'
+            '```sh\n'
+            'echo hi\n'
+            '```\n'
+        ) % HEAD
+        self.assertEqual(len(fw._pass_notes_unaddressed_lines(lone_code)), 1)
+
+        pr = self._pr_with_comments([
+            {'body': lone_code, 'createdAt': iso_at(NOW)},
+            {'body': 'verified safe: checked code block', 'createdAt': iso_at(NOW + 10)},
+        ])
+        self.assertFalse(fw.pr_has_unaddressed_pass_notes(pr))
+
+        with_blank = (
+            'Verdict: PASS+NOTES head=%s verifier=ctx_v author=ctx_a agent=claude model=opus\n\n'
+            'Note: first\n\n'
+            'Note:\n\n'
+            '```sh\n'
+            'echo check\n'
+            '```\n'
+        ) % HEAD
+        self.assertEqual(len(fw._pass_notes_unaddressed_lines(with_blank)), 2)
+
+        before_heading = (
+            'Verdict: PASS+NOTES head=%s verifier=ctx_v author=ctx_a agent=claude model=opus\n\n'
+            'Note: first\n\n'
+            'Note:\n\n'
+            '## Evidence\n'
+            '```sh\n'
+            'echo local-run\n'
+            '```\n'
+        ) % HEAD
+        self.assertEqual(len(fw._pass_notes_unaddressed_lines(before_heading)), 1)
+
+    def test_tagged_verdict_is_read_for_validity_and_open_pass_notes(self):
+        tagged_pass = (
+            'Verdict: PASS head=%s verifier=ctx_v author=ctx_a agent=claude model=opus '
+            'same-family-different-model'
+        ) % HEAD
+        tagged_fail = (
+            'Verdict: FAIL head=%s verifier=ctx_v author=ctx_a agent=claude model=opus '
+            'same-family-different-model'
+        ) % HEAD
+        tagged_notes = (
+            'Verdict: PASS+NOTES head=%s verifier=ctx_v author=ctx_a agent=claude model=opus '
+            'same-family-different-model\n\n'
+            'Notes:\n'
+            '- open follow-up item\n'
+        ) % HEAD
+
+        self.assertTrue(fw.pr_verdict_valid_for_head(self._pr_with_comments([
+            {'body': tagged_pass, 'createdAt': iso_at(NOW)},
+        ])))
+        self.assertFalse(fw.pr_verdict_valid_for_head(self._pr_with_comments([
+            {'body': 'Verdict: PASS head=%s verifier=ctx_v author=ctx_a agent=claude model=opus' % HEAD, 'createdAt': iso_at(NOW - 30)},
+            {'body': tagged_fail, 'createdAt': iso_at(NOW)},
+        ])))
+        self.assertTrue(fw.pr_has_unaddressed_pass_notes(self._pr_with_comments([
+            {'body': tagged_notes, 'createdAt': iso_at(NOW)},
+        ])))
+
+    def test_verdict_with_other_trailing_text_is_not_read_as_qa_verdict(self):
+        for suffix in (' role=secops-finops', ' extra-tag'):
+            with self.subTest(suffix=suffix):
+                line = (
+                    'Verdict: PASS head=%s verifier=ctx_v author=ctx_a agent=claude model=opus%s'
+                    % (HEAD, suffix)
+                )
+                self.assertFalse(fw.pr_verdict_valid_for_head(self._pr_with_comments([
+                    {'body': line, 'createdAt': iso_at(NOW)},
+                ])))
+                fail_line = (
+                    'Verdict: FAIL head=%s verifier=ctx_v author=ctx_a agent=claude model=opus%s'
+                    % (HEAD, suffix)
+                )
+                self.assertTrue(fw.pr_verdict_valid_for_head(self._pr_with_comments([
+                    {'body': 'Verdict: PASS head=%s verifier=ctx_v author=ctx_a agent=claude model=opus' % HEAD, 'createdAt': iso_at(NOW - 30)},
+                    {'body': fail_line, 'createdAt': iso_at(NOW)},
+                ])))
+
+
 if __name__ == '__main__':
     unittest.main()
