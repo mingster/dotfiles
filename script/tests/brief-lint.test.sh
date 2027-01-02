@@ -1945,11 +1945,33 @@ run_3668 'ready-for-agent,P3'
 if [ "$ec" -eq 1 ] && [[ "$out" == *"P3"* ]]; then ok
 else bad "3668: P3 with self-stamped Elon-approved must fail without ledger (ec=$ec, out=$out)"; fi
 
-# Recording acme/dots#88 in ledger lets it pass Layer 3 backstop
+# Recording acme/dots#88 in ledger does NOT let untrusted Refs in body borrow approval without caller identity
 printf 'acme/dots#88\t2027-01-02\tapproved in daily batch\n' >"$tmp/ledger-3668.tsv"
 run_3668 'ready-for-agent,P3'
+if [ "$ec" -eq 1 ] && [[ "$out" == *"P3"* ]]; then ok
+else bad "3668: untrusted Refs in body must not borrow #88 ledger approval (ec=$ec, out=$out)"; fi
+
+# Caller-supplied BRIEF_LINT_REPO/BRIEF_LINT_ISSUE for another issue (#99) still fails
+set +e
+out=$(env -u ORCA_TERMINAL_HANDLE -u ORCA_DISPATCH_ID -u WORKER_ROLE \
+  BRIEF_LINT_REPO="acme/dots" BRIEF_LINT_ISSUE="99" \
+  ELON_APPROVALS_LEDGER="$tmp/ledger-3668.tsv" \
+  bash "$lint" --issue-body --labels 'ready-for-agent,P3' "$tmp/i3668.md" 2>&1)
+ec=$?
+set -e
+if [ "$ec" -eq 1 ] && [[ "$out" == *"P3"* ]]; then ok
+else bad "3668: #99 must not borrow #88 ledger approval (ec=$ec, out=$out)"; fi
+
+# Caller-supplied BRIEF_LINT_REPO/BRIEF_LINT_ISSUE matching ledger entry #88 passes Layer 3 backstop
+set +e
+out=$(env -u ORCA_TERMINAL_HANDLE -u ORCA_DISPATCH_ID -u WORKER_ROLE \
+  BRIEF_LINT_REPO="acme/dots" BRIEF_LINT_ISSUE="88" \
+  ELON_APPROVALS_LEDGER="$tmp/ledger-3668.tsv" \
+  bash "$lint" --issue-body --labels 'ready-for-agent,P3' "$tmp/i3668.md" 2>&1)
+ec=$?
+set -e
 if [ "$ec" -eq 0 ]; then ok
-else bad "3668: P3 with verified ledger entry must pass Layer 3 (ec=$ec, out=$out)"; fi
+else bad "3668: P3 with caller-verified ledger entry #88 must pass Layer 3 (ec=$ec, out=$out)"; fi
 
 # Canned main-red / red-gate / rework briefs are exempt from intake backstop
 for canned in 'main-red auto-file rule (coordinator)' 'red-gate auto-file rule (coordinator)' 'fleet-watch rework of PR #7'; do

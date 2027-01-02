@@ -1218,6 +1218,7 @@ if [ "$need_refs" -eq 0 ] && [ -n "$labels" ]; then
         fi
         [ -z "${BRIEF_LINT_REPO:-}" ] || intake_args+=(--repo "$BRIEF_LINT_REPO")
         [ -z "${BRIEF_LINT_ISSUE:-}" ] || intake_args+=(--issue "$BRIEF_LINT_ISSUE")
+        [ -z "${BRIEF_LINT_ACTOR:-}" ] || intake_args+=(--actor "$BRIEF_LINT_ACTOR")
         "$intake_py_bin" "$intake_py" "${intake_args[@]}" || lint_rc=1
       fi
       ;;

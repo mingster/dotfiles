@@ -22,7 +22,11 @@ import os
 import re
 import sys
 
-GH_TEXT = re.compile(r"(^|[;&|(]\s*|\s)gh\s+(?:pr\s+(?:create|edit|comment|review)|issue\s+(?:create|edit|comment))\b")
+GH_TEXT = re.compile(
+    r"(^|[;&|(]\s*|\s)gh\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)?"
+    r"(?:pr\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)?(?:create|edit|comment|review)|"
+    r"issue\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)?(?:create|edit|comment))\b"
+)
 PRODUCT = re.compile("claude" + r"[\s-]*code", re.I)
 TEST_PLAN = re.compile(r"^\s*(#{1,6}\s*|\*\*)test\s+plan\b", re.I | re.M)
 DASH = re.compile(r"(?<=\w) (?:—|–|-) (?=\w)")

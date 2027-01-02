@@ -24,6 +24,11 @@ import time
 from typing import Mapping
 
 
+ENDED_RUN_STATES = frozenset({"completed", "ended", "stopped", "closed", "failed", "abandoned", "cancelled", "canceled"})
+OWNER_TOKEN_SCOPES = frozenset({"issue-gate", "issue-label-gate", "all"})
+OWNER_TOKEN_MAX_TTL_SECONDS = 3600
+
+
 def active_coordinator_handles(state_path: str) -> set[str]:
     """Return active coordinator terminal handles from fleet-watch-elon.json (fail-closed empty set)."""
     if not state_path or not os.path.isfile(state_path):
@@ -39,6 +44,9 @@ def active_coordinator_handles(state_path: str) -> set[str]:
     for row in data.get("runs") or []:
         if not isinstance(row, dict):
             continue
+        state = str(row.get("status") or row.get("state") or "").strip().lower()
+        if state in ENDED_RUN_STATES or row.get("ended_at") or row.get("closed_at"):
+            continue
         for key in ("coordinator_handle", "terminal"):
             val = row.get(key)
             if isinstance(val, str) and val.strip():
@@ -47,7 +55,7 @@ def active_coordinator_handles(state_path: str) -> set[str]:
 
 
 def has_valid_owner_token(env: Mapping[str, str], now: float | None = None) -> bool:
-    """True when OWNER_APPROVAL_FILE or GUARD_APPROVAL_FILE holds a valid unexpired approval entry."""
+    """True when OWNER_APPROVAL_FILE or GUARD_APPROVAL_FILE holds a valid scoped, bounded-TTL approval entry."""
     path = (env.get("OWNER_APPROVAL_FILE") or env.get("GUARD_APPROVAL_FILE") or "").strip()
     if not path or not os.path.isfile(path):
         return False
@@ -70,9 +78,10 @@ def has_valid_owner_token(env: Mapping[str, str], now: float | None = None) -> b
         scope = entry.get("scope")
         if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(exp):
             continue
-        if not isinstance(scope, str) or not scope.strip():
+        if not isinstance(scope, str) or scope.strip().lower() not in OWNER_TOKEN_SCOPES:
             continue
-        if exp > cur:
+        remaining = exp - cur
+        if 0 < remaining <= OWNER_TOKEN_MAX_TTL_SECONDS:
             return True
     return False
 

@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -113,17 +114,36 @@ class VerifyGateActorTests(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual(role, "owner")
 
-        # Valid owner approval token outside Orca (non-TTY) -> owner
+        # Valid scoped, bounded-TTL owner approval token outside Orca (non-TTY) -> owner
         token = self.tmp / "approval.json"
-        token.write_text(json.dumps({"scope": "issue-gate", "expires_at": 4_000_000_000}), encoding="utf-8")
+        token.write_text(json.dumps({"scope": "issue-gate", "expires_at": int(time.time()) + 600}), encoding="utf-8")
         r_tok = self._run_cli("--actor", "owner", env_overrides={"OWNER_APPROVAL_FILE": str(token)})
         self.assertEqual(r_tok.returncode, 0, r_tok.stderr)
         self.assertEqual(r_tok.stdout.strip(), "owner")
 
-        # Expired token fails closed
-        expired = self.tmp / "expired.json"
-        expired.write_text(json.dumps({"scope": "issue-gate", "expires_at": 1}), encoding="utf-8")
-        self.assertEqual(self._run_cli("--actor", "owner", env_overrides={"OWNER_APPROVAL_FILE": str(expired)}).returncode, 1)
+        # Expired, wrong-scope, and unbounded-TTL tokens fail closed
+        for name, payload in (
+            ("expired", {"scope": "issue-gate", "expires_at": 1}),
+            ("wrong-scope", {"scope": "deploy-prod", "expires_at": int(time.time()) + 600}),
+            ("too-long-ttl", {"scope": "issue-gate", "expires_at": int(time.time()) + 86400}),
+        ):
+            bad_tok = self.tmp / f"{name}.json"
+            bad_tok.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertEqual(
+                self._run_cli("--actor", "owner", env_overrides={"OWNER_APPROVAL_FILE": str(bad_tok)}).returncode,
+                1,
+                name,
+            )
+
+        # Ended run handle in fleet-watch-elon.json does not grant coordinator
+        ended_state = self.tmp / "ended.json"
+        ended_state.write_text(
+            json.dumps({"runs": [{"id": "r_old", "status": "completed", "coordinator_handle": "term_ended"}]}),
+            encoding="utf-8",
+        )
+        r_end = self._run_cli(env_overrides={"ORCA_TERMINAL_HANDLE": "term_ended", "FLEET_WATCH_STATE": str(ended_state)})
+        self.assertEqual(r_end.returncode, 0, r_end.stderr)
+        self.assertEqual(r_end.stdout.strip(), "pm")
 
 
 class IssueIntakeGateTests(unittest.TestCase):
@@ -237,8 +257,32 @@ class IssueIntakeGateTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(any("Elon-approved:" in e or "Owner-approved:" in e for e in errs), errs)
 
-        # Recording in ledger allows PM promotion
+        # Recording in ledger allows PM promotion for #20 ONLY, never borrowed by #99 via Refs in body
         self.ledger.write_text("acme/dots#20\t2027-01-02\tapproved in daily batch\n", encoding="utf-8")
+        ok_borrow_anon, _ = self.mod.evaluate_promotion(
+            repo="",
+            issue=None,
+            actor="pm",
+            labels=["P3", "ready-for-agent"],
+            body="Refs acme/dots#20\nCause: user-bug\nEvidence: repro at script/a.sh:10\n",
+            ledger_path=str(self.ledger),
+            owner_decisions_script=str(self.owner_decisions),
+            lint_only=True,
+        )
+        self.assertFalse(ok_borrow_anon, "untrusted Refs in body must not borrow #20 ledger approval")
+
+        ok_borrow_other, _ = self.mod.evaluate_promotion(
+            repo="acme/dots",
+            issue=99,
+            actor="pm",
+            labels=["P3", "ready-for-agent"],
+            body="Refs acme/dots#20\nCause: user-bug\nEvidence: repro at script/a.sh:10\n",
+            ledger_path=str(self.ledger),
+            owner_decisions_script=str(self.owner_decisions),
+            lint_only=True,
+        )
+        self.assertFalse(ok_borrow_other, "#99 must not borrow #20 ledger approval")
+
         ok_ledger, errs_ledger = self.mod.evaluate_promotion(
             repo="acme/dots",
             issue=20,
@@ -264,17 +308,18 @@ class IssueIntakeGateTests(unittest.TestCase):
             )
             self.assertFalse(ok_neg, f"non-approval owner comment must not approve: {non_approval}")
 
-        ok_comment, errs_comment = self.mod.evaluate_promotion(
-            repo="mingster/dotfiles",
-            issue=21,
-            actor="pm",
-            labels=["P3", "ready-for-agent"],
-            body="Cause: user-bug\nEvidence: repro at script/a.sh:10\n",
-            comments=[{"author": {"login": "mingster"}, "body": "Approved, go ahead"}],
-            ledger_path=str(self.ledger),
-            owner_decisions_script=str(self.owner_decisions),
-        )
-        self.assertTrue(ok_comment, errs_comment)
+        for approval_comment in ("Approved, go ahead", "ok +1", "Approved. No changes needed."):
+            ok_comment, errs_comment = self.mod.evaluate_promotion(
+                repo="mingster/dotfiles",
+                issue=21,
+                actor="pm",
+                labels=["P3", "ready-for-agent"],
+                body="Cause: user-bug\nEvidence: repro at script/a.sh:10\n",
+                comments=[{"author": {"login": "mingster"}, "body": approval_comment}],
+                ledger_path=str(self.ledger),
+                owner_decisions_script=str(self.owner_decisions),
+            )
+            self.assertTrue(ok_comment, (approval_comment, errs_comment))
 
         # owner-decisions.sh exit 0 allows PM promotion
         self._write_owner_decisions(exit_code=0)

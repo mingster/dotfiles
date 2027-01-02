@@ -119,7 +119,8 @@ if [ -n "$issue" ]; then
   effective_reason=${reason:-"issue-label-gate --issue $issue"}
   is_restricted_ready=0
 
-  if [ "$target_state" = "ready-for-agent" ] || [ "$actor" = "owner" ] || [ "$actor" = "coordinator" ]; then
+  actor_lower=$(printf '%s' "$actor" | tr '[:upper:]' '[:lower:]')
+  if [ "$target_state" = "ready-for-agent" ] || [ "$actor_lower" = "owner" ] || [ "$actor_lower" = "coordinator" ]; then
     verify_actor_py="$here/lib/verify-gate-actor.py"
     if [ ! -f "$verify_actor_py" ]; then
       echo "issue-label-gate: refusing transition on $repo#$issue: missing $verify_actor_py" >&2
@@ -287,7 +288,7 @@ PY
     fi
     lint_args=(--issue-body --labels "$final_labels_csv" "$body_file")
     [ -z "$repo_dir" ] || lint_args+=("$repo_dir")
-    if ! BRIEF_LINT_REPO="$repo" BRIEF_LINT_ISSUE="$issue" BRIEF_LINT_ISSUE_JSON="$issue_json_file" \
+    if ! BRIEF_LINT_REPO="$repo" BRIEF_LINT_ISSUE="$issue" BRIEF_LINT_ISSUE_JSON="$issue_json_file" BRIEF_LINT_ACTOR="$actor" \
       bash "$here/brief-lint.sh" "${lint_args[@]}"; then
       echo "issue-label-gate: refusing ready-for-agent on $repo#$issue: brief-lint.sh failed" >&2
       exit 1

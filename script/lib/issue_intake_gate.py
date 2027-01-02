@@ -41,9 +41,6 @@ CAUSE_LINE_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*)?Cause:(?:\*\*)?\s*(.*?)\s*
 EVIDENCE_LINE_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*)?Evidence:(?:\*\*)?\s*(.*?)\s*$", re.I)
 GRILL_LINE_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*)?Grill approved:(?:\*\*)?\s*(.*?)\s*$", re.I)
 PRIO_LINE_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*)?(?:Priority|Severity):(?:\*\*)?\s*(P[0-3])\b", re.I)
-REFS_REPO_ISSUE_RE = re.compile(
-    r"(?i)\b(?:Refs|Closes|Fixes|Resolves):?\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+)\b"
-)
 ELON_APPROVAL_LINE_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*)?Elon-approved:(?:\*\*)?\s*(.+?)\s*$", re.I)
 OWNER_APPROVAL_LINE_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*)?Owner-approved:(?:\*\*)?\s*(.+?)\s*$", re.I)
 
@@ -61,10 +58,10 @@ REFACTOR_PREFIX_RE = re.compile(r"(?i)^\s*(?:#+\s*)?(?:refactor|chore|cleanup|cl
 TECH_DEBT_RE = re.compile(r"(?i)\btech(?:nical)?\s+debt\b")
 LEDGER_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 OWNER_COMMENT_APPROVE_RE = re.compile(
-    r"(?i)(?:^|\b)(?:owner-approved:|owner\s+decision\b|approved?\b|lgtm\b|go\s+ahead\b|proceed\b|yes\b|\+1)"
+    r"(?i)(?:(?:^|\b)(?:owner-approved:|owner\s+decision\b|approved?\b|lgtm\b|go\s+ahead\b|proceed\b|yes\b)|(?:^|\s)\+1(?:\s|$))"
 )
 OWNER_COMMENT_NEGATE_RE = re.compile(
-    r"(?i)\b(?:not\s+approved|do\s+not|don't|dont|reject(?:ed)?|hold\s+off|wait\b|skip\b|close\s+(?:this|it|as)|not\s+planned|no\b)\b"
+    r"(?i)\b(?:not\s+approved|do\s+not|don't|dont|reject(?:ed)?|hold\s+off|wait\b|skip\b|close\s+(?:this|it|as)|not\s+planned|no(?!\s+(?:changes|objections|issues|blockers))\b)\b"
 )
 
 PRIO_ORDER = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
@@ -100,20 +97,18 @@ def iter_non_fenced_lines(body: str) -> list[str]:
 
 
 def parse_intake_fields(body: str) -> dict[str, Any]:
-    """Extract Cause, Evidence, Grill approved, Priority, Refs, and approval markers outside code fences."""
+    """Extract Cause, Evidence, Grill approved, Priority, and approval markers outside code fences."""
     cause = ""
     evidence = ""
     grill = ""
     body_prio = ""
-    ref_repo = ""
-    ref_issue: int | None = None
     has_approval_marker = False
     non_oos_lines: list[str] = []
     in_oos = False
 
     for line in iter_non_fenced_lines(body):
         if line.startswith("## "):
-            in_oos = bool(re.match(r"^##\s+(?:Out of scope|Non-goals|Scope)(?:\s|$)", line, re.I))
+            in_oos = bool(re.match(r"^##\s+(?:Out of scope|Non-goals)(?:\s|$)", line, re.I))
         elif re.match(r"^(?:-\s+)?\*\*(?:Out of scope|Non-goals|Allowed files / scope boundaries):\*\*", line, re.I):
             in_oos = True
             continue
@@ -139,11 +134,6 @@ def parse_intake_fields(body: str) -> dict[str, Any]:
             m = PRIO_LINE_RE.match(line)
             if m:
                 body_prio = m.group(1).upper()
-        if not ref_repo:
-            m = REFS_REPO_ISSUE_RE.search(line)
-            if m:
-                ref_repo = m.group(1)
-                ref_issue = int(m.group(2))
         if not line.lstrip().startswith(">"):
             if ELON_APPROVAL_LINE_RE.match(line) or OWNER_APPROVAL_LINE_RE.match(line):
                 has_approval_marker = True
@@ -155,8 +145,6 @@ def parse_intake_fields(body: str) -> dict[str, Any]:
         "grill": grill,
         "canned": bool(grill and CANNED_GRILL_RE.match(grill)),
         "body_priority": body_prio,
-        "ref_repo": ref_repo,
-        "ref_issue": ref_issue,
         "has_approval_marker": has_approval_marker,
         "non_oos_lines": non_oos_lines,
     }
@@ -344,8 +332,10 @@ def evaluate_promotion(
     if lint_only and fields["canned"]:
         return True, []
 
-    resolved_repo = repo or fields["ref_repo"]
-    resolved_issue = issue if issue is not None else fields["ref_issue"]
+    # Never trust Refs owner/repo#N from the untrusted issue body for approval lookups;
+    # only caller-supplied repo + issue identity counts.
+    resolved_repo = repo
+    resolved_issue = issue
     resolved_ledger = ledger_path or os.environ.get("ELON_APPROVALS_LEDGER") or os.path.expanduser(
         "~/.claude/state/elon-approvals.tsv"
     )
@@ -392,8 +382,8 @@ def evaluate_promotion(
     ]
 
 
-def _detect_coordinator_for_lint() -> str:
-    """In --lint-only mode, check if running directly from Elon's verified coordinator handle."""
+def _detect_actor_for_lint(requested_actor: str = "") -> str:
+    """In --lint-only mode, verify caller via verify-gate-actor.py (fail-closed to pm)."""
     actor_py = Path(__file__).resolve().with_name("verify-gate-actor.py")
     if not actor_py.is_file():
         return "pm"
@@ -403,9 +393,9 @@ def _detect_coordinator_for_lint() -> str:
             return "pm"
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        role, err = mod.verify_actor(requested_actor="")
-        if err is None and role == "coordinator":
-            return "coordinator"
+        role, err = mod.verify_actor(requested_actor=requested_actor)
+        if err is None and role in ("coordinator", "owner"):
+            return role
     except Exception:
         return "pm"
     return "pm"
@@ -469,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
         reasons = restriction_reasons(prio, fields["cause_norm"], title, fields["evidence"], fields["non_oos_lines"])
         return 0 if reasons else 1
 
-    actor = _detect_coordinator_for_lint() if args.lint_only else args.actor
+    actor = _detect_actor_for_lint(args.actor) if args.lint_only else args.actor
     ok, errors = evaluate_promotion(
         repo=args.repo,
         issue=args.issue,

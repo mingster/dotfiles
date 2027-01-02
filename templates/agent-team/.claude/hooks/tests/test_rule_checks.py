@@ -509,6 +509,19 @@ class RuleChecksTest(unittest.TestCase):
         # Coordinator is allowed
         self.assertIsNone(self.bash_with('gh issue comment 42 --body "Elon-approved: 2027-01-02 (batch)"', transcript=coord_t))
 
+    def test_repo_flag_before_issue_subcommand_does_not_bypass_hook(self):
+        pm_t = self.make_transcript("You are a dispatched worker.\nWorker role: architect-pm\n", "pm-repo-flag.jsonl")
+        good_body = "Cause: user-bug\nEvidence: repro at script/a.sh:1\n"
+        for cmd, needle in (
+            (f'gh -R owner/repo issue create --title "bug" --label P1 --label ready-for-agent --body "{good_body}"', "needs-triage"),
+            ('gh --repo owner/repo issue create --title "bug" --label P1 --label needs-triage --body "broken"', "Cause:"),
+            ('gh --repo owner/repo issue edit 42 --add-label ready-for-agent', "issue-label-gate.sh"),
+            ('gh issue -R owner/repo edit 42 --add-label ready-for-agent', "issue-label-gate.sh"),
+            ('gh -R owner/repo issue comment 42 --body "Elon-approved: 2027-01-02 (fake)"', "approved:"),
+        ):
+            with self.subTest(cmd=cmd):
+                self.assert_denied(self.bash_with(cmd, transcript=pm_t), needle)
+
 
 if __name__ == "__main__":
     unittest.main()
