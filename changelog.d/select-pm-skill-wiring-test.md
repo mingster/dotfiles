@@ -1,0 +1,1 @@
+`script/select-changed-script-tests.sh` now selects `script/tests/pm-skill-wiring.test.sh` when any of the remaining five team files it reads (`architect-pm.md`, `architect-pm-work.md`, `elon-dispatch.md`, `triage-worker-brief.md`, `fail-to-pm-brief.md`) changes, while keeping all previously selected tests (#3603).
