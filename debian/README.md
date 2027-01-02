@@ -34,8 +34,8 @@ UFW rules always allow SSH before setting `default deny incoming` and enabling t
 
 Re-running `sh install.sh` on an existing KVM Debian or Ubuntu node now enables UFW with only SSH allowed. Previous versions skipped UFW on KVM, so open required service ports explicitly, or run `debian/system_setup.sh --skip-ufw`.
 
-* Default (no `--ssh-allow`): preserves existing scoped `22/tcp` rules reported by `ufw status` instead of re-adding broad `allow 22/tcp`. If none exist, runs `ufw allow 22/tcp`.
-* Scoped allowlist: pass `--ssh-allow <ip,...>` with comma separated IPv4 or IPv6 addresses or CIDRs (repeat the flag to accumulate entries). Each entry gets `ufw allow from <ip> to any port 22 proto tcp` first, then broad `22/tcp`, `22`, and `OpenSSH` allow rules are deleted.
+* Default (no `--ssh-allow`): preserves existing scoped `ALLOW` rules and any `LIMIT` rules for `22/tcp`, `22`, or `OpenSSH` reported by `ufw status` instead of adding broad `allow 22/tcp`. If no such SSH rule exists, runs `ufw allow 22/tcp`.
+* Scoped allowlist: pass `--ssh-allow <ip,...>` with comma separated IPv4 or IPv6 addresses or CIDRs (repeat the flag to accumulate entries). Each entry gets `ufw allow from <ip> to any port 22 proto tcp` first, then broad `22/tcp`, `22`, and `OpenSSH` allow and limit rules are deleted.
 * Opt out: pass `--skip-ufw` to skip all UFW commands.
 
 Invalid `--ssh-allow` entries, combining `--skip-ufw` with `--ssh-allow`, and unknown flags exit with status 2 before modifying packages, APT config, UFW, or SSH config.
@@ -50,6 +50,8 @@ Pass `--harden-ssh` to write `/etc/ssh/sshd_config.d/00-hardening.conf`:
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 ```
+
+Before writing `00-hardening.conf`, `--harden-ssh` checks that the signing in user has at least one usable public key in `~/.ssh/authorized_keys` (resolving `SUDO_USER` when run via `sudo`, and validating keys with `ssh-keygen -l -f -` when available). If no usable key is found, the script stops with an error and writes nothing, preventing a lockout on password only hosts.
 
 Because OpenSSH uses first match wins, `00-hardening.conf` overrides later drop-ins such as `50-cloud-init.conf`. Before reloading `ssh` (falling back to `sshd` if needed), the script validates the config with `sshd -t`. If `sshd -t` fails, it restores the prior file (or removes the new file), refuses to reload, and exits non zero. After reloading, it re-checks effective `sshd -T` output and fails if `PasswordAuthentication` or `KbdInteractiveAuthentication` is still `yes`.
 

@@ -33,6 +33,15 @@ assert_not_contains() {
   fi
 }
 
+assert_not_contains_exact() {
+  local label=$1 haystack=$2 needle=$3
+  if grep -qF -- "$needle" <<<"$haystack"; then
+    fail "$label" "unexpectedly found '$needle'"
+  else
+    pass "$label"
+  fi
+}
+
 assert_not_token() {
   local label=$1 haystack=$2 token=$3
   if grep -qE "(^|[[:space:]])${token}([[:space:]]|\$)" <<<"$haystack"; then
@@ -53,6 +62,26 @@ assert_before() {
   fi
 }
 
+assert_has_line() {
+  local label=$1 haystack=$2 line=$3
+  if grep -qxF -- "$line" <<<"$haystack"; then
+    pass "$label"
+  else
+    fail "$label" "missing exact line '$line'"
+  fi
+}
+
+assert_line_before() {
+  local label=$1 text=$2 first=$3 second=$4 l1 l2
+  l1=$(grep -nxF -- "$first" <<<"$text" | head -n1 | cut -d: -f1 || true)
+  l2=$(grep -nxF -- "$second" <<<"$text" | head -n1 | cut -d: -f1 || true)
+  if [ -n "$l1" ] && [ -n "$l2" ] && [ "$l1" -lt "$l2" ]; then
+    pass "$label"
+  else
+    fail "$label" "expected exact line '$first' (line ${l1:-none}) before '$second' (line ${l2:-none})"
+  fi
+}
+
 # Build stub bin directory, fake dotfiles root, and isolated config paths.
 STUB_BIN="$TMP/bin"
 FAKE_ROOT="$TMP/repo"
@@ -65,6 +94,10 @@ BACKUP_TMP="$TMP/tmpdir"
 mkdir -p "$STUB_BIN" "$FAKE_ROOT/arch/bin" "$FAKE_ROOT/script" "$FAKE_ROOT/.config/tmux" "$FAKE_HOME" "$HARDEN_DIR" "$BACKUP_TMP"
 printf '/bin/bash\n' > "$FAKE_SHELLS"
 : > "$LOG"
+
+ssh-keygen -q -t ed25519 -N "" -f "$TMP/test_id_ed25519"
+TEST_VALID_PUBKEY="$(cat "$TMP/test_id_ed25519.pub")"
+TEST_PRIVATE_KEY="$(cat "$TMP/test_id_ed25519")"
 
 cat > "$FAKE_ROOT/arch/bin/demo-helper.sh" <<'EOF'
 #!/bin/sh
@@ -173,8 +206,17 @@ run_setup() {
     rm -f "$CONF_FILE"
   fi
   find "$BACKUP_TMP" -mindepth 1 -delete
+  rm -rf "$FAKE_HOME/.ssh"
+  if [ "${TEST_WITH_VALID_KEY:-0}" -eq 1 ]; then
+    mkdir -p "$FAKE_HOME/.ssh"
+    printf '%s\n' "$TEST_VALID_PUBKEY" > "$FAKE_HOME/.ssh/authorized_keys"
+  elif [ "${TEST_WRITE_AUTH_KEYS:-0}" -eq 1 ]; then
+    mkdir -p "$FAKE_HOME/.ssh"
+    printf '%s' "${TEST_AUTH_KEYS_CONTENT:-}" > "$FAKE_HOME/.ssh/authorized_keys"
+  fi
   printf '/bin/bash\n' > "$FAKE_SHELLS"
   HOME="$FAKE_HOME" \
+  SUDO_USER="" \
   SHELL="/bin/bash" \
   TMPDIR="$BACKUP_TMP" \
   DOTFILES_ROOT="$FAKE_ROOT" \
@@ -237,10 +279,14 @@ assert_not_contains "--ssh-allow omits ufw allow 22/tcp" "$out" "sudo ufw allow 
 assert_before "--ssh-allow adds scoped rules before delete allow 22/tcp" "$out" "sudo ufw allow from 2001:db8::/32 to any port 22 proto tcp" "sudo ufw delete allow 22/tcp"
 assert_before "--ssh-allow deletes broad 22 before default deny" "$out" "sudo ufw delete allow 22" "sudo ufw default deny incoming"
 assert_before "--ssh-allow deletes OpenSSH before default deny" "$out" "sudo ufw delete allow OpenSSH" "sudo ufw default deny incoming"
+assert_before "--ssh-allow adds scoped rules before delete limit 22/tcp" "$out" "sudo ufw allow from 2001:db8::/32 to any port 22 proto tcp" "sudo ufw delete limit 22/tcp"
+assert_line_before "--ssh-allow deletes broad limit 22 before default deny" "$out" "would run: sudo ufw delete limit 22" "would run: sudo ufw default deny incoming"
+assert_before "--ssh-allow deletes broad limit OpenSSH before default deny" "$out" "sudo ufw delete limit OpenSSH" "sudo ufw default deny incoming"
 assert_before "--ssh-allow default deny before enable" "$out" "sudo ufw default deny incoming" "sudo ufw --force enable"
 
 # 4. --dry-run --harden-ssh
 out=$(run_setup --dry-run --ssh-allow=10.20.30.40/32 --harden-ssh 2>&1)
+assert_before "--harden-ssh dry-run checks authorized_keys before writing 00-hardening.conf" "$out" "authorized_keys" "would write: $CONF_FILE"
 assert_contains "--harden-ssh dry-run writes 00-hardening.conf" "$out" "00-hardening.conf"
 assert_contains "--harden-ssh dry-run sets PasswordAuthentication no" "$out" "PasswordAuthentication no"
 assert_contains "--harden-ssh dry-run sets KbdInteractiveAuthentication no" "$out" "KbdInteractiveAuthentication no"
@@ -319,9 +365,38 @@ set -e
 [ "$rc" -eq 0 ] && pass "preserves scoped rule run exits 0" || fail "preserves scoped rule run exits 0" "rc=$rc stderr=$(cat "$TMP/stderr.txt")"
 log_content=$(cat "$LOG")
 assert_not_contains "does not re-add broad 22/tcp when scoped rule exists" "$log_content" "ufw allow 22/tcp"
-assert_contains "logs preserving scoped SSH rules" "$(cat "$TMP/stdout.txt")" "preserving existing scoped SSH rules"
+assert_contains "logs preserving SSH rules" "$(cat "$TMP/stdout.txt")" "preserving existing"
 
-# 9. Stubbed --ssh-allow adds scoped rules first then deletes broad rules
+# 8b. Stubbed default run preserves existing LIMIT rules (scoped and broad) without adding broad allow
+for limit_case in \
+  $'22/tcp                     LIMIT       10.0.0.5' \
+  $'22/tcp                     LIMIT       Anywhere' \
+  $'OpenSSH                    LIMIT IN    10.0.0.0/24'; do
+  set +e
+  TEST_UFW_STATUS=$'Status: active\n\nTo                         Action      From\n--                         ------      ----\n'"$limit_case"$'\n' \
+    run_setup 2>"$TMP/stderr.txt" >"$TMP/stdout.txt"
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] && pass "preserves LIMIT rule ($limit_case) exits 0" || fail "preserves LIMIT rule ($limit_case)" "rc=$rc stderr=$(cat "$TMP/stderr.txt")"
+  assert_not_contains "no broad allow beside LIMIT ($limit_case)" "$(cat "$LOG")" "ufw allow 22/tcp"
+done
+
+# 8c. Negative path: active UFW with no SSH rule (only non-SSH or DENY) still allows 22/tcp before deny/enable
+for no_ssh_case in \
+  $'80/tcp                     ALLOW       Anywhere' \
+  $'22/tcp                     DENY        Anywhere'; do
+  set +e
+  TEST_UFW_STATUS=$'Status: active\n\nTo                         Action      From\n--                         ------      ----\n'"$no_ssh_case"$'\n' \
+    run_setup 2>"$TMP/stderr.txt" >"$TMP/stdout.txt"
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] && pass "no SSH rule ($no_ssh_case) exits 0" || fail "no SSH rule ($no_ssh_case)" "rc=$rc stderr=$(cat "$TMP/stderr.txt")"
+  log_content=$(cat "$LOG")
+  assert_before "allows 22/tcp before deny ($no_ssh_case)" "$log_content" "ufw allow 22/tcp" "ufw default deny incoming"
+  assert_before "denies before enable ($no_ssh_case)" "$log_content" "ufw default deny incoming" "ufw --force enable"
+done
+
+# 9. Stubbed --ssh-allow adds scoped rules first then deletes broad allow and limit rules
 set +e
 run_setup --ssh-allow 10.0.0.1 --ssh-allow 192.168.10.0/24 2>"$TMP/stderr.txt" >"$TMP/stdout.txt"
 rc=$?
@@ -330,11 +405,61 @@ set -e
 log_content=$(cat "$LOG")
 assert_before "scoped 10.0.0.1 before delete 22/tcp" "$log_content" "ufw allow from 10.0.0.1 to any port 22 proto tcp" "ufw delete allow 22/tcp"
 assert_before "scoped 192.168.10.0/24 before delete 22/tcp" "$log_content" "ufw allow from 192.168.10.0/24 to any port 22 proto tcp" "ufw delete allow 22/tcp"
-assert_contains "deletes broad 22" "$log_content" "ufw delete allow 22"
+assert_has_line "deletes broad allow 22" "$log_content" "sudo ufw delete allow 22"
 assert_contains "deletes broad OpenSSH" "$log_content" "ufw delete allow OpenSSH"
+assert_before "scoped 192.168.10.0/24 before delete limit 22/tcp" "$log_content" "ufw allow from 192.168.10.0/24 to any port 22 proto tcp" "ufw delete limit 22/tcp"
+assert_line_before "deletes broad limit 22 before default deny" "$log_content" "sudo ufw delete limit 22" "sudo ufw default deny incoming"
+assert_before "deletes broad limit OpenSSH before default deny" "$log_content" "ufw delete limit OpenSSH" "ufw default deny incoming"
+
+# 9b. Stubbed --harden-ssh stops with clear error and writes nothing without a usable key in authorized_keys
+set +e
+TEST_SSHD_T="passwordauthentication yes" \
+TEST_SSHD_T_AFTER=$'passwordauthentication no\nkbdinteractiveauthentication no' \
+TEST_SSHD_T_RC=0 \
+  run_setup --harden-ssh 2>"$TMP/stderr.txt" >"$TMP/stdout.txt"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] && pass "--harden-ssh fails when authorized_keys is missing" || fail "--harden-ssh fails when authorized_keys is missing" "expected non-zero exit"
+assert_contains "--harden-ssh missing key mentions authorized_keys" "$(cat "$TMP/stderr.txt")" "authorized_keys"
+[ ! -e "$CONF_FILE" ] && pass "--harden-ssh writes nothing when authorized_keys is missing" || fail "--harden-ssh writes nothing when missing" "00-hardening.conf was created"
+assert_not_contains_exact "--harden-ssh skips sshd -t when authorized_keys is missing" "$(cat "$LOG")" "sshd -t"
+assert_not_contains "--harden-ssh skips reload when authorized_keys is missing" "$(cat "$LOG")" "systemctl reload sshd"
+
+for bad_key_case in "empty:" "comments:# just a comment"$'\n\n' "garbage:not a valid key"$'\n' "private:$TEST_PRIVATE_KEY"$'\n'; do
+  bad_label="${bad_key_case%%:*}"
+  bad_body="${bad_key_case#*:}"
+  set +e
+  TEST_WRITE_AUTH_KEYS=1 TEST_AUTH_KEYS_CONTENT="$bad_body" \
+  TEST_SSHD_T="passwordauthentication yes" \
+  TEST_SSHD_T_AFTER=$'passwordauthentication no\nkbdinteractiveauthentication no' \
+  TEST_SSHD_T_RC=0 \
+    run_setup --harden-ssh 2>"$TMP/stderr.txt" >"$TMP/stdout.txt"
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] && pass "--harden-ssh fails for $bad_label authorized_keys" || fail "--harden-ssh fails for $bad_label authorized_keys" "expected non-zero exit"
+  assert_contains "--harden-ssh $bad_label reports authorized_keys" "$(cat "$TMP/stderr.txt")" "authorized_keys"
+  [ ! -e "$CONF_FILE" ] && pass "--harden-ssh writes nothing for $bad_label authorized_keys" || fail "--harden-ssh writes nothing for $bad_label" "00-hardening.conf was created"
+  assert_not_contains "--harden-ssh skips reload for $bad_label authorized_keys" "$(cat "$LOG")" "systemctl reload sshd"
+done
+
+# Pre-existing 00-hardening.conf stays untouched when authorized_keys has no usable key
+printf '# keep me intact\n' > "$CONF_FILE"
+set +e
+KEEP_CONF=1 \
+TEST_SSHD_T="passwordauthentication yes" \
+TEST_SSHD_T_AFTER=$'passwordauthentication no\nkbdinteractiveauthentication no' \
+TEST_SSHD_T_RC=0 \
+  run_setup --harden-ssh 2>"$TMP/stderr.txt" >"$TMP/stdout.txt"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] && pass "--harden-ssh fails with pre-existing conf and no key" || fail "--harden-ssh fails with pre-existing conf and no key" "expected non-zero exit"
+assert_contains "--harden-ssh pre-existing conf reports authorized_keys" "$(cat "$TMP/stderr.txt")" "authorized_keys"
+assert_contains "pre-existing conf untouched when no key" "$(cat "$CONF_FILE")" "# keep me intact"
+[ -z "$(ls -A "$BACKUP_TMP")" ] && pass "no stray backup files when no key" || fail "no stray backup files when no key" "found $(ls -A "$BACKUP_TMP")"
 
 # 10. Stubbed --harden-ssh with valid sshd -t and effective sshd -T returning no after write
 set +e
+TEST_WITH_VALID_KEY=1 \
 TEST_SSHD_T="passwordauthentication yes" \
 TEST_SSHD_T_AFTER=$'passwordauthentication no\nkbdinteractiveauthentication no' \
 TEST_SSHD_T_RC=0 \
@@ -356,8 +481,21 @@ assert_contains "00-hardening.conf has KbdInteractiveAuthentication no" "$(cat "
 assert_contains "logs verified hardening" "$(cat "$TMP/stdout.txt")" "verified sshd PasswordAuthentication"
 [ -z "$(ls -A "$BACKUP_TMP")" ] && pass "no stray backup temp files after success" || fail "no stray backup temp files" "found $(ls -A "$BACKUP_TMP")"
 
+# 10b. Stubbed --harden-ssh succeeds with valid key carrying OpenSSH options after comments
+set +e
+TEST_WRITE_AUTH_KEYS=1 \
+TEST_AUTH_KEYS_CONTENT=$'# owner key\n\nfrom="10.0.0.1",no-pty '"$TEST_VALID_PUBKEY"$'\n' \
+TEST_SSHD_T="passwordauthentication yes" \
+TEST_SSHD_T_AFTER=$'passwordauthentication no\nkbdinteractiveauthentication no' \
+TEST_SSHD_T_RC=0 \
+  run_setup --harden-ssh 2>"$TMP/stderr.txt" >"$TMP/stdout.txt"
+rc=$?
+set -e
+[ "$rc" -eq 0 ] && pass "--harden-ssh succeeds with options-prefixed key" || fail "--harden-ssh succeeds with options-prefixed key" "rc=$rc stderr=$(cat "$TMP/stderr.txt")"
+
 # 11. Stubbed --harden-ssh fails when sshd -T still allows PasswordAuthentication yes after reload
 set +e
+TEST_WITH_VALID_KEY=1 \
 TEST_SSHD_T="passwordauthentication yes" \
 TEST_SSHD_T_AFTER="passwordauthentication yes" \
 TEST_SSHD_T_RC=0 \
@@ -369,7 +507,7 @@ assert_contains "--harden-ssh reports still allows PasswordAuthentication yes" "
 
 # 12. Stubbed --harden-ssh refuses reload and removes new file when sshd -t fails
 set +e
-TEST_SSHD_T_RC=1 run_setup --harden-ssh 2>"$TMP/stderr.txt" >"$TMP/stdout.txt"
+TEST_WITH_VALID_KEY=1 TEST_SSHD_T_RC=1 run_setup --harden-ssh 2>"$TMP/stderr.txt" >"$TMP/stdout.txt"
 rc=$?
 set -e
 [ "$rc" -ne 0 ] && pass "--harden-ssh fails when sshd -t fails (new file)" || fail "--harden-ssh fails when sshd -t fails" "expected non-zero exit"
@@ -382,7 +520,7 @@ assert_contains "--harden-ssh prints refusal message on stderr" "$(cat "$TMP/std
 # 13. Stubbed --harden-ssh restores pre-existing temp file when sshd -t fails
 printf '# previous hardening\nPasswordAuthentication yes\n' > "$CONF_FILE"
 set +e
-KEEP_CONF=1 TEST_SSHD_T_RC=1 run_setup --harden-ssh 2>"$TMP/stderr.txt" >"$TMP/stdout.txt"
+TEST_WITH_VALID_KEY=1 KEEP_CONF=1 TEST_SSHD_T_RC=1 run_setup --harden-ssh 2>"$TMP/stderr.txt" >"$TMP/stdout.txt"
 rc=$?
 set -e
 [ "$rc" -ne 0 ] && pass "--harden-ssh fails when sshd -t fails (existing file)" || fail "--harden-ssh fails (existing file)" "expected non-zero exit"
