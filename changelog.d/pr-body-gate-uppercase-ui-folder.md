@@ -1,0 +1,1 @@
+`script/pr-body-gate.py`: `_UI_SWIFT_KT` now matches Swift and Kotlin files under an uppercase `UI` folder (for example `ios/App/UI/Row.swift` and `android/app/UI/Row.kt`), while keeping names that only contain those letters such as `ios/App/Build/Guide.swift` and `ios/App/UIDGenerator.swift` as non-UI (Closes #3634).
