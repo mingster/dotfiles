@@ -132,8 +132,11 @@ scan_proc_open_files() {
     printf '%s\0' "$pid/cwd" "$pid/root" > "$links_file"
     if ! LC_ALL=C find "$pid/fd" -mindepth 1 -maxdepth 1 -print0 >> "$links_file" 2> "$err_file" \
       || [ -s "$err_file" ]; then
-      proc_error_skippable "$err_file" own-uid && continue
-      return 2
+      if proc_error_skippable "$err_file" own-uid; then
+        [ -d "$pid" ] || continue
+      else
+        return 2
+      fi
     fi
     while IFS= read -r -d '' link; do
       if ! dest=$(LC_ALL=C readlink "${readlink_flags[@]}" "$link" 2> "$err_file") \
