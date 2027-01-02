@@ -65,7 +65,7 @@ export type Issue = {
   allowedFiles?: string[];
   blockedBy?: number[];
 };
-export type Data = { now: string; prs: Pr[]; issues: Issue[] };
+export type Data = { now: string; repo?: string; prs: Pr[]; issues: Issue[] };
 
 const UNKNOWN = "unknown";
 const CLAIM_LABEL = "status:\u9032\u884c\u4e2d";
@@ -103,6 +103,7 @@ const KILL_COMMENT_SIGNAL_RE = new RegExp(
 );
 const BLOCKED_BY_LINE_RE = /^\s*(?:[-*]\s+)?blocked\s+by\b:?(?!\s+(?:red\s+gate|deploy)\b)(.*)$/i;
 const BLOCKED_BY_HEADING_RE = /^#{1,6}\s*blocked\s+by\b:?(.*)$/i;
+const ISSUE_REF_RE = /(?<![A-Za-z0-9_./-])(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(\d+)\b/g;
 const ALLOWED_START_RE = /^(?:#{1,6}\s*allowed\s+files\b:?|\*\*allowed\s+files:?\*\*|allowed\s+files:)(.*)$/i;
 const ALLOWED_STOP_RE = /^(?:#{1,6}\s|\*\*[^*]+:?\*\*|[A-Za-z][A-Za-z ]+:)/;
 
@@ -115,8 +116,9 @@ function isP0Pr(p: Pr): boolean {
   return hasLabel(p.labels, "P0") || hasLabel(p.closingIssue?.labels, "P0");
 }
 
-function parseIssueBlockedBy(issue: Issue): number[] {
+export function parseIssueBlockedBy(issue: Issue, repo?: string): number[] {
   if (issue.blockedBy) return issue.blockedBy.filter((n) => Number.isInteger(n) && n !== issue.number);
+  const measuredRepo = repo?.trim().toLowerCase() || undefined;
   const refs = new Set<number>();
   let inSection = false;
   for (const line of (issue.body ?? "").split("\n")) {
@@ -132,8 +134,10 @@ function parseIssueBlockedBy(issue: Issue): number[] {
       else if (inSection && /^\s*[-*]\s+/.test(line)) text = line;
     }
     if (!text) continue;
-    for (const m of text.matchAll(/#(\d+)\b/g)) {
-      const n = Number(m[1]);
+    for (const m of text.matchAll(ISSUE_REF_RE)) {
+      const refRepo = m[1]?.toLowerCase();
+      if (refRepo && refRepo !== measuredRepo) continue;
+      const n = Number(m[2]);
       if (Number.isInteger(n) && n !== issue.number) refs.add(n);
     }
   }
@@ -244,6 +248,7 @@ export function computeMetrics(
   days = 7,
   dispatches: Map<number, string> = new Map(),
   starts: Map<number, number> = new Map(),
+  repo?: string,
 ): Record<string, string> {
   const now = Date.parse(data.now);
   const since = now - days * 86400000;
@@ -412,9 +417,10 @@ export function computeMetrics(
   const openIssues = data.issues.filter((i) => !i.state || i.state.toUpperCase() === "OPEN");
   const dependents = new Map<number, Set<number>>();
   const allowedByNum = new Map<number, string[]>();
+  const measuredRepo = repo ?? data.repo;
   for (const issue of openIssues) {
     allowedByNum.set(issue.number, parseIssueAllowedFiles(issue));
-    for (const blockerNum of parseIssueBlockedBy(issue)) {
+    for (const blockerNum of parseIssueBlockedBy(issue, measuredRepo)) {
       const set = dependents.get(blockerNum) ?? new Set<number>();
       set.add(issue.number);
       dependents.set(blockerNum, set);
@@ -645,7 +651,7 @@ export function fetchData(repo: string, days: number): Data {
     ...(i.state ? { state: i.state } : {}),
     ...(i.body !== undefined ? { body: i.body } : {}),
   }));
-  return { now: now.toISOString(), prs, issues };
+  return { now: now.toISOString(), repo, prs, issues };
 }
 
 function main(argv: string[]): number {
@@ -664,7 +670,7 @@ function main(argv: string[]): number {
     const data = fixture ? (JSON.parse(readFileSync(fixture, "utf8")) as Data) : fetchData(repo as string, days);
     const log = opt("--dispatches");
     const text = log ? readFileSync(log, "utf8") : "";
-    const metrics = computeMetrics(data, days, parseDispatches(text, repo), countDispatches(text, repo));
+    const metrics = computeMetrics(data, days, parseDispatches(text, repo), countDispatches(text, repo), repo);
     if (argv.includes("--json")) console.log(JSON.stringify(metrics, null, 2));
     else for (const [k, v] of Object.entries(metrics)) console.log(`${k}=${v}`);
     return 0;

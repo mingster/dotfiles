@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { commentDetectors, computeMetrics, countDispatches, median, parseDispatches, passTimes, percentile, sizeOf, toPr, type Data } from "../team-audit-metrics";
+import { commentDetectors, computeMetrics, countDispatches, median, parseDispatches, parseIssueBlockedBy, passTimes, percentile, sizeOf, toPr, type Data } from "../team-audit-metrics";
 
 const dir = import.meta.dir;
 const script = join(dir, "..", "team-audit-metrics.ts");
@@ -420,7 +420,7 @@ test("p0_overlap_downstream_starvation ignores other-repo Blocked by refs and ke
         prs: [],
         issues: [...baseIssues, { number: 102, createdAt: at(20), state: "OPEN", labels: ["P1"], body: blockedBody }],
         ...(repo ? { repo } : {}),
-      } as Data,
+      },
       7,
     ).p0_overlap_downstream_starvation;
 
@@ -434,6 +434,26 @@ test("p0_overlap_downstream_starvation ignores other-repo Blocked by refs and ke
   // Negative path: mixed line with both foreign and local numbers counts only the local one.
   expect(run("Blocked by: other/repo#100, #200\n", "mingster/dotfiles")).toBe("1");
   expect(run("Blocked by: other/repo#100, mingster/dotfiles#200\n", "mingster/dotfiles")).toBe("1");
+});
+
+test("parseIssueBlockedBy filters foreign repo prefixes and handles sections and boundaries", () => {
+  const issue = (body: string, number = 50) => ({ number, createdAt: "2026-12-30T00:00:00Z", labels: [], body });
+
+  expect(parseIssueBlockedBy(issue("Blocked by: other/repo#100"), "mingster/dotfiles")).toEqual([]);
+  expect(parseIssueBlockedBy(issue("Blocked by: other/repo#100"))).toEqual([]);
+  expect(parseIssueBlockedBy(issue("Blocked by: #100"), "mingster/dotfiles")).toEqual([100]);
+  expect(parseIssueBlockedBy(issue("Blocked by: mingster/dotfiles#100"), "mingster/dotfiles")).toEqual([100]);
+  expect(parseIssueBlockedBy(issue("Blocked by: Mingster/Dotfiles#100"), "mingster/dotfiles")).toEqual([100]);
+  expect(parseIssueBlockedBy(issue("Blocked by: mingster/dotfiles#100"))).toEqual([]);
+  expect(parseIssueBlockedBy(issue("Blocked by: other/repo#100, #200"), "mingster/dotfiles")).toEqual([200]);
+  expect(parseIssueBlockedBy(issue("Blocked by: #200, other/repo#100, mingster/dotfiles#300"), "mingster/dotfiles")).toEqual([200, 300]);
+  expect(
+    parseIssueBlockedBy(
+      issue("## Blocked by\n- other/repo#100\n- #200\n- mingster/dotfiles#300\n- mingster/dotfiles#50\n"),
+      "mingster/dotfiles",
+    ),
+  ).toEqual([200, 300]);
+  expect(parseIssueBlockedBy(issue("Blocked by: a/b/mingster/dotfiles#100, foo#200"), "mingster/dotfiles")).toEqual([]);
 });
 
 test("fetchData reads open issues inside the GraphQL call and keeps gh calls at two", () => {
@@ -450,7 +470,8 @@ if [ "$1" = "api" ]; then
 {"data":{"search":{"nodes":[]},"repository":{"issues":{"nodes":[
   {"number":1,"createdAt":"2026-11-15T00:00:00Z","labels":{"nodes":[{"name":"P0"},{"name":"ready-for-agent"}]},"state":"OPEN","body":"## Allowed files\\n- script/old.py\\n"},
   {"number":2,"createdAt":"2026-11-20T00:00:00Z","labels":{"nodes":[{"name":"P2"},{"name":"status:\\u9032\\u884c\\u4e2d"}]},"state":"OPEN","body":"## Allowed files\\n- script/old.py\\n"},
-  {"number":3,"createdAt":"2026-11-25T00:00:00Z","labels":{"nodes":[{"name":"P1"}]},"state":"OPEN","body":"Blocked by: #1\\n"}
+  {"number":3,"createdAt":"2026-11-25T00:00:00Z","labels":{"nodes":[{"name":"P1"}]},"state":"OPEN","body":"Blocked by: mingster/dotfiles#1, other/repo#5\\n"},
+  {"number":5,"createdAt":"2026-11-15T00:00:00Z","labels":{"nodes":[{"name":"P0"},{"name":"ready-for-agent"}]},"state":"OPEN","body":"## Allowed files\\n- script/old.py\\n"}
 ]}}}}
 EOF
 elif [ "$1" = "issue" ]; then
