@@ -1,0 +1,1 @@
+Treat HTTP 410 deleted blocker responses in `script/check-backlog-floor.py` as `NOT_FOUND` alongside HTTP 404 so the audit prints the report and names the missing blocker, while keeping unrecognized blocker states as `UNKNOWN` so existing blockers stay blocked without being listed as not found (#3601).

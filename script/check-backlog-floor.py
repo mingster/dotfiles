@@ -103,10 +103,11 @@ class CheckerError(RuntimeError):
 
 
 class GitHubNotFoundError(CheckerError):
-    """Raised when gh api returns HTTP 404 for a requested object."""
+    """Raised when gh api returns HTTP 404 or 410 for a requested object."""
 
 
-_NOT_FOUND_404_RE = re.compile(r"\b404\s+not\s+found\b", re.I)
+_NOT_FOUND_STATUSES = frozenset(("404", "410"))
+_NOT_FOUND_PHRASE_RE = re.compile(r"\b(?:404\s+not\s+found|410\s+gone)\b", re.I)
 _HTTP_STATUS_RE = re.compile(r"\bhttp(?:/\S+)?\s+(\d{3})\b", re.I)
 
 
@@ -115,15 +116,18 @@ def _is_gh_not_found(stderr: str, stdout: str) -> bool:
     out_text = (stdout or "").strip()
     statuses = _HTTP_STATUS_RE.findall(f"{err_text}\n{out_text}")
     if statuses:
-        return all(code == "404" for code in statuses)
-    if _NOT_FOUND_404_RE.search(err_text) or _NOT_FOUND_404_RE.search(out_text):
+        return all(code in _NOT_FOUND_STATUSES for code in statuses)
+    if _NOT_FOUND_PHRASE_RE.search(err_text) or _NOT_FOUND_PHRASE_RE.search(out_text):
         return True
     if out_text:
         try:
             payload = json.loads(out_text)
         except ValueError:
             payload = None
-        if isinstance(payload, dict) and str(payload.get("status") or "").strip() == "404":
+        if (
+            isinstance(payload, dict)
+            and str(payload.get("status") or "").strip() in _NOT_FOUND_STATUSES
+        ):
             return True
     return False
 
@@ -408,7 +412,7 @@ def fetch_open_prs(
 def fetch_blocker_state(
     repo: str, number: int, run: Callable[..., Any] = subprocess.run
 ) -> str:
-    """Return OPEN, CLOSED, MERGED, CLOSED_UNMERGED, or UNKNOWN for an issue or PR."""
+    """Return OPEN, CLOSED, MERGED, CLOSED_UNMERGED, NOT_FOUND, or UNKNOWN for an issue or PR."""
     try:
         data = gh_api_object(
             f"repos/{repo}/issues/{number}",
@@ -416,7 +420,7 @@ def fetch_blocker_state(
             run=run,
         )
     except GitHubNotFoundError:
-        return "UNKNOWN"
+        return "NOT_FOUND"
     state = _non_empty_str(data.get("state")).upper()
     if state == "OPEN":
         return "OPEN"
@@ -432,7 +436,7 @@ def fetch_blocker_state(
                     run=run,
                 )
             except GitHubNotFoundError:
-                return "UNKNOWN"
+                return "NOT_FOUND"
             if pr_data.get("merged") is True or bool(pr_data.get("merged_at")):
                 return "MERGED"
             return "CLOSED_UNMERGED"
@@ -1062,7 +1066,7 @@ def analyze_backlog(
                         blocker_cache[key] = blocker_state(ref[0], ref[1])
                     st = blocker_cache[key]
                     states.append(st)
-                    if st == "UNKNOWN":
+                    if st == "NOT_FOUND":
                         missing_refs.append(ref)
                 if missing_refs:
                     missing_blockers.append({
