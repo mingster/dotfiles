@@ -1090,7 +1090,8 @@ try:
     print(f"telemetry_status {status}")
     print(f"telemetry_age {age}")
     print(f"telemetry_epoch {int(ts)}")
-    print(f"telemetry_claude {tri(claude.get('logged_in'))}")
+    claude_state = "missing" if claude.get("installed") is False else tri(claude.get("logged_in"))
+    print(f"telemetry_claude {claude_state}")
     used = claude.get("weekly_used_pct")
     if not isinstance(used, bool) and isinstance(used, (int, float)) and math.isfinite(float(used)):
         print(f"telemetry_claude_weekly_used {float(used):g}")
@@ -2317,7 +2318,10 @@ def check_telemetry(got, facts, host=None):
             pname, _, win = dep.partition(" ")
             level = "P1"
             issues.append(f"agy pool {pname} ({win}) exhausted")
-        if t_claude == "out":
+        if t_claude == "missing":
+            level = "P1"
+            issues.append("claude is not installed")
+        elif t_claude == "out":
             level = "P1"
             issues.append("claude logged out")
         used_raw = (got.get("telemetry_claude_weekly_used") or [""])[0]
@@ -2338,6 +2342,8 @@ def check_claude(got, host, agents):
     t_status = got.get("telemetry_status", ["missing"])[0]
     t_claude = got.get("telemetry_claude", ["unknown"])[0]
     if t_status in ("ok", "stale"):
+        if t_status == "ok" and t_claude == "missing":
+            return "P1", "claude is not installed"
         if agents and "account_mismatch" in agents["alerts"]:
             return "P1", "account_mismatch: the usage reading belongs to another account than the other hosts, sign in again"
         if t_status == "stale":
@@ -2460,6 +2466,8 @@ def check_claude_auth(got, host, usage_row, facts):
             return lvl, f"{prefix}telemetry_corrupt, fresh own usage reading, {unote}"
         return "P2", "telemetry_corrupt: claude_auth skipped to avoid locked SSH keychain"
     if t_status == "ok":
+        if state == "missing":
+            return "P1", "claude is not installed"
         if state == "out":
             return "P1", "logged out (host-telemetry reports logged_in=false)"
         if state != "in":
@@ -2902,7 +2910,11 @@ def check_all(host):
 
 def claude_reason(got, agents, level):
     """Why another Claude account may help this host, or None."""
-    if agents is None or got.get("login_claude") in (["missing"], ["timeout"]):
+    if (
+        agents is None
+        or got.get("login_claude") in (["missing"], ["timeout"])
+        or (got.get("telemetry_status") == ["ok"] and got.get("telemetry_claude") == ["missing"])
+    ):
         return None
     gate = agents.get("claude")
     gate = gate if isinstance(gate, dict) else {}
