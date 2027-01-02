@@ -2071,6 +2071,48 @@ echo "0 end $BUN_LABEL $$" >>"$BUN_EVENTS"
         for argv in targeted:
             self.assertFalse(module.full_suite(argv), argv)
 
+    def test_env_split_and_gtimeout_full_suite_detection(self):
+        # #3633: env -S (quoted or unquoted) and gtimeout (with timeout options) count as a full suite.
+        full = [
+            ['env', '-S', 'bun', 'run', 'test'],
+            ['env', '-S', 'bun run test'],
+            ['env', '--split-string', 'bun run test'],
+            ['env', '-i', '-S', 'FOO=1 bun test --parallel'],
+            ['env', '-S', '-u HOME bun run test'],
+            ['bash', '-c', 'env -S "bun run test"'],
+            ['bash', '-c', 'env -S bun run test'],
+            ['gtimeout', '600', 'bun', 'run', 'test'],
+            ['/opt/homebrew/bin/gtimeout', '600', 'bun', 'run', 'test'],
+            ['gtimeout', '-k', '5', '600', 'bun', 'run', 'test'],
+            ['gtimeout', '-k', '5', '-s', 'TERM', '600', 'bun', 'run', 'test'],
+            ['gtimeout', '--kill-after', '5', '--signal', 'KILL', '600', 'bun', 'test'],
+            ['gtimeout', '-k', '5', '--', '600', 'bun', 'run', 'test'],
+            ['gtimeout', '600', 'bash', '-c', 'bun run test'],
+            ['gtimeout', '-k', '5', '600', 'env', '-S', 'bun run test'],
+            ['env', '-S', 'gtimeout 600 bun run test'],
+        ]
+        not_full = [
+            ['env', '-S', 'echo bun test'],
+            ['env', '-S', 'echo', 'bun', 'test'],
+            ['env', '-S', 'bun test src/a.test.ts'],
+            ['env', '-S', 'bun', 'test', 'src/a.test.ts'],
+            ['gtimeout', '600', 'bun', 'test', 'src/a.test.ts'],
+            ['gtimeout', '-k', '5', '600', 'bun', 'test', 'src/a.test.ts'],
+            ['gtimeout', '600', 'echo', 'bun', 'test'],
+            ['gtimeout', '600', 'bash', '-c', 'bun test src/a.test.ts'],
+            ['gtimeout', '600'],
+            ['env', '-S', "bun 'run test"],
+            ['env', '-S', 'bun "run test'],
+            ['env', '-S'],
+            ['bash', '-c', 'env -S "bun \'run test"'],
+        ]
+        for argv in full:
+            with self.subTest(full=argv):
+                self.assertTrue(module.full_suite(argv), argv)
+        for argv in not_full:
+            with self.subTest(not_full=argv):
+                self.assertFalse(module.full_suite(argv), argv)
+
     def test_bun_counts_only_in_command_position(self):
         # Review FAIL: any `bun` word in a segment matched, so `echo bun test; sleep 600` held the lock for 10 minutes.
         for argv in [['bash', '-c', 'echo bun test; sleep 600'], ['bash', '-c', 'echo bun run test'],
@@ -2403,6 +2445,12 @@ pathlib.Path({str(seen)!r}).write_text(json.dumps(sys.argv[1:]))
              ['timeout', '600', 'bun', 'test', '--parallel=3']),
             (['timeout', '-k', '5', '-s', 'TERM', '600', 'bun', 'run', 'test'], 1,
              ['timeout', '-k', '5', '-s', 'TERM', '600', 'bun', 'run', 'test', '--parallel=1']),
+            (['gtimeout', '600', 'bun', 'run', 'test'], 3,
+             ['gtimeout', '600', 'bun', 'run', 'test', '--parallel=3']),
+            (['gtimeout', '-k', '5', '600', 'bun', 'test', '--parallel'], 1,
+             ['gtimeout', '-k', '5', '600', 'bun', 'test', '--parallel=1']),
+            (['gtimeout', '600', 'bash', '-c', 'bun run test'], 3,
+             ['gtimeout', '600', 'bash', '-c', 'bun run test --parallel=3']),
             (['timeout', '600', 'bash', '-c', 'bun run test'], 3,
              ['timeout', '600', 'bash', '-c', 'bun run test --parallel=3']),
             (['timeout', '600', 'bash', '-c', 'bun test --parallel=8'], 1,
@@ -2447,6 +2495,8 @@ pathlib.Path({str(seen)!r}).write_text(json.dumps(sys.argv[1:]))
             ['echo', 'bun', 'test'],
             ['env', '-S', 'echo bun test'],
             ['timeout', '600', 'echo', 'bun', 'test'],
+            ['gtimeout', '600', 'echo', 'bun', 'test'],
+            ['env', '-S', 'bun "run test'],
             ['timeout', '600', 'bash', '-c', 'bun run build'],
             ['timeout', '600', 'bash', '-c', 'echo bun test'],
             ['nice', 'bash', '-c', 'bun run lint'],
@@ -2595,6 +2645,8 @@ pathlib.Path({str(seen)!r}).write_text(json.dumps(sys.argv[1:]))
              ['env', 'CI=1', 'xcodebuild', '-parallel-testing-enabled', 'NO', 'test', '-scheme', 'App']),
             (['timeout', '600', 'xcodebuild', 'test', '-scheme', 'App'],
              ['timeout', '600', 'xcodebuild', '-parallel-testing-enabled', 'NO', 'test', '-scheme', 'App']),
+            (['gtimeout', '-k', '5', '600', 'xcodebuild', 'test', '-scheme', 'App'],
+             ['gtimeout', '-k', '5', '600', 'xcodebuild', '-parallel-testing-enabled', 'NO', 'test', '-scheme', 'App']),
             (['timeout', '600', 'bash', '-c', 'xcodebuild test -scheme App'],
              ['timeout', '600', 'bash', '-c', 'xcodebuild -parallel-testing-enabled NO test -scheme App']),
             (['timeout', '-k', '5', '-s', 'TERM', '600', 'bash', '-c', 'xcodebuild test-without-building -scheme App'],
