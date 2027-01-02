@@ -2448,6 +2448,135 @@ grep -Fq -- "--host agyprobe_a" "$p3567_log" || fail "3567 recovery did not rech
 grep -Fq -- "--host agyprobe_b" "$p3567_log" || fail "3567 recovery did not probe host B"
 if p3567_has_agy_probe agyprobe_a; then fail "3567 recovery kept agy_probe on host A after restored=true"; fi
 
+# --- Issue #3600: a first probe cut off by SSH timeout/invalid reply marks the host for recheck
+# without stopping probes on other hosts; pre-SSH skips do not mark; restored=false still stops.
+p3600_ug_state="$tmp/p3600-ug-state"
+p3600_fh_state="$tmp/p3600-fh-state.json"
+p3600_log="$tmp/p3600-probe.log"
+p3600_seed_b="$tmp/p3600-seed-b"
+mkdir -p "$p3600_ug_state"
+p3600_reset_stale() {
+  python3 -c 'import json,sys; now=float(sys.argv[2]); json.dump({"sub-3567-a":{"gemini-pro":{"pct":85.0,"resets_at":now+86400,"observed_at":now-30}},"sub-3567-b":{"gemini-pro":{"pct":20.0,"resets_at":now+86400,"observed_at":now-7200}}}, open(sys.argv[1],"w"))' \
+    "$p3600_ug_state/antigravity-accounts.last-good.json" "$p3225_now"
+}
+cat > "$tmp/p3600-usage-gate" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = show ]; then
+  printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"org_uuid":"org-test","source":"ssh:agyprobe_a","carried":false}\n'
+  exit 0
+fi
+if [ "\${1:-}" = probe-agy ]; then
+  printf '%s\n' "\$*" >> "$p3600_log"
+  host=""
+  shift
+  while [ \$# -gt 0 ]; do
+    if [ "\$1" = "--host" ] && [ \$# -ge 2 ]; then host=\$2; shift 2; else shift; fi
+  done
+  if [ "\$host" = "agyprobe_b" ] && [ -f "$p3600_seed_b" ]; then
+    python3 -c 'import json,sys; now=float(sys.argv[2]); json.dump({"sub-3567-a":{"gemini-pro":{"pct":85.0,"resets_at":now+86400,"observed_at":now-30}},"sub-3567-b":{"gemini-pro":{"pct":20.0,"resets_at":now+86400,"observed_at":now-30}}}, open(sys.argv[1],"w"))' \
+      "$p3600_ug_state/antigravity-accounts.last-good.json" "$p3225_now"
+    rm -f "$p3600_seed_b"
+  fi
+  cat "$tmp/p3600-reply-\${host}.out"
+  exit "\$(cat "$tmp/p3600-rc-\${host}")"
+fi
+exit 0
+EOF
+chmod +x "$tmp/p3600-usage-gate"
+p3600_run() {
+  USAGE_GATE_STATE="$p3600_ug_state" USAGE_GATE_FLEET_PAUSES="" USAGE_GATE_RUNTIME_PAUSES="" \
+    FLEET_HEALTH_USAGE_GATE="$tmp/p3600-usage-gate" \
+    FLEET_HEALTH_HOSTS="agyprobe_a,agyprobe_b" FLEET_HEALTH_NOW="$p3225_now" run "$@"
+}
+printf '{"host":"agyprobe_b","probed":[{"account_key":"sub-3567-b","status":"ok"}],"skipped":null,"restored":true}\n' > "$tmp/p3600-reply-agyprobe_b.out"
+echo 0 > "$tmp/p3600-rc-agyprobe_b"
+
+# Case 1: first probe of host A answers ssh failed (TimeoutExpired) -> host A is marked and gets P2,
+# host B is still probed in the same run (refreshing sub-3567-b), and run 2 re-probes A even when all readings are fresh.
+p3600_reset_stale
+rm -f "$p3600_fh_state"
+: > "$p3600_log"
+: > "$p3600_seed_b"
+printf '{"host":"agyprobe_a","probed":[],"skipped":"ssh failed (TimeoutExpired)","restored":true}\n' > "$tmp/p3600-reply-agyprobe_a.out"
+echo 0 > "$tmp/p3600-rc-agyprobe_a"
+p3600_run --tier fast --state "$p3600_fh_state"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3600 timeout run 1 exited $rc"; }
+grep -Fq -- "--host agyprobe_a" "$p3600_log" || fail "3600 timeout run 1 did not probe host A"
+grep -Fq -- "--host agyprobe_b" "$p3600_log" || fail "3600 timeout run 1 skipped host B"
+p3567_has_agy_probe agyprobe_a || fail "3600 timeout run 1 missing P2 agy_probe on host A"
+if p3567_has_agy_probe agyprobe_b; then fail "3600 timeout run 1 added agy_probe to host B"; fi
+
+# Run 2 (all readings fresh): host A is still re-probed; another ssh failure keeps it marked without probing host B.
+: > "$p3600_log"
+p3600_run --tier fast --state "$p3600_fh_state"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3600 timeout run 2 exited $rc"; }
+grep -Fq -- "--host agyprobe_a" "$p3600_log" || fail "3600 timeout run 2 did not re-probe host A when all readings are fresh"
+if grep -Fq -- "--host agyprobe_b" "$p3600_log"; then fail "3600 timeout run 2 probed host B when all readings are fresh"; fi
+p3567_has_agy_probe agyprobe_a || fail "3600 timeout run 2 dropped P2 agy_probe on host A"
+
+# Run 3 (all readings fresh): host A answers restored=true cleanly -> clears P2 row and remembered mark.
+: > "$p3600_log"
+printf '{"host":"agyprobe_a","probed":[],"skipped":"all accounts fresh","restored":true}\n' > "$tmp/p3600-reply-agyprobe_a.out"
+echo 0 > "$tmp/p3600-rc-agyprobe_a"
+p3600_run --tier fast --state "$p3600_fh_state"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3600 recovery run 3 exited $rc"; }
+grep -Fq -- "--host agyprobe_a" "$p3600_log" || fail "3600 recovery run 3 did not re-probe host A"
+if p3567_has_agy_probe agyprobe_a; then fail "3600 recovery run 3 kept agy_probe on host A after restored=true"; fi
+
+# Run 4 (all readings fresh): host A is cleared -> no probe runs.
+: > "$p3600_log"
+p3600_run --tier fast --state "$p3600_fh_state"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3600 post-clear run 4 exited $rc"; }
+[ ! -s "$p3600_log" ] || { cat "$p3600_log" >&2; fail "3600 post-clear run 4 still probed after recovery"; }
+
+# Case 2: first probe cut off with invalid JSON from remote host also marks A, probes B, and clears on recovery.
+p3600_reset_stale
+rm -f "$p3600_fh_state"
+: > "$p3600_log"
+: > "$p3600_seed_b"
+printf '{"host":"agyprobe_a","probed":[],"skipped":"invalid JSON from agyprobe_a","restored":true}\n' > "$tmp/p3600-reply-agyprobe_a.out"
+echo 0 > "$tmp/p3600-rc-agyprobe_a"
+p3600_run --tier fast --state "$p3600_fh_state"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3600 invalid-json run 1 exited $rc"; }
+grep -Fq -- "--host agyprobe_b" "$p3600_log" || fail "3600 invalid-json run 1 skipped host B"
+p3567_has_agy_probe agyprobe_a || fail "3600 invalid-json run 1 missing P2 agy_probe on host A"
+: > "$p3600_log"
+printf '{"host":"agyprobe_a","probed":[],"skipped":"all accounts fresh","restored":true}\n' > "$tmp/p3600-reply-agyprobe_a.out"
+p3600_run --tier fast --state "$p3600_fh_state"
+grep -Fq -- "--host agyprobe_a" "$p3600_log" || fail "3600 invalid-json run 2 did not re-probe host A"
+if p3567_has_agy_probe agyprobe_a; then fail "3600 invalid-json run 2 kept agy_probe after restored=true"; fi
+
+# Case 3 (negative path): pre-SSH skips ("ssh disabled" and "invalid host name") do not mark host A.
+for p3600_skip in "ssh disabled" "invalid host name: agyprobe_a"; do
+  p3600_reset_stale
+  rm -f "$p3600_fh_state"
+  : > "$p3600_log"
+  : > "$p3600_seed_b"
+  printf '{"host":"agyprobe_a","probed":[],"skipped":"%s","restored":true}\n' "$p3600_skip" > "$tmp/p3600-reply-agyprobe_a.out"
+  echo 0 > "$tmp/p3600-rc-agyprobe_a"
+  p3600_run --tier fast --state "$p3600_fh_state"
+  [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3600 pre-ssh skip ($p3600_skip) run 1 exited $rc"; }
+  grep -Fq -- "--host agyprobe_a" "$p3600_log" || fail "3600 pre-ssh skip ($p3600_skip) did not probe host A"
+  grep -Fq -- "--host agyprobe_b" "$p3600_log" || fail "3600 pre-ssh skip ($p3600_skip) skipped host B"
+  if p3567_has_agy_probe agyprobe_a; then fail "3600 pre-ssh skip ($p3600_skip) must not add P2 agy_probe to host A"; fi
+  : > "$p3600_log"
+  p3600_run --tier fast --state "$p3600_fh_state"
+  [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3600 pre-ssh skip ($p3600_skip) run 2 exited $rc"; }
+  [ ! -s "$p3600_log" ] || { cat "$p3600_log" >&2; fail "3600 pre-ssh skip ($p3600_skip) wrongly remembered host A for recheck"; }
+done
+
+# Case 4 (negative path): restored=false on first probe still gives P2 row and stops the loop.
+p3600_reset_stale
+rm -f "$p3600_fh_state"
+: > "$p3600_log"
+printf '{"host":"agyprobe_a","probed":[{"account_key":"sub-3567-a","status":"restore_failed"}],"skipped":null,"restored":false}\n' > "$tmp/p3600-reply-agyprobe_a.out"
+echo 1 > "$tmp/p3600-rc-agyprobe_a"
+p3600_run --tier fast --state "$p3600_fh_state"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3600 restored-false run exited $rc"; }
+grep -Fq -- "--host agyprobe_a" "$p3600_log" || fail "3600 restored-false did not probe host A"
+if grep -Fq -- "--host agyprobe_b" "$p3600_log"; then fail "3600 restored-false should stop the loop before host B"; fi
+p3567_has_agy_probe agyprobe_a || fail "3600 restored-false missing P2 agy_probe on host A"
+
 # --- Issue #3577: LaunchAgent running-signal false alarm, recovery attempt counts, anchored SECRET_LIKE_RE, and two-config disk thresholds.
 
 # 1a. Running LaunchAgent whose only failure is an old terminating signal is not a crash loop.
