@@ -1,0 +1,1 @@
+- Enforce complete, literal test paths in `script/brief-lint.sh` for `Type: build` briefs (reject vague test placeholders, bare test directories, mismatched `ux-<other-issue>-*.spec.ts` paths, and unlisted existing co-located test files when a target repo directory is given) and document the rule in `templates/agent-team/docs/agents/issue-creation-guide.md` (#3678).
