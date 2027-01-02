@@ -84,37 +84,74 @@
 #   "Sales reviewed: Yes (...bot:sales-agent...)" / "Sales reviewed: Yes (...sales-marketing...)" (refusing pending, tbd,
 #   or negated lines such as "not sent to ...") or "Sales reviewed: exempt (<reason>)"; self-stamped lines such as
 #   "Sales reviewed: owner ..." fail closed.
-# Usage: brief-lint.sh [--issue-body [--labels <csv>]] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
+# #3678: on Type: build briefs (non-exempt, non-canned), Allowed files must list exact literal test file paths:
+#   - refuses vague test placeholders (e.g. "Matching unit tests", "corresponding unit tests", "related tests"),
+#   - refuses bare test directories and globs (e.g. __tests__/, ux-invariants/, script/tests/, __tests__/*.test.ts),
+#   - validates ux-invariants/ filenames (ux-<issue>-<slug>.spec.ts) and refuses mismatched ux-<other>-*.spec.ts when
+#     an issue number is known (--issue, BRIEF_LINT_ISSUE, or Refs) unless the file already exists in <target-repo-dir>
+#     (warns on stderr when a valid ux-<N>-*.spec.ts is listed with no issue number passed),
+#   - when <target-repo-dir> exists, checks direct co-located tests (sibling, __tests__/, tests/) for each existing
+#     literal source file in Allowed files and fails with the exact missing path(s) unless listed in Allowed files or
+#     explicitly excluded under Out of scope.
+# Usage: brief-lint.sh [--issue-body] [--labels <csv>] [--issue <N>] [--repo <owner/repo|dir>] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
 set -euo pipefail
 
 lint_rc=0
 lint_here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 print_usage() { sed -n '/^# Usage:/{s/^# //p;q;}' "${BASH_SOURCE[0]}"; }
 need_refs=1
-case "${1:-}" in -h|--help) print_usage; exit 0 ;; esac
 labels=""
-if [ "${1:-}" = --issue-body ]; then
-  need_refs=0
-  shift
-  if [ "${1:-}" = --labels ]; then
-    [ $# -ge 2 ] || { print_usage >&2; exit 2; }
-    labels=$2
-    shift 2
-  fi
-fi
+cli_issue=""
+cli_repo=""
+pos_args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) print_usage; exit 0 ;;
+    --issue-body) need_refs=0; shift ;;
+    --labels)
+      [ $# -ge 2 ] || { print_usage >&2; exit 2; }
+      labels=$2
+      shift 2
+      ;;
+    --issue)
+      [ $# -ge 2 ] || { print_usage >&2; exit 2; }
+      cli_issue=${2#\#}
+      case "$cli_issue" in ''|*[!0-9]*) print_usage >&2; exit 2 ;; esac
+      shift 2
+      ;;
+    --repo)
+      [ $# -ge 2 ] || { print_usage >&2; exit 2; }
+      cli_repo=$2
+      shift 2
+      ;;
+    --) shift; while [ $# -gt 0 ]; do pos_args+=("$1"); shift; done ;;
+    -*) print_usage >&2; exit 2 ;;
+    *) pos_args+=("$1"); shift ;;
+  esac
+done
 
-file="${1:-}"
-case "$file" in -h|--help) print_usage; exit 0 ;; esac
-if [ -z "$file" ]; then
-  print_usage >&2
-  exit 2
-fi
+[ "${#pos_args[@]}" -ge 1 ] && [ "${#pos_args[@]}" -le 2 ] || { print_usage >&2; exit 2; }
+file="${pos_args[0]}"
 if [ ! -f "$file" ] || [ ! -r "$file" ]; then
   echo "brief-lint: cannot read $file" >&2
   exit 2
 fi
-repo_dir="${2:-}"
+repo_dir="${pos_args[1]:-}"
+cli_repo_slug=""
+if [ -n "$cli_repo" ]; then
+  cli_repo_exp=${cli_repo/#\~/$HOME}
+  if [ -d "$cli_repo_exp" ]; then
+    [ -n "$repo_dir" ] || repo_dir=$cli_repo_exp
+  else
+    cli_repo_slug=$cli_repo
+    [ -n "${BRIEF_LINT_REPO:-}" ] || BRIEF_LINT_REPO=$cli_repo
+  fi
+fi
 [ -z "$repo_dir" ] || repo_dir=${repo_dir/#\~/$HOME}
+if [ -z "$cli_issue" ] && [ -n "${BRIEF_LINT_ISSUE:-}" ]; then
+  env_issue=${BRIEF_LINT_ISSUE#\#}
+  case "$env_issue" in ''|*[!0-9]*) ;; *) cli_issue=$env_issue ;; esac
+fi
 need_checks_local=1
 verify_cmd=""
 verify_none=0
@@ -137,9 +174,9 @@ if [ ${#fleet_cfgs[@]} -gt 0 ]; then
   done
   cfg_out=""
   if [ -n "$py_bin" ]; then
-    cfg_out=$("$py_bin" - "$file" "$repo_dir" "${fleet_cfgs[@]}" <<'PY' 2>/dev/null || true
+    cfg_out=$("$py_bin" - "$file" "$repo_dir" "$cli_repo_slug" "${fleet_cfgs[@]}" <<'PY' 2>/dev/null || true
 import json, os, re, subprocess, sys
-brief_path, repo_dir, cfg_paths = sys.argv[1], sys.argv[2], sys.argv[3:]
+brief_path, repo_dir, cli_slug, cfg_paths = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 
 def git_slug(path):
     if not path or not os.path.isdir(path):
@@ -228,6 +265,8 @@ for cfg_path in cfg_paths:
                     slug_to_dir.setdefault(gs, np)
                     dir_to_slug.setdefault(np, gs)
 
+if not slug and cli_slug:
+    slug = cli_slug
 if not repo_dir and slug:
     repo_dir = slug_to_dir.get(slug, '')
 norm_dir = norm_p(repo_dir) if repo_dir else ''
@@ -407,7 +446,10 @@ function note_allowed(text,    n, i, toks, t) {
 function scope_line(line,    rest) {
   if (allow_on) {
     if (line ~ /^#/ || line ~ /^(- )?(\*\*)?Sweep:/ || line ~ /^(- )?\*\*[^*]+:\*\*/ || line ~ /^[A-Z][A-Za-z -]*: /) allow_on = 0
-    else allow_value = allow_value " " line
+    else {
+      allow_value = allow_value " " line
+      allow_lines[++n_allow_lines] = line
+    }
   }
   if (line ~ /^## Allowed files/) {
     has_allowed = 1; allow_on = 1
@@ -416,6 +458,7 @@ function scope_line(line,    rest) {
     rest = line
     sub(/^(\*\*Allowed files:\*\*|Allowed files:)/, "", rest)
     allow_value = allow_value " " rest
+    allow_lines[++n_allow_lines] = rest
   }
   if (!role_seen && line ~ /^Role:/) {
     role_seen = 1
@@ -587,6 +630,106 @@ function sweep_sentence(v) {
   return v !~ /[.!?;][[:space:]]+[A-Z]/
 }
 
+# #3678: literal test file detection, vague placeholder rejection, and bare test dir / ux-invariants checks.
+function is_literal_test_file(t,    lt) {
+  if (t == "" || t ~ /\/$/ || t ~ /[*?]/) return 0
+  lt = tolower(t)
+  if (lt ~ /\.(test|spec)\.[a-z0-9]+$/) return 1
+  if (lt ~ /(_test|_spec)\.[a-z0-9]+$/) return 1
+  if (lt ~ /(^|\/)test_[^\/]+\.py$/) return 1
+  if (t ~ /(Tests?|UITests?)\.swift$/ || t ~ /(Test|Tests|UiTest|ComposeTest)\.kt$/) return 1
+  if (lt ~ /(^|\/)(__tests__|tests?|e2e|uitests|uxinvariants|androidtest)\/[^\/]+\.[a-z0-9]+$/) return 1
+  return 0
+}
+
+function check_vague_test_line(raw,    line, n, i, toks, t, has_lit, prose, trimmed, stripped) {
+  trimmed = raw
+  gsub(/^[[:space:]]+|[[:space:]]+$/, "", trimmed)
+  if (trimmed == "") return
+  line = trimmed
+  sub(/^([-*]|[0-9]+[.)])[[:space:]]+/, "", line)
+  sub(/^\[[ xX]\][[:space:]]+/, "", line)
+  gsub(/[*`]/, "", line)
+  n = split(line, toks, /[[:space:],]+/)
+  has_lit = 0
+  prose = ""
+  for (i = 1; i <= n; i++) {
+    t = toks[i]
+    stripped = t
+    while (stripped != "" && index("-*([\"\047`", substr(stripped, 1, 1)) > 0) stripped = substr(stripped, 2)
+    while (stripped != "" && index(".,;:)]\"\047`", substr(stripped, length(stripped), 1)) > 0) stripped = substr(stripped, 1, length(stripped) - 1)
+    sub(/^\.\//, "", stripped)
+    if (is_literal_test_file(stripped)) has_lit = 1
+    if (stripped != "" && (index(stripped, "/") > 0 || stripped ~ /[^.]\.[^.]/)) continue
+    prose = (prose == "" ? t : prose " " t)
+  }
+  prose = tolower(prose)
+  if (has_lit) {
+    while (match(prose, /\([^)]*\)/)) {
+      t = substr(prose, RSTART, RLENGTH)
+      if (t ~ /^\([[:space:]]*(\+|plus|and|also|with)([^a-z]|$)/) {
+        prose = substr(prose, 1, RSTART - 1) " " substr(t, 2, length(t) - 2) " " substr(prose, RSTART + RLENGTH)
+      } else {
+        prose = substr(prose, 1, RSTART - 1) " " substr(prose, RSTART + RLENGTH)
+      }
+    }
+  }
+  gsub(/[[:space:]]+/, " ", prose)
+  gsub(/^ | $/, "", prose)
+  if (prose == "") return
+  if (prose ~ /(^|[^a-z])(matching|corresponding|related|associated|relevant|affected|existing|co-?located|sibling|appropriate|applicable|necessary|required|needed|other|any)[[:space:]]+((unit|integration|e2e|ux|ui|contract|regression|guard|invariant|component|api|mobile|web|ios|android|new|updated)[[:space:]\/&,-]+)*(tests?|specs?)([[:space:]]+files?)?([^a-z]|$)/ ||
+      prose ~ /^(all[[:space:]]+)?((unit|integration|e2e|ux|ui|regression|contract|guard)[[:space:]\/&-]+)?(tests?|specs?)([[:space:]]+(files?|for|covering|under|in|as[[:space:]]+needed|if[[:space:]]+needed|to[[:space:]]+be[[:space:]]+added|tbd|etc\.?)([^a-z]|$)|$)/ ||
+      prose ~ /(^|[^a-z])(tests?|specs?)([[:space:]]+files?)?[[:space:]]+(as[[:space:]]+needed|if[[:space:]]+needed|to[[:space:]]+be[[:space:]]+added|for[[:space:]]+(the[[:space:]]+)?(changed|modified|affected|above|new)[[:space:]]+files?)([^a-z]|$)/) {
+    if (!(trimmed in vague_tests)) {
+      vague_tests[trimmed] = 1
+      vague_test_order[++n_vague_tests] = trimmed
+    }
+  }
+}
+
+function check_bare_test_path(t,    lt, fname) {
+  lt = tolower(t)
+  if (t ~ /\/$/ && (lt ~ /(^|\/)(__tests__|ux-invariants|tests?|e2e|uitests|uxinvariants|androidtest)\/$/ ||
+                    lt ~ /(^|\/)(__tests__|ux-invariants|tests?|e2e)\// ||
+                    t ~ /(^|\/)[A-Za-z0-9_-]*Tests\/$/)) {
+    if (!(t in bare_test_dirs)) {
+      bare_test_dirs[t] = 1
+      bare_test_dir_order[++n_bare_test_dirs] = t
+    }
+    return
+  }
+  if (t !~ /\/$/ && lt ~ /\/(__tests__|ux-invariants|tests?|e2e|uitests|uxinvariants|androidtest)$/) {
+    if (!(t in bare_test_dirs)) {
+      bare_test_dirs[t] = 1
+      bare_test_dir_order[++n_bare_test_dirs] = t
+    }
+    return
+  }
+  if (t ~ /[*?]/ && (lt ~ /(^|\/)(__tests__|ux-invariants|tests?|e2e|uitests|uxinvariants|androidtest)(\/|$)/ ||
+                     lt ~ /\.(test|spec)\.|_test\.|_spec\.|test_[^\/]*\.py/)) {
+    if (!(t in bare_test_dirs)) {
+      bare_test_dirs[t] = 1
+      bare_test_dir_order[++n_bare_test_dirs] = t
+    }
+    return
+  }
+  if (lt ~ /(^|\/)ux-invariants\/[^\/]+$/) {
+    fname = t
+    sub(/^.*\//, "", fname)
+    if (fname !~ /\.[A-Za-z0-9]+$/) {
+      if (!(t in bare_test_dirs)) {
+        bare_test_dirs[t] = 1
+        bare_test_dir_order[++n_bare_test_dirs] = t
+      }
+    } else if (tolower(fname) ~ /\.(ts|tsx|js|jsx)$/ && fname !~ /^ux-[1-9][0-9]*-[a-z0-9][a-z0-9-]*\.(spec|test)\.(ts|tsx|js|jsx)$/) {
+      if (!(t in bad_ux_names)) {
+        bad_ux_names[t] = 1
+        bad_ux_name_order[++n_bad_ux_names] = t
+      }
+    }
+  }
+}
+
 # #2434 Sets broad_root (first catch-all directory named) and guarded (a script, parser, guard or auth path).
 # #2714, #3182 Sets app_ui_work (App UI paths) and wording_work (locale/marketing copy paths), and checks Store Admin routes.
 function note_paths(value,    n, i, toks, t, norm) {
@@ -601,6 +744,7 @@ function note_paths(value,    n, i, toks, t, norm) {
     # A bare "script" is prose; "script/" or "script/**" is the directory.
     if (broad_root == "" && t != "script" && (norm == "changelog.d" || norm == "web/src/actions" || norm == "web/src/lib" || norm == "script")) broad_root = t
     if (index(t, "/") == 0 && t !~ /[^.]\.[^.]/) continue
+    check_bare_test_path(t)
     if (guarded_path(t)) guarded = 1
     if (app_ui_path(t)) app_ui_work = 1
     if (wording_path(t)) wording_work = 1
@@ -965,7 +1109,11 @@ END {
   if (kind == "build" && !exempt && !grill_filled) { print "brief-lint: missing Grill approved"; rc = 1 }
   if (kind == "build" && !exempt && !canned_brief) {
     note_paths(allow_value)
+    for (i = 1; i <= n_allow_lines; i++) check_vague_test_line(allow_lines[i])
     if (broad_root != "") { print "brief-lint: missing narrow Allowed files (" broad_root " is a whole directory; name files or a subfolder, such as changelog.d/<issue>-<slug>.md)"; rc = 1 }
+    for (i = 1; i <= n_vague_tests; i++) { print "brief-lint: Allowed files contains vague test placeholder (\"" vague_test_order[i] "\"); list exact literal test file paths"; rc = 1 }
+    for (i = 1; i <= n_bare_test_dirs; i++) { print "brief-lint: Allowed files contains bare test directory or glob (" bare_test_dir_order[i] "); list exact literal test file paths (e.g. __tests__/<name>.test.ts or ux-invariants/ux-<issue>-<slug>.spec.ts)"; rc = 1 }
+    for (i = 1; i <= n_bad_ux_names; i++) { print "brief-lint: Allowed files has malformed ux-invariants path (" bad_ux_name_order[i] "); use ux-<issue>-<slug>.spec.ts"; rc = 1 }
     if (guarded && !has_negative) { print "brief-lint: missing negative-path Acceptance item (a script, parser, guard or auth change states what it rejects or how it fails)"; rc = 1 }
     if (nfiles > 8 && !nsweep) print "brief-lint: warning: Allowed files names " nfiles " non-test files; more than 8 is usually two units, so slice it" > "/dev/stderr"
   }
@@ -1115,6 +1263,292 @@ END {
   exit rc
 }
 ' "$file" || lint_rc=$?
+
+# #3678: Check ux-invariants issue-number match and co-located test discovery when <repo_dir> exists or ux-invariants is named.
+if { [ -n "$repo_dir" ] && [ -d "$repo_dir" ]; } || grep -qi 'ux-invariants' "$file"; then
+  tp_py=""
+  for cand in "${PYTHON:-}" python3; do
+    [ -n "$cand" ] && command -v "$cand" >/dev/null 2>&1 && "$cand" -c '' >/dev/null 2>&1 && { tp_py=$cand; break; }
+  done
+  if [ -z "$tp_py" ]; then
+    echo "brief-lint: python3 is needed to check co-located tests and UX scar paths"; lint_rc=1
+  else
+    "$tp_py" - "$file" "$repo_dir" "$cli_issue" <<'PY' || lint_rc=1
+import os
+import posixpath
+import re
+import sys
+
+brief_path, repo_dir, cli_issue = sys.argv[1:4]
+has_repo_dir = bool(repo_dir and os.path.isdir(repo_dir))
+real_repo = os.path.abspath(repo_dir) if has_repo_dir else ""
+
+REFS_RE = re.compile(r"(?:^|[^A-Za-z0-9_])(?:Refs|Closes|Fixes|Resolves):?\s+[A-Za-z0-9_./-]*#([0-9]+)(?![0-9])")
+UX_SCAR_RE = re.compile(
+    r"(?:^|/)ux-invariants/ux-([1-9][0-9]*)-[a-z0-9][a-z0-9-]*\.(?:spec|test)\.(?:ts|tsx|js|jsx)$",
+    re.I,
+)
+UX_BASE_RE = re.compile(r"^ux-([1-9][0-9]*)-[a-z0-9][a-z0-9-]*\.(?:spec|test)\.(?:ts|tsx|js|jsx)$")
+TEST_FILE_RE = re.compile(
+    r"(\.(?:test|spec)\.[a-z0-9]+$)|((?:_test|_spec)\.[a-z0-9]+$)|((?:^|/)test_[^/]+\.py$)|"
+    r"((?:^|/)(?:__tests__|tests?|e2e|uitests|uxinvariants|androidtest)/)",
+    re.I,
+)
+NATIVE_TEST_RE = re.compile(r"(?:Tests?|UITests?)\.swift$|(?:Test|Tests|UiTest|ComposeTest)\.kt$")
+
+
+def norm_tok(raw):
+    t = raw.lstrip("-*([\"'`").rstrip(".,;:)]\"'`*")
+    while t.startswith("./"):
+        t = t[2:]
+    return t
+
+
+def extract_path_tokens(lines):
+    out = []
+    for line in lines:
+        for raw in re.split(r"[\s,]+", line):
+            t = norm_tok(raw)
+            if not t or t.lower() == "n/a":
+                continue
+            if "/" in t or re.search(r"[^.]\.[^.]", t):
+                out.append(t)
+    return list(dict.fromkeys(out))
+
+
+def safe_isfile(rel_path):
+    if not has_repo_dir or not rel_path or rel_path.startswith("/"):
+        return False
+    full = os.path.abspath(os.path.join(real_repo, rel_path))
+    if full != real_repo and not full.startswith(real_repo + os.sep):
+        return False
+    return os.path.isfile(full)
+
+
+def is_test_file(rel_path):
+    return bool(TEST_FILE_RE.search(rel_path) or NATIVE_TEST_RE.search(rel_path))
+
+
+def colocated_candidates(rel_path):
+    dir_part, base = posixpath.split(rel_path)
+    stem, ext = posixpath.splitext(base)
+    if not stem or not ext:
+        return []
+    ext_low = ext.lower()
+    prefix = f"{dir_part}/" if dir_part else ""
+    cands = []
+    if ext_low in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+        for sub in ("", "__tests__/", "tests/"):
+            for kind in ("test", "spec"):
+                for e in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+                    cands.append(f"{prefix}{sub}{stem}.{kind}{e}")
+    elif ext_low == ".py":
+        stems = list(dict.fromkeys([stem, stem.replace("-", "_")]))
+        for sub in ("", "tests/", "__tests__/"):
+            for s in stems:
+                cands.append(f"{prefix}{sub}test_{s}.py")
+                cands.append(f"{prefix}{sub}{s}_test.py")
+                cands.append(f"{prefix}{sub}{s}.test.py")
+    elif ext_low in (".sh", ".bash", ".zsh"):
+        for sub in ("", "tests/", "__tests__/"):
+            cands.append(f"{prefix}{sub}{stem}.test.sh")
+    elif ext_low == ".go":
+        cands.append(f"{prefix}{stem}_test.go")
+    elif ext_low == ".swift":
+        cands.append(f"{prefix}{stem}Tests.swift")
+        cands.append(f"{prefix}{stem}Test.swift")
+        cands.append(f"{prefix}Tests/{stem}Tests.swift")
+    elif ext_low == ".kt":
+        cands.append(f"{prefix}{stem}Test.kt")
+        cands.append(f"{prefix}{stem}Tests.kt")
+    return list(dict.fromkeys(cands))
+
+
+in_fence = False
+sec = ""
+allow_on = False
+type_count = 0
+brief_type = ""
+role_seen = False
+role_word = ""
+canned_brief = False
+UX_ANY_RE = re.compile(r"\bux-([1-9][0-9]*)-[a-z0-9][a-z0-9-]*\.(?:spec|test)\.(?:ts|tsx|js|jsx)\b")
+allow_lines = []
+oos_lines = []
+refs_issues = []
+brief_ux_nums = []
+
+with open(brief_path, encoding="utf-8", errors="replace") as fh:
+    for raw in fh:
+        line = raw.rstrip("\r\n")
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+
+        if allow_on:
+            if (
+                line.startswith("#")
+                or re.match(r"^(- )?(\*\*)?Sweep:", line)
+                or re.match(r"^(- )?\*\*[^*]+:\*\*", line)
+                or re.match(r"^[A-Z][A-Za-z -]*: ", line)
+            ):
+                allow_on = False
+            else:
+                allow_lines.append(line)
+
+        if line.startswith("## Allowed files"):
+            allow_on = True
+        elif re.match(r"^(\*\*Allowed files:\*\*|Allowed files:)", line):
+            allow_on = True
+            allow_lines.append(re.sub(r"^(\*\*Allowed files:\*\*|Allowed files:)", "", line))
+
+        if not role_seen and line.startswith("Role:"):
+            role_seen = True
+            rw = re.sub(r"^Role:\s*", "", line)
+            role_word = re.sub(r"[ .,].*$", "", rw)
+
+        m_grill = re.match(r"^(?:- )?(?:\*\*)?Grill approved:(?:\*\*)?(.*)$", line)
+        if m_grill:
+            gval = re.sub(r"[*_`]", "", m_grill.group(1)).strip().lower()
+            if re.match(r"^(fleet-watch (head-checks fix|rework) of|main-red auto-file rule|red-gate auto-file rule)", gval):
+                canned_brief = True
+
+        if line.startswith("Type:"):
+            type_count += 1
+            brief_type = re.sub(r"^Type:\s*", "", line).strip()
+            continue
+
+        if line.startswith("## "):
+            if re.match(r"^## (Out of scope|Non-goals)(\s|$)", line):
+                sec = "Out of scope"
+            elif re.match(r"^## (Problem|Why|Background|Context|Evidence|Source|Owner decision)", line):
+                sec = "Context"
+            else:
+                sec = ""
+            continue
+
+        if re.match(r"^\*\*[^*]+:\*\*", line):
+            if re.match(r"^\*\*(Out of scope|Non-goals):\*\*", line):
+                sec = "Out of scope"
+                oos_lines.append(re.sub(r"^\*\*[^*]+:\*\*", "", line))
+            else:
+                sec = ""
+            continue
+
+        if re.match(r"^\s*-\s+\*\*(Out of scope|Non-goals):\*\*", line):
+            oos_lines.append(re.sub(r"^\s*-\s+\*\*[^*]+:\*\*", "", line))
+            continue
+
+        if re.match(r"^Leave alone:\s*\S", line):
+            oos_lines.append(re.sub(r"^Leave alone:\s*", "", line))
+            continue
+
+        if sec == "Out of scope":
+            oos_lines.append(line)
+
+        if sec not in ("Out of scope", "Context"):
+            for m in REFS_RE.finditer(line):
+                num = m.group(1)
+                if num not in refs_issues:
+                    refs_issues.append(num)
+            if not allow_on:
+                for raw_tok in re.split(r"[\s,]+", line):
+                    tok = norm_tok(raw_tok)
+                    if not tok or (has_repo_dir and safe_isfile(tok)):
+                        continue
+                    m = UX_ANY_RE.search(tok)
+                    if m and m.group(1) not in brief_ux_nums:
+                        brief_ux_nums.append(m.group(1))
+
+kind = brief_type if (type_count == 1 and brief_type) else "build"
+if kind == "rule/guide change":
+    kind = "rule/guide"
+exempt = role_word in ("qa-sdet", "release-manager", "architect-pm")
+if kind != "build" or exempt or canned_brief:
+    sys.exit(0)
+
+allowed_paths = extract_path_tokens(allow_lines)
+allowed_set = set(allowed_paths)
+oos_set = set(extract_path_tokens(oos_lines))
+rc = 0
+
+# 1. UX scar test issue-number check.
+ux_entries = []
+for path in allowed_paths:
+    if UX_SCAR_RE.search(path):
+        base = posixpath.basename(path)
+        m = UX_BASE_RE.match(base)
+        if not m:
+            continue
+        if has_repo_dir and safe_isfile(path):
+            continue
+        ux_entries.append((path, m.group(1)))
+
+if ux_entries:
+    if cli_issue:
+        expected = {cli_issue}
+        single_expected = cli_issue
+    elif len(refs_issues) == 1:
+        expected = {refs_issues[0]}
+        single_expected = refs_issues[0]
+    elif len(refs_issues) > 1:
+        expected = set(refs_issues)
+        single_expected = None
+    else:
+        expected = set()
+        single_expected = None
+
+    if expected:
+        for path, ux_num in ux_entries:
+            if ux_num not in expected:
+                if single_expected:
+                    print(
+                        f"brief-lint: Allowed files names mismatched UX scar test {path} for issue #{single_expected} "
+                        f"(expected ux-{single_expected}-<slug>.spec.ts)"
+                    )
+                else:
+                    refs_str = ", ".join("#" + n for n in refs_issues)
+                    print(f"brief-lint: Allowed files names mismatched UX scar test {path} (brief references {refs_str})")
+                rc = 1
+    else:
+        distinct_nums = list(dict.fromkeys([num for _, num in ux_entries] + brief_ux_nums))
+        if len(distinct_nums) > 1:
+            nums_str = ", ".join(f"ux-{n}-*" for n in distinct_nums)
+            print(
+                f"brief-lint: Allowed files mixes multiple UX scar test issue numbers ({nums_str}) in one brief; "
+                "pass --issue <N> or use one issue number"
+            )
+            rc = 1
+        else:
+            for path, _ in ux_entries:
+                print(
+                    f"brief-lint: warning: Allowed files names {path} with no issue number passed "
+                    "(pass --issue <N> or Refs #<N> to verify ux-<issue>-<slug>.spec.ts)",
+                    file=sys.stderr,
+                )
+
+# 2. Co-located test discovery on existing source files when <target-repo-dir> exists.
+if has_repo_dir:
+    for src in allowed_paths:
+        if src.endswith("/") or any(ch in src for ch in "*?{}"):
+            continue
+        if is_test_file(src) or not safe_isfile(src):
+            continue
+        existing_tests = [c for c in colocated_candidates(src) if safe_isfile(c)]
+        missing = [c for c in existing_tests if c not in allowed_set and c not in oos_set]
+        if missing:
+            print(
+                f"brief-lint: missing co-located test(s) in Allowed files for {src}: {', '.join(missing)} "
+                "(add to ## Allowed files or explicitly exclude under ## Out of scope)"
+            )
+            rc = 1
+
+sys.exit(rc)
+PY
+  fi
+fi
 
 # #2518: xcodebuild test in Verify needs -only-testing:.
 if grep -q xcodebuild "$file"; then

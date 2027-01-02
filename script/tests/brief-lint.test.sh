@@ -1464,7 +1464,7 @@ for root in changelog.d/ changelog.d 'changelog.d/*' web/src/actions/ web/src/li
   g_run
   if [ "$ec" -eq 1 ] && [[ "$out" == "$broad_msg"* ]]; then ok; else bad "2434: broad root $root should fail (ec=$ec, out=$out)"; fi
 done
-for narrow in changelog.d/2434-x.md web/src/lib/money/ web/src/actions/store/ web/src/lib/pay/money.ts script/brief-lint.sh script/tests/ 'docs/ (one new script)'; do
+for narrow in changelog.d/2434-x.md web/src/lib/money/ web/src/actions/store/ web/src/lib/pay/money.ts script/brief-lint.sh script/lib/ 'docs/ (one new script)'; do
   g2434 "- $narrow" 'A bad input is rejected.'
   g_run
   if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2434: $narrow should pass (ec=$ec, out=$out)"; fi
@@ -1690,7 +1690,7 @@ for line in 'Mobile parity:' 'Mobile parity: web-only' 'Mobile parity: web-only 
   m_fails "'$line'"
 done
 for f in '- web/src/actions/sysAdmin/a.ts' '- docs/storeAdmin/a.md' '- web/src/actions/storeAdmin/__tests__/a.ts' '- web/src/actions/storeAdmin/a.test.ts' \
-  '- `web/src/app/storeAdmin/a.test.tsx`\n- web/src/app/storeAdmin/__tests__/\n- web/src/lib/a.ts'; do
+  '- `web/src/app/storeAdmin/a.test.tsx`\n- web/src/app/storeAdmin/__tests__/a.test.tsx\n- web/src/lib/a.ts'; do
   m2716 "$f" ''
   m_passes "'$f' without a parity line"
 done
@@ -1980,6 +1980,252 @@ for canned in 'main-red auto-file rule (coordinator)' 'red-gate auto-file rule (
   if [ "$ec" -eq 0 ]; then ok
   else bad "3668: canned brief '$canned' must be exempt (ec=$ec, out=$out)"; fi
 done
+
+# #3678: Complete, literal test paths in Allowed files for Type: build briefs.
+write_3678() { # <allowed> [oos] [head_extra] [acc_item] [mid_extra]
+  printf '%b## Acceptance\n- [ ] %s\n\n## Out of scope\n%b\n\n## Allowed files\n%b\n\n%bGrill approved: fixture\n\n## Verify\n`bash script/checks-local.sh`\n' \
+    "${3:-Refs #3678\nType: build\nTests: script/tests/tool.test.sh\n\n}" \
+    "${4:-Invalid input is rejected cleanly.}" \
+    "${2:-Unrelated files.}" \
+    "$1" \
+    "${5:-}" >"$tmp/i3678.md"
+}
+run_3678() { # [extra brief-lint args...]
+  set +e
+  out=$(bash "$lint" "$@" "$tmp/i3678.md" 2>"$tmp/i3678.err")
+  ec=$?
+  err=$(cat "$tmp/i3678.err")
+  set -e
+}
+
+# 1A: Vague test placeholders in Allowed files fail on Type: build (both start brief and --issue-body).
+for vague in \
+  '- web/src/lib/cart.ts\n- Matching unit tests' \
+  '- web/src/lib/cart.ts\n- corresponding unit tests' \
+  '- web/src/lib/cart.ts\n- related tests' \
+  '- web/src/lib/cart.ts\n- co-located tests' \
+  '- web/src/lib/cart.ts\n- Unit tests for cart' \
+  '- web/src/lib/cart.ts (and matching unit tests)' \
+  '- web/src/lib/__tests__/cart.test.ts (plus related tests)'; do
+  write_3678 "$vague"
+  run_3678
+  if [ "$ec" -eq 1 ] && [[ "$out" == *"brief-lint: Allowed files contains vague test placeholder"* ]]; then ok
+  else bad "3678: vague placeholder '$vague' must fail (ec=$ec, out=$out)"; fi
+  run_3678 --issue-body
+  if [ "$ec" -eq 1 ] && [[ "$out" == *"brief-lint: Allowed files contains vague test placeholder"* ]]; then ok
+  else bad "3678: vague placeholder '$vague' (--issue-body) must fail (ec=$ec, out=$out)"; fi
+done
+# Inline Allowed files with vague placeholder also fails.
+printf 'Refs #3678\nType: build\nTests: src/app.test.ts\n\n## Acceptance\n- [ ] Invalid input rejected.\n\n## Out of scope\nNothing.\n\nAllowed files: src/app.ts, matching unit tests\n\nGrill approved: fixture\n\n## Verify\n`bash script/checks-local.sh`\n' >"$tmp/i3678.md"
+run_3678
+if [ "$ec" -eq 1 ] && [[ "$out" == *"vague test placeholder"* ]]; then ok
+else bad "3678: inline vague placeholder must fail (ec=$ec, out=$out)"; fi
+# Literal test file with a descriptive parenthetical note passes cleanly.
+write_3678 '- web/src/lib/cart.ts\n- `web/src/lib/__tests__/cart.test.ts` (update existing unit tests)'
+run_3678
+if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+else bad "3678: literal test file with parenthetical description must pass (ec=$ec, out=$out, err=$err)"; fi
+
+# 1B: Bare test directories and globs fail on Type: build.
+for bdir in \
+  '__tests__/' \
+  'web/src/lib/__tests__/' \
+  'web/src/lib/__tests__' \
+  'ux-invariants/' \
+  'web/e2e/regression/ux-invariants/' \
+  'web/e2e/regression/ux-invariants' \
+  'script/tests/' \
+  'web/e2e/' \
+  'web/src/lib/__tests__/*.test.ts' \
+  'web/e2e/regression/ux-invariants/*.spec.ts'; do
+  write_3678 "- web/src/lib/cart.ts\n- $bdir"
+  run_3678
+  if [ "$ec" -eq 1 ] && [[ "$out" == *"brief-lint: Allowed files contains bare test directory or glob ($bdir)"* ]]; then ok
+  else bad "3678: bare test dir '$bdir' must fail (ec=$ec, out=$out)"; fi
+done
+# Malformed (unnumbered / sequential) ux-invariants filenames fail.
+for bad_ux in 'web/e2e/regression/ux-invariants/cart-bug.spec.ts' 'web/e2e/regression/ux-invariants/01-cart.spec.ts'; do
+  write_3678 "- web/src/lib/cart.ts\n- $bad_ux"
+  run_3678
+  if [ "$ec" -eq 1 ] && [[ "$out" == *"brief-lint: Allowed files has malformed ux-invariants path ($bad_ux)"* ]]; then ok
+  else bad "3678: malformed ux-invariants path '$bad_ux' must fail (ec=$ec, out=$out)"; fi
+done
+
+# 1C: ux-<other-issue>-*.spec.ts mismatch vs exact match vs missing issue number warning.
+write_3678 '- web/src/lib/cart.ts\n- web/e2e/regression/ux-invariants/ux-9999-cart.spec.ts'
+run_3678
+if [ "$ec" -eq 1 ] && [[ "$out" == *"mismatched UX scar test web/e2e/regression/ux-invariants/ux-9999-cart.spec.ts for issue #3678"* ]]; then ok
+else bad "3678: mismatched ux-<other>-*.spec.ts with Refs #3678 must fail (ec=$ec, out=$out)"; fi
+
+write_3678 '- web/src/lib/cart.ts\n- web/e2e/regression/ux-invariants/ux-3678-cart.spec.ts'
+run_3678
+if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+else bad "3678: matching ux-3678-cart.spec.ts must pass quietly (ec=$ec, out=$out, err=$err)"; fi
+
+# --issue-body with --issue 3678 refuses ux-9999 and accepts ux-3678.
+write_3678 '- web/src/lib/cart.ts\n- web/e2e/regression/ux-invariants/ux-9999-cart.spec.ts' 'Unrelated files.' 'Type: build\nTests: web/e2e/regression/ux-invariants/ux-9999-cart.spec.ts\n\n'
+run_3678 --issue-body --issue 3678
+if [ "$ec" -eq 1 ] && [[ "$out" == *"for issue #3678"* ]]; then ok
+else bad "3678: --issue 3678 must refuse ux-9999-cart.spec.ts (ec=$ec, out=$out)"; fi
+
+write_3678 '- web/src/lib/cart.ts\n- web/e2e/regression/ux-invariants/ux-3678-cart.spec.ts' 'Unrelated files.' 'Type: build\nTests: web/e2e/regression/ux-invariants/ux-3678-cart.spec.ts\n\n'
+run_3678 --issue-body --issue 3678
+if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+else bad "3678: --issue 3678 must accept ux-3678-cart.spec.ts quietly (ec=$ec, out=$out, err=$err)"; fi
+
+# --issue-body with no --issue and no Refs: warns on stderr for single ux-<N>-*.spec.ts, fails on conflicting ux-<A>- vs ux-<B>-.
+run_3678 --issue-body
+if [ "$ec" -eq 0 ] && [ -z "$out" ] && [[ "$err" == *"brief-lint: warning: Allowed files names web/e2e/regression/ux-invariants/ux-3678-cart.spec.ts with no issue number passed"* ]]; then ok
+else bad "3678: ux-3678 without issue number should warn on stderr (ec=$ec, out=$out, err=$err)"; fi
+
+write_3678 '- web/e2e/regression/ux-invariants/ux-3678-a.spec.ts\n- web/e2e/regression/ux-invariants/ux-9999-b.spec.ts' 'Unrelated files.' 'Type: build\nTests: web/e2e/regression/ux-invariants/ux-3678-a.spec.ts\n\n'
+run_3678 --issue-body
+if [ "$ec" -eq 1 ] && [[ "$out" == *"mixes multiple UX scar test issue numbers"* ]]; then ok
+else bad "3678: conflicting ux issue numbers without Refs must fail (ec=$ec, out=$out)"; fi
+
+# 2: Real-code missing co-located test discovery when <repo_dir> is provided.
+repo3678="$tmp/repo-3678"
+mkdir -p "$repo3678/web/src/lib/__tests__" "$repo3678/script/tests" "$repo3678/py/tests" \
+  "$repo3678/web/e2e/regression/ux-invariants" "$repo3678/docs"
+: >"$repo3678/script/checks-local.sh"
+: >"$repo3678/web/src/lib/cart.ts"
+: >"$repo3678/web/src/lib/__tests__/cart.test.ts"
+: >"$repo3678/web/src/lib/tax.ts"
+: >"$repo3678/web/src/lib/tax.test.ts"
+: >"$repo3678/script/tool.sh"
+: >"$repo3678/script/tests/tool.test.sh"
+: >"$repo3678/script/sibling.sh"
+: >"$repo3678/script/sibling.test.sh"
+: >"$repo3678/py/calc.py"
+: >"$repo3678/py/test_calc.py"
+: >"$repo3678/py/dash-mod.py"
+: >"$repo3678/py/tests/test_dash_mod.py"
+: >"$repo3678/web/e2e/regression/ux-invariants/ux-1111-existing.spec.ts"
+: >"$repo3678/docs/guide.md"
+
+run_3678_repo() { # [extra brief-lint args...]
+  set +e
+  out=$(bash "$lint" "$@" "$tmp/i3678.md" "$repo3678" 2>"$tmp/i3678.err")
+  ec=$?
+  err=$(cat "$tmp/i3678.err")
+  set -e
+}
+
+for pair in \
+  'web/src/lib/cart.ts|web/src/lib/__tests__/cart.test.ts' \
+  'web/src/lib/tax.ts|web/src/lib/tax.test.ts' \
+  'script/tool.sh|script/tests/tool.test.sh' \
+  'script/sibling.sh|script/sibling.test.sh' \
+  'py/calc.py|py/test_calc.py' \
+  'py/dash-mod.py|py/tests/test_dash_mod.py'; do
+  src_f=${pair%%|*}
+  tst_f=${pair#*|}
+  # Missing co-located test fails naming the exact missing test path.
+  write_3678 "- $src_f"
+  run_3678_repo
+  if [ "$ec" -eq 1 ] && [[ "$out" == *"brief-lint: missing co-located test(s) in Allowed files for $src_f: $tst_f"* ]]; then ok
+  else bad "3678: missing co-located test '$tst_f' for '$src_f' must fail (ec=$ec, out=$out)"; fi
+  # Listing the co-located test in Allowed files passes cleanly.
+  write_3678 "- $src_f\n- $tst_f"
+  run_3678_repo
+  if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+  else bad "3678: listing '$tst_f' with '$src_f' must pass (ec=$ec, out=$out, err=$err)"; fi
+  # Explicitly naming the co-located test under Out of scope exempts it cleanly.
+  write_3678 "- $src_f" "- \`$tst_f\` (covered separately)"
+  run_3678_repo
+  if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+  else bad "3678: excluding '$tst_f' in Out of scope must pass (ec=$ec, out=$out, err=$err)"; fi
+done
+
+# --repo <dir> also runs co-located test discovery without a positional repo_dir.
+write_3678 '- web/src/lib/cart.ts'
+run_3678 --repo "$repo3678"
+if [ "$ec" -eq 1 ] && [[ "$out" == *"web/src/lib/__tests__/cart.test.ts"* ]]; then ok
+else bad "3678: --repo <dir> must run co-located test discovery (ec=$ec, out=$out)"; fi
+
+# Mentioning a missing co-located test only under ## Scope (not ## Out of scope) does NOT exempt it.
+write_3678 '- web/src/lib/cart.ts' 'Unrelated files.' 'Refs #3678\nType: build\nTests: script/tests/tool.test.sh\n\n## Scope\n- Touch cart.ts (do not forget web/src/lib/__tests__/cart.test.ts).\n\n'
+run_3678_repo
+if [ "$ec" -eq 1 ] && [[ "$out" == *"web/src/lib/__tests__/cart.test.ts"* ]]; then ok
+else bad "3678: ## Scope mention must not exempt missing co-located test (ec=$ec, out=$out)"; fi
+
+# Existing ux-<old>-*.spec.ts on disk in <repo_dir> is allowed when edited under another issue number.
+write_3678 '- web/src/lib/cart.ts\n- web/src/lib/__tests__/cart.test.ts\n- web/e2e/regression/ux-invariants/ux-1111-existing.spec.ts'
+run_3678_repo
+if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+else bad "3678: pre-existing ux-1111-existing.spec.ts on disk must pass (ec=$ec, out=$out, err=$err)"; fi
+
+# Docs-only brief and brand-new (non-existent) source file pass cleanly against <repo_dir>.
+write_3678 '- docs/guide.md\n- web/src/lib/brand-new.ts'
+run_3678_repo
+if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+else bad "3678: docs-only and new source file without co-located tests must pass (ec=$ec, out=$out, err=$err)"; fi
+
+# 3: Negative paths: Type: verify, Type: rule/guide, Type: rework, and exempt roles pass unchanged.
+cat >"$tmp/i3678.md" <<'EOF'
+Refs #3678
+Type: verify
+
+## Acceptance
+- [ ] Post Verdict via script/post-verdict.sh.
+
+## Out of scope
+Merging.
+
+## Allowed files
+- web/src/lib/cart.ts
+- Matching unit tests
+- __tests__/
+
+## Verify
+`bash script/checks-local.sh`
+EOF
+run_3678_repo
+if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+else bad "3678: Type: verify must pass unchanged (ec=$ec, out=$out, err=$err)"; fi
+
+cat >"$tmp/i3678.md" <<'EOF'
+Refs #3678
+Type: rule/guide
+
+## Acceptance
+- [ ] Builder and verifier both run `rg -n 'old wording'`.
+
+## Out of scope
+Other files.
+
+## Allowed files
+- web/src/lib/cart.ts
+- Matching unit tests
+- ux-invariants/
+
+## Verify
+`bash script/checks-local.sh`
+EOF
+run_3678_repo
+if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+else bad "3678: Type: rule/guide must pass unchanged (ec=$ec, out=$out, err=$err)"; fi
+
+cat >"$tmp/i3678.md" <<'EOF'
+Refs #3678
+Type: rework
+
+## Acceptance
+- [ ] Apply Verdict at https://github.com/mingster/dotfiles/pull/1#issuecomment-99
+- [ ] Add Self-check in PR body.
+
+## Out of scope
+Other files.
+
+## Allowed files
+- web/src/lib/cart.ts
+
+## Verify
+`bash script/checks-local.sh`
+EOF
+run_3678_repo
+if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok
+else bad "3678: Type: rework must pass unchanged (ec=$ec, out=$out, err=$err)"; fi
 
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
