@@ -42,10 +42,12 @@ configures zsh, links tmux config, bootstraps asdf/node/bun, enables UFW
 Options:
   --ssh-allow <ip,...>  Comma-separated IPv4/IPv6 addresses or CIDRs allowed on TCP 22.
                         May be repeated to accumulate entries. Adds scoped rules first,
-                        then deletes broad 22/tcp, 22, and OpenSSH allow rules.
-                        When omitted, preserves existing scoped 22/tcp rules in ufw status
-                        or otherwise allows 22/tcp.
-  --harden-ssh          Write /etc/ssh/sshd_config.d/00-hardening.conf disabling
+                        then deletes broad 22/tcp, 22, and OpenSSH allow and limit rules.
+                        When omitted, preserves existing scoped or limited 22/tcp rules
+                        in ufw status or otherwise allows 22/tcp.
+  --harden-ssh          Require a usable SSH public key in the signing-in user's
+                        ~/.ssh/authorized_keys, then write
+                        /etc/ssh/sshd_config.d/00-hardening.conf disabling
                         PasswordAuthentication and KbdInteractiveAuthentication
                         (first-match-wins, overrides 50-cloud-init.conf), validate
                         with sshd -t, reload sshd only if valid, and re-check sshd -T.
@@ -399,6 +401,14 @@ has_scoped_ssh_rule() {
   [ -n "$status_out" ] || return 1
   awk '
     {
+      if ($0 ~ /^(22(\/tcp)?|OpenSSH)([[:space:]]+\(v6\))?[[:space:]]+LIMIT([[:space:]]+IN)?[[:space:]]+/) {
+        sub(/^(22(\/tcp)?|OpenSSH)([[:space:]]+\(v6\))?[[:space:]]+LIMIT([[:space:]]+IN)?[[:space:]]+/, "")
+        sub(/[[:space:]]*(#.*)?$/, "")
+        if ($0 != "") {
+          found = 1
+          exit 0
+        }
+      }
       if ($0 ~ /^(22(\/tcp)?|OpenSSH)([[:space:]]+\(v6\))?[[:space:]]+ALLOW([[:space:]]+IN)?[[:space:]]+/) {
         sub(/^(22(\/tcp)?|OpenSSH)([[:space:]]+\(v6\))?[[:space:]]+ALLOW([[:space:]]+IN)?[[:space:]]+/, "")
         sub(/[[:space:]]*(#.*)?$/, "")
@@ -423,12 +433,15 @@ configure_ufw() {
     for ip in "${SSH_ALLOW_IPS[@]}"; do
       run_sudo ufw allow from "$ip" to any port 22 proto tcp
     done
-    # Remove broad SSH allow rules only after scoped rules are in place.
+    # Remove broad SSH allow and limit rules only after scoped rules are in place.
     run_sudo ufw delete allow 22/tcp || true
     run_sudo ufw delete allow 22 || true
     run_sudo ufw delete allow OpenSSH || true
+    run_sudo ufw delete limit 22/tcp || true
+    run_sudo ufw delete limit 22 || true
+    run_sudo ufw delete limit OpenSSH || true
   elif [ "$DRY_RUN" -eq 0 ] && has_scoped_ssh_rule; then
-    echo "debian/system_setup.sh: preserving existing scoped SSH rules in ufw status."
+    echo "debian/system_setup.sh: preserving existing scoped or limited SSH rules in ufw status."
   else
     run_sudo ufw allow 22/tcp
   fi
@@ -495,15 +508,58 @@ audit_ssh_password_auth() {
   fi
 }
 
+resolve_authorized_keys_file() {
+  local target_home="$HOME"
+  if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    local sudo_home=""
+    if command -v getent >/dev/null 2>&1; then
+      sudo_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+    fi
+    if [ -z "$sudo_home" ]; then
+      sudo_home="$(awk -F: -v u="$SUDO_USER" '$1 == u { print $6; exit }' /etc/passwd 2>/dev/null || true)"
+    fi
+    if [ -n "$sudo_home" ]; then
+      target_home="$sudo_home"
+    fi
+  fi
+  printf '%s/.ssh/authorized_keys\n' "$target_home"
+}
+
+has_usable_ssh_key() {
+  local keys_file=$1
+  [ -f "$keys_file" ] && [ -r "$keys_file" ] && [ -s "$keys_file" ] || return 1
+  if command -v ssh-keygen >/dev/null 2>&1; then
+    if ssh-keygen -l -f - <"$keys_file" >/dev/null 2>&1; then
+      return 0
+    fi
+    return 1
+  fi
+  awk '
+    /^[[:space:]]*(#|$|@)/ { next }
+    {
+      for (i = 1; i < NF; i++) {
+        if ($i ~ /^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)(-cert-v01@openssh\.com)?$/ && length($(i + 1)) >= 16 && $(i + 1) ~ /^[A-Za-z0-9+\/]+=*$/) {
+          found = 1
+          exit 0
+        }
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$keys_file"
+}
+
 harden_ssh() {
   if [ "$HARDEN_SSH" -ne 1 ]; then
     return 0
   fi
   local conf="$SSHD_HARDENING_DIR/00-hardening.conf"
+  local keys_file
+  keys_file="$(resolve_authorized_keys_file)"
   echo "== Hardening SSH ($conf)"
   local content
   content=$'PasswordAuthentication no\nKbdInteractiveAuthentication no\n'
   if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'would check for a usable SSH public key in %s\n' "$keys_file"
     printf 'would run: sudo mkdir -p %s\n' "$SSHD_HARDENING_DIR"
     printf 'would write: %s\n' "$conf"
     printf '  PasswordAuthentication no\n'
@@ -512,6 +568,10 @@ harden_ssh() {
     printf 'would run: sudo systemctl reload ssh\n'
     printf 'would run: sudo sshd -T (verify PasswordAuthentication and KbdInteractiveAuthentication are disabled)\n'
     return 0
+  fi
+  if ! has_usable_ssh_key "$keys_file"; then
+    echo "debian/system_setup.sh: error: no usable SSH public key found in $keys_file; refusing to write $conf and disable password authentication." >&2
+    return 1
   fi
   local sshd_bin
   sshd_bin="$(find_sshd)"

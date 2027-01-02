@@ -33,6 +33,15 @@ assert_not_contains() {
   fi
 }
 
+assert_not_contains_exact() {
+  local label=$1 haystack=$2 needle=$3
+  if grep -qF -- "$needle" <<<"$haystack"; then
+    fail "$label" "unexpectedly found '$needle'"
+  else
+    pass "$label"
+  fi
+}
+
 assert_not_token() {
   local label=$1 haystack=$2 token=$3
   if grep -qE "(^|[[:space:]])${token}([[:space:]]|\$)" <<<"$haystack"; then
@@ -277,7 +286,7 @@ assert_before "--ssh-allow default deny before enable" "$out" "sudo ufw default 
 
 # 4. --dry-run --harden-ssh
 out=$(run_setup --dry-run --ssh-allow=10.20.30.40/32 --harden-ssh 2>&1)
-assert_before "--harden-ssh dry-run checks authorized_keys before writing 00-hardening.conf" "$out" "authorized_keys" "00-hardening.conf"
+assert_before "--harden-ssh dry-run checks authorized_keys before writing 00-hardening.conf" "$out" "authorized_keys" "would write: $CONF_FILE"
 assert_contains "--harden-ssh dry-run writes 00-hardening.conf" "$out" "00-hardening.conf"
 assert_contains "--harden-ssh dry-run sets PasswordAuthentication no" "$out" "PasswordAuthentication no"
 assert_contains "--harden-ssh dry-run sets KbdInteractiveAuthentication no" "$out" "KbdInteractiveAuthentication no"
@@ -413,7 +422,7 @@ set -e
 [ "$rc" -ne 0 ] && pass "--harden-ssh fails when authorized_keys is missing" || fail "--harden-ssh fails when authorized_keys is missing" "expected non-zero exit"
 assert_contains "--harden-ssh missing key mentions authorized_keys" "$(cat "$TMP/stderr.txt")" "authorized_keys"
 [ ! -e "$CONF_FILE" ] && pass "--harden-ssh writes nothing when authorized_keys is missing" || fail "--harden-ssh writes nothing when missing" "00-hardening.conf was created"
-assert_not_contains "--harden-ssh skips sshd -t when authorized_keys is missing" "$(cat "$LOG")" "sshd -t"
+assert_not_contains_exact "--harden-ssh skips sshd -t when authorized_keys is missing" "$(cat "$LOG")" "sshd -t"
 assert_not_contains "--harden-ssh skips reload when authorized_keys is missing" "$(cat "$LOG")" "systemctl reload sshd"
 
 for bad_key_case in "empty:" "comments:# just a comment"$'\n\n' "garbage:not a valid key"$'\n' "private:$TEST_PRIVATE_KEY"$'\n'; do
