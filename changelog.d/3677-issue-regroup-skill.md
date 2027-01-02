@@ -1,0 +1,1 @@
+* Add `script/issue-regroup.py` and the `issue-regroup` skill (`templates/agent-team/.agents/skills/issue-regroup/SKILL.md`), wired into `architect-pm`, to detect hot-file collisions, classify risk lanes and platforms, discover missing unit and contract tests via `git grep`, emit `MERGE`/`SPLIT`/`PREFILL` plans, and report a `verify-this` Baseline vs Treatment scorecard (#3677).
