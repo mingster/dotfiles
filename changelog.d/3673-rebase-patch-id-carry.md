@@ -1,0 +1,1 @@
+perf(verifier): carry `Verdict: PASS`/`PASS+NOTES` in `script/fleet-watch.py` (matching `ship.sh` `verdict_carry` patch-id, blank-commit, and uncovered-FAIL rules) to skip redundant `qa-sdet` dispatch on clean trunk rebases, and preserve reviewer model and strength metadata on clean-rebase `Review: PASS` carry in `script/pr-review.sh` (#3673).

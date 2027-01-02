@@ -10665,6 +10665,8 @@ def _git_patch_id(repo_root, sha):
     try:
         if subprocess.run(['git', '-C', repo_root, 'cat-file', '-e', '%s^{commit}' % sha],
                           capture_output=True, timeout=15).returncode != 0:
+            subprocess.run(['git', '-C', repo_root, 'fetch', '-q', 'origin', 'main'],
+                           capture_output=True, timeout=30)
             subprocess.run(['git', '-C', repo_root, 'fetch', 'origin', sha],
                            capture_output=True, timeout=30, check=True)
         base = subprocess.run(
@@ -10684,6 +10686,71 @@ def _git_patch_id(repo_root, sha):
         return pid[0] if pid else None
     except (subprocess.SubprocessError, OSError):
         return None
+
+
+def _git_has_blank_commit(repo_root, verdict_head, head):
+    """True when any carried non-merge commit is empty or whitespace-only, or cannot be verified (fail closed).
+
+    Matches script/ship.sh blank_commit(): inspect verdict_head..head when verdict_head is an ancestor of head,
+    otherwise merge-base(base_ref, head)..head for a rebased branch (#3673)."""
+    if not repo_root or not os.path.isdir(repo_root):
+        return True
+    try:
+        is_anc = subprocess.run(
+            ['git', '-C', repo_root, 'merge-base', '--is-ancestor', verdict_head, head],
+            capture_output=True, timeout=15,
+        ).returncode == 0
+        if is_anc:
+            from_ref = verdict_head
+        else:
+            from_ref = subprocess.run(
+                ['git', '-C', repo_root, 'merge-base', _git_base_ref(repo_root), head],
+                capture_output=True, text=True, timeout=15, check=True,
+            ).stdout.strip()
+            if not from_ref:
+                return True
+        commits = [
+            c.strip() for c in subprocess.run(
+                ['git', '-C', repo_root, 'rev-list', '--no-merges', '%s..%s' % (from_ref, head)],
+                capture_output=True, text=True, timeout=15, check=True,
+            ).stdout.splitlines() if c.strip()
+        ]
+        for commit in commits:
+            diff_rc = subprocess.run(
+                ['git', '-C', repo_root, 'diff', '--quiet', '--ignore-all-space', '--ignore-blank-lines',
+                 '%s^' % commit, commit],
+                capture_output=True, timeout=15,
+            ).returncode
+            if diff_rc != 1:
+                return True
+        return False
+    except (subprocess.SubprocessError, OSError):
+        return True
+
+
+def _verdict_carry(repo_root, verdict_head, head):
+    """True when verdict_head carries cleanly to head via git patch-id --stable with zero blank commits (#3673)."""
+    if not repo_root or not os.path.isdir(repo_root):
+        return False
+    if not re.fullmatch(r'[0-9a-f]{40}', verdict_head or '') or not re.fullmatch(r'[0-9a-f]{40}', head or ''):
+        return False
+    pid_v = _git_patch_id(repo_root, verdict_head)
+    pid_h = _git_patch_id(repo_root, head)
+    if not pid_v or pid_v != pid_h:
+        return False
+    return not _git_has_blank_commit(repo_root, verdict_head, head)
+
+
+def _has_uncovered_fail_for_carry(pr_row, verdict_head):
+    """True when an uncovered Verdict FAIL (any role) or uncovered Review FAIL blocks carrying a Verdict (#3673)."""
+    if uncovered_verdict_fails(pr_row) or review_failed_at_head(pr_row):
+        return True
+    head = pr_row.get('headRefOid') or ''
+    counted = rs.counted_receipt_comments(pr_row.get('comments'))
+    if verdict_head and rs.newest_receipt_kind(counted, 'Review', verdict_head) == 'FAIL':
+        if rs.newest_receipt_kind(counted, 'Review', head) != 'PASS':
+            return True
+    return False
 
 
 def pr_verdict_valid_for_head(pr_row, repo_root=None):
@@ -10709,8 +10776,9 @@ def pr_verdict_valid_for_head(pr_row, repo_root=None):
         verdict_head = match.group('head')
         if verdict_head == head:
             return True
-        pid_v = _git_patch_id(repo_root, verdict_head)
-        return bool(pid_v and pid_v == _git_patch_id(repo_root, head))
+        if _has_uncovered_fail_for_carry(pr_row, verdict_head):
+            return False
+        return _verdict_carry(repo_root, verdict_head, head)
     return False
 
 
@@ -19786,6 +19854,7 @@ def count_open_prs_awaiting_close(listed, config, workflow_watch_prior=None, mer
                 and review_passed_at_head(pr_row)
                 and not rework_needed_at_head(pr_row, workflow_watch_prior, repo, repo_root=repo_root)
                 and not verdict_posted_for_head(pr_row)
+                and not pr_verdict_valid_for_head(pr_row, repo_root=repo_root)
             )
             if not (is_ready or is_verify):
                 continue
@@ -20819,7 +20888,8 @@ def babysit_pass(
                 notices.append(stale_role)
                 if persist_state:
                     persist_state()
-        qa_verdict_done = verdict_posted_for_head(pr_row)
+        verdict_valid = pr_verdict_valid_for_head(pr_row, repo_root=repo_root)
+        qa_verdict_done = verdict_posted_for_head(pr_row) or verdict_valid
         secops_verdict_done = secops_verdict_at_head(pr_row)
         # Verify entry: green Checks and Review PASS at head. The secops verifier runs beside qa-sdet, never instead (#2449).
         # It sits before the per head record below, which skips a head whose qa verifier already started.
@@ -20910,9 +20980,9 @@ def babysit_pass(
             and not needs_fix
             and pr_row.get('mergeable') not in ('CONFLICTING', 'UNKNOWN')
             and pr_checks_all_success(pr_row)
-            and pr_verdict_valid_for_head(pr_row, repo_root=repo_root)
+            and verdict_valid
         )
-        if (status == 'SUCCESS' and not verdict_posted_for_head(pr_row) and not needs_fix
+        if (status == 'SUCCESS' and not qa_verdict_done and not needs_fix
                 and review_gate_open(pr_row, repo)):
             # ship.sh refuses an unanswered qa FAIL on every lane, so such a PR does not wait for the auto-ship (#2346).
             qa_fail = '' in uncovered_verdict_fails(pr_row)
@@ -20951,13 +21021,13 @@ def babysit_pass(
             else:
                 lines.append(_babysit_line(repo, number, head, 'skip', 'needs-fix'))
             continue
-        elif ready or (status == 'SUCCESS' and verdict_posted_for_head(pr_row)):
+        elif ready or (status == 'SUCCESS' and qa_verdict_done):
             detail = 'ready' if ready else 'has-verdict'
             lines.append(_babysit_line(repo, number, head, 'skip', detail))
             continue
         else:
             if (status == 'SUCCESS' and not review_passed_at_head(pr_row)
-                    and not needs_fix and not verdict_posted_for_head(pr_row)
+                    and not needs_fix and not qa_verdict_done
                     and maybe_retry_review(repo, pr_row, head)):
                 continue
             lines.append(_babysit_line(repo, number, head, 'skip', 'pending'))
