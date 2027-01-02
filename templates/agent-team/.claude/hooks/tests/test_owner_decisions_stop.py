@@ -183,6 +183,48 @@ class OwnerDecisionsStopTest(unittest.TestCase):
                 self.assertIn(answer, result["reason"])
                 self.assertNotIn("Waiting until", result["reason"])
 
+    def test_chinese_resource_requests_with_shortage_are_allowed(self):
+        for request in (
+            "請您協助提供 Claude 帳號。",
+            "請您提供 Claude 帳號。",
+            "請協助提供 Claude 帳號。",
+            "請再新增一個 Claude 帳號。",
+            "請您再新增一個 Claude 帳號。",
+            "請協助再新增一個 Claude 帳號。",
+            "請再協助新增一個 Claude 帳號。",
+            "麻煩您提供 Claude 帳號。",
+            "麻煩您協助提供 Claude 帳號。",
+            "麻煩您再新增一個 Claude 帳號。",
+            "請協助升級 Claude 訂閱。",
+        ):
+            reply = f"配額已耗盡（Claude），目前卡住目標。{request}"
+            with self.subTest(request=request):
+                self.assertIsNone(self.run_hook(reply))
+
+    def test_routine_quota_report_without_request_is_refused(self):
+        for reply in (
+            "Claude 配額目前剩餘 95%，週上限預計重置。",
+            "配額已耗盡（Claude），目前卡住目標。",
+            "Claude quota is at 90% weekly limit and resets tomorrow.",
+        ):
+            with self.subTest(reply=reply):
+                result = self.run_hook(reply)
+                self.assertIsNotNone(result)
+                self.assertEqual(result["decision"], "block")
+                self.assertIn("quota", result["reason"].lower())
+
+    def test_chinese_readd_without_request_prefix_is_not_a_request(self):
+        for reply in (
+            "配額已耗盡（Claude），目前卡住目標。再新增一個 Claude 帳號。",
+            "配額已耗盡（Claude），目前卡住目標。之後再新增一個 Claude 帳號。",
+            "配額已耗盡（Claude），目前無法再新增一個 Claude 帳號。",
+        ):
+            with self.subTest(reply=reply):
+                result = self.run_hook(reply)
+                self.assertIsNotNone(result)
+                self.assertEqual(result["decision"], "block")
+                self.assertIn("quota", result["reason"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()
