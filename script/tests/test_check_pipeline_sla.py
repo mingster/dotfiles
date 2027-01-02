@@ -1373,6 +1373,228 @@ class TestPipelineSla(unittest.TestCase):
         self.assertEqual(self.mod._hide_other_repos(text, report, "owner/app"),
                          f'owner/app#1 "{hidden}" rework|{hidden}|5 {hidden}: docs/x owner/app-web-2')
 
+    def _claimed_overlap_gh(self, orca_handler, *, open_prs: list[dict] | None = None):
+        """Fake subprocess.run with ready #1 (overlaps claimed #50), ready #2 (disjoint), and custom Orca responses."""
+        ready_rows = [
+            {
+                "number": 1,
+                "title": "Overlaps claimed #50",
+                "body": "## Allowed files\n- `src/shared.py`\n",
+                "labels": [{"name": "ready-for-agent"}],
+                "assignees": [],
+            },
+            {
+                "number": 2,
+                "title": "Disjoint ready issue",
+                "body": "## Allowed files\n- `src/other.py`\n",
+                "labels": [{"name": "ready-for-agent"}],
+                "assignees": [],
+            },
+        ]
+        claimed_rows = [
+            {
+                "number": 50,
+                "title": "Claimed issue",
+                "body": "## Allowed files\n- `src/shared.py`\n",
+                "labels": [{"name": self.mod.CLAIM_LABEL}],
+            },
+        ]
+        prs = list(open_prs or [])
+
+        def fake_run(cmd, **kwargs):
+            if cmd and cmd[0] == "gh":
+                if cmd[:3] == ["gh", "pr", "list"] and "open" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(prs), "")
+                if cmd[:3] == ["gh", "pr", "list"] and "merged" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "[]", "")
+                if cmd[:3] == ["gh", "issue", "list"] and "ready-for-agent" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(ready_rows), "")
+                if cmd[:3] == ["gh", "issue", "list"] and self.mod.CLAIM_LABEL in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(claimed_rows), "")
+                return subprocess.CompletedProcess(cmd, 1, "", "ignored")
+            return orca_handler(cmd)
+
+        return fake_run
+
+    @staticmethod
+    def _orca_ok(result: dict) -> str:
+        return json.dumps({"ok": True, "result": result})
+
+    def test_stale_claimed_issue_without_live_worker_or_pr_does_not_lower_supply(self):
+        cases = (
+            ("empty_workers", [], []),
+            (
+                "completed_worker",
+                [{"id": "t_50", "title": "#50|fullstack-dev", "spec": "Refs owner/app#50\n"}],
+                [{
+                    "dispatchId": "ctx_50",
+                    "taskId": "t_50",
+                    "dispatchStatus": "completed",
+                    "terminalState": "released",
+                    "projection": {"outcome": "completed", "liveness": {"verdict": "exited"}},
+                }],
+            ),
+            (
+                "live_worker_in_other_repo",
+                [{"id": "t_50", "title": "#50|fullstack-dev", "spec": "Refs owner/other#50\n"}],
+                [{
+                    "dispatchId": "ctx_other_50",
+                    "taskId": "t_50",
+                    "dispatchStatus": "running",
+                    "terminalState": "active",
+                    "projection": {"outcome": "in_progress", "liveness": {"verdict": "live"}},
+                }],
+            ),
+        )
+        for label, task_rows, worker_rows in cases:
+            with self.subTest(label=label):
+                def orca_handler(cmd):
+                    if cmd[1:3] == ["orchestration", "run-list"]:
+                        return subprocess.CompletedProcess(cmd, 0, self._orca_ok({"runs": [{"id": "run_1"}]}), "")
+                    if cmd[1:3] == ["orchestration", "task-list"]:
+                        return subprocess.CompletedProcess(cmd, 0, self._orca_ok({"tasks": task_rows}), "")
+                    if cmd[1:3] == ["orchestration", "worker-list"]:
+                        return subprocess.CompletedProcess(
+                            cmd, 0, self._orca_ok({"workers": worker_rows, "page": {"hasMore": False, "nextCursor": None}}), "",
+                        )
+                    raise AssertionError(f"unexpected orca cmd: {cmd}")
+
+                snap = self.mod.collect_snapshot(
+                    ["owner/app"], {}, now=self.now, run=self._claimed_overlap_gh(orca_handler),
+                )
+                self.assertEqual(snap["backlog"]["supply"], 2)
+
+    def test_claimed_issue_with_live_worker_or_open_pr_lowers_supply(self):
+        live_worker = {
+            "dispatchId": "ctx_live_50",
+            "taskId": "t_50",
+            "dispatchStatus": "running",
+            "terminalState": "active",
+            "projection": {"outcome": "in_progress", "liveness": {"verdict": "live"}},
+        }
+        task_50 = {"id": "t_50", "title": "#50|fullstack-dev", "spec": "Refs owner/app#50\n"}
+
+        # Live worker found across paginated worker-list using configured runs (no run-list call needed).
+        orca_calls: list[list[str]] = []
+
+        def paged_orca(cmd):
+            orca_calls.append(list(cmd))
+            if cmd[1:3] == ["orchestration", "task-list"]:
+                return subprocess.CompletedProcess(cmd, 0, self._orca_ok({"tasks": [task_50]}), "")
+            if cmd[1:3] == ["orchestration", "worker-list"]:
+                if "--cursor" not in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, self._orca_ok({"workers": [], "nextCursor": "p2"}), "",
+                    )
+                self.assertEqual(cmd[cmd.index("--cursor") + 1], "p2")
+                return subprocess.CompletedProcess(
+                    cmd, 0, self._orca_ok({"workers": [live_worker], "nextCursor": None}), "",
+                )
+            raise AssertionError(f"unexpected orca cmd: {cmd}")
+
+        snap_live = self.mod.collect_snapshot(
+            ["owner/app"],
+            {},
+            now=self.now,
+            run=self._claimed_overlap_gh(paged_orca),
+            config={"runs": [{"id": "run_cfg"}]},
+        )
+        self.assertEqual(snap_live["backlog"]["supply"], 1)
+        self.assertFalse(any(c[1:3] == ["orchestration", "run-list"] for c in orca_calls))
+        self.assertEqual(
+            len([c for c in orca_calls if c[1:3] == ["orchestration", "worker-list"]]),
+            2,
+        )
+
+        # No live worker, but an open PR closes #50 -> #50 still lowers supply.
+        open_pr_50 = {
+            **_pr(99, body="Closes #50\n"),
+            "headRefName": "dev/issue-50",
+            "files": [],
+        }
+
+        def empty_orca(cmd):
+            if cmd[1:3] == ["orchestration", "run-list"]:
+                return subprocess.CompletedProcess(cmd, 0, self._orca_ok({"runs": []}), "")
+            raise AssertionError(f"unexpected orca cmd: {cmd}")
+
+        snap_pr = self.mod.collect_snapshot(
+            ["owner/app"],
+            {},
+            now=self.now,
+            run=self._claimed_overlap_gh(empty_orca, open_prs=[open_pr_50]),
+        )
+        self.assertEqual(snap_pr["backlog"]["supply"], 1)
+
+    def test_unreadable_worker_list_fails_closed_and_finishes(self):
+        def orca_exit_fail(cmd):
+            return subprocess.CompletedProcess(cmd, 1, "", "orca daemon down")
+
+        def orca_missing(cmd):
+            raise FileNotFoundError("orca not found")
+
+        def orca_timeout(cmd):
+            raise subprocess.TimeoutExpired(cmd, 15)
+
+        def orca_ok_false(cmd):
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": False, "error": {"code": "unavailable"}}), "")
+
+        def orca_bad_json(cmd):
+            return subprocess.CompletedProcess(cmd, 0, "not-json", "")
+
+        def orca_task_list_fail(cmd):
+            if cmd[1:3] == ["orchestration", "run-list"]:
+                return subprocess.CompletedProcess(cmd, 0, self._orca_ok({"runs": [{"id": "run_1"}]}), "")
+            if cmd[1:3] == ["orchestration", "task-list"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "task-list failed")
+            return subprocess.CompletedProcess(cmd, 0, self._orca_ok({"workers": []}), "")
+
+        def orca_repeated_cursor(cmd):
+            if cmd[1:3] == ["orchestration", "run-list"]:
+                return subprocess.CompletedProcess(cmd, 0, self._orca_ok({"runs": [{"id": "run_1"}]}), "")
+            if cmd[1:3] == ["orchestration", "task-list"]:
+                return subprocess.CompletedProcess(cmd, 0, self._orca_ok({"tasks": []}), "")
+            return subprocess.CompletedProcess(cmd, 0, self._orca_ok({"workers": [], "nextCursor": "same"}), "")
+
+        cases = (
+            ("exit_1", orca_exit_fail),
+            ("missing_binary", orca_missing),
+            ("timeout", orca_timeout),
+            ("ok_false", orca_ok_false),
+            ("bad_json", orca_bad_json),
+            ("task_list_failed", orca_task_list_fail),
+            ("repeated_cursor", orca_repeated_cursor),
+        )
+        for label, handler in cases:
+            with self.subTest(label=label):
+                seen_orca: list[list[str]] = []
+
+                def tracked(cmd, _handler=handler, _seen=seen_orca):
+                    _seen.append(list(cmd))
+                    return _handler(cmd)
+
+                snap = self.mod.collect_snapshot(
+                    ["owner/app"], {}, now=self.now, run=self._claimed_overlap_gh(tracked),
+                )
+                self.assertEqual(snap["backlog"]["supply"], 1)
+                self.assertTrue(seen_orca, "expected collect_snapshot to query Orca")
+
+    def test_snapshot_run_asks_orca_for_nothing(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            snap_path = pathlib.Path(td) / "snapshot.json"
+            snap_path.write_text(json.dumps(self._healthy_snapshot()), encoding="utf-8")
+            buf = io.StringIO()
+            with patch.object(
+                subprocess, "run", side_effect=AssertionError("snapshot mode must not invoke subprocess or orca"),
+            ), redirect_stdout(buf):
+                rc = self.mod.main([
+                    "--check", "--json", "--snapshot", str(snap_path), "--now", "2026-12-20T10:00:00Z",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(buf.getvalue())["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()
