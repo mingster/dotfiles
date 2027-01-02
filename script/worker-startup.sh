@@ -4262,9 +4262,10 @@ refuse_before_dotfiles() { # <spec_file> <title> <skip_reason> [<run>]
     merged_cant=$(jq -cn --argjson a "$cant_start" --argjson b "${env_cant:-[]}" '($a + $b) | unique' 2>/dev/null) || merged_cant=
     [ -n "$merged_cant" ] && cant_start=$merged_cant
   fi
-  # The three tiers of issue_scan_queue_key in fleet-watch.py (#1791): 0 a main red or red gate fixer, 1 a P0 or bug issue,
-  # 2 the rest. A lower tier in any repo starts first; within a tier dotfiles goes first.
-  local tier_def='def tier: if ((.title // "") | startswith("main red: ") or startswith("red gate: ")) then 0 elif ([.labels[].name] | index("P0") != null or index("bug") != null) then 1 else 2 end; '
+  # Priority tiers aligned with issue_scan_queue_key in fleet-watch.py (#1791, #3665):
+  # 0 main red or red gate, 1 P0 or bug, 2 P1, 3 P2 (or unlabeled), 4 P3.
+  # A strictly higher priority (lower tier) in any repo starts first; dotfiles only blocks same or lower priority.
+  local tier_def='def tier: if ((.title // "") | startswith("main red: ") or startswith("red gate: ")) then 0 elif ([(.labels // [])[].name] | index("bug") != null or index("P0") != null) then 1 elif ([(.labels // [])[].name] | index("P1") != null) then 2 elif ([(.labels // [])[].name] | index("P2") != null) then 3 elif ([(.labels // [])[].name] | index("P3") != null) then 4 else 3 end; '
   ready_json=$(gh_rest list-issues --repo "$dot" --label ready-for-agent --state open --limit 100 2>/dev/null) || ready_json=
   ready_json=$(drop_unaccepted_issues "$dot" "$ready_json")
   ready_json=$(drop_blocked_issues "$dot" "$ready_json")
@@ -4280,6 +4281,9 @@ refuse_before_dotfiles() { # <spec_file> <title> <skip_reason> [<run>]
     ref_tier=$(printf '%s' "$ref_issue_json" | jq -r "$tier_def"'tier' 2>/dev/null) || return 0
     [ -n "$ref_tier" ] || return 0
     [ "$ref_tier" -ge "$dot_tier" ] || return 0
+    waiting=$(printf '%s' "$startable" | jq -r --argjson rt "$ref_tier" '[.[] | select(.tier <= $rt) | "#\(.number)"] | join(", ")' 2>/dev/null) || waiting=$waiting
+  else
+    waiting=$(printf '%s' "$startable" | jq -r '[.[] | select(.tier == 0) | "#\(.number)"] | join(", ")' 2>/dev/null) || waiting=$waiting
   fi
   active_dot=$(live_dotfiles_worker "$dot" "$run" || true)
   if [ -n "$active_dot" ]; then
