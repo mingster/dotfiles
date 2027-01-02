@@ -9001,9 +9001,13 @@ _UI_MOCKUP_PENDING_RE = re.compile(
 _UX_REVIEWED_RE = re.compile(r'^UX reviewed:\s*(.*)$', re.I)
 _SALES_REVIEWED_RE = re.compile(r'^Sales reviewed:\s*(.*)$', re.I)
 _UX_REVIEWED_INVALID_RE = re.compile(r'^(?:no|not|none|n\s+a|tbd|todo|pending|waiting|needed|missing)(?:\s|$)', re.I)
-_EXEMPT_PAREN_RE = re.compile(r'^exempt\s*\((.*)\)\s*[.;]*$', re.I)
-_YES_PAREN_RE = re.compile(r'^yes\s*\((.*)\)\s*[.;]*$', re.I)
+_EXEMPT_PAREN_RE = re.compile(r'^exempt\s*\(([^)]*)\)', re.I)
+_YES_PAREN_RE = re.compile(r'^yes\s*\(([^)]*)\)', re.I)
 _SALES_APPROVER_RE = re.compile(r'(?:^|[^a-z0-9_:-])(?:bot:sales-agent|sales-marketing)(?:[^a-z0-9_:-]|$)', re.I)
+_SALES_YES_PENDING_RE = re.compile(
+    r'(?<!\bno )(?<!\bnot )(?<!\bno longer )\b(?:tbd|todo|pending|waiting|awaiting|needed|required|missing|not\s+yet)\b',
+    re.I,
+)
 _PLACEHOLDER_CLEAN_RE = re.compile(r'^(?:tbd|todo|pending|none|na|waiting|needed|missing|reason)$', re.I)
 _UX_ACTOR = r'(?:ux-uat|ui-mockup:\s*pass|ux\s+review|ui\s+mockup)\b'
 _SALES_ACTOR = r'(?:(?:bot:)?sales-agent|sales-marketing|sales\s+review)\b'
@@ -9062,7 +9066,12 @@ def _sales_reviewed_value_ok(raw):
     val = raw.strip().rstrip('.;')
     yes = _YES_PAREN_RE.match(val)
     if yes:
-        return bool(_SALES_APPROVER_RE.search(yes.group(1)))
+        inner = yes.group(1)
+        return (
+            bool(_SALES_APPROVER_RE.search(inner))
+            and not _SALES_YES_PENDING_RE.search(inner)
+            and not _SALES_PENDING_RE.search(val)
+        )
     exempt = _EXEMPT_PAREN_RE.match(val)
     if exempt:
         clean = re.sub(r'[\W_]+', '', exempt.group(1).lower())
@@ -9162,7 +9171,10 @@ def _clear_reminded_repo(state, key, repo):
             state.pop(key, None)
 
 
-_OWNER_WAITING_ON_RE = re.compile(r'^\s*(?:[-*]\s+)?(?:\*\*)?waiting on:(?:\*\*)?\s*\S', re.I)
+_OWNER_WAITING_ON_RE = re.compile(
+    r'^\s*(?:[-*]\s+)?(?:\*\*waiting on(?::\*\*|\*\*:)|__waiting on(?::__|__:)|waiting on:)\s*\S',
+    re.I,
+)
 
 
 def _issue_waiting_on_outside(row):
@@ -10570,7 +10582,8 @@ def status_rollup_failure_after_rerun(pr, workflow_watch_state, repo):
 _VERDICT_LINE_RE = re.compile(
     r'^Verdict: (?P<status>PASS\+NOTES|PASS|FAIL) head=(?P<head>[0-9a-f]{40})'
     r'(?: verifier=(?P<verifier>[A-Za-z0-9_-]+) author=(?P<author>[A-Za-z0-9_-]+)'
-    r'(?: agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+)?)?$'
+    r'(?: agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+)?)?'
+    r'(?: same-family-different-model)?$'
 )
 
 
@@ -14215,18 +14228,28 @@ def backlog_floor_line(config, supply):
 _PASS_NOTES_META_RE = re.compile(
     r'^(?:Command:|Correction:|Tag:|Does not hold:|>|Notes:\s*$|#{1,6}\s+|same-family-different-model\s*$)'
 )
+_PASS_NOTES_SECTION_META_RE = re.compile(
+    r'^(?:Command:|Correction:|Tag:|Does not hold:|>|same-family-different-model\s*$)'
+)
+_PASS_NOTES_ANY_HEADING_RE = re.compile(r'^#{1,6}\s+')
 _PASS_NOTES_HEADING_RE = re.compile(r'^#{1,6}\s+(?:\*\*|__)?(?:notes|non-blocking\s+notes)\b', re.I)
+_PASS_NOTES_HDR = r'(?:notes(?:,\s*(?:none|not)\s+blocking)?|non-blocking\s+notes)'
 _PASS_NOTES_HEADER_RE = re.compile(
-    r'^(?:notes(?:,\s*(?:none|not)\s+blocking)?|non-blocking\s+notes):|\*\*(?:notes|non-blocking\s+notes):?\*\*:?',
+    r'^(?:%s:|\*\*%s:\*\*|\*\*%s\*\*:|__%s:__|__%s__:)$' % ((_PASS_NOTES_HDR,) * 5),
     re.I,
 )
 _PASS_NOTES_COVERAGE_RE = re.compile(r'^(?:#{1,6}\s+)?(?:\*\*|__)?coverage\b', re.I)
 _PASS_NOTES_SECTION_END_RE = re.compile(
     r'^(?:unchecked\s+paths|checked|evidence|commands?|live\s+checks?|coverage)\b.*:\s*$', re.I,
 )
+_PASS_NOTES_NOTE_LBL = r'note(?:\s*\(\s*\S[^)\n]*\))?'
 _PASS_NOTES_SINGLE_RE = re.compile(
-    r'^(?:\*\*|__)?note(?:\s*\(\s*\S[^)\n]*\))?(?:\*\*|__)?:\s*(.*)$', re.I,
+    r'^(?:%s:|\*\*%s:\*\*|\*\*%s\*\*:|__%s:__|__%s__:)(?:\s*(.*))$' % ((_PASS_NOTES_NOTE_LBL,) * 5),
+    re.I,
 )
+_PASS_NOTES_ITEM_RE = re.compile(r'^([ \t]*)(?:[-*+]|\d+[.)])\s+\S')
+_PASS_NOTES_FENCE_RE = re.compile(r'^(`{3,}|~{3,})')
+_PASS_NOTES_BULLET_FENCE_RE = re.compile(r'^(?:[-*+]|\d+[.)])\s+(`{3,}(?=[^`]*$)|~{3,}(?=[^~]*$))')
 _PASS_NOTES_ADDRESSED_RE = re.compile(r'\bverified safe:\s*\S|(?:^|[\s(,:;\[])#[1-9][0-9]*\b', re.I)
 _PASS_NOTES_RECEIPT_RE = re.compile(r'^(?:Checks:|Review:|Verdict:|Countersign:)')
 _PASS_NOTES_HR_RE = re.compile(r'^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$')
@@ -14307,48 +14330,274 @@ def _is_open_pr_owner_gated(pr_row, repo_root=None, owner_check=None):
     return bool(res)
 
 
+def _pass_notes_indent(raw):
+    lead = raw.expandtabs(4)
+    return len(lead) - len(lead.lstrip())
+
+
+def _pass_notes_has_closing_fence(seq, start, ch, width):
+    close_re = re.compile(r'^%s{%d,}\s*$' % (re.escape(ch), width))
+    return any(close_re.match(raw.strip()) for raw in seq[start:])
+
+
+def _pass_notes_bullet_block_closes(seq, start, bullet, ch, width):
+    fence = r'%s{%d,}' % (re.escape(ch), width)
+    close_re = re.compile(r'^%s\s*$' % fence)
+    open_re = re.compile(r'^(?:(?:[-*+]|\d+[.)])\s+)?%s[^%s]*$' % (fence, re.escape(ch)))
+    indented = None
+    for raw in seq[start:]:
+        s = raw.strip()
+        if not s:
+            continue
+        if close_re.match(s):
+            return True
+        past = _pass_notes_indent(raw) > bullet
+        if indented is None:
+            indented = past
+        if open_re.match(s) or (indented and not past):
+            return False
+    return False
+
+
+def _pass_notes_iter_with_fences(seq):
+    fence = None
+    body = None
+    for i, raw in enumerate(seq):
+        s = raw.strip()
+        if fence is not None:
+            yield raw, body
+            if re.match(r'^%s{%d,}\s*$' % (re.escape(fence[0]), fence[1]), s):
+                fence = None
+            continue
+        mf = _PASS_NOTES_FENCE_RE.match(s)
+        if mf and _pass_notes_has_closing_fence(seq, i + 1, mf.group(1)[0], len(mf.group(1))):
+            fence = (mf.group(1)[0], len(mf.group(1)))
+            body = 'body'
+            yield raw, 'open'
+            continue
+        mb = _PASS_NOTES_BULLET_FENCE_RE.match(s)
+        if mb and _pass_notes_bullet_block_closes(seq, i + 1, _pass_notes_indent(raw), mb.group(1)[0], len(mb.group(1))):
+            fence = (mb.group(1)[0], len(mb.group(1)))
+            body = 'bullet_body'
+        yield raw, 'text'
+
+
+def _pass_notes_is_header(stripped):
+    return bool(_PASS_NOTES_HEADER_RE.match(stripped) or _PASS_NOTES_HEADING_RE.match(stripped))
+
+
+def _pass_notes_extract_section_items(sec_lines):
+    tagged = list(_pass_notes_iter_with_fences(sec_lines))
+    has_bullet = any(
+        kind == 'text' and raw.strip() and not _PASS_NOTES_HR_RE.match(raw.strip()) and _PASS_NOTES_ITEM_RE.match(raw)
+        for raw, kind in tagged
+    )
+    if not has_bullet:
+        items = []
+        in_single = False
+        for raw, kind in tagged:
+            if kind == 'open':
+                items.append([])
+                in_single = False
+            elif kind == 'text':
+                s = raw.strip()
+                if not s or _PASS_NOTES_SECTION_META_RE.match(s) or _PASS_NOTES_HR_RE.match(s):
+                    in_single = False
+                    continue
+                if _PASS_NOTES_SINGLE_RE.match(raw):
+                    items.append([s])
+                    in_single = True
+                elif in_single and items:
+                    items[-1].append(s)
+                else:
+                    items.append([s])
+                    in_single = False
+        return items
+    items = []
+    top_indent = None
+    in_item = False
+    saw_blank = False
+    for raw, kind in tagged:
+        if kind in ('body', 'bullet_body'):
+            continue
+        s = raw.strip()
+        if kind == 'text' and not s:
+            saw_blank = True
+            continue
+        if kind == 'open':
+            if not in_item or saw_blank:
+                items.append([])
+                in_item = True
+            saw_blank = False
+            continue
+        if _PASS_NOTES_SECTION_META_RE.match(s) or _PASS_NOTES_HR_RE.match(s):
+            continue
+        if _PASS_NOTES_SINGLE_RE.match(raw):
+            items.append([s])
+            in_item = True
+            saw_blank = False
+            continue
+        mi = _PASS_NOTES_ITEM_RE.match(raw)
+        if mi:
+            indent = len(mi.group(1).expandtabs(4))
+            if top_indent is None or indent <= top_indent:
+                top_indent = indent
+                items.append([s])
+            elif items:
+                items[-1].append(s)
+            in_item = True
+            saw_blank = False
+            continue
+        if not in_item or saw_blank:
+            items.append([s])
+            in_item = True
+        elif items:
+            items[-1].append(s)
+        saw_blank = False
+    return items
+
+
+def _pass_notes_extract_single_items(seq):
+    items = []
+    cur = None
+    cur_has_body = False
+    bare_list = False
+    list_top_indent = None
+
+    def flush():
+        nonlocal cur, cur_has_body, bare_list, list_top_indent
+        if cur is not None and cur_has_body:
+            items.append(cur)
+        cur = None
+        cur_has_body = False
+        bare_list = False
+        list_top_indent = None
+
+    for raw, kind in _pass_notes_iter_with_fences(seq):
+        if kind == 'bullet_body':
+            continue
+        if kind == 'open':
+            if cur is not None and not cur_has_body:
+                cur_has_body = True
+            flush()
+            continue
+        if kind != 'text':
+            flush()
+            continue
+        s = raw.strip()
+        if not s:
+            if cur_has_body:
+                flush()
+            continue
+        mn = _PASS_NOTES_SINGLE_RE.match(raw)
+        if mn:
+            flush()
+            cur = [s]
+            cur_has_body = bool((mn.group(1) or '').strip())
+            continue
+        if cur is not None:
+            if (
+                _PASS_NOTES_ANY_HEADING_RE.match(s)
+                or _PASS_NOTES_HR_RE.match(s)
+                or _PASS_NOTES_SECTION_META_RE.match(s)
+                or _pass_notes_is_header(s)
+                or _PASS_NOTES_SECTION_END_RE.match(raw)
+            ):
+                flush()
+                continue
+            mi = _PASS_NOTES_ITEM_RE.match(raw)
+            if mi:
+                indent = len(mi.group(1).expandtabs(4))
+                if not cur_has_body:
+                    bare_list = True
+                    list_top_indent = indent
+                    cur = [s]
+                    cur_has_body = True
+                    continue
+                if bare_list:
+                    if indent <= list_top_indent:
+                        items.append(cur)
+                        list_top_indent = indent
+                        cur = [s]
+                    else:
+                        cur.append(s)
+                    continue
+                if not raw[:1].isspace():
+                    flush()
+                    continue
+            cur.append(s)
+            cur_has_body = True
+    flush()
+    return items
+
+
 def _pass_notes_unaddressed_lines(body):
     """Lines in a Verdict: PASS+NOTES comment that carry unaddressed notes (matching ship.sh R19)."""
     lines = (body or '').replace('\r', '').split('\n')[1:]
-    in_notes = False
+    sections = []
+    outside_lines = []
+    cur = None
+    saw_blank = False
+    for raw, kind in _pass_notes_iter_with_fences(lines):
+        if kind != 'text':
+            (cur if cur is not None else outside_lines).append(raw)
+            saw_blank = False
+            continue
+        s = raw.strip()
+        if not s:
+            (cur if cur is not None else outside_lines).append(raw)
+            saw_blank = True
+            continue
+        if _pass_notes_is_header(s):
+            if cur is not None:
+                sections.append(cur)
+            else:
+                outside_lines.append(raw)
+            cur = []
+        elif _PASS_NOTES_ANY_HEADING_RE.match(s):
+            if cur is not None:
+                sections.append(cur)
+                cur = None
+                outside_lines.append('')
+            outside_lines.append(raw)
+        elif cur is not None and saw_blank and _PASS_NOTES_SECTION_END_RE.match(raw):
+            sections.append(cur)
+            cur = None
+            outside_lines.append('')
+            outside_lines.append(raw)
+        elif cur is not None:
+            cur.append(raw)
+        else:
+            outside_lines.append(raw)
+        saw_blank = False
+    if cur is not None:
+        sections.append(cur)
+
+    all_note_items = (
+        [item for sec in sections for item in _pass_notes_extract_section_items(sec)]
+        + _pass_notes_extract_single_items(outside_lines)
+    )
+    if all_note_items:
+        return [
+            '\n'.join(item) for item in all_note_items
+            if not any(_PASS_NOTES_ADDRESSED_RE.search(line) for line in item)
+        ]
+    fallback = []
     in_coverage = False
-    has_notes_section = False
-    section_lines = []
-    single_lines = []
-    fallback_lines = []
     for raw in lines:
-        stripped = raw.strip()
-        if not stripped or _PASS_NOTES_HR_RE.match(stripped):
+        s = raw.strip()
+        if not s or _PASS_NOTES_HR_RE.match(s):
             continue
-        if _PASS_NOTES_HEADING_RE.match(stripped) or _PASS_NOTES_HEADER_RE.match(stripped):
-            has_notes_section = True
-            in_notes = True
-            in_coverage = False
-            continue
-        if _PASS_NOTES_COVERAGE_RE.match(stripped):
-            in_notes = False
+        if _PASS_NOTES_COVERAGE_RE.match(s):
             in_coverage = True
             continue
-        if re.match(r'^#{1,6}\s+', stripped) or _PASS_NOTES_SECTION_END_RE.match(stripped):
-            in_notes = False
-            in_coverage = False
-            continue
-        if in_notes:
-            if not _PASS_NOTES_META_RE.match(stripped):
-                section_lines.append(stripped)
-            continue
         if in_coverage:
+            if _PASS_NOTES_ANY_HEADING_RE.match(s) or _PASS_NOTES_SECTION_END_RE.match(raw):
+                in_coverage = False
             continue
-        m_single = _PASS_NOTES_SINGLE_RE.match(stripped)
-        if m_single:
-            rest = (m_single.group(1) or '').strip()
-            if rest:
-                single_lines.append(rest)
-            continue
-        if not _PASS_NOTES_META_RE.match(stripped):
-            fallback_lines.append(stripped)
-    candidates = section_lines + single_lines if has_notes_section else (single_lines or fallback_lines)
-    return [line for line in candidates if not _PASS_NOTES_ADDRESSED_RE.search(line)]
+        if not _PASS_NOTES_META_RE.match(s) and not _PASS_NOTES_ADDRESSED_RE.search(s):
+            fallback.append(s)
+    return fallback
 
 
 def pr_has_unaddressed_pass_notes(pr_row):
@@ -17135,7 +17384,9 @@ def _candidate_fleet_paused(candidate, check_live_pauses=False, now=None):
         return False
 
 
-def _local_pick_rules_out_remote_verifier(local_picked, avoid=None, avoid_providers=(), check_live_pauses=False, now=None):
+def _local_pick_rules_out_remote_verifier(
+    local_picked, avoid=None, avoid_providers=(), check_live_pauses=False, now=None, same_family=False,
+):
     """True when the local pick's candidates prove no remote host can yield an eligible verifier (#3365)."""
     if not isinstance(local_picked, dict):
         return False
@@ -17153,10 +17404,13 @@ def _local_pick_rules_out_remote_verifier(local_picked, avoid=None, avoid_provid
         low_agent = agent.lower()
         if low_agent in ('grok', 'cursor') or low_agent in skipped:
             continue
-        if cand.get('excluded_family') or cand.get('excluded_provider') or cand.get('same_family_fallback'):
+        if cand.get('excluded_provider'):
             continue
-        if _same_agent_model(agent, model, avoid):
-            continue
+        if not same_family:
+            if cand.get('excluded_family') or cand.get('same_family_fallback'):
+                continue
+            if _same_agent_model(agent, model, avoid):
+                continue
         if _candidate_fleet_paused(cand, check_live_pauses=check_live_pauses, now=now):
             continue
         return False
@@ -17211,7 +17465,8 @@ def find_remote_agy_verifier(
             return cached[0], cached[1], cached[2], copy.deepcopy(cached[3]), cached[4]
     live_pause_check = (pick_fn is pick_role) if check_live_pauses is None else bool(check_live_pauses)
     if _local_pick_rules_out_remote_verifier(
-        local_picked, avoid=avoid, avoid_providers=avoid_providers, check_live_pauses=live_pause_check,
+        local_picked, avoid=avoid, avoid_providers=avoid_providers,
+        check_live_pauses=live_pause_check, same_family=same_family,
     ):
         if cache is not None:
             cache[cache_key] = None
@@ -25421,10 +25676,12 @@ def _issue_scan_pass(
             if command is None:
                 log_bits.append('issue_scan_skip')
                 note_issue_skip(state, now, repo, row['number'], 'no_checkout')
+                exempt_dotfiles_issue(state, now, repo, row['number'], persist_state)
                 continue
             if live_start_title(command, workers, terminal_titles=terminal_titles):
                 log_bits.append('issue_live=%d' % row['number'])
                 note_issue_skip(state, now, repo, row['number'], 'live_title')
+                exempt_dotfiles_issue(state, now, repo, row['number'], persist_state)
                 continue
             spec_path = command[command.index('--spec') + 1]
             missing = brief_lint_missing(spec_path)
@@ -25582,10 +25839,17 @@ def cancelled_checks_pass(config, state, now, fetch=None, runs_fetch=None, act=N
             if head in spent_heads:
                 if head not in reran_this_pass and head not in notified_heads:
                     notified_heads[head] = run_id
-                    notices.append(Urgent(
-                        '%s #%s run %s (head %s): Checks cancelled again after one rerun; inspect and rerun by hand.'
-                        % (repo, number, run_id, head[:12])))
-                    log_bits.append('cancelled_again=%s' % run_id)
+                    spent_run = str(spent_heads.get(head) or '')
+                    if spent_run == run_id:
+                        notices.append(Urgent(
+                            '%s #%s run %s (head %s): Checks cancelled again after one rerun; inspect and rerun by hand.'
+                            % (repo, number, run_id, head[:12])))
+                        log_bits.append('cancelled_again=%s' % run_id)
+                    else:
+                        notices.append(Urgent(
+                            '%s #%s run %s (head %s): Checks cancelled after head rerun was already used by run %s; inspect and rerun by hand.'
+                            % (repo, number, run_id, head[:12], spent_run or 'another run')))
+                        log_bits.append('cancelled_rerun_spent=%s' % run_id)
                 continue
             branch = (pr.get('headRefName') or '').strip()
             if branch:
