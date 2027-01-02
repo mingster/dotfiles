@@ -1132,6 +1132,64 @@ class TestUsageGateAllSubscriptionsPools(unittest.TestCase):
         self.assertEqual(res["probed"][0]["status"], "ok")
         self.assertTrue(res["restored"])
 
+    def test_remote_switch_lock_error_keeps_sticky_remote_state(self):
+        # Seed a healthy cached reading for miniu AND a sticky remote state record.
+        _write_json(
+            self.state / "hosts" / "miniu" / "antigravity-quota.json",
+            _agy_quota_doc(
+                self.now - 30, self.fut_iso, gemini_rem=80, claude_rem=50,
+                email="beta.owner@example.test", subject=self.AGY_2_SUB, host="miniu",
+            ),
+        )
+        rstate_path = self.state / "hosts" / "miniu" / "antigravity-remote-state.json"
+        _write_json(rstate_path, {
+            "status": "rollback_failed",
+            "recorded_at": self.now - 60,
+            "reason": "prior rollback failed",
+        })
+        not_a_dir = self.tmp / "remote-state-file"
+        not_a_dir.write_text("not a directory", encoding="utf-8")
+
+        fake_bin = self.tmp / "remote-ssh-bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        ssh_stub = fake_bin / "ssh"
+        ssh_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            f'USAGE_GATE_STATE="{not_a_dir}" USAGE_GATE_CONFIG="{self.config_path}" '
+            f'exec "{sys.executable}" "{UG_PATH}" check --provider antigravity --model gemini-4-neon-high --json\n',
+            encoding="utf-8",
+        )
+        os.chmod(ssh_stub, 0o755)
+
+        buf1 = io.StringIO()
+        with mock.patch.dict(os.environ, {"USAGE_GATE_SSH": str(ssh_stub)}), \
+                mock.patch.object(self.ug, "this_host", return_value="bluedevil"), \
+                mock.patch.object(self.ug, "live_workers", return_value=[]), \
+                contextlib.redirect_stdout(buf1):
+            rc1 = self.ug.main([
+                "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "miniu", "--json",
+            ])
+        self.assertEqual(rc1, 3)
+        res1 = json.loads(buf1.getvalue())
+        self.assertEqual(res1["verdict"], "blocked")
+        self.assertTrue(res1.get("switch_lock_error"))
+        self.assertIn("could not be opened", res1["reason"].lower())
+        self.assertNotIn("switch in progress", res1["reason"].lower())
+        self.assertTrue(rstate_path.is_file(), "sticky remote state must not be cleared on switch_lock_error")
+
+        # Next check (even with switching disabled so cached healthy quota would otherwise allow) must stay blocked.
+        buf2 = io.StringIO()
+        with mock.patch.dict(os.environ, {"USAGE_GATE_SSH": str(ssh_stub), "USAGE_GATE_NO_SWITCH": "1"}), \
+                mock.patch.object(self.ug, "this_host", return_value="bluedevil"), \
+                mock.patch.object(self.ug, "live_workers", return_value=[]), \
+                contextlib.redirect_stdout(buf2):
+            rc2 = self.ug.main([
+                "check", "--provider", "antigravity", "--model", "gemini-4-neon-high", "--host", "miniu", "--json",
+            ])
+        self.assertEqual(rc2, 3)
+        res2 = json.loads(buf2.getvalue())
+        self.assertEqual(res2["verdict"], "blocked")
+
     def test_replaced_reader_never_reads_live_host_telemetry(self):
         _write_json(self.local_tele, {
             "schema": 1,

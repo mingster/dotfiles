@@ -599,7 +599,7 @@ def _agy_switch_lock(exclusive=True):
         os.makedirs(os.path.dirname(os.path.abspath(lock_path)) or ".", exist_ok=True)
         handle = open(lock_path, "a", encoding="utf-8")
     except OSError as exc:
-        yield _AgySwitchLockState(False, error=exc.strerror or type(exc).__name__)
+        yield _AgySwitchLockState(False, error=f"could not be opened: {exc.strerror or type(exc).__name__}")
         return
     try:
         fcntl.flock(handle.fileno(), mode)
@@ -611,7 +611,7 @@ def _agy_switch_lock(exclusive=True):
         if isinstance(exc, BlockingIOError) or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
             yield _AgySwitchLockState(False, busy=True)
         else:
-            yield _AgySwitchLockState(False, error=exc.strerror or type(exc).__name__)
+            yield _AgySwitchLockState(False, error=f"could not be locked: {exc.strerror or type(exc).__name__}")
         return
     try:
         yield _AgySwitchLockState(True)
@@ -646,11 +646,11 @@ def _agy_switch_busy_result(pool=None):
 
 def _agy_switch_lock_error_result(error=None, pool=None):
     provider = "antigravity" + ("/" + pool if pool else "")
-    detail = f": {error}" if error else ""
+    reason = f"antigravity switch lock {error}" if error else "antigravity switch lock could not be opened"
     return {
         "provider": provider,
         "verdict": "blocked",
-        "reason": f"antigravity switch lock could not be opened{detail}",
+        "reason": reason,
         "source": _agy_switch_lock_path(),
         "reading_age_min": None,
         "switch_lock_error": True,
@@ -664,7 +664,7 @@ def _agy_switch_lock_blocked_result(lock, pool=None):
 def _agy_switch_lock_skip_reason(lock):
     if lock.busy:
         return "switch in progress"
-    return f"switch lock could not be opened ({lock.error})" if lock.error else "switch lock could not be opened"
+    return f"switch lock {lock.error}" if lock.error else "switch lock could not be opened"
 
 
 def _agy_pending_blocked_result(ps, pool=None):
@@ -5296,8 +5296,8 @@ def _remote_antigravity_switch(remote, ceiling, now, live_clock, model=None, rol
         _save_remote_agy_state(remote, rb_state)
         return {**remote_res, "provider": "antigravity", "host": remote, "verdict": "blocked",
                 "rollback_failed": True, "source": source}
-    if (remote_res.get("switch_in_progress") or remote_res.get("pending_switch")
-            or remote_res.get("blind")
+    if (remote_res.get("switch_in_progress") or remote_res.get("switch_lock_error")
+            or remote_res.get("pending_switch") or remote_res.get("blind")
             or remote_res.get("verdict") not in ("allowed", "blocked")):
         dirty_state = {
             "status": "in_flight",
@@ -6947,11 +6947,16 @@ def _cmd_probe_agy(a):
     if a.json:
         print(json.dumps(result))
     else:
+        probed = result.get("probed") or []
+        ok_n = sum(1 for item in probed if item.get("status") == "ok")
         if result.get("skipped"):
-            print(f"probe-agy ({result.get('host')}): skipped ({result['skipped']})")
+            if probed:
+                print(f"probe-agy ({result.get('host')}): probed {len(probed)} account(s), "
+                      f"{ok_n} refreshed, stopped ({result['skipped']}), restored={result.get('restored')}")
+            else:
+                print(f"probe-agy ({result.get('host')}): skipped ({result['skipped']})")
         else:
-            ok_n = sum(1 for item in result.get("probed") or [] if item.get("status") == "ok")
-            print(f"probe-agy ({result.get('host')}): probed {len(result.get('probed') or [])} account(s), "
+            print(f"probe-agy ({result.get('host')}): probed {len(probed)} account(s), "
                   f"{ok_n} refreshed, restored={result.get('restored')}")
     return 0 if result.get("restored", True) else 1
 
