@@ -52,9 +52,11 @@
 #   - an Allowed files entry that is a whole catch-all root (changelog.d/, web/src/actions/, web/src/lib/, script/) fails;
 #   - a guarded Allowed files path (script/, bin/, check-*, auth, oauth, security, parser, guard) needs a failure-path Acceptance item;
 #   - more than 8 non-test files gets a "brief-lint: warning:" line on stderr (exit code unchanged).
-# #2714, #3182, #3291, on the same build briefs: an Allowed files entry that is a UI file (.tsx, a screen, component or view
+# #2714, #3182, #3291, #3682, on the same build briefs: an Allowed files entry that is a UI file (.tsx, a screen, component or view
 # .swift or .kt, a web/src/app or components folder; tests and api/ do not count) needs "UX reviewed: Yes (...)",
-# "UX reviewed: exempt (<reason>)" or "UI-MOCKUP: PASS". A wording file (locales/, translation.json, marketing.json,
+# "UX reviewed: exempt (<reason>)" or "UI-MOCKUP: PASS"; when the brief also references a docs/intent/ path (in Refs,
+# Context, Evidence, Allowed files, or other non-Out-of-scope lines), it strictly requires "UI-MOCKUP: PASS" (refusing
+# "UX reviewed: exempt" bypass). A wording file (locales/, translation.json, marketing.json,
 # .xcstrings, strings*.xml) needs "Sales reviewed: Yes (...bot:sales-agent...)", "Sales reviewed: Yes (...sales-marketing...)"
 # (refusing pending, tbd, or negated lines) or "Sales reviewed: exempt (<reason>)".
 # --issue-body checks it only when --labels has ready-for-agent and role:dev, role:growth or role:ux.
@@ -486,6 +488,7 @@ function scope_line(line,    rest) {
   }
   # Read in any section: a plain "Allowed files:" line does not end Out of scope, where has_tests is not set.
   if (line ~ /^(- )?(\*\*)?Tests:/ && tolower(line) ~ /[^[:space:],`]*(test|spec)[^[:space:],`]*\.[a-z0-9]+/) sweep_guard = 1
+  if (ui_mockup_pass_line(line)) has_ui_mockup_pass = 1
   if (ux_review_line(line)) has_ux_review = 1
   if (sales_only_line(line)) has_sales_review = 1
   if (parity_line(line)) has_parity = 1
@@ -515,17 +518,34 @@ function wording_path(t) {
   return (t ~ /(^|\/)locales(\/|$)/ || t ~ /(^|[\/}])(translation|marketing)\.json$/ || t ~ /\.xcstrings$/ || t ~ /(^|\/)strings[^\/]*\.xml$/)
 }
 
-# #2714, #2794, #3182 (R15) UX review line (UI-MOCKUP: PASS or UX reviewed: with a real answer).
-function ux_review_line(line,    v) {
+# #2714, #2794, #3182 (R15), #3682 UI-MOCKUP: PASS vs UX review line.
+function ui_mockup_pass_line(line) {
   gsub(/[*`]/, "", line)
   sub(/^[[:space:]]*(-[[:space:]]+)?/, "", line)
-  if (line ~ /^UI-MOCKUP:[[:space:]]*PASS([[:space:].,;(]|$)/) return 1
+  return (line ~ /^UI-MOCKUP:[[:space:]]*PASS([[:space:].,;(]|$)/)
+}
+
+function ux_review_line(line,    v) {
+  if (ui_mockup_pass_line(line)) return 1
+  gsub(/[*`]/, "", line)
+  sub(/^[[:space:]]*(-[[:space:]]+)?/, "", line)
   if (line !~ /^UX reviewed:/) return 0
   v = tolower(line)
   sub(/^ux reviewed:/, "", v)
   gsub(/[^a-z0-9]+/, " ", v)
   gsub(/^ | $/, "", v)
   return (v != "" && v != "exempt" && v !~ /^(no|not|none|n a|tbd|todo|pending)( |$)/)
+}
+
+# #3682 Detect docs/intent/ references outside Out of scope / Non-goals / Leave alone (and outside fences).
+function harvest_intent_ref(line) {
+  if (line !~ /(^|[^A-Za-z0-9_-])docs\/intent\//) return
+  if (line ~ /^## (Out of scope|Non-goals)([[:space:]]|$)/) return
+  if (line ~ /^\*\*(Out of scope|Non-goals|Allowed files \/ scope boundaries):\*\*/ ||
+      line ~ /^[[:space:]]*-[[:space:]]+\*\*(Out of scope|Non-goals|Allowed files \/ scope boundaries):\*\*/ ||
+      line ~ /^Leave alone:/) return
+  if (oos_strict && line !~ /^(\*\*)?(Refs|Closes|Fixes|Resolves|Evidence|Context|Spec):?(\*\*)?[[:space:]]/) return
+  intent_ref = 1
 }
 
 # #2714, #3182 (R15), #3291, #3639 Sales review line (valid for wording/locale files, never bypasses App UI review).
@@ -930,7 +950,10 @@ function harvest_searches(line,    rest, chunk, bare) {
   sub(/\r$/, "")
   total_lines++
   if ($0 ~ /^[[:space:]]*```/) in_fence = !in_fence
-  else if (!in_fence) scope_line($0)
+  else if (!in_fence) {
+    scope_line($0)
+    harvest_intent_ref($0)
+  }
   harvest_searches($0)
   harvest_installers($0)
   harvest_adhoc_scratch($0)
@@ -1034,6 +1057,7 @@ function harvest_searches(line,    rest, chunk, bare) {
   if ($0 ~ /^\*\*Acceptance( criteria)?:\*\*/) sec = "Acceptance"
   else if ($0 ~ /^\*\*(Out of scope|Non-goals|Allowed files \/ scope boundaries):\*\*/) sec = "Out of scope"
   else sec = ""
+  if (!in_fence) oos_strict = ($0 ~ /^\*\*(Out of scope|Non-goals):\*\*/) ? 1 : 0
   rest = $0
   sub(/^\*\*[^*]+:\*\*/, "", rest)
   if (sec == "Out of scope" && rest ~ /[^[:space:]]/) has_out_of_scope = 1
@@ -1050,6 +1074,7 @@ function harvest_searches(line,    rest, chunk, bare) {
   next
 }
 /^## / {
+  if (!in_fence) oos_strict = ($0 ~ /^## (Out of scope|Non-goals)([[:space:]]|$)/) ? 1 : 0
   if ($0 ~ /^## Acceptance( criteria)?([[:space:]]|$)/) sec = "Acceptance"
   else if ($0 ~ /^## (Out of scope|Non-goals|Scope)([[:space:]]|$)/) sec = "Out of scope"
   else if ($0 ~ /^## Verify([[:space:]]|$)/) sec = "Verify"
@@ -1109,6 +1134,7 @@ END {
   if (kind == "build" && !exempt && !grill_filled) { print "brief-lint: missing Grill approved"; rc = 1 }
   if (kind == "build" && !exempt && !canned_brief) {
     note_paths(allow_value)
+    if (allow_value ~ /(^|[^A-Za-z0-9_-])docs\/intent\//) intent_ref = 1
     for (i = 1; i <= n_allow_lines; i++) check_vague_test_line(allow_lines[i])
     if (broad_root != "") { print "brief-lint: missing narrow Allowed files (" broad_root " is a whole directory; name files or a subfolder, such as changelog.d/<issue>-<slug>.md)"; rc = 1 }
     for (i = 1; i <= n_vague_tests; i++) { print "brief-lint: Allowed files contains vague test placeholder (\"" vague_test_order[i] "\"); list exact literal test file paths"; rc = 1 }
@@ -1136,11 +1162,16 @@ END {
   if (role_word == "secops-finops" && kind != "verify" && !has_threat_model) {
     print "brief-lint: secops-finops brief requires a Threat model: line"; rc = 1
   }
-  # R15(3), #3291: App UI files require UI-MOCKUP: PASS or UX reviewed: (Sales reviewed: cannot bypass UI review);
+  # R15(3), #3291, #3682: App UI files require UI-MOCKUP: PASS or UX reviewed: (Sales reviewed: cannot bypass UI review);
+  # intent App UI build briefs (referencing docs/intent/) require UI-MOCKUP: PASS (refusing UX reviewed: exempt bypass);
   # wording/locale files require Sales reviewed: Yes (...bot:sales-agent...|...sales-marketing...) or Sales reviewed: exempt (<reason>).
   sales_scope = (need_refs == 1 || (("ready-for-agent" in has_label) && (("role:dev" in has_label) || ("role:growth" in has_label) || ("role:ux" in has_label))))
-  if (app_ui_work && sales_scope && !has_ux_review) {
-    print "brief-lint: App UI brief requires UI-MOCKUP: PASS or UX reviewed: exempt (<reason>) (Sales reviewed: does not satisfy UI review)"; rc = 1
+  if (app_ui_work && sales_scope) {
+    if (intent_ref && !has_ui_mockup_pass) {
+      print "brief-lint: intent App UI brief requires UI-MOCKUP: PASS (UX reviewed: exempt cannot bypass a new intent mockup)"; rc = 1
+    } else if (!intent_ref && !has_ux_review) {
+      print "brief-lint: App UI brief requires UI-MOCKUP: PASS or UX reviewed: exempt (<reason>) (Sales reviewed: does not satisfy UI review)"; rc = 1
+    }
   }
   if (wording_work && sales_scope && !has_sales_review) {
     print "brief-lint: wording/locale brief must be reviewed by bot:sales-agent by default (add Sales reviewed: Yes (bot:sales-agent <date>) or Sales reviewed: exempt (<reason>))"; rc = 1

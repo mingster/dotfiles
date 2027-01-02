@@ -1,0 +1,1 @@
+- Make a clickable `ux-uat` HTML mockup (`UI-MOCKUP: PASS`) mandatory for every new UI-touching intent in `templates/agent-team/docs/agents/team.md` and `templates/agent-team/.claude/agents/architect-pm.md`, and enforce it in `script/brief-lint.sh` by refusing `UX reviewed: exempt` on `Type: build` App UI briefs referencing `docs/intent/` (#3682).
