@@ -166,9 +166,10 @@ if found:
         'check-issue-overlap: overlap found. Bundle the overlapping work into one issue, or wait for the other to merge.',
         file=sys.stderr,
     )
-    sys.exit(1)
+    sys.exit(3)
 PY
-if [ "$rc" -eq 1 ]; then
+# Uncaught Python errors exit 1, so only exit 3 means a real overlap.
+if [ "$rc" -eq 3 ]; then
   exit 1
 elif [ "$rc" -ne 0 ]; then
   echo "check-issue-overlap: check could not run (exit $rc)" >&2

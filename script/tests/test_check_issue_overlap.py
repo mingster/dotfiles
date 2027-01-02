@@ -370,5 +370,49 @@ class CrossCallerOverlapParityTests(unittest.TestCase):
             self.assertNotIn('overlap found', r.stderr)
 
 
+class UncaughtPythonErrorTests(unittest.TestCase):
+    """#3638: an uncaught error in the Python step exits 2 (could not run), never 1 (overlap)."""
+
+    def test_uncaught_error_in_inflight_exits_2_with_could_not_run(self):
+        r = run_overlap(
+            allowed_body('script/alpha.sh'),
+            inflight=[{'number': 'not-a-number', 'body': allowed_body('script/alpha.sh')}],
+        )
+        self.assertEqual(r.returncode, 2, msg=r.stderr)
+        self.assertIn('check could not run', r.stderr)
+        self.assertNotIn('overlap found', r.stderr)
+
+    def test_uncaught_error_in_prs_exits_2_with_could_not_run(self):
+        r = run_overlap(
+            allowed_body('script/alpha.sh'),
+            prs=[{'number': 'not-a-number', 'body': 'Closes #1', 'files': [{'path': 'script/alpha.sh'}]}],
+        )
+        self.assertEqual(r.returncode, 2, msg=r.stderr)
+        self.assertIn('check could not run', r.stderr)
+        self.assertNotIn('overlap found', r.stderr)
+
+    def test_uncaught_error_after_partial_overlap_exits_2_not_1(self):
+        r = run_overlap(
+            allowed_body('script/alpha.sh'),
+            inflight=[
+                {'number': 101, 'body': allowed_body('script/alpha.sh')},
+                {'number': 'not-a-number', 'body': allowed_body('script/beta.sh')},
+            ],
+        )
+        self.assertEqual(r.returncode, 2, msg=r.stderr)
+        self.assertIn('check could not run', r.stderr)
+        self.assertNotIn('overlap found', r.stderr)
+
+    def test_real_overlap_still_exits_1_with_overlap_lines(self):
+        r = run_overlap(
+            allowed_body('script/alpha.sh'),
+            inflight=[{'number': 101, 'body': allowed_body('script/alpha.sh')}],
+        )
+        self.assertEqual(r.returncode, 1, msg=r.stderr)
+        self.assertIn('overlap: script/alpha.sh', r.stderr)
+        self.assertIn('overlap found', r.stderr)
+        self.assertNotIn('check could not run', r.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()
