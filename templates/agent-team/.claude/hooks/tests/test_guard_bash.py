@@ -1319,5 +1319,178 @@ class ElonApprovePromoteGuard(GuardTest):
                 self.assertDenied(bad, "owner's")
 
 
+class CommentLineSplitting(GuardTest):
+    """#3621: unquoted # comments end at newline without swallowing the next line or hiding commands."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("guard_bash_segments_test", HOOK)
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+
+    def test_segments_treats_unquoted_hash_comment_to_eol_as_comment(self):
+        cases = (
+            ("ls # don't\necho SECOND", ["ls # don't", "echo SECOND"]),
+            ('ls # say "hi\necho SECOND', ['ls # say "hi', "echo SECOND"]),
+            ("ls # don't\\\necho SECOND", ["ls # don't\\", "echo SECOND"]),
+            ("ls # comment \\\necho SECOND", ["ls # comment \\", "echo SECOND"]),
+            ("# don't\necho SECOND", ["# don't", "echo SECOND"]),
+            ("echo ok; # don't\necho SECOND", ["echo ok", "# don't", "echo SECOND"]),
+        )
+        for cmd, expected in cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.mod.segments(cmd), expected)
+
+    def test_hash_inside_quotes_or_words_stays_ordinary_text(self):
+        cases = (
+            ("echo 'a # b'\necho c", ["echo 'a # b'", "echo c"]),
+            ("echo 'a # b'; echo c", ["echo 'a # b'", "echo c"]),
+            ('echo "a # b"; echo c', ['echo "a # b"', "echo c"]),
+            ("echo foo#bar; echo c", ["echo foo#bar", "echo c"]),
+            ("echo $#; echo c", ["echo $#", "echo c"]),
+            (r"echo \# not a comment; echo c", [r"echo \# not a comment", "echo c"]),
+            (r"echo $'a\'b # '; echo c", [r"echo $'a\'b # '", "echo c"]),
+        )
+        for cmd, expected in cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.mod.segments(cmd), expected)
+
+    def test_comment_and_nested_shell_forms_cannot_hide_commands(self):
+        cases = (
+            ("ls # it's\nbin/owner-approve.sh host", "owner's"),
+            ("ls # comment \\\nbin/owner-approve.sh host", "owner's"),
+            ("ls # it's\npkill -f node", "pkill"),
+            ('echo "$(echo "fix #12")"; pkill -f node', "pkill"),
+            ('gh pr comment 5 --body "$(printf "fix #12")"; bin/owner-approve.sh host', "owner's"),
+            ("echo ${x:- #}; pkill -f node", "pkill"),
+            ('echo "${x:-"}"}"; pkill -f node', "pkill"),
+            ('echo "${x:-it\'s}"; pkill -f node', "pkill"),
+            (r"echo $'a\'b # '; pkill -f node", "pkill"),
+            ("git commit -m \"$(cat <<'EOF'\nfix: don't break\nEOF\n)\"; pkill -f node", "pkill"),
+            ("git commit -m \"$(cat <<'EOF'\nfix: don't break\nEOF\n)\"; bin/owner-approve.sh host", "owner's"),
+            ("git commit -m \"$(cat <<'EOF'\nfix: handle case insensitive names\nEOF\n)\"; pkill -f node", "pkill"),
+            ("git commit -m \"$(cat <<'EOF'\nfix(guard): handle \" odd quote\nEOF\n)\"; pkill -f node", "pkill"),
+            ("git commit -m \"$(cat <<-'EOF'\n\tfix: don't break\n\tEOF\n)\"; pkill -f node", "pkill"),
+            ('echo "$(grep -c case notes.txt)"; pkill -f node', "pkill"),
+            ('echo "$(case x in a) echo "fix #12";; esac)"; pkill -f node', "pkill"),
+            ('echo "$( (echo "fix #12") )"; pkill -f node', "pkill"),
+            ('echo "$(( (1 + 2) ))"; pkill -f node', "pkill"),
+            ('echo `echo "fix #12"`; pkill -f node', "pkill"),
+            ('echo "`echo \\"fix #12\\"`"; pkill -f node', "pkill"),
+            ("echo `echo hi # don't`; pkill -f node", "pkill"),
+            ('echo "$(echo a # ) )"\n)"; pkill -f node', "pkill"),
+            ('echo "$(echo "fix #12")" # it\'s fine\nbin/owner-approve.sh host', "owner's"),
+            ('echo "$(case x in "esac") echo hi;; esac)"; pkill -f node', "pkill"),
+            ('echo "$(for x in a case b; do echo $x; done)"; pkill -f node', "pkill"),
+        )
+        for cmd, needle in cases:
+            with self.subTest(cmd=cmd):
+                self.assertDenied(cmd, needle)
+
+    def test_strip_comment_and_join_continuations_respect_nested_quotes_and_comments(self):
+        self.assertEqual(self.mod.strip_comment('echo "$(echo "fix #12")"'), 'echo "$(echo "fix #12")"')
+        self.assertEqual(self.mod.strip_comment('echo "$(echo "fix #12")" # tail'), 'echo "$(echo "fix #12")" ')
+        self.assertEqual(self.mod.strip_comment("echo ${x:- #}"), "echo ${x:- #}")
+        self.assertEqual(self.mod.join_continuations("ls # comment \\\necho b"), "ls # comment \\\necho b")
+        self.assertEqual(self.mod.join_continuations("echo a \\\nb"), "echo a b")
+
+    def test_benign_comments_and_heredoc_substitutions_allowed(self):
+        for cmd in (
+            "ls # it's fine\necho ok",
+            "echo 'a # b' && echo foo#bar && echo $#",
+            "gh pr comment 5 --body \"$(cat <<'EOF'\nfix(guard): don't break\nEOF\n)\"",
+            'echo "$(echo "fix #12")" && echo ok',
+            "echo ${x:- #} && echo ok",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertAllowed(cmd)
+
+
+class DumpKeychainAndGhPrMerge(GuardTest):
+    """#3649 (consolidated into #3621): refuse security dump-keychain -d and gh pr -R/--repo merge."""
+
+    def setUp(self):
+        super().setUp()
+        self.approval_dir = os.path.join(self.home, ".config", "sample")
+        os.makedirs(self.approval_dir)
+        self.approval = os.path.join(self.approval_dir, "approval.json")
+        self.cfg_path = os.path.join(self.home, "guard-config.json")
+        with open(self.cfg_path, "w") as f:
+            json.dump({"approval_namespace": "sample"}, f)
+        self.extra_env = {"GUARD_CONFIG": self.cfg_path}
+
+    def test_dump_keychain_decrypt_flag_denied(self):
+        for cmd in (
+            "security dump-keychain -d",
+            "security dump-keychain -ad",
+            "security dump-keychain -da",
+            "security dump-keychain -r -d",
+            "security dump-keychain login.keychain-db -d",
+            "security -v dump-keychain -d",
+            "security -l /tmp/sec.log dump-keychain -ad",
+            "/usr/bin/security dump-keychain -d",
+            "bash -c 'security dump-keychain -d'",
+        ):
+            with self.subTest(cmd=cmd):
+                reason = self.assertDenied(cmd, "security dump-keychain")
+                self.assertIn("without `-d`", reason)
+
+    def test_safe_security_commands_still_allowed(self):
+        for cmd in (
+            "security dump-keychain",
+            "security dump-keychain -a",
+            "security dump-keychain -r",
+            "security dump-keychain login.keychain-db",
+            "security find-generic-password -s x",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertAllowed(cmd)
+        self.assertDenied("security find-generic-password -w -s x", "-w")
+
+    def test_gh_pr_merge_with_repo_flag_refused(self):
+        for cmd in (
+            "gh pr -R owner/repo merge 12",
+            "gh pr -Rowner/repo merge 12",
+            "gh pr -R=owner/repo merge 12",
+            "gh pr --repo owner/repo merge 12 --squash",
+            "gh pr --repo=owner/repo merge 12 --squash",
+            "gh -R owner/repo pr merge 12",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertDenied(cmd, "ship.sh")
+
+    def test_gh_pr_merge_admin_with_repo_flag_requires_merge_approval(self):
+        admin_cmds = (
+            "gh pr -R owner/repo merge 12 --admin",
+            "gh pr --repo owner/repo merge 12 --admin",
+            "gh pr --repo=owner/repo merge 12 --admin",
+            "gh -R owner/repo pr merge 12 --admin=true",
+        )
+        for cmd in admin_cmds:
+            with self.subTest(phase="no-approval", cmd=cmd):
+                self.assertDenied(cmd, "owner-approve.sh merge")
+
+        now = int(time.time())
+        with open(self.approval, "w") as f:
+            json.dump({"scope": "merge", "target": None, "created_at": now, "expires_at": now + 3600}, f)
+        for cmd in admin_cmds:
+            with self.subTest(phase="approved", cmd=cmd):
+                self.assertAllowed(cmd)
+        self.assertDenied("gh pr -R owner/repo merge 12", "ship.sh")
+        self.assertDenied("gh pr -R owner/repo merge 12 --admin=false", "ship.sh")
+
+    def test_gh_pr_non_merge_commands_still_allowed(self):
+        for cmd in (
+            "gh pr -R owner/repo view 12",
+            "gh pr --repo owner/repo view 12",
+            "gh pr --repo=owner/repo view 12",
+            "gh pr list --search merge",
+            'gh pr list -R owner/repo --search "pr merge"',
+            "gh pr -R owner/repo list --search merge",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertAllowed(cmd)
+
+
 if __name__ == "__main__":
     unittest.main()
