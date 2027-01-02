@@ -451,6 +451,35 @@ class CancelledChecksRerun(unittest.TestCase):
         self.assertEqual(len(notices), 1)
         self.assertIn('%s #91' % REPO, notices[0])
 
+    def test_cancelled_checks_after_other_workflow_rerun_does_not_claim_checks_was_rerun(self):
+        state = {}
+        fw.workflow_notices(
+            self.CONFIG, state, NOW,
+            fetch=lambda _r: [run_row(601, name='Review', head=HEAD)],
+            act=self.act,
+        )
+        self.commands = []
+        pr = self.pr(number=91, checks=[self.check(602, conclusion='CANCELLED')])
+        notices, log_bits = self.run_cancelled(state, [pr])
+        self.assertEqual(self.commands, [])
+        self.assertEqual(len(notices), 1)
+        self.assertIn('%s #91' % REPO, notices[0])
+        self.assertNotIn('Checks cancelled again after one rerun', notices[0])
+        self.assertIn('601', notices[0])
+        self.assertNotIn('cancelled_again=602', log_bits)
+
+    def test_cancelled_checks_after_its_own_rerun_still_sends_rerun_again_notice(self):
+        state = {}
+        pr = self.pr(number=94, checks=[self.check(303, conclusion='CANCELLED')])
+        notices1, _ = self.run_cancelled(state, [pr])
+        self.assertEqual(notices1, [])
+        self.commands = []
+        notices2, log_bits = self.run_cancelled(state, [pr])
+        self.assertEqual(self.commands, [])
+        self.assertEqual(len(notices2), 1)
+        self.assertIn('Checks cancelled again after one rerun; inspect and rerun by hand.', notices2[0])
+        self.assertIn('cancelled_again=303', log_bits)
+
     def test_newest_checks_run_decides_when_multiple_runs_exist_at_head(self):
         state = {}
         pr_newest_failed = self.pr(number=92, checks=[

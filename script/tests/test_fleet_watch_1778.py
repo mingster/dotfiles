@@ -149,6 +149,23 @@ class DotfilesFirstDoesNotBlock(Base):
         self.assertNotIn('2', state['dotfiles_deferred'])
         self.assertNotIn('2', state['issue_scan_deferred'][DOTS])
 
+    def test_no_checkout_exempts_dotfiles_issue_and_not_other_repo(self):
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        with patch.object(fw, 'build_issue_start_command', return_value=None):
+            _notices, log, starts = self.scan(config(), state, {DOTS: [ready(2)], APP: [ready(1)]})
+        self.assertEqual(starts, [])
+        self.assertIn('issue_scan_skip', log)
+        self.assertEqual(state.get('dotfiles_deferred'), {'2': NOW})
+
+    def test_live_title_exempts_dotfiles_issue_and_not_other_repo(self):
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        with patch.object(fw, 'live_start_title', return_value=True):
+            _notices, log, starts = self.scan(config(), state, {DOTS: [ready(2)], APP: [ready(1)]})
+        self.assertEqual(starts, [])
+        self.assertIn('issue_live=2', log)
+        self.assertIn('issue_live=1', log)
+        self.assertEqual(state.get('dotfiles_deferred'), {'2': NOW})
+
 
 class DeferralEscalation(Base):
     def passes(self, state, count, reason_maps=lambda repo: repo != DOTS, start=NOW):
