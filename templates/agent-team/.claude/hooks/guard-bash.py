@@ -520,13 +520,22 @@ def load_guard_config(start_dir):
 
 
 KEYWORD_BREAK = re.compile(r"(?:do|then|else|elif|!|time(?:[ \t]+-p)?)(?=[\s;&|(){]|\Z)")
+COMMENT_BEFORE = " \t\n;&|()<>"
 
 
 def join_continuations(command):
-    """Drop a backslash newline outside single quotes, as bash does before it parses."""
+    """Drop a backslash newline outside single quotes and comments, as bash does before it parses."""
     out, quote, i = [], None, 0
     while i < len(command):
         c = command[i]
+        if not quote and c == "#" and (not out or (len(out[-1]) == 1 and out[-1] in COMMENT_BEFORE)):
+            end = command.find("\n", i)
+            if end == -1:
+                out.append(command[i:])
+                break
+            out.append(command[i:end])
+            i = end
+            continue
         if c == "\\" and i + 1 < len(command) and quote != "'":
             if command[i + 1] != "\n":
                 out.append(c + command[i + 1])
@@ -566,6 +575,16 @@ def segments(command):
                 i += 1
             elif c == quote:
                 quote = None
+        elif c == "#" and (
+            (len(buf[-1]) == 1 and buf[-1] in COMMENT_BEFORE) if buf else (i == 0 or command[i - 1] in COMMENT_BEFORE)
+        ):
+            end = command.find("\n", i)
+            if end == -1:
+                buf.append(command[i:])
+                break
+            buf.append(command[i:end])
+            i = end
+            continue
         elif c in "'\"":
             quote = c
             buf.append(c)
@@ -590,7 +609,7 @@ def segments(command):
 
 
 def strip_comment(segment):
-    quote, i = None, 0
+    quote, escaped, i = None, False, 0
     while i < len(segment):
         c = segment[i]
         if quote:
@@ -598,12 +617,16 @@ def strip_comment(segment):
                 i += 1
             elif c == quote:
                 quote = None
+            escaped = False
         elif c in "'\"":
-            quote = c
+            quote, escaped = c, False
         elif c == "\\":
             i += 1
-        elif c == "#" and (i == 0 or segment[i - 1] in " \t\n;&|()<>"):
+            escaped = True
+        elif c == "#" and not escaped and (i == 0 or segment[i - 1] in COMMENT_BEFORE):
             return segment[:i]
+        else:
+            escaped = False
         i += 1
     return segment
 
