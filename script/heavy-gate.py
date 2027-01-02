@@ -1334,18 +1334,27 @@ ENV_VALUE_OPTIONS = {'-u', '--unset', '-C', '--chdir', '-P'}
 ENV_SPLIT_OPTIONS = {'-S', '--split-string'}
 
 
+def _expand_env_split(words, split_idx):
+    """Expand `env -S <text> [args...]` at split_idx into `['env', *split_words, *args]`, else None on bad quoting."""
+    try:
+        return ['env', *shlex.split(words[split_idx + 1]), *words[split_idx + 2:]]
+    except ValueError:
+        return None
+
+
 def shell_script(command):
     """The script of a `sh -c <script>` command (after optional wrappers and KEY=VAL words), else None."""
-    idx = _shell_script_index(command)
-    if idx is not None:
-        return command[idx]
-    split_idx = _env_split_option_index(command)
-    if split_idx is not None:
-        try:
-            return shell_script(['env', *shlex.split(command[split_idx + 1]), *command[split_idx + 2:]])
-        except ValueError:
+    words = command
+    while True:
+        idx = _shell_script_index(words)
+        if idx is not None:
+            return words[idx]
+        split_idx = _env_split_option_index(words)
+        if split_idx is None:
             return None
-    return None
+        words = _expand_env_split(words, split_idx)
+        if words is None:
+            return None
 
 
 def full_suite(command):
@@ -1543,9 +1552,11 @@ def skip_options(words):
 
 
 ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=.*')
+TIMEOUT_VALUE_OPTIONS = {'-s', '--signal', '-k', '--kill-after'}
+TIMEOUT_WRAPPERS = {'timeout', 'gtimeout'}
 # Wrappers that run the next word as the command: their options, and the options among them that take a value.
 WRAPPERS = {'env': ENV_VALUE_OPTIONS, 'command': set(), 'exec': set(), 'nohup': set(), 'time': set(),
-            'nice': {'-n', '--adjustment'}, 'timeout': {'-s', '--signal', '-k', '--kill-after'}}
+            'nice': {'-n', '--adjustment'}, 'timeout': TIMEOUT_VALUE_OPTIONS, 'gtimeout': TIMEOUT_VALUE_OPTIONS}
 
 
 # Shell reserved words that may come before the command of a simple command.
@@ -1578,8 +1589,8 @@ def _unwrap_command(words, *, allow_reserved=True):
             if name == 'env' and option in ENV_SPLIT_OPTIONS:
                 return None, (i if i + 1 < len(words) else None)
             i += 2 if option in WRAPPERS[name] else 1
-        if name == 'timeout' and i < len(words):
-            i += 1  # skip timeout's positional duration argument
+        if name in TIMEOUT_WRAPPERS and i < len(words):
+            i += 1  # skip timeout/gtimeout's positional duration argument
     return None, None
 
 
@@ -1589,7 +1600,12 @@ def command_word(words):
 
 
 def bun_full_suite(words):
-    i = command_word(words)
+    i, split_idx = _unwrap_command(words)
+    while split_idx is not None:
+        words = _expand_env_split(words, split_idx)
+        if words is None:
+            return False
+        i, split_idx = _unwrap_command(words)
     if i is None or '=' in words[i] or os.path.basename(words[i]) != 'bun':
         return False
     rest = skip_options(words[i + 1:])

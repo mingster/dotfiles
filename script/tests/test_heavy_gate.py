@@ -132,8 +132,8 @@ class WrappedShellAndXcrunTests(unittest.TestCase):
         shim.chmod(0o755)
         return seen
 
-    def install_timeout_shim(self):
-        shim = self.bindir / 'timeout'
+    def install_timeout_shim(self, name='timeout'):
+        shim = self.bindir / name
         shim.write_text(
             f'#!{sys.executable}\n'
             'import os, sys\n'
@@ -252,6 +252,47 @@ class WrappedShellAndXcrunTests(unittest.TestCase):
         res = self.run_gate(['timeout', '600', 'bash', '-c', 'bun run build'])
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(seen.read_text()), ['run', 'build'])
+
+    def test_env_split_and_gtimeout_full_suite_lock_and_broken_quote(self):
+        """#3633: env -S and gtimeout acquire the full-suite lock; negative paths skip it and broken quotes do not crash."""
+        self.install_timeout_shim('gtimeout')
+        seen = self.root / 'bun-suite-lock.json'
+        shim = self.bindir / 'bun'
+        shim.write_text(
+            f'#!{sys.executable}\n'
+            'import json, os, pathlib, sys\n'
+            f'pathlib.Path({str(seen)!r}).write_text(json.dumps({{"argv": sys.argv[1:], '
+            '"locked": bool(os.environ.get("HEAVY_GATE_FULL_SUITE_FD"))}))\n'
+        )
+        shim.chmod(0o755)
+
+        for argv, expected_argv, expected_locked in (
+            (['env', '-S', 'bun', 'run', 'test'], ['run', 'test', '--parallel=3'], True),
+            (['env', '-S', 'bun run test'], ['run', 'test', '--parallel=3'], True),
+            (['gtimeout', '600', 'bun', 'run', 'test'], ['run', 'test', '--parallel=3'], True),
+            (['gtimeout', '-k', '5', '600', 'bun', 'run', 'test'], ['run', 'test', '--parallel=3'], True),
+            (['gtimeout', '600', 'bun', 'test', 'src/a.test.ts'], ['test', '--parallel=3', 'src/a.test.ts'], False),
+        ):
+            seen.unlink(missing_ok=True)
+            res = self.run_gate(argv)
+            with self.subTest(argv=argv):
+                self.assertEqual(res.returncode, 0, res.stderr)
+                recorded = json.loads(seen.read_text())
+                self.assertEqual(recorded['argv'], expected_argv)
+                self.assertEqual(recorded['locked'], expected_locked)
+
+        # Negative path: env -S 'echo bun test' takes no full-suite lock and runs unchanged.
+        lock_file = self.root / '.cache/heavy-gate/full-suite.lock'
+        lock_file.unlink(missing_ok=True)
+        res = self.run_gate(['env', '-S', 'echo bun test'])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), 'bun test')
+        self.assertFalse(lock_file.exists())
+
+        # Negative path: broken quote in env -S does not crash heavy-gate.py.
+        broken = self.run_gate(['env', '-S', 'bun "run test'])
+        self.assertNotIn('Traceback', broken.stderr)
+        self.assertFalse(lock_file.exists())
 
 
 if __name__ == '__main__':

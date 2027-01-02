@@ -1,0 +1,1 @@
+heavy-gate: `full_suite` now recognizes `bun run test` and `bun test` behind `env -S` (quoted or unquoted) and `gtimeout` (with the same options as `timeout`, such as `-k 5 600`), while leaving negative paths and broken `env -S` quotes safe (#3633).
