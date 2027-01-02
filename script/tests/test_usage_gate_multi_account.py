@@ -1326,6 +1326,9 @@ class SavedAntigravityBlockLookupTest(unittest.TestCase):
 
                 acct_a = next(a for a in accts["accounts"] if a["id"] == "acct-a")
                 acct_b = next(a for a in accts["accounts"] if a["id"] == "acct-b")
+                self.assertEqual(acct_a["account_key"], "a@x.test")
+                self.assertIsNone(acct_a["subject"])
+                self.assertEqual(acct_a["aliases"], {"a@x.test", "sub-a"})
                 self.assertEqual(acct_a["pools"]["gemini-pro"]["source"], "banner")
                 self.assertEqual(acct_a["pools"]["gemini-pro"]["pct"], 100.0)
                 self.assertEqual(acct_a["pools"]["gemini-pro"]["resets_at"], FUT)
@@ -1445,6 +1448,117 @@ class SavedAntigravityBlockLookupTest(unittest.TestCase):
         acct_a_col = next(a for a in accts_col["accounts"] if a["id"] == "acct-a")
         self.assertEqual(acct_a_col["account_key"], "a@x.test")
         self.assertNotIn("gemini-pro", acct_a_col["pools"])
+
+    def test_switch_from_email_only_account_preserves_stable_key_cooldown_and_saved_reading(self):
+        accounts = [
+            {"id": "acct-a", "email": "a@x.test", "subject": None},
+            {"id": "acct-b", "email": "b@x.test", "subject": "sub-b"},
+        ]
+        last_good_path = os.path.join(self.state, "antigravity-accounts.last-good.json")
+        with open(last_good_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "a@x.test": {
+                    "gemini-pro": {"pct": 15.0, "resets_at": FUT, "observed_at": NOW - 600},
+                },
+            }, f)
+
+        def rl_ok(pct, ts):
+            return {
+                "status": "ok",
+                "updatedAt": int(ts * 1000),
+                "buckets": [{
+                    "group": "Gemini Pro",
+                    "windowName": "weekly",
+                    "usedPercent": pct,
+                    "resetsAt": int(FUT * 1000),
+                }],
+            }
+
+        state_ref = {"active": "acct-a", "a_pct": 95.0, "b_pct": 20.0, "ts": NOW, "a_not_read": False}
+        selects = []
+
+        def current_receipt():
+            cur = (
+                {"email": "a@x.test", "subject": "sub-a"}
+                if state_ref["active"] == "acct-a"
+                else {"email": "b@x.test", "subject": "sub-b"}
+            )
+            a_rl = {"status": "not-read"} if state_ref["a_not_read"] else rl_ok(state_ref["a_pct"], state_ref["ts"])
+            b_rl = rl_ok(state_ref["b_pct"], state_ref["ts"])
+            active_rl = a_rl if state_ref["active"] == "acct-a" else b_rl
+            return {
+                "antigravity": {
+                    "activeAccountId": state_ref["active"],
+                    "chatAgySignedOut": False,
+                    "accounts": accounts,
+                    "currentAccount": cur,
+                },
+                "rateLimits": {
+                    "antigravity": active_rl,
+                    "antigravityAccounts": [
+                        {"accountId": "acct-a", "email": "a@x.test", "active": state_ref["active"] == "acct-a", "rateLimits": a_rl},
+                        {"accountId": "acct-b", "email": "b@x.test", "active": state_ref["active"] == "acct-b", "rateLimits": b_rl},
+                    ],
+                },
+            }
+
+        def fake_subprocess_run(args, **kwargs):
+            if args[1:3] == ["account", "list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": current_receipt()}))
+            if args[1:3] == ["account", "select"]:
+                selects.append(args[-1])
+                state_ref["active"] = args[-1]
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            raise AssertionError(f"unexpected subprocess call: {args}")
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, {
+                "HOST_TELEMETRY_FILE": self.missing_telemetry,
+                "USAGE_GATE_BANNER_FILE": self.banner_path,
+                "USAGE_GATE_RUNTIME_PAUSES": self.rt_pauses,
+                "USAGE_GATE_FLEET_PAUSES": self.fleet_pauses,
+            }, clear=False))
+            stack.enter_context(mock.patch.object(ug, "ORCA", "orca"))
+            stack.enter_context(mock.patch.object(ug, "STATE", self.state))
+            stack.enter_context(mock.patch.object(ug, "CONFIG", CONFIG_PATH))
+            stack.enter_context(mock.patch.object(ug, "BANNER_FILE", self.banner_path))
+            stack.enter_context(mock.patch.object(ug, "HOST_TELEMETRY_FILE", self.missing_telemetry))
+            stack.enter_context(mock.patch.object(ug, "live_workers", return_value=[]))
+            stack.enter_context(mock.patch.object(ug.subprocess, "run", side_effect=fake_subprocess_run))
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+
+            res_sw = ug.run("antigravity", None, 90.0, now=NOW, model="gemini-4-neon-high")
+            self.assertEqual(selects, ["acct-b"])
+            self.assertEqual((res_sw["verdict"], res_sw["account_key"]), ("allowed", "sub-b"))
+
+            with open(os.path.join(self.state, "antigravity-switch-state.json"), encoding="utf-8") as f:
+                sw_doc = json.load(f)
+            self.assertEqual(sw_doc["last_switch_from"], "a@x.test")
+
+            with open(last_good_path, encoding="utf-8") as f:
+                lg_doc = json.load(f)
+            self.assertIn("a@x.test", lg_doc)
+            self.assertNotIn("sub-a", lg_doc)
+            self.assertEqual(lg_doc["a@x.test"]["gemini-pro"]["pct"], 95.0)
+
+            state_ref["ts"] = NOW + 60
+            state_ref["a_not_read"] = True
+            accts_after = ug.orca_antigravity_accounts(now=NOW + 60)
+            acct_a_after = next(a for a in accts_after["accounts"] if a["id"] == "acct-a")
+            self.assertEqual(acct_a_after["account_key"], "a@x.test")
+            self.assertEqual(acct_a_after["pools"]["gemini-pro"]["pct"], 95.0)
+
+            fleet_after = ug._collect_fleet_agy_accounts(
+                NOW + 60, state=self.state, include_orca=True, include_local_telemetry=False,
+            )
+            self.assertEqual(len(fleet_after["accounts"]), 2)
+
+            state_ref["a_not_read"] = False
+            state_ref["a_pct"] = 30.0
+            state_ref["b_pct"] = 95.0
+            res_cd = ug.run("antigravity", None, 90.0, now=NOW + 60, model="gemini-4-neon-high")
+            self.assertEqual(selects, ["acct-b"])
+            self.assertEqual((res_cd["verdict"], res_cd["account_key"]), ("blocked", "sub-b"))
 
 
 if __name__ == "__main__":
