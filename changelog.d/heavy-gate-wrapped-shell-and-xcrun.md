@@ -1,0 +1,1 @@
+heavy-gate now unwraps transparent command wrappers (`timeout`, `nice`, `nohup`, `command`, `exec`, `time`, `env`) when locating `sh`/`bash -c` scripts and recognizes single-dash `-sdk` and `-toolchain` (plus `-find`) options on `xcrun`, so wrapped Bun test suites and `xcodebuild test` runs receive the same parallelism limits and full-suite lock as unwrapped invocations (#3580).
