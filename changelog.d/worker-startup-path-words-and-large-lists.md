@@ -1,0 +1,1 @@
+worker-startup: `agy_prompt_unsent` now ignores path lines so folder names containing `running`, `working`, `thinking`, or `generating` no longer hide an unsent Antigravity brief, and `drop_blocked_issues` passes the issue list to `dotfiles-unblocked.py` on standard input with a one line stderr warning on failure (#3578).

@@ -295,6 +295,50 @@ class DotfilesUnblockedReadsPullRequests(unittest.TestCase):
     def test_unreadable_reference_drops_the_issue(self):
         self.assertEqual(self.run_unblocked(blocked_body('Blocked by #10077'), {}), [])
 
+    def test_stdin_filters_issue_list_larger_than_1_5_mb(self):
+        """#3578: stdin input avoids argv size limits and drops blocked issues from a >1.5 MB list."""
+        pad = 'x' * 45_000
+        rows = [
+            issue(10001, ['ready-for-agent'], blocked_body('Blocked by #10077') + '\n' + pad),
+            issue(10002, ['ready-for-agent'], blocked_body('Blocked by #10078') + '\n' + pad),
+        ]
+        rows.extend(issue(10100 + i, ['ready-for-agent'], BRIEF + '\n' + pad) for i in range(36))
+        payload = json.dumps(rows)
+        self.assertGreater(len(payload.encode('utf-8')), 1_500_000)
+        with tempfile.TemporaryDirectory() as bin_dir:
+            gh = Path(bin_dir) / 'gh'
+            lines = [
+                '#!/bin/sh',
+                'if [ "$1" = api ]; then',
+                '  case "$2" in',
+                '    repos/%s/issues/10077) echo OPEN; exit 0 ;;' % REPO,
+                '    repos/%s/issues/10078) echo CLOSED; exit 0 ;;' % REPO,
+                '  esac',
+                'fi',
+                'exit 1',
+                '',
+            ]
+            gh.write_text('\n'.join(lines))
+            gh.chmod(0o755)
+            env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ.get('PATH', ''))
+            proc = subprocess.run(
+                [sys.executable, str(self.SCRIPT), str(self.FLEET_WATCH), REPO],
+                input=payload, capture_output=True, text=True, env=env, timeout=60, check=False,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        kept = [row['number'] for row in json.loads(proc.stdout)]
+        self.assertNotIn(10001, kept)
+        self.assertIn(10002, kept)
+        self.assertEqual(len(kept), 37)
+
+    def test_stdin_invalid_json_exits_nonzero(self):
+        proc = subprocess.run(
+            [sys.executable, str(self.SCRIPT), str(self.FLEET_WATCH), REPO],
+            input='{not-json', capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertTrue(proc.stderr.strip())
+
 
 if __name__ == '__main__':
     unittest.main()
