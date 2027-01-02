@@ -2325,6 +2325,129 @@ p3554_run --tier deep --state "$p3554_deep_state"
 [ "$(wc -l < "$p3554_log" | tr -d ' ')" = 1 ] || fail "3554 deep run 2 did not re-probe unrestored host"
 grep -Fq '"name": "agy_probe"' "$tmp/out/fleet-health-daily.json" || fail "3554 deep run 2 dropped agy_probe"
 
+# --- Issue #3567: an unverified recheck failure (SSH error or unreadable reply) keeps host A's P2
+# agy_probe row without skipping stale probes on other hosts; explicit restored=false still stops them.
+p3567_ug_state="$tmp/p3567-ug-state"
+p3567_fh_state="$tmp/p3567-fh-state.json"
+p3567_log="$tmp/p3567-probe.log"
+mkdir -p "$p3567_ug_state"
+python3 -c 'import json,sys; now=float(sys.argv[2]); json.dump({"sub-3567-a":{"gemini-pro":{"pct":85.0,"resets_at":now+86400,"observed_at":now-30}},"sub-3567-b":{"gemini-pro":{"pct":20.0,"resets_at":now+86400,"observed_at":now-7200}}}, open(sys.argv[1],"w"))' \
+  "$p3567_ug_state/antigravity-accounts.last-good.json" "$p3225_now"
+for p3567_h in agyprobe_a agyprobe_b; do
+  healthy "$p3567_h"
+  mkdir -p "$f/$p3567_h/.local/state/agent-team"
+  python3 - "$f/$p3567_h/.local/state/agent-team/host-telemetry.json" "$p3225_now" "$p3225_iso" "$p3225_fut" <<'PY'
+import json, sys
+path, now_s, iso, fut = sys.argv[1:]
+json.dump({
+    "schema": 1,
+    "generated_at": iso,
+    "generated_at_epoch": int(float(now_s) - 30),
+    "agy": {
+        "installed": True,
+        "signed_in": True,
+        "account_subject": "sub-3567-a",
+        "account_key": "sub-3567-a",
+        "saved_account_keys": ["sub-3567-a", "sub-3567-b"],
+        "pools": {"gemini-pro": {"weekly_remaining_pct": 85, "weekly_resets_at": fut}},
+        "usage_ok": True,
+    },
+    "claude": {"installed": True, "logged_in": True, "auth_method": "claude.ai", "expires_at": None},
+    "orca": {"alive": True, "version": "1.0.0", "checked_at": iso},
+}, open(path, "w"))
+PY
+done
+cat > "$tmp/p3567-usage-gate" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = show ]; then
+  printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"org_uuid":"org-test","source":"ssh:agyprobe_a","carried":false}\n'
+  exit 0
+fi
+if [ "\${1:-}" = probe-agy ]; then
+  printf '%s\n' "\$*" >> "$p3567_log"
+  host=""
+  shift
+  while [ \$# -gt 0 ]; do
+    if [ "\$1" = "--host" ] && [ \$# -ge 2 ]; then host=\$2; shift 2; else shift; fi
+  done
+  cat "$tmp/p3567-reply-\${host}.out"
+  exit "\$(cat "$tmp/p3567-rc-\${host}")"
+fi
+exit 0
+EOF
+chmod +x "$tmp/p3567-usage-gate"
+p3567_run() {
+  USAGE_GATE_STATE="$p3567_ug_state" USAGE_GATE_FLEET_PAUSES="" USAGE_GATE_RUNTIME_PAUSES="" \
+    FLEET_HEALTH_USAGE_GATE="$tmp/p3567-usage-gate" \
+    FLEET_HEALTH_HOSTS="agyprobe_a,agyprobe_b" FLEET_HEALTH_NOW="$p3225_now" run "$@"
+}
+p3567_has_agy_probe() {
+  python3 - "$tmp/out/fleet-health-fast.json" "$1" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+target = sys.argv[2]
+for h in doc.get("hosts", []):
+    if h.get("host") == target:
+        ok = any(c.get("name") == "agy_probe" and c.get("level") == "P2" for c in h.get("checks", []))
+        sys.exit(0 if ok else 1)
+sys.exit(1)
+PY
+}
+printf '{"host":"agyprobe_b","probed":[{"account_key":"sub-3567-b","status":"ok"}],"skipped":null,"restored":true}\n' > "$tmp/p3567-reply-agyprobe_b.out"
+echo 0 > "$tmp/p3567-rc-agyprobe_b"
+
+# Seed: host A fails to restore -> persisted as unrestored, host B is skipped.
+: > "$p3567_log"
+printf '{"host":"agyprobe_a","probed":[{"account_key":"sub-3567-a","status":"restore_failed"}],"skipped":null,"restored":false}\n' > "$tmp/p3567-reply-agyprobe_a.out"
+echo 1 > "$tmp/p3567-rc-agyprobe_a"
+p3567_run --tier fast --state "$p3567_fh_state"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3567 seed run exited $rc"; }
+grep -Fq -- "--host agyprobe_a" "$p3567_log" || fail "3567 seed run did not probe host A"
+if grep -Fq -- "--host agyprobe_b" "$p3567_log"; then fail "3567 seed run probed host B after restored=false"; fi
+p3567_has_agy_probe agyprobe_a || fail "3567 seed run missing P2 agy_probe on host A"
+
+# Case 1: host A recheck hits SSH timeout -> host B is still probed and host A keeps its P2 row.
+: > "$p3567_log"
+printf '{"host":"agyprobe_a","probed":[],"skipped":"ssh failed (TimeoutExpired)","restored":true}\n' > "$tmp/p3567-reply-agyprobe_a.out"
+echo 0 > "$tmp/p3567-rc-agyprobe_a"
+p3567_run --tier fast --state "$p3567_fh_state"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3567 ssh-timeout run exited $rc"; }
+grep -Fq -- "--host agyprobe_a" "$p3567_log" || fail "3567 ssh-timeout did not recheck host A"
+grep -Fq -- "--host agyprobe_b" "$p3567_log" || fail "3567 ssh-timeout skipped stale probe on host B"
+p3567_has_agy_probe agyprobe_a || fail "3567 ssh-timeout dropped P2 agy_probe on host A"
+if p3567_has_agy_probe agyprobe_b; then fail "3567 ssh-timeout added agy_probe to host B"; fi
+
+# Case 2: host A recheck gives an unreadable reply -> host B is still probed and host A keeps its P2 row.
+: > "$p3567_log"
+printf 'not json\n' > "$tmp/p3567-reply-agyprobe_a.out"
+echo 1 > "$tmp/p3567-rc-agyprobe_a"
+p3567_run --tier fast --state "$p3567_fh_state"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3567 unreadable-reply run exited $rc"; }
+grep -Fq -- "--host agyprobe_a" "$p3567_log" || fail "3567 unreadable-reply did not recheck host A"
+grep -Fq -- "--host agyprobe_b" "$p3567_log" || fail "3567 unreadable-reply skipped stale probe on host B"
+p3567_has_agy_probe agyprobe_a || fail "3567 unreadable-reply dropped P2 agy_probe on host A"
+if p3567_has_agy_probe agyprobe_b; then fail "3567 unreadable-reply added agy_probe to host B"; fi
+
+# Case 3 (negative path): host A explicitly answers restored=false -> host B is NOT probed and host A keeps its P2 row.
+: > "$p3567_log"
+printf '{"host":"agyprobe_a","probed":[],"skipped":"switch recovery pending","restored":false}\n' > "$tmp/p3567-reply-agyprobe_a.out"
+echo 1 > "$tmp/p3567-rc-agyprobe_a"
+p3567_run --tier fast --state "$p3567_fh_state"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3567 restored-false run exited $rc"; }
+grep -Fq -- "--host agyprobe_a" "$p3567_log" || fail "3567 restored-false did not recheck host A"
+if grep -Fq -- "--host agyprobe_b" "$p3567_log"; then fail "3567 restored-false should not probe host B"; fi
+p3567_has_agy_probe agyprobe_a || fail "3567 restored-false dropped P2 agy_probe on host A"
+
+# Recovery: once host A answers restored=true, its P2 agy_probe row clears.
+: > "$p3567_log"
+printf '{"host":"agyprobe_a","probed":[],"skipped":"all accounts fresh","restored":true}\n' > "$tmp/p3567-reply-agyprobe_a.out"
+echo 0 > "$tmp/p3567-rc-agyprobe_a"
+p3567_run --tier fast --state "$p3567_fh_state"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3567 recovery run exited $rc"; }
+grep -Fq -- "--host agyprobe_a" "$p3567_log" || fail "3567 recovery did not recheck host A"
+grep -Fq -- "--host agyprobe_b" "$p3567_log" || fail "3567 recovery did not probe host B"
+if p3567_has_agy_probe agyprobe_a; then fail "3567 recovery kept agy_probe on host A after restored=true"; fi
+
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
   [ "$rc" = 2 ] || fail "$1 exits $rc, expected 2"

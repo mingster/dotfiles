@@ -3761,7 +3761,8 @@ def probe_stale_secondary_agy_accounts(hosts, max_age_min=60):
                 "name": "agy_probe", "level": "P2",
                 "detail": AGY_PROBE_UNRESTORED_DETAIL,
             })
-            stop_stale_probes = True
+            if isinstance(reply, dict) and reply.get("restored") is False:
+                stop_stale_probes = True
 
     if not stop_stale_probes:
         for h in stale_candidates:

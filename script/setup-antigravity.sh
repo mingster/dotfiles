@@ -48,8 +48,13 @@ fi
 mkdir -p "$AG_USER"
 if [ -f "$AG_SRC/settings.local.json" ]; then
   # An untracked settings.local.json adds list items (spell words), so the result is a rendered copy, not a link.
-  rm -f "$AG_USER/settings.json"
-  python3 "$DOTFILES/script/apply-ide-overlay.py" "$AG_SRC/settings.json" "$AG_SRC/settings.local.json" > "$AG_USER/settings.json"
+  AG_SETTINGS="$AG_USER/settings.json"
+  if ! python3 "$DOTFILES/script/apply-ide-overlay.py" "$AG_SRC/settings.json" "$AG_SRC/settings.local.json" > "$AG_SETTINGS.tmp"; then
+    rm -f "$AG_SETTINGS.tmp"
+    echo "setup-antigravity: could not merge $AG_SRC/settings.local.json into $AG_SETTINGS; fix or remove it and rerun." >&2
+    exit 1
+  fi
+  mv -f "$AG_SETTINGS.tmp" "$AG_SETTINGS"
 else
   link_user_file "$AG_SRC/settings.json" "$AG_USER/settings.json"
 fi
@@ -91,7 +96,13 @@ if [ -f "$DOTFILES/.gemini/settings.json" ]; then
 fi
 if [ -f "$DOTFILES/.gemini/antigravity-cli/settings.json" ]; then
   # Untracked settings.local.json (trusted folders) merges over the tracked file.
-  python3 "$DOTFILES/script/apply-local-overlay.py" "$DOTFILES/.gemini/antigravity-cli/settings.json" "$DOTFILES/.gemini/antigravity-cli/settings.local.json" > "$HOME/.gemini/antigravity-cli/settings.json"
+  AGY_CLI_SETTINGS="$HOME/.gemini/antigravity-cli/settings.json"
+  if ! python3 "$DOTFILES/script/apply-local-overlay.py" "$DOTFILES/.gemini/antigravity-cli/settings.json" "$DOTFILES/.gemini/antigravity-cli/settings.local.json" > "$AGY_CLI_SETTINGS.tmp"; then
+    rm -f "$AGY_CLI_SETTINGS.tmp"
+    echo "setup-antigravity: could not merge $DOTFILES/.gemini/antigravity-cli/settings.local.json into $AGY_CLI_SETTINGS; check the settings JSON and rerun." >&2
+    exit 1
+  fi
+  mv -f "$AGY_CLI_SETTINGS.tmp" "$AGY_CLI_SETTINGS"
 fi
 
 echo "setup-antigravity: configured agent skills and full permissions in $HOME/.gemini"

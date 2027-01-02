@@ -1,0 +1,1 @@
+`setup-antigravity.sh` and `link-cursor-user.sh` now write merged `settings.local.json` overlays to a `.tmp` file before moving them into place, removing the `.tmp` file and stopping on failure so broken local JSON keeps the existing live `settings.json` intact and valid merges replace symlinks without modifying the tracked file (#3560, Refs #3343).

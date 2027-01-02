@@ -1,0 +1,1 @@
+Treat HTTP 404 responses for `Blocked by` issue lookups in `script/check-backlog-floor.py` as `UNKNOWN` so a mistyped or deleted blocker keeps the issue counted as blocked, lists the issue and missing blocker in the report, and lets the audit finish; other `gh api` errors still exit 2 with no report (#3568).

@@ -199,7 +199,7 @@ SAFE_METHOD_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 SAFE_SUBJECT_RE = re.compile(r"^[A-Za-z0-9._:@|/+-]{1,128}$")
 SAFE_UNIT_RE = re.compile(r"^[A-Za-z0-9@._:-]{1,128}$")
 SAFE_STATE_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
-SECRET_LIKE_RE = re.compile(r"(?:gh[a-z]_|github_pat_|sk-|xox[a-z]-|AKIA|AIza|ya29\.|1//|eyJ|bearer\s+)", re.I)
+SECRET_LIKE_RE = re.compile(r"^(?:gh[a-z]_|github_pat_|sk-|xox[a-z]-|AKIA|AIza|ya29\.|1//|eyJ|bearer\s+)", re.I)
 
 
 def iso_utc(dt=None):
@@ -395,8 +395,14 @@ def collect_orca_agy_identity():
     matched = by_id.get(active_id.strip()) if isinstance(active_id, str) and active_id.strip() else None
     if matched is None and cur_em:
         matched = by_email.get(cur_em)
-    account_subject = (matched["subject"] if matched else None) or cur_sub
-    account_email = (matched["email"] if matched else None) or cur_em
+    if matched is not None:
+        same_email = bool(matched["email"] and cur_em and matched["email"] == cur_em)
+        same_subject = bool(matched["subject"] and cur_sub and matched["subject"] == cur_sub)
+        account_subject = matched["subject"] or (cur_sub if same_email else None)
+        account_email = matched["email"] or (cur_em if same_subject else None)
+    else:
+        account_subject = cur_sub
+        account_email = cur_em
     account_key = account_subject or account_email
     return {
         "account_email": account_email,
@@ -431,7 +437,12 @@ def collect_agy():
     if rc_status == 142:
         signed_in = None
         account_hash = None
-    elif rc_status == 0 and ("signed in" in lower or "logged in" in lower) and "not signed in" not in lower:
+    elif (
+        rc_status == 0
+        and ("signed in" in lower or "logged in" in lower)
+        and "not signed in" not in lower
+        and "not logged in" not in lower
+    ):
         signed_in = True
         match = EMAIL_RE.search(combined)
         if match:

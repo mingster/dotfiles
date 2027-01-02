@@ -1,0 +1,1 @@
+`probe_stale_secondary_agy_accounts` in `script/fleet-health-check.sh` now skips stale account probes on other hosts only when an unrestored host explicitly replies `"restored": false`, so SSH failures and unreadable recheck replies keep that host's P2 `agy_probe` warning without blocking other hosts (Closes #3567).
